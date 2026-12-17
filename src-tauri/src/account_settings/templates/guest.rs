@@ -87,7 +87,7 @@ impl Writer {
                 let Some(tree) = guest_provider(volume, provider).map_err(|_| ())? else { return Ok(()) };
                 let (mut snapshot, accounts) = tree.sync_snapshot(&identity, Watch::new, Ok(&edit)).map_err(|_| ())?;
                 let mut doc = template.clone().unwrap_or_default();
-                expand(provider, &mut doc, &volume.join("luna"))?;
+                expand(provider, &mut doc, &volume.join(".luna"))?;
                 let hash: [u8; 32] = Sha256::digest(serde_json::to_vec(&doc).map_err(|_| ())?).into();
                 for account in accounts {
                     let key = format!("{}/{}", provider.as_str(), account.info.name);
@@ -318,7 +318,7 @@ mod tests {
     fn supersedes_busy_accounts_keeps_local_state_and_applies_to_new_names() {
         let root = tempfile::tempdir().unwrap();
         let volume = root.path();
-        let dir = volume.join("luna/accounts/openai/work");
+        let dir = volume.join(".luna/accounts/openai/work");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("config.toml");
         let old = "[projects.mine]\ntrust_level='trusted'\n[hooks.state.mine]\ntrusted=true\n[mcp_servers.local]\ncommand='local'\n";
@@ -337,7 +337,7 @@ mod tests {
         assert!(writer.receipts["codex/work"].applied.is_none());
         assert_eq!(fs::read_to_string(&file).unwrap(), old);
         drop(busy);
-        let claude = volume.join("luna/accounts/anthropic/work");
+        let claude = volume.join(".luna/accounts/anthropic/work");
         fs::create_dir_all(&claude).unwrap();
         let report = pass(&mut writer, volume);
         assert!(report.pending.is_empty() && !report.failed);
@@ -543,7 +543,7 @@ mod tests {
     #[test]
     fn corrupt_receipt_rebuild_is_conservative_and_visible_on_the_next_poll() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("luna/accounts/anthropic/a");
+        let dir = root.path().join(".luna/accounts/anthropic/a");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("settings.json");
         let oversize = " ".repeat(crate::boundary::SETTINGS_MAX as usize + 1);
@@ -568,7 +568,7 @@ mod tests {
     #[test]
     fn previous_jobs_hold_only_affected_accounts_and_block_their_resumes() {
         let root = tempfile::tempdir().unwrap();
-        let accounts = root.path().join("luna/accounts/anthropic");
+        let accounts = root.path().join(".luna/accounts/anthropic");
         for name in ["held", "ready"] {
             fs::create_dir_all(accounts.join(name)).unwrap();
         }
@@ -588,7 +588,7 @@ mod tests {
     #[test]
     fn a_bad_account_blocks_only_its_own_resumes() {
         let root = tempfile::tempdir().unwrap();
-        let accounts = root.path().join("luna/accounts/anthropic");
+        let accounts = root.path().join(".luna/accounts/anthropic");
         for name in ["bad", "good"] {
             fs::create_dir_all(accounts.join(name)).unwrap();
         }

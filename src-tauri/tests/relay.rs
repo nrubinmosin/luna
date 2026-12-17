@@ -57,7 +57,7 @@ impl Guest {
         fs::create_dir(&scratch).unwrap();
         fs::set_permissions(&scratch, fs::Permissions::from_mode(0o711)).unwrap();
         let volume = docker.then(|| scratch.join("_data"));
-        let dir = volume.as_ref().map_or_else(|| scratch.join("test-build"), |volume| volume.join("luna"));
+        let dir = volume.as_ref().map_or_else(|| scratch.join("test-build"), |volume| volume.join(".luna"));
         if let Some(volume) = &volume {
             fs::create_dir(volume).unwrap();
             fs::set_permissions(volume, fs::Permissions::from_mode(0o755)).unwrap();
@@ -72,7 +72,7 @@ impl Guest {
         guest.own(&guest.dir, 0o700);
         if let Some(volume) = &guest.volume {
             guest.own(volume, 0o700);
-            let work = volume.join("work");
+            let work = volume.join("projects");
             fs::create_dir(&work).unwrap();
             guest.own(&work, 0o700);
         }
@@ -97,7 +97,10 @@ impl Guest {
 
     fn command(&self, exe: &Path) -> Command {
         let mut cmd = Command::new(exe);
-        cmd.current_dir(&self.dir).env_clear().env("HOME", &self.dir).env("PATH", "/usr/bin:/bin");
+        cmd.current_dir(&self.dir).env_clear().env("HOME", self.volume.as_ref().unwrap_or(&self.dir)).env("PATH", "/usr/bin:/bin");
+        if self.volume.is_some() {
+            cmd.env("LUNA_DOCKER_PROXY", "2");
+        }
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 {
             cmd.uid(self.uid).gid(self.gid);

@@ -1,8 +1,8 @@
 # Docker environments
 
 New environments use the [Docker API proxy](docker-proxy.md) in a
-separate container. The signed env-v3 baseline enables layout 2 and
-blocks startup and attachment on older layouts in the same release.
+separate container. Layout 3 uses the signed env-v4 image or newer and
+the installer contract. Older layouts remain listed for removal.
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
@@ -223,20 +223,23 @@ See [settings scope](accounts.md#luna-settings-in-docker).
 ## Host ownership
 
 The driver accepts an environment name made of lowercase letters, digits
-and hyphens, beginning with a letter. It budgets the entire guest socket
-path, not just the Docker name. The container and data volume
-are named `<name>-luna-v2`. The project volume is `<name>-work-v2`.
-The test flavor adds `-test` to both. A random
+and hyphens, beginning with a letter. The longest generated name, the
+projects volume, fits the Docker local volume driver's 255-byte name
+component. This allows 246 characters, or 241 in the test flavor.
+The management container and data volume are named `<name>-luna`.
+The projects volume is `<name>-projects`. The test flavor adds
+`-test` to both. The core socket has a fixed guest path, independent
+of the environment name. A random
 environment ID lasts beyond the lifetime of a particular container. The
 registry in the host Luna data directory records the engine, volume
 creation stamp, container IDs, image identity and provisioning checkpoints.
 It is private, bounded and published atomically under an exclusive lock.
 Listing the registry does not require the engine to be running.
-Schema 5 records the isolated work volume and Recreate journal. Luna
-also reads schema 3 (raw socket) and 4 (transitional sidecar) and upgrades
-them on the next write. Older readers must refuse schema 5 before decoding
-entries so they cannot resume an archived guest or update a filtered guest
-to a raw-socket candidate. Within one schema, new fields may only add optional metadata.
+Schema 6 records layout 3. Luna also reads schemas 3, 4 and 5 for
+listing and explicit removal. A newer registry schema stops old builds
+before they interpret entries. Historical migration fields are read to
+validate resource ownership and relationships during removal. Within
+one schema, new fields may only add optional metadata.
 Readers validate known fields and preserve unknown fields on the registry,
 entries, environment records and both journals across checkpoints. A field
 that changes the meaning of existing data requires a schema bump. Readers
@@ -290,15 +293,16 @@ to prepare the volume for UID and GID 1000. It publishes missing directories
 with mode 0700, checks the tree and does not replace existing entries. An
 interruption can be retried on a partially populated volume. The holder
 stays until the verified management container has its own reference and is
-then removed by ID. Docker reports the source of each volume at
-`/var/lib/docker/volumes/<volume>/_data`. The management container keeps
-the original guest root `/var/lib/docker/volumes/<name>-luna/_data` so CLI
-project paths and the longest Unix socket still work. It mounts the data
-volume there and the work volume at its `work` child. The work root has
-mode 0770 for the shared group. The data volume holds `home` and `luna`. `HOME` points to `home`
-and the working directory is `work`. Both
-providers use `luna/accounts` regardless of saved account-root settings.
-The editable Library is `library` beside `luna`. The guest verifies the
+then removed by ID. Docker reports engine-side mount sources as
+`/var/lib/docker/volumes/<volume>/_data`. Luna checks those
+sources against the receipts. The guest mounts the data volume at
+`/home/agent` and the separate projects volume at
+`/home/agent/projects`. The initializer mounts the volumes separately
+while preparing directories. The project root has mode 0770 for the
+shared group. `HOME` points to the data volume, and the project's mount
+is the working directory. Both
+providers use `/home/agent/.luna/accounts` regardless of saved account-root settings.
+The editable Library is `/home/agent/library`. The guest verifies the
 seed and reconciles this copy before automatic work. Control v2 peers
 advertise Library support at hello. One numbered exchange streams an
 offer and receipt in direction-specific frames of up to 4,096 bytes
@@ -317,73 +321,34 @@ as first-seed returns. The export starts no guest core. Luna stages dirty items 
 removing containers or the volume. An unreadable inventory stops Remove unless the operator explicitly chooses Discard.
 The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
 `LUNA_ENVIRONMENT_VOLUME` as the guest root. Luna data is
-the `luna` directory directly inside that root. The relay preserves these
-settings and the layout 2 marker `LUNA_DOCKER_PROXY=2` for the core.
+the `.luna` directory directly inside that root. The core checks that the
+home and projects mounts are distinct and that its data stays on the
+home mount. The folder browser can cross from home into that projects
+mount and refuses other mount changes on its held directory walk. The
+relay preserves the driver markers and `LUNA_DOCKER_PROXY=2` for the core.
 Provider launches drop all three.
 
 The guest runs as `agent` with all capabilities dropped and
-no-new-privileges. On layout 2 it joins its own bridge and mounts the
-filtered socket volume read-only at `/run`. In env-v3, `/var/run` resolves there.
+no-new-privileges. It joins its own bridge and mounts the filtered socket
+volume read-only at `/run`. The image resolves `/var/run` there.
 Only the sidecar gets primary group 0 and the direct engine socket. The guest
 entrypoint never repairs permissions. Starting the same inspected
 guest recreates its sidecar from host receipts and verifies readiness
 first. See [sidecar lifecycle and recovery](docker-proxy.md#sidecar-contract).
 
-### Recreate and the archive
+### Older environment layouts
 
-A missing sidecar or sidecar version 1 requires Recreate when the release
-switch is on. If a pre-release Update was interrupted, Recover rolls back while the
-original container still exists. Once it is gone, Recover finishes the
-verified candidate's rename without restarting it. The host checks a
-confirmed receipt and verifies the new image, including its layout label,
-before retiring the idle guest. Once
-the old container is stopped, `Retiring` forbids restart. A retry can
-finish removing the container and its sidecar. The host keeps the original
-project and account volume. A single registry write changes the old ID to
-`Archive` and creates a new ID with `CopyFrom` bound to the old ID and
-creation stamp. The archive keeps its original `window/environment-<id>`
-chat list until explicit removal. It cannot be removed while a replacement
-needs it. A changed image floor or build can prevent retry with the old
-replacement receipt. Remove or forget that incomplete replacement and
-choose Recreate on the verified archive. The host assigns a fresh ID
-under the registry lock and requires the original creation stamp. If
-Docker confirms the legacy guest is absent, skip stopping it. For a lost
-initializer, management or Update candidate create reply, recovery removes
-only a stopped occupant with the exact reserved name, ID on inspection
-and all ownership labels. It never uses the discovered ID to start it.
-A conflicting occupant remains named for cleanup. Retry or Recover can
-clear the conflict after manual removal.
-
-Before retirement a networkless, read-only scanner from the signed image
-mounts the source read-only. Check all Docker users including stopped
-containers and refuse any other than the original guest. Check again
-before copy with only the initializer allowed. The scanner and initializer
-run the same isolated Python code. They reject linked roots and devices,
-list skipped sockets and FIFOs and warn about hard links across trees.
-Only the hard link warnings and volume identify the reviewed copy. A
-changing list of runtime paths cannot force repeated confirmation. Skip
-sockets and FIFOs even if they first appear after the scan.
-Within a tree preserve hard links. If Linux forbids a hard link to a
-symlink, copy its link text instead. Across trees make separate files.
-The initializer copies `work`, `home` and `luna/accounts` without following
-links. It restores directory modification times after copying children
-and verifies those times, paths, counts, sizes and link targets, plus SHA-256
-of every regular account file, including any template receipts stored
-there. It assigns them to the agent and syncs
-both volumes. A retry before the seed checkpoint clears just these new
-trees and repeats the copy. A later retry skips copying. The driver
-clears the source reference after retiring the initializer. This preserves
-local CLI history, memory and signed-in accounts without starting a second
-guest on the same credentials. Before the work volume stamp is saved,
-removal checks the exact reserved name, owner, role and flavor. It
-reports conflicting volumes and leaves them in place. After the seed
-is removed but before readiness, the guest cannot have admitted
-sessions. Remove can stop that guest by its full ID after checking
-the name and labels, without running a core command. Luna's own session and helper records stay
-behind. The archive entry retains the original ID, engine and stamped
-volume. Before archive removal, Luna reads the working copy from
-`library` or the older `luna/library` through a verified read-only mount. Guest settings remain archived too. Account
-files are still sensitive in the retained archive.
+Older environments stay listed in Settings for explicit removal. Luna
+refuses to start, attach, update or refresh them. Luna can inspect and
+stop a verified running older guest. Coreless maintenance keeps the guest
+start and singleton locks and checks the process namespace before stopping.
+Removal verifies the original engine and resource receipts. An old archived source remains
+pinned in the registry until the referenced incomplete replacement is
+removed. Luna never copies these environments or automatically deletes a
+volume, including one left behind without its creation receipt.
+In legacy recovery, Forget can retire the registration while leaving its
+Docker resources in place. Settings shows the recorded volume beside each
+legacy entry so a source and its replacement can be distinguished.
 
 ### Image selection
 
@@ -497,7 +462,7 @@ processes and signal only the verified init child through a Linux pidfd.
 The host confirms that the same container stopped even if namespace exit
 cut off the reply. No guest PID is used as a host PID.
 
-The old container stays stopped and pins the same volume while Luna creates
+The old container stays stopped and pins both volumes while Luna creates
 a candidate at a fresh name and records the returned ID. The candidate's
 validation relay starts a probe core with command dispatch and session
 restore disabled. The host checks its handshake, executable hash, owned
@@ -513,7 +478,7 @@ Contract 1 provides `install-core.sh <sha256> --named` to stage a hash-named
 executable without overwriting the old one. Provisioning records support
 only when the verified core's Welcome advertises maintenance version 1
 and its image has the installer label. Older pre-release environments
-must be recreated to use Update or Refresh.
+must be removed and created again to use Update or Refresh.
 
 A failed probe checks the unpublished candidate's receipt before stopping
 or removing it, then revalidates and journals the original's restart. If
@@ -521,12 +486,12 @@ the candidate is already absent and the original is running after rollback,
 recovery leaves it running.
 A verified journal can finish retirement after a crash. Once the original
 is absent, Luna journals the rename, checks that the canonical
-`<name>-luna-v2` name is free, and renames the replacement by its recorded ID.
+`<name>-luna` name is free, and renames the replacement by its recorded ID.
 If the rename already happened, Luna validates the canonical name against
 that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is
 reported as recovery, never permission to delete or adopt a resource.
-No update path initializes, copies, recreates, or deletes the existing volume.
+Update and Refresh reuse both existing volumes with their original creation stamps.
 
 ## Start, Stop and permanent removal
 
@@ -567,7 +532,7 @@ as Update, including sealed inspection when the guest core has exited.
 
 Remove normally refuses pending updates. The lost-candidate recovery path
 checks a ready original for pending Library edits before cleanup, just as
-ordinary Remove and archive removal do. A failed export requires explicit
+ordinary Remove does. A failed export requires explicit
 discard. An unpublished replacement cannot have admitted a session.
 Remove checks the engine, volume, outstanding
 seed and management receipts before stopping a running guest. An incomplete
@@ -585,28 +550,28 @@ before deletion. Only successful exact listings prove absence. A new
 confirmation can resume a partial deletion. No destructive call retries
 automatically.
 
-Forget requires a recorded missing receipt, including a sidecar conflict
-on an otherwise ready environment. On the original engine it removes
-verified resources by receipt before dropping the row, including any
-recorded data volume. A running guest must admit idle maintenance.
-During probing, a missing original prevents rollback. Record
-`MissingUpdateOriginal` and preserve the unverified candidate. Forget
-then reports that container and its volume for manual inspection.
-A verified cutover can already have removed the original. Confirm its
-absence by full ID before discarding the stopped replacement. If Docker
-reports a volume still in use, Forget lists all holders including stopped
-containers and returns their names and IDs and the retained volume to
-Settings. A bridge with active endpoints is also reported as retained.
-Other removal errors remain retryable. Only a missing receipt before any resources
-were recorded can be forgotten offline. An older recovery flag alone
-cannot authorize Forget.
+Forget only retires the registration and local chat list. A lasting receipt
+or resource mismatch must block cleanup, such as a replaced data volume
+after removal was journaled. Under the target lock, the host rechecks the
+original engine and verifies that the recorded guest, initializer and update
+replacement are stopped or absent. It also checks their exact names for
+unrecorded containers. A paused or running container on the original engine
+keeps the registration and its monitor. When the current engine answers with
+a different ID, Forget can retire the registration without checking the old
+engine. If Docker is unavailable, only a missing receipt before the first
+volume checkpoint allows Forget. Neither exception gives Luna authority over
+any Docker resources.
 
-A different Docker Desktop engine ID also allows Forget, even if a
-journal belongs to the previous backend. Settings derives this status
-from a successful probe each time. The host checks the ID again under
-the target lock before clearing the registration. A failed probe or
-a switch back to the original engine cannot establish a mismatch.
-On a different engine, Forget leaves Docker resources on both backends alone.
+The monitor looks for an unrecorded update replacement by exact name.
+A running replacement keeps the power and Quit hold. The lookup never
+records it or opens a control connection.
+
+Explicit Remove can clean up verifiable resources after an interrupted
+creation. A verified cutover can already have removed the original. Confirm
+its absence by full ID before discarding the stopped replacement. During
+probing, a missing original prevents rollback. Record `MissingUpdateOriginal`
+and preserve the unverified candidate for inspection. When Docker reports
+that a container pins a volume, Remove reports the retained resources.
 
 The window freezes and flushes the guest workspace writer before sending
 either action. It retires the writer only on success or confirmed absence.

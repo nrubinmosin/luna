@@ -28,6 +28,7 @@ const WRONG_VOLUME: &str = "the Docker volume is not Luna's local environment vo
 const REPLACED_VOLUME: &str = "the Docker environment volume was replaced";
 const OWNER: &str = "io.github.nrubinmosin.luna.environment";
 const FLAVOR_LABEL: &str = "io.github.nrubinmosin.luna.flavor";
+const LAYOUT_LABEL: &str = "io.github.nrubinmosin.luna.layout";
 const ROLE: &str = "io.github.nrubinmosin.luna.role";
 const GUARD: &str = "no-new-privileges=true";
 const ENTRYPOINT: [&str; 3] = ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"];
@@ -172,13 +173,10 @@ impl Driver {
         let engine = Engine::new(&self.docker)?;
         let mut found = Store::snapshot(&self.root)?
             .into_iter()
-            .find(|e| !e.archive() && e.record.name == name)
+            .find(|e| e.record.name == name)
             .map(|e| Target::open(&self.root, &e.record.id))
             .transpose()?;
-        let layout = super::store::Sidecar::new();
-        sidecar::preflight(found.as_ref().map_or_else(|| layout.is_some(), |t| t.entry.sidecar.is_some()))?;
         if let Some(target) = &mut found {
-            resume_copy(&engine, target)?;
             let e = &target.entry;
             e.require_current()?;
             engine.check_entry(e)?;
@@ -193,19 +191,12 @@ impl Driver {
                 return Ok(e.record.clone());
             }
         }
+        sidecar::preflight(found.as_ref().is_none_or(|t| t.entry.sidecar.is_some()))?;
         let bytes = bytes_for_copy()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
         let store = match found {
             Some(target) => {
                 if target.entry.core_hash != core_hash {
-                    if target.entry.source().is_some() {
-                        return Err("The build changed. Remove this incomplete replacement and choose Recreate on the archive.".into());
-                    }
-                    if target.entry.layout2() && target.entry.seed_removed {
-                        return Err(
-                            "The build changed. Remove this unfinished environment. If you have an archive, choose Recreate there.".into(),
-                        );
-                    }
                     return Err(
                         "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
                             .into(),
@@ -219,19 +210,15 @@ impl Driver {
     }
 
     fn new_entry(engine: &Engine<'_>, name: EnvironmentName, image: &ImageDescriptor, core_hash: String) -> Result<Entry, String> {
-        let sidecar = super::store::Sidecar::new();
-        let split = sidecar.as_ref().is_some_and(|s| s.version == 2);
-        let volume = if split { name.versioned("luna") } else { name.volume() };
-        if split && engine.volume(&name.versioned("work"))?.is_some() {
-            return Err("Docker work volume already exists".into());
+        let volume = name.volume();
+        if engine.volume(&name.projects())?.is_some() {
+            return Err("Docker projects volume already exists".into());
         }
         if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
             return Err(format!("Docker name {volume} is already in use"));
         }
         let image_id = engine.select_image(image)?;
-        if split {
-            engine.layout_image(&image_id)?;
-        }
+        engine.layout_image(&image_id, image.image_version)?;
         let record = EnvironmentRecord {
             extra: Default::default(),
             id: crate::environments::fresh_id(),
@@ -244,7 +231,7 @@ impl Driver {
         };
         Ok(Entry {
             migration: None,
-            sidecar,
+            sidecar: Some(super::store::Sidecar::new()),
             extra: Default::default(),
             record,
             image_id,
@@ -290,6 +277,8 @@ impl Driver {
                 "--label",
                 &labels[2],
                 "--label",
+                &labels[3],
+                "--label",
                 &nonce,
                 &e.record.volume,
             ])?;
@@ -304,17 +293,6 @@ impl Driver {
         sidecar::provision_work(engine, &mut store)?;
         e.sidecar.clone_from(&store.entry.sidecar);
         if e.seed_id.is_none() {
-            engine.check_source(&e)?;
-            if e.source().is_some() {
-                // An interrupted create already pins the source. Remove
-                // only the matching stopped initializer before checking it.
-                let mut retained = Vec::new();
-                lifecycle::cleanup_unrecorded(engine, &e, true, &mut retained)?;
-                if !retained.is_empty() {
-                    return needs_recovery(&mut store, RecoveryReason::NameConflict);
-                }
-                lifecycle::exclusive(engine, &e.record.name.volume(), None)?;
-            }
             engine.owned_volume(&e)?;
             let holder = match engine.create_unclaimed(&e, image, true)? {
                 Claim::Created(id) => id,
@@ -332,7 +310,7 @@ impl Driver {
                 Err(error) if error == REPLACED_VOLUME => return needs_recovery(&mut store, RecoveryReason::ReplacedVolume),
                 result => result?,
             }
-            interrupt("after-layout-copy")?;
+            interrupt("after-initialize")?;
             e.seeded = true;
             checkpoint(&mut store, &e)?;
         }
@@ -368,9 +346,7 @@ impl Driver {
             }
             interrupt("after-seed-removal")?;
             e.seed_removed = true;
-            e.migration = None;
             checkpoint(&mut store, &e)?;
-            interrupt("after-copy-commit")?;
         }
         sidecar::start(engine, &mut store, &e)?;
         e.sidecar.clone_from(&store.entry.sidecar);
@@ -420,6 +396,7 @@ impl Driver {
     pub(super) fn start_fixture(&self, id: &EnvironmentId) -> Result<(), String> {
         let mut store = Target::open(&self.root, id)?;
         let e = ready(&store.entry)?.clone();
+        e.require_current()?;
         sidecar::start(&Engine::new(&self.docker)?, &mut store, &e)
     }
 
@@ -471,7 +448,7 @@ impl Driver {
     /// candidate may be the only running container in the journal.
     pub(super) fn observe(entry: &Entry, discover: bool, running: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
         *running = false;
-        if entry.record.container_id.is_none() && entry.update.as_ref().and_then(|j| j.candidate.as_ref()).is_none() {
+        if entry.record.container_id.is_none() && entry.update.is_none() {
             return Ok(None);
         }
         Self::without_registry()?.inspect_control(entry, discover, running)
@@ -491,7 +468,8 @@ impl Driver {
             return Ok(None);
         };
         *active = true;
-        if !running.control {
+        let legacy = !entry.layout3();
+        if !running.control && !legacy {
             return Err(ObserveError::Control("Guest control needs Refresh.".into()));
         }
         if engine.existing(&running)? != State::Running {
@@ -519,6 +497,9 @@ impl Driver {
             return Err(ObserveError::Control(QUIT_PENDING.into()));
         }
         if state != GuestState::Live {
+            if legacy {
+                return if state == GuestState::Lost { Err(ObserveError::Control(LOST.into())) } else { Ok(None) };
+            }
             // An older but cleanly idle guest needs no work ticket. Its
             // inspector still participates in shutdown and maintenance.
             if seed_supported(&running).is_err() {
@@ -631,28 +612,6 @@ fn interrupt(_point: &str) -> Result<(), String> {
 
 fn checkpoint(store: &mut Target, entry: &Entry) -> Result<(), String> {
     store.entry = entry.clone();
-    store.save()
-}
-
-// Retry may remove a stopped orphan, but the next create still has to
-// supply a new receipt. A foreign occupant can also disappear by hand.
-fn resume_copy(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
-    let e = &store.entry;
-    if !e.retry_copy_create() {
-        return Ok(());
-    }
-    engine.check_entry(e)?;
-    let seed = e.seed_id.is_none();
-    let mut retained = Vec::new();
-    lifecycle::cleanup_unrecorded(engine, e, seed, &mut retained)?;
-    if !retained.is_empty() {
-        return Err(format!(
-            "{} is in use. Remove the conflicting container in Docker Desktop or forget the replacement.",
-            container_name(e, seed)
-        ));
-    }
-    store.entry.recovery = false;
-    store.entry.recovery_reason = None;
     store.save()
 }
 
@@ -798,17 +757,30 @@ impl<'a> Engine<'a> {
 
     fn running_receipt(&self, entry: &Entry) -> Result<Option<Entry>, String> {
         self.check_entry(entry)?;
+        if let Some(name) = pending_candidate_name(entry) {
+            let running = match self.container_named(&name)? {
+                Some(id) => self.recorded_running(&id)?,
+                None => false,
+            };
+            if running {
+                return Err("An unrecorded update replacement is running. Check Docker Desktop and recover the environment.".into());
+            }
+        }
         let candidate = entry.update.as_ref().map(|j| update::candidate(entry, j));
         let mut running = None;
         for receipt in std::iter::once(entry).chain(candidate.as_ref()) {
             let Some(id) = receipt.record.container_id.as_deref() else { continue };
-            let out =
-                self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}} {{.State}}"])?;
-            if recorded_running(id, &out)? && running.replace(receipt.clone()).is_some() {
+            if self.recorded_running(id)? && running.replace(receipt.clone()).is_some() {
                 return Err("Multiple containers are running. Recover the environment.".into());
             }
         }
         Ok(running)
+    }
+
+    fn recorded_running(&self, id: &str) -> Result<bool, String> {
+        let out =
+            self.run(&["container", "ls", "--all", "--no-trunc", "--filter", &format!("id={id}"), "--format", "{{.ID}} {{.State}}"])?;
+        recorded_running(id, &out)
     }
 
     fn has_container(&self, id: &str) -> Result<bool, String> {
@@ -825,13 +797,7 @@ impl<'a> Engine<'a> {
     fn create_unclaimed(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<Claim, String> {
         let name = container_name(e, seed);
         if self.container_named(&name)?.is_some() {
-            let mut retained = Vec::new();
-            if e.source().is_some() {
-                lifecycle::cleanup_unrecorded(self, e, seed, &mut retained)?;
-            }
-            if e.source().is_none() || !retained.is_empty() {
-                return Ok(Claim::Blocked(RecoveryReason::NameConflict));
-            }
+            return Ok(Claim::Blocked(RecoveryReason::NameConflict));
         }
         match self.create_container(e, image, seed) {
             Ok(id) => Ok(Claim::Created(id)),
@@ -846,30 +812,10 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn layout_image(&self, id: &str) -> Result<(), String> {
+    fn layout_image(&self, id: &str, version: u32) -> Result<(), String> {
         let v = self.inspect("image", id)?;
-        if v["Id"] != id || v["Config"]["Labels"]["io.github.nrubinmosin.luna.layout"] != "2" {
-            return Err("Layout 2 requires the env-v3 image or later.".into());
-        }
-        Ok(())
-    }
-
-    fn check_source(&self, e: &Entry) -> Result<(), String> {
-        let Some((id, stamp)) = e.source() else { return Ok(()) };
-        let n = e.record.name.volume();
-        let v = self.volume(&n)?.ok_or(WRONG_VOLUME)?;
-        let l = &v["Labels"];
-        if v["Name"] != n
-            || v["Mountpoint"] != e.record.root()
-            || v["Driver"] != "local"
-            || v["Scope"] != "local"
-            || !empty(&v["Options"])
-            || volume_stamp(&v)? != stamp
-            || l[OWNER] != id.as_str()
-            || l[ROLE] != "volume"
-            || l[FLAVOR_LABEL] != FLAVOR
-        {
-            return Err(REPLACED_VOLUME.into());
+        if (version != 0 && version < image::PROXY_IMAGE) || v["Id"] != id || v["Config"]["Labels"][LAYOUT_LABEL] != "3" {
+            return Err(format!("This Docker layout requires the env-v{} image or later.", image::PROXY_IMAGE));
         }
         Ok(())
     }
@@ -879,9 +825,6 @@ impl<'a> Engine<'a> {
         self.container(e, id, seed)?;
         self.owned_volume(e)?;
         sidecar::verify_work(self, e, false)?;
-        if seed {
-            self.check_source(e)?;
-        }
         // A stopped container keeps a volume reference too. If it was removed
         // during inspection, do not act on what a new name now points to.
         self.container(e, id, seed)
@@ -905,7 +848,7 @@ impl<'a> Engine<'a> {
     fn create_container(&self, e: &Entry, image: &ImageDescriptor, seed: bool) -> Result<String, String> {
         let name = container_name(e, seed);
         let labels = labels(e, if seed { "seed" } else { "container" });
-        let root = e.record.root();
+        let root = e.root();
         let volume = format!("type=volume,source={},target={},volume-nocopy", e.record.volume, if seed { SEED } else { &root });
         let mut args = vec![
             "container",
@@ -922,6 +865,8 @@ impl<'a> Engine<'a> {
             &labels[1],
             "--label",
             &labels[2],
+            "--label",
+            &labels[3],
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -935,22 +880,18 @@ impl<'a> Engine<'a> {
             "--mount",
             &volume,
         ];
-        let home = format!("HOME={root}/home");
-        let work = format!("{root}/work");
+        let home = format!("HOME={}", e.home());
+        let work = e.projects();
         let guest = format!("{GUEST_ENV}={}", e.record.id.as_str());
         let guest_volume = format!("{GUEST_VOLUME}={root}");
         let socket = if e.sidecar.is_some() { sidecar::guest_mount(e) } else { format!("type=bind,source={SOCKET},target={SOCKET}") };
         let bridge = sidecar::name(e, "bridge");
         let project = sidecar::work_mount(e, if seed { "/luna-work" } else { &work });
-        let old = format!("type=volume,source={},target=/luna-old,readonly,volume-nocopy", e.record.name.volume());
-        if e.layout2() {
+        if e.separate_projects() {
             args.extend(["--mount", &project]);
-            if seed && e.source().is_some() {
-                args.extend(["--mount", &old, "--env", "LUNA_RECREATE_SOURCE=1"]);
-            }
-            if !seed {
-                args.extend(["--env", "LUNA_DOCKER_PROXY=2"]);
-            }
+        }
+        if !seed && e.separate_projects() {
+            args.extend(["--env", "LUNA_DOCKER_PROXY=2"]);
         }
         if seed {
             args.extend([
@@ -1004,18 +945,12 @@ impl<'a> Engine<'a> {
 
     fn initialize(&self, e: &Entry, id: &str) -> Result<(), String> {
         let state = self.pinned_volume(e, id, true)?;
-        if e.source().is_some() {
-            self.check_source(e)?;
-            lifecycle::exclusive(self, &e.record.name.volume(), Some(id))?;
-        }
         let before = self.inspect("container", id)?;
         if before["State"]["Status"] == "exited" && before["State"]["ExitCode"] == 0 {
             return Ok(());
         }
         let args: &[&str] = if state == State::Running { &["container", "wait", id] } else { &["container", "start", "-a", id] };
-        // A large project can outlive the host command. The journal keeps
-        // the initializer pinned and a retry waits for this same container.
-        self.call(args, Input::None, if e.source().is_some() { Duration::from_secs(30 * 60) } else { TRANSFER })?;
+        self.call(args, Input::None, TRANSFER)?;
         self.pinned_volume(e, id, true)?;
         let after = self.inspect("container", id)?;
         if after["State"]["Status"] != "exited" || after["State"]["ExitCode"] != 0 {
@@ -1165,7 +1100,7 @@ fn only_missing_or_confirmed_stopped_containers_clear_the_hold() {
 
 fn relay_target(e: &Entry) -> Result<(&str, String), String> {
     let exe = if e.named_core { format!("luna-{}", e.core_hash) } else { "luna".into() };
-    Ok((e.record.container_id.as_deref().ok_or("missing Docker container ID")?, format!("{}/luna/{exe}", e.record.root())))
+    Ok((e.record.container_id.as_deref().ok_or("missing Docker container ID")?, format!("{}/{exe}", e.data())))
 }
 
 fn relay_args<'a>(id: &'a str, exe: &'a str) -> [&'a str; 7] {
@@ -1188,15 +1123,37 @@ fn has(v: &Value, expected: &str) -> bool {
     v.as_array().is_some_and(|values| values.iter().any(|x| x == expected))
 }
 
-fn labels(e: &Entry, role: &str) -> [String; 3] {
-    [format!("{OWNER}={}", e.record.id.as_str()), format!("{FLAVOR_LABEL}={FLAVOR}"), format!("{ROLE}={role}")]
+fn labels(e: &Entry, role: &str) -> [String; 4] {
+    [
+        format!("{OWNER}={}", e.record.id.as_str()),
+        format!("{FLAVOR_LABEL}={FLAVOR}"),
+        format!("{ROLE}={role}"),
+        format!(
+            "{LAYOUT_LABEL}={}",
+            if e.layout3() {
+                "3"
+            } else if e.layout2() {
+                "2"
+            } else {
+                "1"
+            }
+        ),
+    ]
 }
 
 fn owned(e: &Entry, labels: &Value, role: &str) -> bool {
-    labels[OWNER] == e.record.id.as_str() && labels[FLAVOR_LABEL] == FLAVOR && labels[ROLE] == role
+    labels[OWNER] == e.record.id.as_str()
+        && labels[FLAVOR_LABEL] == FLAVOR
+        && labels[ROLE] == role
+        && if e.layout3() {
+            labels[LAYOUT_LABEL] == "3"
+        } else {
+            labels.get(LAYOUT_LABEL).is_none() || labels[LAYOUT_LABEL] == if e.layout2() { "2" } else { "1" }
+        }
 }
 
 const STAMP: &str = "io.github.nrubinmosin.luna.creation";
+
 fn volume_nonce() -> String {
     format!("{STAMP}={}", crate::secret::random_hex(16))
 }
@@ -1247,6 +1204,11 @@ fn container_name(e: &Entry, seed: bool) -> String {
     }
 }
 
+fn pending_candidate_name(e: &Entry) -> Option<String> {
+    let update = e.update.as_ref().filter(|j| j.candidate.is_none())?;
+    Some(container_name(&update::candidate(e, update), false))
+}
+
 fn initializer_caps(value: &Value) -> bool {
     let Some(caps) = value.as_array().filter(|caps| caps.len() == 2) else { return false };
     ["CHOWN", "DAC_OVERRIDE"]
@@ -1281,7 +1243,7 @@ fn engine_mount(m: &Value) -> bool {
 fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State, String> {
     let cfg = &c["Config"];
     let host = &c["HostConfig"];
-    let root = e.record.root();
+    let root = e.root();
     let role = if seed { "seed" } else { "container" };
     let bridge = sidecar::name(e, "bridge");
     let network = if seed {
@@ -1318,8 +1280,8 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
         return Err("Docker container identity, image or confinement differs from Luna's configuration".into());
     }
     if !seed
-        && (cfg["WorkingDir"] != format!("{root}/work")
-            || !environment(&cfg["Env"], "HOME", &format!("{root}/home"))
+        && (cfg["WorkingDir"] != e.projects()
+            || !environment(&cfg["Env"], "HOME", &e.home())
             || !environment(&cfg["Env"], GUEST_ENV, e.record.id.as_str())
             || !environment(&cfg["Env"], GUEST_VOLUME, &root))
     {
@@ -1346,9 +1308,9 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     };
     let socket = if e.sidecar.is_some() { sidecar::mounted(e, c, "socket", "/run", false) } else { mounts.iter().any(engine_mount) };
     let copy = seed && e.source().is_some();
-    let work = format!("{root}/work");
-    let extra = usize::from(e.layout2()) + usize::from(copy);
-    if e.layout2()
+    let work = e.projects();
+    let extra = usize::from(e.separate_projects()) + usize::from(copy);
+    if e.separate_projects()
         && (!sidecar::mounted(e, c, "work", if seed { "/luna-work" } else { &work }, true)
             || (!seed && !environment(&cfg["Env"], "LUNA_DOCKER_PROXY", "2")))
         || (copy && (!sidecar::mounted(e, c, "source", "/luna-old", false) || !environment(&cfg["Env"], "LUNA_RECREATE_SOURCE", "1")))
@@ -1361,7 +1323,11 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     container_state(c)
 }
 fn container_state(c: &Value) -> Result<State, String> {
-    match (c["State"]["Status"].as_str(), c["State"]["Running"].as_bool()) {
+    let state = &c["State"];
+    if state["Paused"] == true || state["Restarting"] == true {
+        return Err("The Docker container is paused or restarting.".into());
+    }
+    match (state["Status"].as_str(), state["Running"].as_bool()) {
         (Some("created" | "exited"), Some(false)) => Ok(State::Stopped),
         (Some("running"), Some(true)) => Ok(State::Running),
         _ => Err("the Docker environment is not in a startable or running state".into()),
@@ -1434,32 +1400,49 @@ mod tests {
         }
     }
 
+    pub(super) fn current_fixture(name: &str) -> Entry {
+        let mut e = entry(name);
+        e.record.image_version = image::PROXY_IMAGE;
+        e.sidecar = Some(crate::environments::store::Sidecar::new());
+        e
+    }
+
+    pub(super) fn record_fixture_sidecar(e: &mut Entry) {
+        if let Some(sidecar) = &mut e.sidecar {
+            sidecar.work_created = Some("projects-stamp".into());
+            if e.seeded {
+                sidecar.volumes = vec!["stamp".into(); 3];
+                sidecar.network = Some("f".repeat(64));
+            }
+        }
+    }
+
     fn label_values(e: &Entry, role: &str) -> Value {
-        json!({ (OWNER): e.record.id.as_str(), (FLAVOR_LABEL): FLAVOR, (ROLE): role })
+        json!({ (OWNER): e.record.id.as_str(), (FLAVOR_LABEL): FLAVOR, (ROLE): role, (LAYOUT_LABEL): if e.layout3() {"3"} else {"1"} })
     }
 
     pub(super) fn volume(e: &Entry) -> Value {
         json!({
             "Name": e.record.volume, "Labels": label_values(e, "volume"), "Driver": "local", "Scope": "local",
-            "Options": null, "Mountpoint": e.record.root(), "CreatedAt": "2026-12-10T00:00:00Z",
+            "Options": null, "Mountpoint": e.record.mountpoint(), "CreatedAt": "2026-12-10T00:00:00Z",
         })
     }
 
     pub(super) fn container_fixture(e: &Entry, id: &str, seed: bool, running: bool) -> Value {
-        let root = e.record.root();
+        let root = e.root();
         let destination = if seed { SEED } else { &root };
         let mut c = json!({
             "Id": id, "Image": e.image_id, "Name": format!("/{}", container_name(e, seed)),
             "Config": { "Image": format!("{}@{}", super::super::REPOSITORY, e.record.image_digest), "Labels": label_values(e, if seed {"seed"} else {"container"}),
                 "User": "agent", "Entrypoint": ENTRYPOINT, "Tty": false, "OpenStdin": false,
-                "WorkingDir": format!("{root}/work"),
-                "Env": [format!("HOME={root}/home"), format!("{GUEST_ENV}={}", e.record.id.as_str()), format!("{GUEST_VOLUME}={root}")] },
+                "WorkingDir": e.projects(),
+                "Env": [format!("HOME={}", e.home()), format!("{GUEST_ENV}={}", e.record.id.as_str()), format!("{GUEST_VOLUME}={root}")] },
             "HostConfig": { "Privileged": false, "CapDrop": ["ALL"], "SecurityOpt": [GUARD], "GroupAdd": ["0"], "NetworkMode": "bridge",
                 "IpcMode": "private", "CgroupnsMode": "private", "Runtime": "runc", "PidMode": "", "UTSMode": "", "UsernsMode": "",
                 "PublishAllPorts": false, "AutoRemove": false, "RestartPolicy": {"Name": "no"}, "ReadonlyRootfs": seed,
                 "Mounts": [{"Type":"volume","Source":e.record.volume,"Target":destination,"VolumeOptions":{"NoCopy":true}}] },
             "Mounts": [
-                { "Type": "volume", "Name": e.record.volume, "Driver": "local", "Source": root, "Destination": destination, "RW": true },
+                { "Type": "volume", "Name": e.record.volume, "Driver": "local", "Source": e.record.mountpoint(), "Destination": destination, "RW": true },
             ],
             "State": { "Status": if running {"running"} else {"created"}, "Running": running },
         });
@@ -1474,6 +1457,25 @@ mod tests {
                 "Type": "bind", "Source": "/run/host-services/docker.proxy.sock", "Destination": SOCKET,
                 "RW": true, "Propagation": "rprivate",
             }));
+        }
+        if e.separate_projects() {
+            if !seed {
+                c["Mounts"].as_array_mut().unwrap().pop();
+                c["HostConfig"]["NetworkMode"] = json!(sidecar::name(e, "bridge"));
+                c["HostConfig"]["GroupAdd"] = Value::Null;
+                c["Config"]["Env"].as_array_mut().unwrap().push(json!("LUNA_DOCKER_PROXY=2"));
+            }
+            let work = e.projects();
+            let mounts = if seed { vec![("work", "/luna-work")] } else { vec![("work", work.as_str()), ("socket", "/run")] };
+            for (role, dest) in mounts {
+                let n = sidecar::name(e, role);
+                c["Mounts"].as_array_mut().unwrap().push(json!({
+                    "Type":"volume","Name":n,"Driver":"local","Source":format!("{VOLUME_PARENT}{n}/_data"),"Destination":dest,"RW":role=="work"
+                }));
+                c["HostConfig"]["Mounts"].as_array_mut().unwrap().push(json!({
+                    "Type":"volume","Source":n,"Target":dest,"VolumeOptions":{"NoCopy":true}
+                }));
+            }
         }
         c
     }
@@ -1539,18 +1541,25 @@ mod tests {
 
     fn resume_volume(e: &mut Entry, root: &std::path::Path) -> ImageDescriptor {
         e.volume_created = Some(verify_volume(e, &volume(e)).unwrap());
+        record_fixture_sidecar(e);
         e.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(root).unwrap();
         store.entries.push(e.clone());
         store.save().unwrap();
-        ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap()
+        ImageDescriptor::from_verified_manifest(
+            super::super::REPOSITORY,
+            &e.record.image_digest,
+            e.record.image_version,
+            super::super::PLATFORM,
+        )
+        .unwrap()
     }
 
     #[test]
     fn failed_target_lock_and_readiness_checks_consume_the_prepare_claim() {
         let _alone = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
-        let e = entry("work");
+        let e = current_fixture("work");
         let id = e.record.id.clone();
         let held = Target::insert(tmp.path(), e).unwrap();
         let owner = crate::environments::coordinator::Connection::default();
@@ -1566,6 +1575,37 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_projects_checkpoint_never_adopts_an_unverified_volume() {
+        use sidecar::interruptions::Resources;
+        for point in ["before-work-receipt", "after-work-volume"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut e = current_fixture("work");
+            e.volume_created = Some(verify_volume(&e, &volume(&e)).unwrap());
+            let fixture = e.clone();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(Resources::default()));
+            let docker_state = state.clone();
+            let docker = Docker::scripted(move |args| docker_state.lock().unwrap().call(&fixture, args));
+            let engine = Engine::new(&docker).unwrap();
+            let id = e.record.id.clone();
+            let image = ImageDescriptor::local_test_image(&e.image_id).unwrap();
+            let target = Target::insert(tmp.path(), e).unwrap();
+            update::tests::interrupt_at(point);
+            let crash =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Driver::complete(&engine, target, &image, b"core".to_vec())))
+                    .unwrap_err();
+            assert!(crash.downcast_ref::<String>().unwrap().contains(point));
+            let target = Target::open(tmp.path(), &id).unwrap();
+            assert_eq!(target.entry.sidecar.as_ref().unwrap().work_created.is_some(), point == "after-work-volume");
+            assert!(target.entry.seed_id.is_none());
+            if point == "after-work-volume" {
+                state.lock().unwrap().replace_projects(&target.entry);
+            }
+            assert_eq!(Driver::complete(&engine, target, &image, b"core".to_vec()).unwrap_err(), RECOVERY);
+            assert!(state.lock().unwrap().has_projects(&Store::snapshot(tmp.path()).unwrap()[0]));
+        }
+    }
+
+    #[test]
     fn discovery_retries_first_contact_but_attempts_only_one_unconfirmed_recovery() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -1573,7 +1613,7 @@ mod tests {
         };
         let _turn = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = entry("work");
+        let mut e = current_fixture("work");
         let id = "e".repeat(64);
         e.record.container_id = Some(id.clone());
         e.seed_id = Some("d".repeat(64));
@@ -1582,12 +1622,18 @@ mod tests {
         e.ready = true;
         e.control = true;
         resume_volume(&mut e, tmp.path());
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::with_live_proxy(&mut e));
+        let mut store = Store::open(tmp.path()).unwrap();
+        store.entries[0] = e.clone();
+        store.save().unwrap();
+        drop(store);
         let fixture = e.clone();
         let calls = Arc::new(AtomicUsize::new(0));
         let launches = Arc::clone(&calls);
         let mode = Arc::new(AtomicUsize::new(0));
         let state = Arc::clone(&mode);
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["container", "ls", ..] => {
                 Ok(format!("{id} {}", if state.load(Ordering::SeqCst) == 0 { "exited" } else { "running" }).into_bytes())
@@ -1610,7 +1656,7 @@ mod tests {
             _ => panic!("unexpected Docker call {args:?}"),
         });
         let driver = Driver { root: tmp.path().into(), docker };
-        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        assert!(driver.observe_entry(&e, false).unwrap().is_none());
         mode.store(1, Ordering::SeqCst);
         let mut legacy = e.clone();
         legacy.seed_version = 0;
@@ -1630,7 +1676,7 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         crate::environments::monitor::live(&e);
-        assert!(driver.observe_entry(&e, true).unwrap().is_none());
+        assert!(driver.observe_entry(&e, false).unwrap().is_none());
         mode.store(2, Ordering::SeqCst);
         assert!(matches!(driver.observe_entry(&e, true), Err(ObserveError::Launch(e)) if e.contains("busy")));
         assert!(driver.observe_entry(&e, true).is_err());
@@ -1645,7 +1691,7 @@ mod tests {
     fn coordinator_detach_during_prepare_inspection_revokes_the_starting_relay() {
         let _alone = crate::agents::stops_for_test();
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = entry("work");
+        let mut e = current_fixture("work");
         let id = "e".repeat(64);
         e.record.container_id = Some(id.clone());
         e.seed_id = Some("d".repeat(64));
@@ -1657,7 +1703,9 @@ mod tests {
         let generation = owner.reserve(&e.record.id, id.clone()).unwrap();
         let inspecting = owner.clone();
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1680,14 +1728,16 @@ mod tests {
             Arc,
         };
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = entry("work");
+        let mut e = current_fixture("work");
         let image = resume_volume(&mut e, tmp.path());
         let holder = "d".repeat(64);
         let probes = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&probes);
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let registry = tmp.path().join(DIRECTORY).join("registry.json");
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => {
@@ -1722,7 +1772,7 @@ mod tests {
     fn a_lookalike_with_the_replayed_legacy_nonce_is_never_adopted() {
         for seed in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
-            let mut e = entry("work");
+            let mut e = current_fixture("work");
             let holder = "d".repeat(64);
             if !seed {
                 e.seed_id = Some(holder.clone());
@@ -1730,12 +1780,14 @@ mod tests {
             }
             let image = resume_volume(&mut e, tmp.path());
             let fixture = e.clone();
+            let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
             let lookalike = "e".repeat(64);
             let mut matching = container_fixture(&fixture, &lookalike, seed, false);
             let legacy_nonce = if seed { "1" } else { "2" }.repeat(32);
             matching["Config"]["Env"].as_array_mut().unwrap().push(json!(format!("LUNA_CONTAINER_CREATION={legacy_nonce}")));
             assert_eq!(verify_container(&fixture, &lookalike, seed, &matching).unwrap(), State::Stopped);
             let docker = Docker::scripted(move |args| match args {
+                _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
                 ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
                 ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
                 ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1758,16 +1810,18 @@ mod tests {
     #[test]
     fn create_receipt_is_durable_before_the_management_container_is_inspected() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = entry("work");
+        let mut e = current_fixture("work");
         let holder = "d".repeat(64);
         let new_id = "e".repeat(64);
         e.seed_id = Some(holder.clone());
         e.seeded = true;
         let image = resume_volume(&mut e, tmp.path());
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let receipt = new_id.clone();
         let registry = tmp.path().join(DIRECTORY).join("registry.json");
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1791,16 +1845,23 @@ mod tests {
     #[test]
     fn a_named_volume_without_a_creation_receipt_requires_recovery() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = entry("work");
+        let mut e = current_fixture("work");
         e.core_hash = format!("{:x}", Sha256::digest(b"core"));
         let mut store = Store::open(tmp.path()).unwrap();
         store.entries.push(e.clone());
         store.save().unwrap();
         drop(store);
-        let image =
-            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let image = ImageDescriptor::from_verified_manifest(
+            super::super::REPOSITORY,
+            &e.record.image_digest,
+            e.record.image_version,
+            super::super::PLATFORM,
+        )
+        .unwrap();
         let fixture = e.clone();
+        let sidecar = std::sync::Mutex::new(sidecar::interruptions::Resources::recorded(&fixture));
         let docker = Docker::scripted(move |args| match args {
+            _ if sidecar::interruptions::Resources::handles(&fixture, args) => sidecar.lock().unwrap().call(&fixture, args),
             ["info", ..] => Ok(engine_fixture(&fixture.record.engine_id).to_string().into_bytes()),
             ["volume", "ls", ..] => Ok(fixture.record.volume.as_bytes().to_vec()),
             ["volume", "inspect", ..] => Ok(volume(&fixture).to_string().into_bytes()),
@@ -1815,7 +1876,7 @@ mod tests {
     #[test]
     fn relay_checks_engine_when_spawned_not_when_requested() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut e = entry("work");
+        let mut e = current_fixture("work");
         e.seed_id = Some("d".repeat(64));
         e.seeded = true;
         e.seed_removed = true;
@@ -1837,7 +1898,7 @@ mod tests {
     fn name_fits_socket_path() {
         let name = "a".repeat(EnvironmentName::MAX);
         let e = entry(&name);
-        assert_eq!(format!("{}{tail}", e.record.root().trim_end_matches("/_data"), tail = super::super::SOCKET_TAIL).len(), 107);
+        assert_eq!(e.record.name.projects().len(), 255);
         for bad in [format!("{name}a"), "-foo".into(), "8foo".into(), "OTHER".into(), "x.y".into(), "x/y".into(), "".into()] {
             assert!(EnvironmentName::try_from(bad).is_err());
         }
@@ -1890,8 +1951,13 @@ mod tests {
     #[test]
     fn image_inspect_requires_the_qualified_digest_even_with_the_right_platform() {
         let e = entry("work");
-        let image =
-            ImageDescriptor::from_verified_manifest(super::super::REPOSITORY, &e.record.image_digest, 1, super::super::PLATFORM).unwrap();
+        let image = ImageDescriptor::from_verified_manifest(
+            super::super::REPOSITORY,
+            &e.record.image_digest,
+            e.record.image_version,
+            super::super::PLATFORM,
+        )
+        .unwrap();
         let wrong = format!("ghcr.io/other/env-luna@{}", e.record.image_digest);
         let expected = image.reference();
         let info = json!({"ID": "desktop-1", "OperatingSystem": "Docker Desktop", "OSType": "linux",
@@ -1947,12 +2013,12 @@ mod tests {
     fn failed_copy_preserves_previous_exe() {
         use std::{io::Write, process::Stdio};
         let tmp = tempfile::tempdir().unwrap();
-        let data = tmp.path().join("luna");
+        let data = tmp.path().join(".luna");
         std::fs::create_dir(&data).unwrap();
         let exe = data.join("luna");
         let install = |bytes: &[u8], hash: &str| {
             let mut child = Command::new("/bin/sh")
-                .env("HOME", tmp.path().join("home"))
+                .env("HOME", tmp.path())
                 .args(["-c", include_str!("../../../docker/env-luna/install-core.sh"), "install-core", hash])
                 .stdin(Stdio::piped())
                 .spawn()
@@ -1979,7 +2045,7 @@ mod tests {
         let (id, exe) = relay_target(&e).unwrap();
         assert_eq!(id, container);
         assert_eq!(relay_args(id, &exe), ["exec", "-i", "-u", "agent", id, &exe, "relay-seeded"]);
-        assert_eq!(exe, format!("{}/luna/luna", e.record.root()));
+        assert_eq!(exe, format!("{}/luna", e.data()));
     }
 
     #[test]

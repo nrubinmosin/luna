@@ -1,8 +1,8 @@
 # Docker shell guard
 
-This describes the legacy guest layout. Layout 2 installs no Docker hook
-or credential for either provider. The [Docker proxy](docker-proxy.md)
-checks requests on the filtered socket and asks in the Luna window.
+This describes the original guest layout. In the current layout, the
+[Docker proxy](docker-proxy.md) checks requests on the filtered socket
+and asks in the Luna window.
 
 The driver gives a Linux guest `LUNA_DOCKER_ENVIRONMENT`, its immutable ID,
 and `LUNA_ENVIRONMENT_VOLUME`, its engine-visible volume root. The guard

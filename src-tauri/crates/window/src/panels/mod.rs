@@ -136,7 +136,6 @@ pub mod cmd {
     pub const ENVIRONMENT_ATTACH: &str = "environment_attach";
     pub const ENVIRONMENT_START: &str = "environment_start";
     pub const ENVIRONMENT_STOP: &str = "environment_stop";
-    pub const ENVIRONMENT_RECREATE: &str = "environment_recreate";
     pub const ENVIRONMENT_REMOVE: &str = "environment_remove";
     pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
@@ -149,7 +148,6 @@ pub mod cmd {
         ENVIRONMENT_ATTACH,
         ENVIRONMENT_START,
         ENVIRONMENT_STOP,
-        ENVIRONMENT_RECREATE,
         ENVIRONMENT_REMOVE,
         ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,

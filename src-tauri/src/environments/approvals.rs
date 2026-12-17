@@ -130,6 +130,10 @@ impl Watch {
 }
 
 pub(super) fn watch(entry: &Entry) -> Option<Watch> {
+    #[cfg(luna_test)]
+    if std::env::var_os("LUNA_TEST_PROXY_ANSWERS").is_some() {
+        return None;
+    }
     if !entry.ready || entry.recovery || entry.removal.is_some() || entry.update.is_some() || entry.sidecar.is_none() {
         return None;
     }

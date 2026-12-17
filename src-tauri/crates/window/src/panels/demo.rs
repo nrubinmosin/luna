@@ -307,7 +307,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings", vec!["panel settings"]),
         ("settings-environments", vec!["panel settings"]),
         ("settings-environments-legacy", vec!["panel settings"]),
-        ("settings-environments-recreate", vec!["panel settings", "environment recreate work"]),
+        ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
         ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),

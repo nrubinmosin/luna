@@ -79,8 +79,9 @@ function Assert-EnvImageProvenance([string]$Tag, [string]$Commit, [string]$Diges
         if ($labels -isnot [Collections.IDictionary] -or $labels['io.github.nrubinmosin.luna.installer-contract'] -cne '1') {
             throw 'Registry image does not declare installer contract 1'
         }
-        if ($version -ge 3 -and $labels['io.github.nrubinmosin.luna.layout'] -cne '2') {
-            throw 'Registry image does not declare layout 2'
+        $layout = if ($version -ge 4) { '3' } elseif ($version -eq 3) { '2' }
+        if ($layout -and $labels['io.github.nrubinmosin.luna.layout'] -cne $layout) {
+            throw "Registry image does not declare layout $layout"
         }
     }
     Assert-EnvImageAttestation $EnvImageRepository $EnvImageSource "$EnvImageSource/.github/workflows/env-image.yml" "refs/tags/$Tag" $Commit $Digest
