@@ -64,8 +64,10 @@ function Assert-AcceptancePasteSettings {
         $settings['model'] -ceq 'acceptance-native-model' -and $settings['spinnerTipsEnabled'] -ceq $false
     }
     if ([IO.File]::ReadAllText($pc) -cne '{"model":"acceptance-native-model"}') { throw 'Paste changed its This PC source' }
+    Record-Acceptance 'pasteSettingsToGuest'
     $before = Guest @('/usr/bin/cat', $guest)
-    Drive @('accounts-target This PC')
+    Expect-Drive 'paste-settings state' 'reviewing false, confirming false, saving false'
+    Drive @('panel close', 'panel accounts', 'accounts-target This PC')
     Expect-Drive 'panels' 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
     Drive @('paste-settings 0')
     Expect-Drive 'paste-settings state' "paste sources .*`"$name`""
@@ -79,6 +81,7 @@ function Assert-AcceptancePasteSettings {
         $settings['model'] -ceq 'acceptance-native-model' -and $settings['spinnerTipsEnabled'] -ceq $false
     }
     if ((Guest @('/usr/bin/cat', $guest)) -cne $before) { throw 'Paste changed its guest source' }
+    Expect-Drive 'paste-settings state' 'reviewing false, confirming false, saving false'
     Drive @('panel close')
     Record-Acceptance 'pasteSettingsBothDirections'
 }

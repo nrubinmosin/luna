@@ -49,7 +49,7 @@ pub(crate) fn start_environment(guest: Models, cx: &mut App, wanted: impl FnOnce
     cx.spawn(async move |cx| {
         let result: Result<bool, String> = async {
             saved.await.map_err(|_| "The workspace closed.")??;
-            let rows = ask::<Environments>(&coordinator, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true})).await?;
+            let rows = ask::<Environments>(&coordinator, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true,"id":id.as_str()})).await?;
             if let Some(why) = rows.registry_error {
                 return Err(why);
             }

@@ -1737,6 +1737,7 @@ fn closing_before_a_fresh_receipt_cancels_the_start(cx: &mut TestAppContext) {
     d.new_chat();
     d.drive("newchat", "target work");
     assert!(guest.workspace.read_with(d.cx, |w, _| w.frozen()));
+    assert_eq!(d.calls(ENVIRONMENT_LIST).last(), Some(&json!({"checkStatus":true,"id":"b".repeat(32)})));
     d.escape();
     assert!(d.host.resolve(ENVIRONMENT_LIST, Ok(rows)));
     d.settle();
