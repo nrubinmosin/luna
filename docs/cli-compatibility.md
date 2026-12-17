@@ -8,6 +8,27 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Environment terminal image paths
+
+The Docker image contains neither provider executable. The environment
+core installs Linux builds from the managed CLI channels. On 2026-12-17
+those channels offered Claude Code 2.1.350 and Codex 0.178.0.
+Both versions were run over a PTY in a throwaway Linux environment
+container with networking disabled. Both put image placeholders in the
+composer for an existing PNG's bare absolute path and for a single-quoted
+path containing spaces. Both also recognized the two images when the PTY
+received the two bracketed paste events in one write.
+
+| Linux CLI | Evidence |
+| --- | --- |
+| Claude Code 2.1.350 | The Linux x64 binary recognized both paths as images in its composer in `--bare` mode with a dummy token and a loopback endpoint. The [Claude Code image workflow](https://code.claude.com/docs/en/common-workflows#work-with-images) documents pasting a path. |
+| Codex 0.178.0 | The Linux x64 release binary recognized both paths with an image-capable model and a throwaway local provider configuration. Neither path was submitted. See the [tagged Codex source](https://github.com/openai/codex/tree/rust-v0.178.0/codex-rs/tui/src/bottom_pane). |
+
+Luna pastes guest paths using POSIX quoting. Bracketed paste sends each
+path as a separate paste event so the CLI can recognize each image path
+independently. The CLI controls whether it shows an attachment or the
+path as text.
+
 ## Background provider probe
 
 In the guest, Claude Code 2.1.348 offers sign-in through an OSC 8 link

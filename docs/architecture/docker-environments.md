@@ -609,6 +609,29 @@ the row. Window exit cannot interrupt this step. A cleanup error retains
 the row for retry. A crash before publishing the registry can leave a row
 whose local chat list is already gone.
 
+## Terminal attachments
+
+`guest_attachment` is a Call command on a matching guest UI connection.
+It checks the live PTY generation before opening or advancing a transfer.
+The guest stores chunks in a held private directory and publishes the
+completed batch with a directory rename and replies with its paths.
+The terminal sends the verified paste on the ordinary input lane, where
+the core checks the supplied generation. One worker owns the transfer state
+and handles storage and cleanup through a bounded queue. The request
+reader can revoke a ticket immediately and continues to dispatch keystrokes
+while the worker is in a filesystem operation. Cancellation, EOF or expiry
+removes staging. The window sends its remaining Begin wait in milliseconds.
+The core caps it at ten seconds and starts the deadline on its monotonic
+clock when it receives the request. The worker checks it before staging
+and again before handing back the ticket. Startup sweeps staging
+left by an interrupted core. Quota scans identify completed batches by
+their directory names and include files added afterward. They skip entries
+outside the store's layout without logging names. Successful publication
+evicts the oldest completed batches above 1 GiB or 1,024 batches. Active
+transfers can use extra space. The window can cancel a published batch
+before sending the paste. If the window is gone, the batch remains subject
+to the quota. Chat deletion removes the chat's copies.
+
 ## Limits
 
 The legacy socket grants the guest real authority over Docker Desktop, including

@@ -353,6 +353,7 @@ pub struct Workspace {
     prefs_importing: bool,
     /// Sessions that exited: a pane showing one again starts it anew.
     ended: HashSet<String>,
+    attachment_notices: HashSet<String>,
     /// Chats whose saved title was looked up this run.
     title_looked: HashSet<String>,
     /// Only the shared board keeps the last click while either read is pending.
@@ -566,6 +567,7 @@ impl Workspace {
             prefs_changes: 0,
             prefs_importing: false,
             ended: HashSet::new(),
+            attachment_notices: HashSet::new(),
             title_looked: HashSet::new(),
             pending_open: None,
             pending_evictions: HashSet::new(),
@@ -2526,6 +2528,7 @@ impl Workspace {
             }
             self.live.remove(id);
             self.ended.remove(id);
+            self.attachment_notices.remove(id);
             self.changed(cx);
         }
     }
@@ -2638,12 +2641,22 @@ impl Workspace {
         self.ended.remove(id)
     }
 
+    pub(crate) fn attachment_left_board(&mut self, id: String, message: &str, cx: &App) {
+        if self.state.find(&id).is_some() {
+            self.attachment_notices.insert(id.clone());
+        }
+        self.show_notice(message.into(), String::new(), Some(id), cx);
+    }
+
+    pub(crate) fn take_attachment_notice(&mut self, id: &str) -> bool {
+        self.attachment_notices.remove(id)
+    }
+
     /// Only This PC issues OS notices. A guest wait is derived here
     /// from a known chat in an admitted poll, never a guest toast command.
     pub fn on_notice(&mut self, title: String, body: String, chat_id: Option<String>, cx: &App) {
         let origin = self.host.binding();
-        let Some((_, native)) = cx.global::<crate::Targets>().0.first() else { return };
-        if native.host.binding().target != crate::identity::Target::ThisPc || !self.host.attachment_current() {
+        if !self.host.attachment_current() {
             return;
         }
         if origin.target != crate::identity::Target::ThisPc {
@@ -2654,6 +2667,15 @@ impl Workspace {
                 return;
             }
             self.last_guest_notice = Some(now);
+        }
+        self.show_notice(title, body, chat_id, cx);
+    }
+
+    fn show_notice(&self, title: String, body: String, chat_id: Option<String>, cx: &App) {
+        let origin = self.host.binding();
+        let Some((_, native)) = cx.global::<crate::Targets>().0.first() else { return };
+        if native.host.binding().target != crate::identity::Target::ThisPc {
+            return;
         }
         let paths = self.host.session_paths();
         let title = crate::target_text(&origin.target, paths.display_message(&title).into_owned(), cx);

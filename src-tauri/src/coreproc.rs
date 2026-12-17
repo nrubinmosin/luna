@@ -261,6 +261,8 @@ fn run(probe: bool) {
         #[cfg(target_os = "linux")]
         crate::library::exchange::watch();
         crate::agents::restore_chats();
+        #[cfg(target_os = "linux")]
+        crate::guest_attachment::start();
         crate::background::restore(
             #[cfg(target_os = "linux")]
             retired,
@@ -830,6 +832,8 @@ fn requests(
     caller: &Caller,
     logins: Option<&crate::pty::GuestUi>,
 ) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let attachments = logins.is_some().then(crate::guest_attachment::Connection::new);
     // A frame dropped for its lane is logged once a connection, not once a
     // frame: the next would only say the same.
     let mut off_lane_logged = false;
@@ -878,6 +882,17 @@ fn requests(
             continue;
         }
         match req.cmd.as_str() {
+            luna_window::guest_attachment::COMMAND => {
+                #[cfg(target_os = "linux")]
+                if let Some(connection) = &attachments {
+                    let (id, out) = (req.id, replies.clone());
+                    if let Err(error) = connection.submit(req.args, move |result| answer(&out, id, result)) {
+                        answer(replies, id, Err(error));
+                    }
+                    continue;
+                }
+                answer(replies, req.id, Err(crate::corecmd::ATTACHMENT_NEEDS_GUEST_UI.into()));
+            }
             "info" => answer(replies, req.id, serde_json::to_value(Welcome::of_this_process(started)).map_err(|e| e.to_string())),
             cmd if matches!(cmd, "shutdown" | "quit_all") || fixture_idle_shutdown(cmd) => {
                 let targets = if cmd == "quit_all" {

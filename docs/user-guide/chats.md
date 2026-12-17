@@ -409,7 +409,8 @@ What does not come along:
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
-movement. Files paste as quoted paths.
+movement. Files paste as quoted paths. In a Docker chat, Luna copies the
+files into the environment before pasting their paths.
 
 ## Opening a file from a chat
 

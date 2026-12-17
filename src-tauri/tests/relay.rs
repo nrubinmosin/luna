@@ -494,6 +494,266 @@ fn native_launcher_ignores_inherited_guest_markers() {
 }
 
 #[test]
+fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use luna_window::guest_attachment::{CHUNK, COMMAND, MAX_BATCH, MAX_FILE};
+
+    // This fixture uses the real seeded relay and core, with private volume
+    // paths local to the disposable test container.
+    if !Path::new("/.dockerenv").is_file() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let base = Path::new("/var/lib/docker/volumes");
+    fs::create_dir_all(base).unwrap();
+    let guest = Guest::at(base, true);
+    let (account, project) = guest.stand_in();
+    let fixture = account.join("luna-test-command.json");
+    fs::write(&fixture, json!({"program":"/bin/sh","args":["-c", "stty -echo; echo paste-fixture-ready; exec cat"]}).to_string()).unwrap();
+
+    let mut other = guest.connection(false);
+    other.hello();
+    let welcome = other.response(1);
+    other.send(2, COMMAND, json!({"op":"cancel","ticket":"0".repeat(32)}));
+    assert!(other.error(2).contains("guest UI"));
+    let guest_ui = || {
+        let mut relay = guest.connection(false);
+        relay.send(
+            1,
+            "hello",
+            json!({
+                "proto":2,"role":"guest-ui","version":welcome["version"],"fingerprint":welcome["fingerprint"],"guest":welcome["guest"]
+            }),
+        );
+        assert_eq!(relay.response(1)["incarnation"], welcome["incarnation"]);
+        relay
+    };
+    let mut ui = guest_ui();
+    let chat = "attachment-chat";
+    ui.send(
+        2,
+        "ensure_claude_session",
+        json!({
+            "id":chat,"folder":project,"accountPath":account,"model":"claude-sonnet-5",
+            "effort":"medium","permissionMode":"default","worktree":false
+        }),
+    );
+    let mut output = String::new();
+    let mut generation = None;
+    let generation = ui.find(|kind, frame| {
+        if kind == 2 && frame["id"] == 2 {
+            generation = Some(frame["ok"]["generation"].as_u64().unwrap_or_else(|| panic!("{frame}")));
+            if let Some(backlog) = frame["ok"]["backlog"].as_str() {
+                output.push_str(backlog);
+            }
+        } else if kind == 3 && frame["payload"]["id"] == chat {
+            output.push_str(frame["payload"]["data"].as_str()?);
+        }
+        output.contains("paste-fixture-ready").then_some(generation).flatten()
+    });
+    let files = json!([
+        {"name":"same.txt","size":MAX_FILE}, {"name":"same.txt","size":MAX_FILE},
+        {"name":"3.txt","size":MAX_FILE}, {"name":"4.txt","size":MAX_BATCH - 3 * MAX_FILE}
+    ]);
+    let mut nonce = 100u64;
+    let mut begin = |generation, files| {
+        nonce += 1;
+        json!({
+            "op":"begin","chat":chat,"generation":generation,"files":files,"ticket":format!("{nonce:032x}"),
+            "remaining_ms":luna_window::guest_attachment::BEGIN_WAIT.as_millis() as u64
+        })
+    };
+    ui.send(3, COMMAND, begin(generation + 1, files.clone()));
+    assert!(ui.error(3).contains("destination chat ended"));
+    ui.send(4, COMMAND, begin(generation, json!([{"name":"../foreign","size":1}])));
+    assert!(ui.error(4).contains("file name"));
+    let one_byte = json!([{"name":"file","size":1}]);
+    ui.send(5, COMMAND, begin(generation, json!([{"name":"file","size":2}])));
+    let unclaimed = ui.response(5)["ticket"].as_str().unwrap().to_owned();
+    let chat_dir = guest.dir.join("attachments").join(chat);
+    let partial = chat_dir.join(format!(".pending-{unclaimed}"));
+    ui.send(6, COMMAND, json!({"op":"chunk","ticket":unclaimed,"index":0,"data":"eA=="}));
+    assert!(ui.response(6).is_null());
+    assert_eq!(fs::read(partial.join("1-file")).unwrap(), b"x");
+    ui.input.take();
+    ui.wait();
+    let deadline = Instant::now() + WAIT;
+    while partial.exists() {
+        assert!(Instant::now() < deadline, "a closed relay left its staging directory");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut ui = guest_ui();
+    ui.send(6, COMMAND, begin(generation, one_byte));
+    let canceled = ui.response(6)["ticket"].as_str().unwrap().to_owned();
+    ui.send(7, COMMAND, json!({"op":"cancel","ticket":canceled}));
+    assert!(ui.response(7).is_null());
+    assert!(!chat_dir.join(format!(".pending-{canceled}")).exists());
+
+    // Eleven sparse 96 MiB batches put the store above quota without
+    // writing 1 GiB. Even then, a begin and canceled publish evict nothing.
+    let older: Vec<_> = (0..11)
+        .map(|index| {
+            let batch = chat_dir.join(format!("{index:032x}"));
+            fs::create_dir(&batch).unwrap();
+            guest.own(&batch, 0o700);
+            for index in 1..=3 {
+                let path = batch.join(format!("{index}-old.bin"));
+                fs::File::create(&path).unwrap().set_len(MAX_FILE).unwrap();
+                guest.own(&path, 0o600);
+            }
+            batch
+        })
+        .collect();
+    let store = guest.dir.join("test-attachment-store");
+    fs::create_dir(&store).unwrap();
+    guest.own(&store, 0o700);
+    let hold = |step: &str| fs::write(store.join(format!("{step}.hold")), []).unwrap();
+    let waiting = |step: &str| {
+        let deadline = Instant::now() + WAIT;
+        while !store.join(format!("{step}.waiting")).exists() {
+            assert!(Instant::now() < deadline, "worker never reached {step}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let release = |step: &str| fs::remove_file(store.join(format!("{step}.hold"))).unwrap();
+    let echo = |ui: &mut Relay, marker: &str| {
+        let start = Instant::now();
+        ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":format!("{marker}\r")}}));
+        ui.find(|_, frame| frame["payload"]["data"].as_str().filter(|data| data.contains(marker)).map(|_| ()));
+        start.elapsed()
+    };
+    let echo_stalled = |ui: &mut Relay, step: &str| {
+        let elapsed = echo(ui, &format!("slow-store-{step}"));
+        eprintln!("PTY echo with {step} paused: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{step} blocked the request reader for {elapsed:?}");
+    };
+    hold("begin");
+    ui.send(8, COMMAND, begin(generation, json!([{"name":"empty","size":0}])));
+    waiting("begin");
+    echo_stalled(&mut ui, "begin");
+    let mut queued = guest_ui();
+    let mut expired = begin(generation, json!([{"name":"expired","size":0}]));
+    expired["remaining_ms"] = json!(1_000);
+    queued.send(2, COMMAND, expired.clone());
+    echo(&mut queued, "begin-waits-in-queue");
+    std::thread::sleep(Duration::from_millis(1_050));
+    release("begin");
+    assert!(queued.error(2).contains("preparation expired"));
+    let stale = expired["ticket"].as_str().unwrap();
+    assert!(!chat_dir.join(format!(".pending-{stale}")).exists());
+    queued.input.take();
+    queued.wait();
+    let aborted = ui.response(8)["ticket"].as_str().unwrap().to_owned();
+    assert!(older.iter().all(|batch| batch.exists()));
+    hold("scan");
+    hold("publish");
+    ui.send(10, COMMAND, json!({"op":"publish","ticket":aborted}));
+    waiting("scan");
+    echo_stalled(&mut ui, "scan");
+    release("scan");
+    waiting("publish");
+    ui.send(11, COMMAND, json!({"op":"cancel","ticket":aborted}));
+    echo_stalled(&mut ui, "publish");
+    release("publish");
+    assert!(ui.error(10).contains("no longer active"));
+    assert!(ui.response(11).is_null());
+    assert!(older.iter().all(|batch| batch.exists()));
+    assert!(!chat_dir.join(&aborted).exists());
+    assert!(!chat_dir.join(format!(".pending-{aborted}")).exists());
+
+    let baseline = Instant::now();
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"paste-probe-baseline\r"}}));
+    ui.find(|_, frame| frame["payload"]["data"].as_str().filter(|data| data.contains("paste-probe-baseline")).map(|_| ()));
+    let baseline = baseline.elapsed();
+    let started = Instant::now();
+    ui.send(12, COMMAND, begin(generation, files));
+    let ticket = ui.response(12)["ticket"].as_str().unwrap().to_owned();
+    let mut sequence = 13u64;
+    let encoded = STANDARD.encode(vec![b'x'; CHUNK]);
+    let mut samples = Vec::new();
+    for (index, size) in [MAX_FILE, MAX_FILE, MAX_FILE, MAX_BATCH - 3 * MAX_FILE].into_iter().enumerate() {
+        for _ in 0..size / CHUNK as u64 {
+            let sample = sequence.is_multiple_of(100);
+            let marker = format!("paste-probe-{sequence}");
+            let at = Instant::now();
+            ui.send(sequence, COMMAND, json!({"op":"chunk","ticket":ticket,"index":index,"data":encoded}));
+            if sample {
+                ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":format!("{marker}\r")}}));
+            }
+            let mut ack = false;
+            let mut heard = !sample;
+            ui.find(|kind, frame| {
+                if kind == 2 && frame["id"] == sequence {
+                    assert_eq!(frame.get("ok"), Some(&Value::Null), "{frame}");
+                    ack = true;
+                }
+                if !heard && frame["payload"]["data"].as_str().is_some_and(|data| data.contains(&marker)) {
+                    samples.push(at.elapsed());
+                    heard = true;
+                }
+                (ack && heard).then_some(())
+            });
+            sequence += 1;
+        }
+    }
+    ui.send(sequence, COMMAND, json!({"op":"publish","ticket":ticket}));
+    let paths = ui.response(sequence)["paths"].as_array().unwrap().clone();
+    let elapsed = started.elapsed();
+    samples.sort_unstable();
+    eprintln!(
+        "100 MiB over guest UI in {elapsed:?}; PTY baseline {baseline:?}; {} samples in flight, p95 {:?}, max {:?}",
+        samples.len(),
+        samples[(samples.len() * 95).div_ceil(100) - 1],
+        samples.last().unwrap()
+    );
+    assert_ne!(paths[0], paths[1]);
+    let installed = chat_dir.join(&ticket);
+    assert_eq!(fs::metadata(installed.join("1-same.txt")).unwrap().len(), MAX_FILE);
+    assert_eq!(fs::metadata(installed.join("4-4.txt")).unwrap().len(), MAX_BATCH - 3 * MAX_FILE);
+    assert_eq!(older.iter().filter(|batch| batch.exists()).count(), 9);
+    let expected = paths.iter().map(|path| format!("\x1b[200~{}\x1b[201~ ", path.as_str().unwrap())).collect::<String>();
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"wrong generation\r","generation":generation + 1}}));
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":expected,"generation":generation}}));
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"\r"}}));
+    let mut pasted = String::new();
+    ui.find(|kind, frame| {
+        if kind == 3 && frame["payload"]["id"] == chat {
+            pasted.push_str(frame["payload"]["data"].as_str()?);
+        }
+        pasted.contains(&expected).then_some(())
+    });
+    assert!(!pasted.contains("wrong generation"));
+
+    sequence += 1;
+    ui.send(sequence, COMMAND, begin(generation, json!([{"name":"never-pasted","size":0}])));
+    let abandoned = ui.response(sequence)["ticket"].as_str().unwrap().to_owned();
+    sequence += 1;
+    ui.send(sequence, COMMAND, json!({"op":"publish","ticket":abandoned}));
+    assert_eq!(ui.response(sequence)["paths"].as_array().unwrap().len(), 1);
+    assert!(chat_dir.join(&abandoned).exists());
+    sequence += 1;
+    ui.send(sequence, COMMAND, json!({"op":"cancel","ticket":abandoned}));
+    assert!(ui.response(sequence).is_null());
+    assert!(!chat_dir.join(&abandoned).exists());
+
+    let added = installed.join("added-by-agent");
+    fs::write(&added, b"an edited attachment batch").unwrap();
+    guest.own(&added, 0o644);
+    let outside = guest.dir.join("keep-after-delete");
+    fs::write(&outside, b"keep").unwrap();
+    std::os::unix::fs::symlink(&outside, installed.join("do-not-follow")).unwrap();
+    guest.own(&installed, 0o555);
+    sequence += 1;
+    ui.send(sequence, "delete_session", json!({"id":chat}));
+    assert!(ui.response(sequence)["removing"].is_boolean());
+    assert!(!chat_dir.exists());
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+    ui.send(sequence + 1, "shutdown", json!({}));
+    ui.wait();
+}
+
+#[test]
 fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
     // The pinned Docker test image is disposable. Do not populate an engine
     // directory when a developer runs cargo test directly on their host.

@@ -40,6 +40,7 @@ mod element;
 mod io;
 #[cfg(test)]
 pub(crate) use io::HELD_GAP;
+mod attachment;
 mod keys;
 pub(crate) mod links;
 mod mouse;
@@ -137,12 +138,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyOrInterrupt, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-c", Copy, Some(CONTEXT)),
         KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)),
-        KeyBinding::new("ctrl-v", Paste, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-v", Paste, Some(CONTEXT)),
-        KeyBinding::new("shift-insert", Paste, Some(CONTEXT)),
     ]);
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-c", Copy, Some(CONTEXT)), KeyBinding::new("cmd-v", Paste, Some(CONTEXT))]);
+    cx.bind_keys([KeyBinding::new("cmd-c", Copy, Some(CONTEXT))]);
+}
+
+fn is_paste_key(key: &gpui::Keystroke) -> bool {
+    let m = key.modifiers;
+    if m.alt || m.function {
+        return false;
+    }
+    match key.key.as_str() {
+        "v" => (m.control && !m.platform) || (cfg!(target_os = "macos") && m.platform && !m.control && !m.shift),
+        "insert" => m.shift && !m.control && !m.platform,
+        _ => false,
+    }
 }
 
 /// The session a pane shows, and how it is started: `start` is
@@ -222,7 +232,9 @@ impl EventEmitter<Exited> for TermPane {}
 /// Input waiting behind a paste whose clipboard has not been read yet.
 enum Queued {
     /// A paste: its clipboard once read, None if it could not be.
-    Paste(u64, Option<Option<Clip>>),
+    Paste { id: u64, clip: Option<Option<Clip>>, guest_busy: Option<bool> },
+    /// Blocks input queued after a complete upload while it publishes.
+    Attachment(Option<Vec<String>>),
     /// Typed: the IME, a drop.
     Input(String),
     /// A key, encoded as it goes, by the modes the program has then.
@@ -312,6 +324,7 @@ pub struct TermPane {
     queue_full: bool,
     /// Counts the pastes asked, to match a clipboard read to its place.
     pastes: u64,
+    attachment: Option<attachment::Status>,
     selecting: bool,
     /// Buttons pressed while the program reports the mouse, by
     /// `button_index`, so overlapping presses release the right one.
@@ -413,6 +426,7 @@ impl TermPane {
             queue: VecDeque::new(),
             queue_full: false,
             pastes: 0,
+            attachment: None,
             selecting: false,
             pressed: [false; 3],
             last_cell: None,
@@ -429,6 +443,7 @@ impl TermPane {
             _events: events,
             _subscriptions: subscriptions,
         };
+        pane.show_attachment_notice(cx);
         pane.on_core(cx);
         pane
     }
@@ -456,6 +471,7 @@ impl TermPane {
         self.shown = false;
         self.attaching = None;
         self.queue.clear();
+        self.cancel_attachment();
         self.io.set_live(false);
         kill.then(|| std::mem::take(&mut self.login_starts))
     }
@@ -468,6 +484,7 @@ impl TermPane {
         }
         let now = Attachment::capture(&self.models.host);
         if self.scope.same_reader(&now) && !self.scope.same(&now) {
+            self.attachment_link_lost();
             self.queue.clear();
             self.io.bind(now.clone());
             if self.login_scope.is_some() {
@@ -508,8 +525,12 @@ impl TermPane {
         let (up, epoch) = (core.link().state == LinkState::Up, core.epoch());
         match (up, self.phase) {
             (true, Phase::Waiting) if self.shown => self.start(cx),
-            (true, _) if epoch != self.epoch && self.shown => self.start(cx),
+            (true, _) if epoch != self.epoch && self.shown => {
+                self.attachment_link_lost();
+                self.start(cx);
+            }
             (true, _) if epoch != self.epoch => {
+                self.attachment_link_lost();
                 self.phase = Phase::Waiting;
                 self.io.set_live(false);
                 self.attaching = None;
@@ -517,6 +538,7 @@ impl TermPane {
             }
             (true, Phase::ForCli) => self.on_cli(cx),
             (false, Phase::Starting | Phase::Live(_)) => {
+                self.attachment_link_lost();
                 self.phase = Phase::Waiting;
                 self.io.set_live(false);
                 self.attaching = None;
@@ -537,6 +559,7 @@ impl TermPane {
         if self.models.core.read(cx).link().state == LinkState::Up {
             self.start(cx);
         } else {
+            self.attachment_link_lost();
             self.phase = Phase::Waiting;
             self.io.set_live(false);
             self.attaching = None;
@@ -569,7 +592,11 @@ impl TermPane {
         if self.phase == Phase::Closing {
             return;
         }
-        self.scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
+        let scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
+        if !self.scope.same(&scope) || scope.ensure_current().is_err() {
+            self.attachment_link_lost();
+        }
+        self.scope = scope;
         if self.scope.ensure_current().is_err() {
             self.io.set_live(false);
             self.phase = if self.scope.same_reader(&Attachment::capture(&self.models.host)) { Phase::Waiting } else { Phase::Ended };
@@ -585,8 +612,9 @@ impl TermPane {
         self.epoch = self.models.core.read(cx).epoch();
         self.cli_absent = self.cli_installed != Some(true);
         self.io.set_live(false);
-        // Typed for the session before: none of it goes to this one.
-        self.queue.clear();
+        // The attachment checks the generation after replay. Other queued
+        // input belongs to the previous input stream and is discarded.
+        self.queue.retain(|entry| matches!(entry, Queued::Attachment(_)));
         self.attaching = None;
         self.phase = Phase::Starting;
         self.heard.clear();
@@ -630,6 +658,7 @@ impl TermPane {
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
             Err(_) if self.models.core.read(cx).link().state != LinkState::Up => {
+                self.attachment_link_lost();
                 self.phase = Phase::Waiting;
                 cx.notify();
                 return;
@@ -640,6 +669,7 @@ impl TermPane {
             // rests, and starts again only when the person shows it again
             // (`Workspace::adopt_refused`).
             Err(e) if adopting => {
+                self.cancel_attachment();
                 log::info!("{} {}: {e}", self.spec.start, self.spec.id);
                 self.parser.attach(Vec::new(), true);
                 self.parser.notice(&format!("\r\n\x1b[31m[{e}]\x1b[0m\r\n"));
@@ -660,6 +690,7 @@ impl TermPane {
         self.models.workspace.update(cx, |w, cx| w.start_answered(&id, permission, cx));
         self.ran = true;
         self.cli_restarts = 0;
+        self.attachment_generation(generation);
         self.phase = Phase::Live(generation);
         self.skills_unhidden = skills_unhidden;
         // It ended before its start had answered: what it printed, then that;
@@ -687,6 +718,7 @@ impl TermPane {
             }
             self.io.set_live(true);
             self.io.set_typing(true);
+            self.drain_input(cx);
             cx.notify();
             return;
         }
@@ -748,6 +780,7 @@ impl TermPane {
                 }
                 this.parser.attach(Vec::new(), true);
                 this.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
+                this.cancel_attachment();
                 this.phase = Phase::Ended;
                 cx.notify();
             });
@@ -781,7 +814,21 @@ impl TermPane {
     /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         self.shown = on;
+        if !on && self.scope.session_paths().is_guest() {
+            if self.attachment_running() {
+                let id = self.spec.id.clone();
+                self.models.workspace.update(cx, |ws, cx| ws.attachment_left_board(id, attachment::LEFT_BOARD, cx));
+            }
+            self.cancel_attachment();
+            for entry in &mut self.queue {
+                if let Queued::Paste { guest_busy, .. } = entry {
+                    *guest_busy = None;
+                }
+            }
+            self.drain_input(cx);
+        }
         if on {
+            self.show_attachment_notice(cx);
             if self.phase == Phase::Waiting {
                 self.on_core(cx);
             } else {
@@ -924,6 +971,7 @@ impl TermPane {
         }
         self.attaching = None;
         self.io.set_typing(true);
+        self.drain_input(cx);
         self.nudge_repaint(end, cx);
         cx.notify();
     }
@@ -951,6 +999,7 @@ impl TermPane {
 
     /// `pty://exit` for this session.
     pub(crate) fn on_exit(&mut self, generation: u64, code: Option<u32>, cx: &mut Context<Self>) {
+        self.attachment_ended(generation, cx);
         self.exit_code = code;
         match self.phase {
             Phase::Starting => self.heard.push(generation),
@@ -962,6 +1011,7 @@ impl TermPane {
     /// Its own spawn exited: said in the pane, and the chat rests
     /// (`Workspace::on_exit`).
     fn exited(&mut self, cx: &mut Context<Self>) {
+        self.cancel_attachment();
         self.io.set_live(false);
         self.attaching = None;
         self.queue.clear();
@@ -1106,16 +1156,18 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        {
-            let mut term = self.parser.term.lock();
-            if term.grid().display_offset() != 0 {
-                term.scroll_display(Scroll::Bottom);
-            }
-            term.selection = None;
-        }
+        self.follow_input();
         let sent = self.io.write(text);
         cx.notify();
         sent
+    }
+
+    fn follow_input(&self) {
+        let mut term = self.parser.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+        }
+        term.selection = None;
     }
 
     /// Focus in and out, to a program that asked for them (mode 1004), each
@@ -1163,6 +1215,12 @@ impl TermPane {
     /// (text, which comes through the IME, or one it has no encoding for).
     fn take_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let ks = &ev.keystroke;
+        if !ev.prefer_character_input && is_paste_key(ks) {
+            if !ev.is_held || !self.scope.session_paths().is_guest() {
+                self.paste_from_clipboard(cx);
+            }
+            return true;
+        }
         if ks.modifiers.platform || ks.modifiers.function {
             return false;
         }
@@ -1232,22 +1290,50 @@ impl TermPane {
     /// not back within `CLIPBOARD_WAIT` is given up on: its answer, if it
     /// ever comes, is dropped with it.
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from_clipboard(cx);
+    }
+
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
         if !self.accepts_input(cx) {
             return;
         }
         self.pastes += 1;
         let id = self.pastes;
-        if !self.enqueue(Queued::Paste(id, None), cx) {
+        let guest = self.scope.session_paths().is_guest();
+        let lock = (guest && self.login_scope.is_none()).then(|| cx.default_global::<attachment::ClipboardRead>().0.clone());
+        let guest_busy = lock.as_ref().map(|lock| lock.get() || self.attachment_running());
+        if !self.enqueue(Queued::Paste { id, clip: None, guest_busy }, cx) {
             return;
         }
-        let read = self.models.host.read_clipboard();
+        let held = lock.filter(|_| guest_busy == Some(false));
+        if let Some(lock) = &held {
+            lock.set(true);
+        }
+        let read =
+            if let Some(busy) = guest_busy { self.models.host.read_attachment_clipboard(!busy) } else { self.models.host.read_clipboard() };
         let timer = Box::pin(cx.background_executor().timer(CLIPBOARD_WAIT));
         cx.spawn(async move |this, cx| {
-            let clip = match futures::future::select(read, timer).await {
-                Either::Left((read, _)) => Some(read.inspect_err(|e| log::warn!("paste: {e}")).ok()),
-                Either::Right(_) => None,
+            let (clip, error, late) = match futures::future::select(read, timer).await {
+                Either::Left((Ok(clip), _)) => (Some(Some(clip)), None, None),
+                Either::Left((Err(error), _)) => (Some(None), Some(error), None),
+                Either::Right(((), read)) => (None, None, Some(read)),
             };
-            let _ = this.update(cx, |this, cx| this.pasted(id, clip, cx));
+            let _ = this.update(cx, |this, cx| {
+                if let Some(error) = error {
+                    if guest && this.queue.iter().any(|q| matches!(q, Queued::Paste { id: n, guest_busy: Some(_), .. } if *n == id)) {
+                        this.attachment_error(error, cx);
+                    } else {
+                        log::warn!("paste: {error}");
+                    }
+                }
+                this.pasted(id, clip, cx);
+            });
+            if let Some(lock) = held {
+                if let Some(read) = late {
+                    let _ = read.await;
+                }
+                lock.set(false);
+            }
         })
         .detach();
     }
@@ -1260,7 +1346,7 @@ impl TermPane {
     /// the queue, and types nothing.
     fn pasted(&mut self, id: u64, read: Option<Option<Clip>>, cx: &mut Context<Self>) {
         let Some(slot) = self.queue.iter_mut().find_map(|q| match q {
-            Queued::Paste(n, slot) if *n == id => Some(slot),
+            Queued::Paste { id: n, clip, .. } if *n == id => Some(clip),
             _ => None,
         }) else {
             return;
@@ -1272,13 +1358,30 @@ impl TermPane {
             self.parser.notice(&format!("\r\n\x1b[31m{said}\x1b[0m\r\n"));
             cx.notify();
         }
-        while self.queue.front().is_some_and(|q| !matches!(q, Queued::Paste(_, None))) {
+        self.drain_input(cx);
+    }
+
+    fn drain_input(&mut self, cx: &mut Context<Self>) {
+        while self.queue.front().is_some_and(|q| match q {
+            Queued::Paste { clip: None, .. } | Queued::Attachment(None) => false,
+            Queued::Attachment(Some(_)) => self.io.takes_input(),
+            _ => true,
+        }) {
             match self.queue.pop_front() {
-                Some(Queued::Paste(_, Some(Some(clip)))) => {
-                    if let Some(text) = self.clip_text(clip) {
-                        self.type_in(&text, cx);
+                Some(Queued::Paste { clip: Some(Some(clip)), guest_busy, .. }) => match (clip, guest_busy) {
+                    (Clip::Files(paths), Some(busy)) => {
+                        self.start_attachment(attachment::Source::Files(paths), busy, cx);
                     }
-                }
+                    (Clip::Png(png), Some(busy)) => {
+                        self.start_attachment(attachment::Source::Picture(png), busy, cx);
+                    }
+                    (Clip::Image, Some(true)) => self.attachment_busy(cx),
+                    (clip, _) => {
+                        if let Some(text) = self.clip_text(clip) {
+                            self.type_in(&text, cx);
+                        }
+                    }
+                },
                 Some(Queued::Input(text)) => {
                     self.type_in(&text, cx);
                 }
@@ -1287,6 +1390,7 @@ impl TermPane {
                         self.type_in(&String::from_utf8_lossy(&bytes), cx);
                     }
                 }
+                Some(Queued::Attachment(Some(paths))) => self.paste_attachment(paths, cx),
                 _ => {}
             }
         }
@@ -1317,9 +1421,9 @@ impl TermPane {
     /// reading the clipboard.
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         let target = self.models.host.session_paths();
-        if !target.is_guest()
-            && let Some(text) = paste::paths_text(paths, Quoting::for_target(target))
-        {
+        if target.is_guest() {
+            self.start_attachment(attachment::Source::Files(paths.to_vec()), false, cx);
+        } else if let Some(text) = paste::paths_text(paths, Quoting::for_target(target)) {
             let framed = self.paste_framed(&text);
             self.send_input(&framed, cx);
         }
@@ -1341,7 +1445,7 @@ impl TermPane {
     /// dragged over the pane and let go `inside` it are typed in.
     pub(crate) fn drag_released(&mut self, inside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(paths) = self.dragging.take() else { return };
-        if inside && !self.models.host.session_paths().is_guest() && self.io.takes_input() {
+        if inside && self.io.takes_input() {
             self.focus(window, cx);
             self.paste_paths(&paths, cx);
         }
@@ -1694,6 +1798,7 @@ impl Render for TermPane {
         }
         let shell = self.models.shell.read(cx).palette();
         let palette = self.palette(cx);
+        let attachment = self.attachment_strip(cx);
         let strip = self.waiting(cx).map(|said| {
             div()
                 .id("term-waiting")
@@ -1793,6 +1898,13 @@ impl Render for TermPane {
             })
             .children(strip)
             .children(for_cli);
+        // The transfer buttons sit over the terminal without sending
+        // mouse presses into the CLI beneath them.
+        let terminal = if let Some(attachment) = attachment {
+            div().relative().size_full().child(terminal).child(attachment).into_any_element()
+        } else {
+            terminal.into_any_element()
+        };
         let overflow = match (self.phase, self.skills_unhidden) {
             (Phase::Live(_), 0) => None,
             (Phase::Live(_), 1) => Some("1 library skill visible (launch cap)".into()),
@@ -1814,7 +1926,7 @@ impl Render for TermPane {
             Some(notice) => {
                 div().size_full().flex().flex_col().child(notice).child(div().flex_1().min_h_0().child(terminal)).into_any_element()
             }
-            None => terminal.into_any_element(),
+            None => terminal,
         }
     }
 }

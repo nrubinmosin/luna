@@ -121,6 +121,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
     use crate::{accounts, dialogs, dto, library};
     use dialogs::{choice, helpers, rows};
     Some(match name {
+        crate::guest_attachment::COMMAND => crate::guest_attachment::valid_reply(value),
         "ensure_claude_session" | "ensure_codex_session" => crate::term::valid_guest_attachment(value),
         "sessions_meta" => typed::<Vec<workspace::Look>>(value),
         "session_properties" => typed::<Option<dto::SessionProperties>>(value),
@@ -241,6 +242,7 @@ mod tests {
             crate::desktop::event::OPEN_CHAT,
             crate::desktop::event::UPDATE_PROGRESS,
             crate::status::event::POWER_STATE,
+            crate::guest_attachment::COMMAND,
         ] {
             assert!(!valid_event(name, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         }
@@ -261,6 +263,18 @@ mod tests {
         assert!(!valid_paste_reply("preview", &preview(rows)));
         assert!(!valid_paste_reply("prepare", &json!({"seal":"a".repeat(64),"rows":[]})));
         assert!(!valid_paste_reply("apply", &json!({"status":"conflict","revision":"fixture"})));
+    }
+
+    #[test]
+    fn attachments_and_settings_paste_use_their_own_reply_shapes() {
+        use serde_json::json;
+        let command = crate::guest_attachment::COMMAND;
+        let begun = json!({"ticket":"a".repeat(32)});
+        assert!(has_reply_shape(command));
+        assert!(valid_reply(command, &begun));
+        assert!(valid_reply(command, &Value::Null));
+        assert!(!valid_paste_reply("preview", &begun));
+        assert!(!valid_reply(command, &json!({"revision":"a".repeat(64),"rows":[]})));
     }
 
     #[test]

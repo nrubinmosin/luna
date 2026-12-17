@@ -217,7 +217,7 @@ luna_lib is the host (`src/native.rs`):
 | Account and Library drafts | Window Call and Send | Keyed by stable target identity. Window clears matching account drafts only after a successful core mutation |
 | Theme, preferences, tray, chrome and window recovery | Window Call and Send, or desktop service | Regular chrome stays local. Guest power and updater events cannot invoke it |
 | File viewer, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |
-| Clipboard and drops | Desktop service | Explicit text paste only. Attachment paths, file drops and image paste are unavailable |
+| Clipboard and drops | Desktop service, with `guest_attachment` on the guest Call lane | Explicit paste or drop sends selected file or PNG bytes to the captured guest chat |
 | App update and machine power | Window and This PC core, no guest lane | Only available through This PC |
 | Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A guest cannot invoke this action |
 | Session output and UI events | `Outputs` and the window inbox | Attachment-specific output sinks. The transport must screen guest events |
@@ -228,6 +228,30 @@ guest relay when it starts the core. The core checks its data at
 The core strips the marker from CLI launches. The transport binds the window's
 guest request and send functions and output sinks to one attachment.
 Workspace writers survive a reader reconnect.
+
+The terminal's attachment task reads local files and encodes chunks on a
+background executor. Only one chunk waits for a reply at a time. While the
+clipboard format is being read, the pane's ordinary paste queue still
+preserves input order. During the file transfer, keystrokes travel on Send
+and output follows the normal PTY path. While publication is pending,
+later input waits behind the attachment paste in the pane's queue.
+The pane compares each returned path with the expected guest folder
+and sanitized name. It sends the paste on the same connection as typing
+and stamps it with the original PTY generation.
+An active transfer survives focus changes while its chat stays on the board.
+Cancel drops its window state immediately and sends cleanup on the original
+connection in the background. The task ignores late replies. Guest events
+cannot start a file read.
+
+The window admits one full clipboard attachment read at a time through
+decoding and PNG encoding, even after the pane stops waiting for its answer.
+Other pastes can read text and check which attachment formats are offered.
+The largest Windows bitmap copy is 257 MiB. The decoded source and RGBA
+conversion are each limited to 256 MiB. Decoding consumes the bitmap before
+encoding, so the main buffers peak at about 513 MiB during decoding or
+512 MiB during conversion, plus codec scratch and OS clipboard memory.
+Encoded PNGs are limited to 32 MiB each, including those held by uploads.
+See [ADR-0042](../adr/0042-window-link-carries-environment-attachments.md).
 
 Each call runs on a thread of its own. Tests in native.rs hold the dispatch to
 `cmd::ALL` and `cmd::SENT` and to no name of the core's, the events to what
@@ -302,6 +326,7 @@ and the fake host over `FakeDesktop`:
 | `has_tray()` | whether closing hides the window |
 | `notify(Notice { origin, title, body, chat_id, sound })` | a toast; on Windows shown by one worker thread, in order (it waits on COM, which dispatches the window's messages while it waits, into an App update that holds the App); a click sends `Request::Show` and, for a current chat notice, `Message::Toast` with its target and chat ID |
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
+| `read_attachment_clipboard()` | `Pending<Clip>`: text, file paths or PNG bytes for an environment terminal's paste |
 | `write_clipboard_text(text)` | `Pending<()>` |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |
 | `placement(displays, min)` / `keep_placement(p)` | where the window opens / keeps it (`Placement { bounds, maximized }`, logical pixels) |

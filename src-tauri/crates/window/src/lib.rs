@@ -21,6 +21,7 @@ mod drive;
 pub mod dto;
 mod font;
 mod glow;
+pub mod guest_attachment;
 mod guest_folders;
 pub mod guest_wire;
 mod host;

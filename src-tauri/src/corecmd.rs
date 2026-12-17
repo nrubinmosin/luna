@@ -19,6 +19,8 @@ use std::collections::HashMap;
 
 mod folders;
 
+pub(crate) const ATTACHMENT_NEEDS_GUEST_UI: &str = "Attachments require a guest UI connection.";
+
 /// How a command of the window's reaches the core.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane {
@@ -43,6 +45,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("resize_session", Lane::Send),
     ("kill_session", Lane::Call),
     ("delete_session", Lane::Call),
+    (luna_window::guest_attachment::COMMAND, Lane::Call),
     ("stop_all_sessions", Lane::Call),
     ("update_called_off", Lane::Call),
     ("orphan_sessions", Lane::Call),
@@ -267,6 +270,9 @@ pub fn dispatch_as(
     // A command with no arguments may come with none at all.
     let args = if args.is_null() { Value::Object(Default::default()) } else { args };
     match cmd {
+        // coreproc owns the lifetime of the staging batch on the guest UI
+        // connection. Generic dispatch cannot act for that connection.
+        luna_window::guest_attachment::COMMAND => Err(ATTACHMENT_NEEDS_GUEST_UI.into()),
         #[cfg(all(luna_test, target_os = "linux"))]
         "environment_acceptance" => crate::environments::provision_test::observe(args),
         "ensure_claude_session" => call!(wait res args, pty::ensure_claude_session; guest_ui,
@@ -279,7 +285,7 @@ pub fn dispatch_as(
             approval: String, sandbox: String, worktree: Option<bool>, resume: Option<String>, login: bool,
             tools: Option<bool>, account_id: Option<String>, attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>,
             trust_folder: Option<luna_window::dto::ProjectTrust>),
-        "write_session" => call!(res args, pty::write_session, id: String, data: String, reply: Option<bool>),
+        "write_session" => call!(res args, pty::write_for, id: String, data: String, reply: Option<bool>, generation: Option<u64>),
         "resize_session" => {
             call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
                 reattach: Option<[u64; 2]>)
@@ -810,12 +816,16 @@ mod tests {
 
     #[test]
     fn every_listed_command_is_answered_and_nothing_else_is() {
-        // Arguments of the wrong shape: each listed command gets as far as
-        // reading them, and none runs.
+        // Arguments of the wrong shape must be refused. An attachment has
+        // a connection-specific dispatcher and refuses this entry point.
         for (cmd, _) in COMMANDS {
             let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
             let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
-            assert!(err.contains("bad arguments"), "{cmd}: {err}");
+            if *cmd == luna_window::guest_attachment::COMMAND {
+                assert_eq!(err, ATTACHMENT_NEEDS_GUEST_UI);
+            } else {
+                assert!(err.contains("bad arguments"), "{cmd}: {err}");
+            }
         }
         // The call dispatcher refuses protocol commands and retired calls.
         for cmd in ["hello", "info", "shutdown", "background_move", "background_move_targets", "codex_trust_folder", ""] {
