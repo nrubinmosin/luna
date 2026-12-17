@@ -39,7 +39,7 @@ impl Workspace {
 }
 
 enum Maintenance {
-    Running,
+    Running { expected_shutdown: bool },
     // The coordinator may have deleted the registration before losing
     // the reply. Keep the writer and UI sealed until a fresh List.
     ConfirmingRemoval(Vec<oneshot::Sender<()>>),
@@ -63,6 +63,10 @@ pub(super) static WRITES: Mutex<()> = Mutex::new(());
 
 fn links() -> std::sync::MutexGuard<'static, Links> {
     LINKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn expected_shutdown(all: &Links, id: &EnvironmentId) -> bool {
+    matches!(all.busy.get(id), Some(Maintenance::Running { expected_shutdown: true }))
 }
 
 fn wake() {
@@ -200,6 +204,9 @@ fn connect(inbox: &Mailbox, id: &EnvironmentId, w: &mut Workspace, attachment: c
                 let all = links();
                 if !all.workspaces.values().any(|w| w.serial == serial && w.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &read))) {
                     return false;
+                }
+                if matches!(&origin.target, Target::Docker(id) if expected_shutdown(&all, id)) && payload["state"] != "up" {
+                    return true;
                 }
                 return inbox.local(origin.target, name, payload);
             }
@@ -378,6 +385,7 @@ pub(super) const COMMANDS: &[(&str, Command)] = &[
     ("environment_start", |g, args| lifecycle_for(g, args, Action::Start)),
     ("environment_stop", |g, args| lifecycle_for(g, args, Action::Stop)),
     ("environment_remove", |g, args| lifecycle_for(g, args, Action::Remove)),
+    ("environment_open_terminal", open_terminal),
     ("environment_forget", |g, args| lifecycle_for(g, args, Action::Forget)),
     ("environment_update", update_for),
     ("environment_recover", recover_for),
@@ -412,7 +420,7 @@ fn refused_removal_preserves_the_reader_and_acknowledged_chat_list() {
     let serial = w.serial;
     links().workspaces.insert(id.clone(), w);
     workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
-    let result = maintain(revision, revision, id.clone(), true, || Err("busy".into()));
+    let result = maintain(revision, revision, id.clone(), true, true, || Err("busy".into()));
     assert_eq!(result.unwrap_err(), "busy");
     assert!(Arc::ptr_eq(links().workspaces[&id].link.as_ref().unwrap(), &reader));
     assert_eq!(workspace_call(id.as_str(), serial, "flush_window_state").unwrap().unwrap()["seq"], 7);
@@ -437,7 +445,7 @@ fn lost_removal_reply_waits_for_a_fresh_registry_before_thawing_or_retiring() {
         links().workspaces.insert(id.clone(), w);
         workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
         let stale = links().changes;
-        let result = maintain(revision, revision, id.clone(), true, || {
+        let result = maintain(revision, revision, id.clone(), true, true, || {
             native_link.lose();
             Err("reply lost".into())
         });
@@ -612,6 +620,51 @@ fn list(args: Value) -> Result<Value, String> {
     Ok(rows)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TerminalRequest {
+    id: EnvironmentId,
+    expected_revision: u64,
+    container_id: String,
+}
+
+fn open_terminal(generation: u64, args: Value) -> Result<Value, String> {
+    let request: TerminalRequest = serde_json::from_value(args).map_err(|why| format!("Invalid terminal request: {why}"))?;
+    let admit = || -> Result<(), String> {
+        let all = links();
+        if generation != request.expected_revision || native().revision != Some(generation) {
+            return Err("The coordinator changed. Check Settings again.".into());
+        }
+        if all.busy.contains_key(&request.id) {
+            return Err("The environment is under maintenance.".into());
+        }
+        Ok(())
+    };
+    admit()?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        crate::environments::driver::Driver::new()?.open_terminal(&request.id, &request.container_id, admit)?;
+        Ok(Value::Null)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        let _ = request.container_id;
+        Err("Opening an environment terminal requires Windows x64.".into())
+    }
+}
+
+#[test]
+fn terminal_request_refuses_program_overrides_and_stale_coordinators() {
+    let id = "a".repeat(32);
+    let container = "b".repeat(64);
+    let args = json!({"id":id,"expectedRevision":3,"containerId":container});
+    let mut override_args = args.clone();
+    override_args["program"] = "cmd.exe".into();
+    assert!(open_terminal(3, override_args).unwrap_err().contains("unknown field"));
+    assert!(open_terminal(4, args).unwrap_err().contains("coordinator changed"));
+    assert!(crate::corecmd::lane("environment_open_terminal").is_none());
+}
+
 fn refresh_offer(row: &mut Value, offer: Result<Value, String>) {
     row["offeredDigest"] = Value::Null;
     match offer {
@@ -631,20 +684,25 @@ fn refresh_offer(row: &mut Value, offer: Result<Value, String>) {
 
 fn update_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
-    maintain(generation, request.expected_revision, request.id.clone(), false, || coordinate(Operation::Update { request }))
+    maintain(generation, request.expected_revision, request.id.clone(), false, false, || coordinate(Operation::Update { request }))
 }
 
 fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
-    maintain(generation, request.expected_revision, request.id.clone(), false, || coordinate(Operation::Recover { request }))
+    maintain(generation, request.expected_revision, request.id.clone(), false, false, || coordinate(Operation::Recover { request }))
 }
 
 fn lifecycle_for(generation: u64, args: Value, action: Action) -> Result<Value, String> {
     let request: lifecycle::Request = serde_json::from_value(args).map_err(|why| format!("Invalid environment action: {why}"))?;
     let id = request.id.clone();
-    maintain(generation, request.expected_revision, id.clone(), matches!(action, Action::Remove | Action::Forget), || {
-        coordinate(Operation::Lifecycle { action, request })
-    })
+    maintain(
+        generation,
+        request.expected_revision,
+        id,
+        matches!(action, Action::Remove | Action::Forget),
+        matches!(action, Action::Stop | Action::Remove),
+        || coordinate(Operation::Lifecycle { action, request }),
+    )
 }
 
 fn maintain(
@@ -652,6 +710,7 @@ fn maintain(
     expected_revision: u64,
     id: EnvironmentId,
     removing: bool,
+    expected_shutdown: bool,
     run: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
     let inbox = INBOX.get();
@@ -663,7 +722,7 @@ fn maintain(
         if all.busy.contains_key(&id) {
             return Err("The environment is under maintenance.".into());
         }
-        all.busy.insert(id.clone(), Maintenance::Running);
+        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown });
         all.changes += 1;
         all.workspaces.get(&id).and_then(|w| w.link.clone())
     };
@@ -686,18 +745,24 @@ fn maintain(
         if removing && result.is_ok() {
             all.workspaces.remove(&id);
             if let Some(inbox) = inbox {
-                inbox.removed(Target::Docker(id));
+                inbox.removed(Target::Docker(id.clone()));
             }
         } else if result.is_ok() {
             if let Some(w) = all.workspaces.get_mut(&id) {
                 // An explicit Attach already installed the new reader.
-                if before.as_ref().is_some_and(|old| w.link.as_ref().is_some_and(|link| Arc::ptr_eq(link, old))) {
-                    w.disconnect("down", "Checking the environment after maintenance.");
+                if expected_shutdown || before.as_ref().is_some_and(|old| w.link.as_ref().is_some_and(|link| Arc::ptr_eq(link, old))) {
+                    if expected_shutdown {
+                        w.disconnect("stopped", "Start the environment in the sidebar or Settings.");
+                    } else {
+                        w.disconnect("down", "Checking the environment after maintenance.");
+                    }
                     if let Some(inbox) = inbox {
                         announce(inbox, &id, w);
                     }
                 }
             }
+        } else if let (true, Some(inbox), Some(w)) = (expected_shutdown, inbox, all.workspaces.get(&id)) {
+            announce(inbox, &id, w);
         }
     }
     if result.is_ok() {
@@ -708,6 +773,14 @@ fn maintain(
     wake();
     let outcome = result?;
     let mut rows = list(Value::Null)?;
+    if let (true, Some(row)) = (
+        expected_shutdown && !removing,
+        rows["environments"].as_array_mut().and_then(|rows| rows.iter_mut().find(|r| r["id"] == id.as_str())),
+    ) {
+        row["status"] = "Stopped".into();
+        row["controlError"] = Value::Null;
+        row["settingsDelivery"] = Value::Null;
+    }
     rows["cleanupNotice"] = outcome["cleanupNotice"].clone();
     Ok(rows)
 }
@@ -744,7 +817,7 @@ fn attach_for(generation: u64, args: Value) -> Result<Value, String> {
     }
     let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment attachment: {e}"))?;
     let inbox = INBOX.get().ok_or("The window is closed.")?;
-    maintain(generation, expected_revision, id.clone(), false, || {
+    maintain(generation, expected_revision, id.clone(), false, false, || {
         let rows = list(json!({"checkStatus":true}))?;
         let rows = rows["environments"].as_array().ok_or("Invalid environment registry.")?;
         let name = rows

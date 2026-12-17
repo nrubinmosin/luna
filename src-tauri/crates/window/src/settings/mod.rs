@@ -18,6 +18,18 @@ pub(crate) use view::{cli_line, roll_back_asked};
 use crate::panels::Provider;
 use serde::Deserialize;
 
+pub(crate) enum EnvironmentWork {
+    Pending(&'static str),
+    Failed(String),
+}
+
+pub(super) struct EnvironmentSettled {
+    id: String,
+    rows: Option<Environments>,
+}
+
+impl gpui::EventEmitter<EnvironmentSettled> for crate::models::CoreLink {}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Environments {
@@ -27,6 +39,7 @@ pub(super) struct Environments {
     pub registry_error: Option<String>,
     pub cleanup_notice: Option<String>,
     pub update_error: Option<String>,
+    pub status_error: Option<String>,
     pub environments: Vec<Environment>,
 }
 

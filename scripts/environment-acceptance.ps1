@@ -35,7 +35,7 @@ function Assert-AcceptanceAccounts {
 # the first provider while the focused board still belongs to This PC.
 function Start-ChatOnStoppedEnvironment {
     Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
-    Drive @("environment stop $name")
+    Drive @("environment stop $name", 'environment-confirm yes')
     Expect-Drive 'environment state' 'status: "Stopped".*\) Up error None' 120
     Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
     Drive @('panel close', 'dialog new-chat')

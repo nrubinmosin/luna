@@ -59,11 +59,13 @@ impl Sidebar {
     pub(super) fn group_header(&self, p: &Palette, group: &Group, cx: &mut Context<Self>) -> AnyElement {
         let target = &group.target;
         let models = &group.models;
-        let link = models.core.read(cx).link();
+        let core = models.core.read(cx);
+        let link = core.link();
         let start = &models.workspace.read(cx).environment_start;
         let pending = start.pending();
-        let status = if pending { "Starting…" } else { crate::link_label(models, cx) };
+        let status = core.expected_shutdown.unwrap_or_else(|| if pending { "Starting…" } else { crate::link_label(models, cx) });
         let reason = match start {
+            _ if core.expected_shutdown.is_some() => None,
             crate::workspace::EnvironmentStart::Failed(why) => Some(format!("Start failed. {why}")),
             _ if !pending && !matches!(link.state, LinkState::Up | LinkState::Stopped | LinkState::Starting) => link.error.clone(),
             _ => None,
@@ -122,17 +124,24 @@ impl Sidebar {
                         let id = key(target, "group-starting".into());
                         d.selector(move || id)
                     })
-                    .child(if !pending && link.state == LinkState::Mismatch { "Refresh required" } else { status }),
+                    .child(if core.expected_shutdown.is_none() && !pending && link.state == LinkState::Mismatch {
+                        "Refresh required"
+                    } else {
+                        status
+                    }),
             )
-            .when(!pending && link.state == LinkState::Stopped && matches!(target, Target::Docker(_)), |d| {
-                let owner = models.clone();
-                let id = key(target, "group-start".into());
-                d.child(Button::new(id, "Start").small().enabled(can_start).on_click_rc(Self::start_click(owner)).render(p).tip(
-                    self.tips,
-                    p,
-                    vec![if can_start { "Start this environment" } else { "Wait for This PC and maintenance to finish." }.into()],
-                ))
-            });
+            .when(
+                core.expected_shutdown.is_none() && !pending && link.state == LinkState::Stopped && matches!(target, Target::Docker(_)),
+                |d| {
+                    let owner = models.clone();
+                    let id = key(target, "group-start".into());
+                    d.child(Button::new(id, "Start").small().enabled(can_start).on_click_rc(Self::start_click(owner)).render(p).tip(
+                        self.tips,
+                        p,
+                        vec![if can_start { "Start this environment" } else { "Wait for This PC and maintenance to finish." }.into()],
+                    ))
+                },
+            );
         div()
             .flex()
             .flex_col()

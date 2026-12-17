@@ -464,6 +464,21 @@ fn attachment_cannot_follow_a_replacement_container() {
 }
 
 #[test]
+fn terminal_checks_the_running_receipt_and_respects_the_maintenance_gate() {
+    let f = Fixture::new(Fault::None);
+    let id = &f.request.id;
+    let refuse = |_: &str| -> Result<(), String> { panic!("terminal launch must be refused") };
+    assert!(f.driver.with_terminal_target(id, NEW, refuse).unwrap_err().contains("changed"));
+    let gate = Store::relay_gate(&f.driver.root, id, false).unwrap();
+    assert!(f.driver.with_terminal_target(id, OLD, refuse).is_err());
+    drop(gate);
+    assert_eq!(f.driver.with_terminal_target(id, OLD, |id| Ok(id.to_owned())).unwrap(), OLD);
+    f.runtime.lock().unwrap().old = Some(false);
+    assert!(f.driver.with_terminal_target(id, OLD, refuse).unwrap_err().contains("stopped"));
+    assert!(f.actions().is_empty());
+}
+
+#[test]
 fn new_start_cannot_race_update() {
     let f = Fixture::new(Fault::None);
     f.driver

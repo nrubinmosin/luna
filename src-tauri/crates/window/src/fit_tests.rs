@@ -178,12 +178,15 @@ const OPENS: &[Opens] = &[
     popup("settings-environments-legacy", "environment_remove-0", "settings"),
     popup("settings-environments-remove-legacy", "environment-confirm", "environment-remove"),
     popup("settings-environments-remove", "environment-confirm", "environment-remove"),
+    popup("settings-environments-stop", "environment-confirm", "environment-remove"),
+    popup("settings-environments-stopping", "environment-attach-0", "settings"),
     popup("settings-environments-forget", "environment-confirm", "environment-remove"),
     popup("settings-environments-other-engine", "environment-confirm", "environment-remove"),
     popup("settings-environments-trouble", "environment-update-error", "settings"),
     popup("settings-editor", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
+    popup("settings-agents-browser", "guest-folder-go", "settings"),
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-create", "accounts"),
@@ -806,6 +809,7 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
             selector.starts_with("settings-")
                 || selector.starts_with("environment_")
                 || selector.starts_with("environment-attach-")
+                || selector.starts_with("environment-terminal-")
                 || matches!(selector, "environment-name" | "environment-create")
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),

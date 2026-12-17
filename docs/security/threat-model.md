@@ -233,6 +233,15 @@ operation enum, checks the build gate and looks up target IDs in its
 registry. Neither generic window dispatch nor MCP exposes the operation.
 B8 covers the receipt and confirmation checks.
 
+The window's `environment_open_terminal` command has no endpoint or MCP
+entry. The native command accepts only the registry ID, full container ID
+and coordinator revision. The driver checks the committed running receipt,
+engine and pinned volumes again, and checks the receipt under the relay
+gate before launch. The Docker executable, config and engine come from the
+driver. Arguments select a fixed non-root guest user, directory and shell.
+Windows Terminal gets individual arguments, and paths with its action
+separator use the direct console path. The launch uses no session secrets.
+
 Each guest host adapter refuses local file reads, local openers,
 native pickers, app updates and power actions before calling a desktop
 handler. Guest output does not share the native output sinks. Explicit text
@@ -587,6 +596,16 @@ under such a root can still trust a changed declaration.
 | T, D | A process running as the same Windows user, including the helper's own CLI, interferes with a keeper | Residual (R3). With `PROCESS_DUP_HANDLE` it can take or close the keeper's handles or signal the release event. A handoff that loses the job handle without a verified empty receipt or a boot or logon change falls back to unknown activity. The core can retry while the recorded keeper process is still alive. A same-user copy can delay kill-on-close, and the successor cannot prove it is the only remaining handle owner. |
 
 ### B5. Core and window to account folders and project folders
+
+The guest's first settings write defaults Codex trusted roots to its own
+`/home/agent/projects`. This authorizes eligible, verified declarations in
+projects placed there to run with Codex's hook permissions, as with a
+trusted root chosen on This PC. The guest can clear the list. Subsequent
+shared settings delivery preserves it. Host-supplied roots and the host's
+automatic hook trust switch stay local. The window binds each roots
+read and write to the selected core; a changed attachment invalidates
+pending picker results. The existing hook eligibility checks still apply
+to linked directories, project layers, and changed declarations.
 
 The guest core derives its private `luna/accounts` tree and Library source
 from the engine-visible volume the driver supplies. It ignores saved
@@ -982,6 +1001,13 @@ and reply paths are scoped to one attachment. The native UI link stays
 available even if the registry is unreadable.
 The host neither opens a guest Unix socket nor uses a guest PID in a local
 process operation.
+
+On Windows x64, the window can open a terminal for the verified running
+registration. This exec uses the same fixed local Docker endpoint and
+receipt checks as the relay, under the per-target launch gate. It runs
+as `agent` in the projects mount. An external engine client's race after
+the receipt check has the same full-ID/name fallback residual described
+below for ordinary exec. The shell runs directly through Docker.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |

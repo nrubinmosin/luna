@@ -291,7 +291,10 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
-        if matches!(self.name, "settings-environments" | "settings-environments-remove") {
+        if matches!(
+            self.name,
+            "settings-environments" | "settings-environments-remove" | "settings-environments-stop" | "settings-environments-stopping"
+        ) {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
@@ -303,6 +306,20 @@ impl Scene {
                     }],
                 }),
             );
+        }
+        if matches!(self.name, "settings-agents" | "settings-agents-browser") {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision":0,"available":true,"canCreate":true,"environments":[
+                        {"id":"0123456789abcdef0123456789abcdef","name":"work","status":"Running","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown"},
+                        {"id":"b".repeat(32),"name":"staging","status":"Stopped","volume":"staging-luna","fingerprint":"stopped"}
+                    ]
+                }),
+            );
+        }
+        if self.name == "settings-environments-stopping" {
+            host.defer(crate::panels::cmd::ENVIRONMENT_STOP);
         }
         if matches!(self.name, "settings-environments-legacy" | "settings-environments-remove-legacy") {
             host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
@@ -426,6 +443,10 @@ impl Scene {
                     | "chats-targets-empty"
                     | "settings-environments"
                     | "settings-environments-remove"
+                    | "settings-environments-stop"
+                    | "settings-environments-stopping"
+                    | "settings-agents"
+                    | "settings-agents-browser"
             )
         {
             let guest = FakeHost::new();
@@ -485,6 +506,15 @@ impl Scene {
                 guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
             } else {
                 guest.answer(cmd::LIST_ACCOUNTS, accounts());
+            }
+            if matches!(self.name, "settings-agents" | "settings-agents-browser") {
+                guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
+                guest.answer(
+                    cmd::FOLDER_CHILDREN,
+                    json!({
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["parser"],"next":null
+                    }),
+                );
             }
             guest.answer(cmd::SESSIONS_META, looks());
             guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));

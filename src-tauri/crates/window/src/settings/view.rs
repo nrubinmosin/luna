@@ -1,9 +1,13 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
-use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, Environments, HelperSettings, Page, RolledBack, UpdateProgress};
+use super::{
+    COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentSettled, EnvironmentWork, Environments, HelperSettings, Page, RolledBack,
+    UpdateProgress,
+};
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
 use crate::host::Attachment;
+use crate::identity::{EnvironmentId, Target};
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
 use crate::models::{DeliveryChanged, Models, NewEpoch};
 use crate::motion;
@@ -20,6 +24,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +34,12 @@ enum Ask {
     /// A CLI's rollback, from the version the person saw current to the one
     /// the record keeps: made only while `from` still is the current one.
     RollBack { provider: Provider, from: String, to: String, scope: Attachment },
+}
+
+struct GuestTrust {
+    scope: Attachment,
+    roots: Option<Vec<String>>,
+    error: Option<String>,
 }
 
 pub struct SettingsPanel {
@@ -42,7 +53,7 @@ pub struct SettingsPanel {
     environment_name: Entity<InputState>,
     environments: Option<Environments>,
     // An event can arrive while a slower Docker status read is in flight.
-    delivery: std::collections::HashMap<String, DeliveryChanged>,
+    delivery: HashMap<String, DeliveryChanged>,
     changing_environment: bool,
     environment_epoch: u64,
     image_update: Option<(String, Option<UpdateProgress>)>,
@@ -50,6 +61,9 @@ pub struct SettingsPanel {
     pub version: Option<String>,
     pub helpers: Option<HelperSettings>,
     pub trusted: Option<Vec<String>>,
+    guest_trust: HashMap<String, GuestTrust>,
+    trust_writes: HashMap<Target, Attachment>,
+    trust_browser: Option<(String, Entity<crate::guest_folders::Browser>, Subscription)>,
     /// Claude Code's copy-on-select: `off`, `on` or `account`.
     pub trust_codex_hooks: Option<bool>,
     pub copy_on_select: Option<String>,
@@ -89,9 +103,29 @@ impl SettingsPanel {
         let editor = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. code --reuse-window"));
         let environment_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. work"));
         let subs = vec![
-            cx.subscribe(&models.shell, |_, _, _: &crate::TargetsChanged, cx| cx.notify()),
+            cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| {
+                v.refresh_guest_trust(cx);
+                cx.notify();
+            }),
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.core, |v, _, settled: &EnvironmentSettled, cx| {
+                v.delivery.remove(&settled.id);
+                if let Some(rows) = &settled.rows
+                    && let Some(local) = v.environments.as_mut().filter(|local| local.revision == rows.revision)
+                {
+                    if let Some(row) = local.environments.iter_mut().find(|r| r.id == settled.id) {
+                        if let Some(current) = rows.environments.iter().find(|r| r.id == settled.id) {
+                            *row = current.clone();
+                        } else {
+                            local.environments.retain(|r| r.id != settled.id);
+                        }
+                    }
+                }
+                if !v.changing_environment {
+                    v.refresh_environments(cx);
+                }
+            }),
             cx.subscribe(&models.core, |v, _, change: &DeliveryChanged, cx| {
                 v.delivery.insert(change.id.clone(), change.clone());
                 cx.notify();
@@ -136,6 +170,9 @@ impl SettingsPanel {
             version: None,
             helpers: None,
             trusted: None,
+            guest_trust: HashMap::new(),
+            trust_writes: HashMap::new(),
+            trust_browser: None,
             trust_codex_hooks: None,
             copy_on_select: None,
             clis: Default::default(),
@@ -211,23 +248,47 @@ impl SettingsPanel {
         self.environment_epoch += 1;
         let epoch = self.environment_epoch;
         let scope = Attachment::capture(&self.models.host);
-        let check = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true}));
         cx.spawn(async move |this, cx| {
-            let result = check.await;
-            let offer = this.update(cx, |v, cx| {
-                if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
-                    return false;
+            loop {
+                let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true})).await;
+                let next = this.update(cx, |v, cx| {
+                    if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                        return None;
+                    }
+                    let problem = match result {
+                        Ok(rows) if rows.registry_error.is_none() => {
+                            let retry = !rows.available || rows.environments.iter().any(|r| r.status == "Checking");
+                            let offers = rows.available && !rows.environments.is_empty();
+                            v.environments = Some(rows);
+                            v.refresh_guest_trust(cx);
+                            cx.notify();
+                            if !retry {
+                                return offers.then_some(true);
+                            }
+                            "Waiting for Docker status. Luna will retry.".into()
+                        }
+                        Ok(rows) => rows.registry_error.unwrap_or_default(),
+                        Err(why) => why,
+                    };
+                    if let Some(rows) = v.environments.as_mut() {
+                        for row in &mut rows.environments {
+                            if row.status == "Checking" {
+                                row.status = "Status unavailable".into();
+                            }
+                        }
+                        rows.status_error = Some(problem);
+                    }
+                    cx.notify();
+                    Some(false)
+                });
+                match next {
+                    Ok(Some(true)) => break,
+                    Ok(Some(false)) => cx.background_executor().timer(Duration::from_secs(3)).await,
+                    _ => return,
                 }
-                let available = result.as_ref().is_ok_and(|rows| rows.available && !rows.environments.is_empty());
-                match result {
-                    Ok(rows) => v.environments = Some(rows),
-                    Err(why) => v.error = Some((Page::General, why)),
+                if !matches!(this.update(cx, |v, _| epoch == v.environment_epoch && !v.changing_environment), Ok(true)) {
+                    return;
                 }
-                cx.notify();
-                available
-            });
-            if !matches!(offer, Ok(true)) {
-                return;
             }
             let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await;
             let _ = this.update(cx, |v, cx| {
@@ -261,9 +322,10 @@ impl SettingsPanel {
     fn load_core(&mut self, cx: &mut Context<Self>) {
         if self.models.host.offers_environments() && !self.changing_environment {
             self.environments = None;
-            self.call(Page::General, cmd::ENVIRONMENT_LIST, json!({}), cx, |v, rows, _| {
+            self.call(Page::General, cmd::ENVIRONMENT_LIST, json!({}), cx, |v, rows, cx| {
                 if v.environments.is_none() {
                     v.environments = Some(rows);
+                    v.refresh_guest_trust(cx);
                 }
             });
             self.refresh_environments(cx);
@@ -330,20 +392,44 @@ impl SettingsPanel {
     }
 
     fn update_environment(&mut self, id: &str, revision: u64, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        if self.changing_environment {
+        if self.changing_environment || self.environment_pending(id, cx).is_some() {
             return;
         }
+        let shutdown = match command {
+            cmd::ENVIRONMENT_STOP => Some("Stopping..."),
+            cmd::ENVIRONMENT_REMOVE => Some("Removing..."),
+            _ => None,
+        };
         let scope = Attachment::for_target(&self.models.host);
-        let workspace = crate::identity::EnvironmentId::try_from(id.to_owned())
-            .ok()
-            .and_then(|id| crate::target_models(&crate::identity::Target::Docker(id), cx))
-            .map(|m| (m.workspace, m.host));
-        let (ready, saved) = futures::channel::oneshot::channel();
-        if let Some((ws, _)) = &workspace {
-            if ws.read(cx).frozen() || (command == cmd::ENVIRONMENT_START && ws.read(cx).environment_start.pending()) {
-                return;
+        let workspace = EnvironmentId::try_from(id.to_owned()).ok().and_then(|id| crate::target_models(&Target::Docker(id), cx));
+        if let Some(guest) = &workspace
+            && (guest.workspace.read(cx).frozen()
+                || (command == cmd::ENVIRONMENT_START && guest.workspace.read(cx).environment_start.pending()))
+        {
+            return;
+        }
+        let name = self
+            .environments
+            .as_ref()
+            .and_then(|rows| rows.environments.iter().find(|row| row.id == id))
+            .map_or_else(|| id.to_owned(), |row| row.name.clone());
+        let native = self.models.clone();
+        native.core.update(cx, |core, cx| {
+            core.environment_work.remove(id);
+            if let Some(label) = shutdown {
+                core.environment_work.insert(id.to_owned(), EnvironmentWork::Pending(label));
             }
-            ws.update(cx, |w, cx| {
+            cx.notify();
+        });
+        let (ready, saved) = futures::channel::oneshot::channel();
+        if let Some(guest) = &workspace {
+            if let Some(label) = shutdown {
+                guest.core.update(cx, |core, cx| {
+                    core.expected_shutdown = Some(label);
+                    cx.notify();
+                });
+            }
+            guest.workspace.update(cx, |w, cx| {
                 w.save_for_maintenance(
                     command,
                     move |result, _| {
@@ -355,64 +441,75 @@ impl SettingsPanel {
         } else {
             let _ = ready.send(Ok(()));
         }
-        self.environment_epoch += 1;
-        self.changing_environment = true;
-        self.image_update = Some((id.into(), None));
-        let epoch = self.environment_epoch;
         self.error = None;
-        let progress = scope.clone();
+        if shutdown.is_none() {
+            self.environment_epoch += 1;
+            self.changing_environment = true;
+            self.image_update = Some((id.into(), None));
+            self.poll_environment_progress(id.to_owned(), revision, cx);
+        }
         let id = id.to_owned();
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(350)).await;
-                let active = this
-                    .update(cx, |v, _| v.environment_epoch == epoch && v.image_update.as_ref().is_some_and(|(active, _)| active == &id));
-                if !matches!(active, Ok(true)) {
-                    break;
-                }
-                let args = json!({"id":id,"expectedRevision":revision});
-                let Ok(phase) = ask::<Option<UpdateProgress>>(&progress, cmd::ENVIRONMENT_UPDATE_PROGRESS, args).await else { break };
-                let _ = this.update(cx, |v, cx| {
-                    if v.environment_epoch != epoch {
-                        return;
-                    }
-                    if let (Some((_, shown)), Some(phase)) = (v.image_update.as_mut().filter(|(active, _)| active == &id), phase) {
-                        *shown = Some(phase);
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
         cx.spawn(async move |this, cx| {
             let reply = match saved.await {
                 Ok(Ok(())) => ask::<Environments>(&scope, command, args).await,
                 Ok(Err(why)) => Err(why),
                 Err(_) => Err("The environment workspace closed.".into()),
             };
-            if let Some((ws, host)) = workspace
-                && (reply.is_err() || !matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET))
-            {
-                if let Some(confirmed) = host.pending_removal() {
-                    // Let Settings move on to other environments meanwhile.
-                    cx.spawn(async move |cx| {
-                        if confirmed.await.is_ok() && host.attachment_current() {
-                            ws.update(cx, |w, cx| w.thaw(cx));
+            if let Some(guest) = workspace {
+                if shutdown.is_some() && (command != cmd::ENVIRONMENT_REMOVE || reply.is_err()) {
+                    guest.core.update(cx, |core, cx| {
+                        core.expected_shutdown = None;
+                        if command == cmd::ENVIRONMENT_STOP && reply.is_ok() {
+                            core.take(
+                                crate::dto::CoreState { state: LinkState::Stopped, revision: core.link().revision, ..Default::default() },
+                                cx,
+                            );
                         }
-                    })
-                    .detach();
-                } else if host.attachment_current() {
-                    ws.update(cx, |w, cx| {
-                        if command == cmd::ENVIRONMENT_START {
-                            w.finish_start(reply.as_ref().err().cloned(), cx);
-                        }
-                        w.thaw(cx);
+                        cx.notify();
                     });
+                }
+                let ws = guest.workspace;
+                let host = guest.host;
+                if reply.is_err() || !matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
+                    if let Some(confirmed) = host.pending_removal() {
+                        cx.spawn(async move |cx| {
+                            if confirmed.await.is_ok() && host.attachment_current() {
+                                ws.update(cx, |w, cx| w.thaw(cx));
+                            }
+                        })
+                        .detach();
+                    } else if host.attachment_current() {
+                        ws.update(cx, |w, cx| {
+                            if command == cmd::ENVIRONMENT_START {
+                                w.finish_start(reply.as_ref().err().cloned(), cx);
+                            }
+                            w.thaw(cx);
+                        });
+                    }
                 }
             }
             #[cfg(luna_test)]
             if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
                 log::warn!("drive: {command} succeeded");
+            }
+            if let Some(label) = shutdown {
+                let failure = reply.as_ref().err().cloned();
+                let mut rows = reply.ok().filter(|rows| rows.registry_error.is_none());
+                if let Some(why) = &failure {
+                    let title = format!("{name}: {}", if label == "Stopping..." { "Stop failed" } else { "Removal failed" });
+                    native.workspace.update(cx, |w, cx| w.on_notice(title, why.clone(), None, cx));
+                } else if let Some(notice) = rows.as_mut().and_then(|rows| rows.cleanup_notice.take()) {
+                    native.workspace.update(cx, |w, cx| w.on_notice(name, notice, None, cx));
+                }
+                native.core.update(cx, |core, cx| {
+                    core.environment_work.remove(&id);
+                    if let Some(why) = failure {
+                        core.environment_work.insert(id.clone(), EnvironmentWork::Failed(why));
+                    }
+                    cx.emit(EnvironmentSettled { id, rows });
+                    cx.notify();
+                });
+                return;
             }
             let fallback = if reply.is_err() { ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok() } else { None };
             let _ = this.update(cx, |v, cx| {
@@ -442,16 +539,52 @@ impl SettingsPanel {
         cx.notify();
     }
 
+    fn environment_pending(&self, id: &str, cx: &App) -> Option<&'static str> {
+        match self.models.core.read(cx).environment_work.get(id) {
+            Some(EnvironmentWork::Pending(label)) => Some(*label),
+            _ => None,
+        }
+    }
+
+    fn poll_environment_progress(&self, id: String, revision: u64, cx: &Context<Self>) {
+        let epoch = self.environment_epoch;
+        let progress = Attachment::for_target(&self.models.host);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                let active = this
+                    .update(cx, |v, _| v.environment_epoch == epoch && v.image_update.as_ref().is_some_and(|(active, _)| active == &id));
+                if !matches!(active, Ok(true)) {
+                    break;
+                }
+                let args = json!({"id":id,"expectedRevision":revision});
+                let Ok(phase) = ask::<Option<UpdateProgress>>(&progress, cmd::ENVIRONMENT_UPDATE_PROGRESS, args).await else { break };
+                let _ = this.update(cx, |v, cx| {
+                    if v.environment_epoch != epoch {
+                        return;
+                    }
+                    if let (Some((_, shown)), Some(phase)) = (v.image_update.as_mut().filter(|(active, _)| active == &id), phase) {
+                        *shown = Some(phase);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn lifecycle(&mut self, row: &super::Environment, revision: u64, command: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_environment || self.environments.is_none() {
+        if self.changing_environment || self.environments.is_none() || self.environment_pending(&row.id, cx).is_some() {
             return;
         }
         let Some(args) = row.lifecycle(revision, command) else { return };
-        if matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
+        if matches!(command, cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET) {
             let id = row.id.clone();
             let this = cx.weak_entity();
             use crate::dialogs::environment_remove::{self, Action, ForgetEngine};
-            let action = if command == cmd::ENVIRONMENT_REMOVE {
+            let action = if command == cmd::ENVIRONMENT_STOP {
+                Action::Stop
+            } else if command == cmd::ENVIRONMENT_REMOVE {
                 Action::Remove
             } else {
                 let Some(resources) = &row.forget_resources else { return };
@@ -483,7 +616,10 @@ impl SettingsPanel {
 
     fn attach_environment(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(rows) = &self.environments else { return };
-        if rows.available && rows.environments.iter().any(|row| row.id == id && row.can_attach() && row.status == "Running") {
+        if self.environment_pending(&id, cx).is_none()
+            && rows.available
+            && rows.environments.iter().any(|row| row.id == id && row.can_attach() && row.status == "Running")
+        {
             self.change_environment(cmd::ENVIRONMENT_ATTACH, json!({"id":id,"expectedRevision":rows.revision}), cx);
         }
     }
@@ -527,6 +663,14 @@ impl SettingsPanel {
                     .map(|row| row.id.clone());
                 if let Some(id) = id {
                     self.attach_environment(id, cx);
+                }
+            }
+            "trust-folder" => {
+                let id = self.environments.as_ref().and_then(|rows| {
+                    rows.environments.iter().find(|row| row.name == name).and_then(|row| EnvironmentId::try_from(row.id.clone()).ok())
+                });
+                if let Some(id) = id {
+                    self.pick_trusted_folder(Target::Docker(id), window, cx);
                 }
             }
             "state" => {
@@ -586,6 +730,10 @@ impl SettingsPanel {
             return false;
         }
         if self.ask.take().is_some() {
+            cx.notify();
+            return false;
+        }
+        if self.trust_browser.take().is_some() {
             cx.notify();
             return false;
         }
@@ -684,14 +832,104 @@ impl SettingsPanel {
         });
     }
 
+    #[cfg(test)]
     pub fn set_trusted(&mut self, roots: Vec<String>, cx: &mut Context<Self>) {
-        self.set_trusted_on(&Attachment::capture(&self.models.host), roots, cx);
+        self.set_trusted_on(&Attachment::capture(&self.models.host), Target::ThisPc, roots, cx);
     }
 
-    fn set_trusted_on(&self, scope: &Attachment, roots: Vec<String>, cx: &mut Context<Self>) {
-        self.call_on(scope, Page::Agents, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }), cx, |v, r: Vec<String>, _| {
-            v.trusted = Some(r)
-        });
+    fn set_trusted_on(&mut self, scope: &Attachment, target: Target, roots: Vec<String>, cx: &mut Context<Self>) {
+        if scope.ensure_current().is_err() || self.trust_writes.get(&target).is_some_and(|pending| pending.same_reader(scope)) {
+            return;
+        }
+        if let Target::Docker(id) = &target
+            && !self
+                .environments
+                .as_ref()
+                .is_some_and(|rows| rows.environments.iter().any(|row| row.id == id.as_str() && self.guest_for_trust(row, cx).is_ok()))
+        {
+            return;
+        }
+        self.trust_writes.insert(target.clone(), scope.clone());
+        let scope = scope.clone();
+        let answer = ask::<Vec<String>>(&scope, cmd::SET_CODEX_TRUSTED_ROOTS, json!({ "roots": roots }));
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.trust_writes.get(&target).is_some_and(|pending| pending.same_reader(&scope)) {
+                    return;
+                }
+                v.trust_writes.remove(&target);
+                if scope.ensure_current().is_ok() {
+                    match result {
+                        Ok(roots) => match &target {
+                            Target::ThisPc => v.trusted = Some(roots),
+                            Target::Docker(id) => {
+                                if let Some(guest) = v.guest_trust.get_mut(id.as_str()) {
+                                    guest.roots = Some(roots);
+                                }
+                            }
+                        },
+                        Err(why) => v.error = Some((Page::Agents, why)),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn guest_for_trust(&self, row: &super::Environment, cx: &App) -> Result<Models, String> {
+        if let Some(label) = self.environment_pending(&row.id, cx) {
+            return Err(label.into());
+        }
+        if row.status != "Running" || !row.can_attach() || row.recreate {
+            return Err(row.provisioning.map_or_else(|| row.status.clone(), |state| state.label().into()));
+        }
+        let guest = EnvironmentId::try_from(row.id.clone())
+            .ok()
+            .and_then(|id| crate::target_models(&Target::Docker(id), cx))
+            .ok_or("The environment core is not connected.")?;
+        let link = guest.core.read(cx).link();
+        if link.state != LinkState::Up || !guest.host.attachment_current() {
+            return Err(link.error.clone().unwrap_or_else(|| "The environment core is not connected.".into()));
+        }
+        Ok(guest)
+    }
+
+    fn refresh_guest_trust(&mut self, cx: &mut Context<Self>) {
+        let reads: HashMap<_, _> = self
+            .environments
+            .iter()
+            .flat_map(|rows| &rows.environments)
+            .filter_map(|row| self.guest_for_trust(row, cx).ok().map(|guest| (row.id.clone(), Attachment::capture(&guest.host))))
+            .collect();
+        self.guest_trust.retain(|id, current| reads.get(id).is_some_and(|scope| current.scope.same_reader(scope)));
+        if self.trust_browser.as_ref().is_some_and(|(id, _, _)| !self.guest_trust.contains_key(id)) {
+            self.trust_browser = None;
+        }
+        for (id, scope) in reads {
+            if self.guest_trust.contains_key(&id) {
+                continue;
+            }
+            self.guest_trust.insert(id.clone(), GuestTrust { roots: None, error: None, scope: scope.clone() });
+            let answer = ask::<Vec<String>>(&scope, cmd::CODEX_TRUSTED_ROOTS, json!({}));
+            cx.spawn(async move |this, cx| {
+                let result = answer.await;
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(guest) = v.guest_trust.get_mut(&id).filter(|guest| guest.scope.same_reader(&scope))
+                        && scope.ensure_current().is_ok()
+                    {
+                        match result {
+                            Ok(roots) => guest.roots = Some(roots),
+                            Err(why) => guest.error = Some(why),
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn set_trust_codex_hooks(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -783,7 +1021,28 @@ impl SettingsPanel {
         });
     }
 
-    fn pick_trusted_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn pick_trusted_folder(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if let Target::Docker(id) = &target {
+            if self.trust_browser.as_ref().is_some_and(|(active, _, _)| active == id.as_str()) {
+                self.trust_browser = None;
+                cx.notify();
+                return;
+            }
+            let Some(row) = self.environments.as_ref().and_then(|r| r.environments.iter().find(|row| row.id == id.as_str())) else {
+                return;
+            };
+            let Ok(guest) = self.guest_for_trust(row, cx) else { return };
+            let scope = Attachment::capture(&guest.host);
+            let browser = cx.new(|cx| crate::guest_folders::Browser::new(guest, "/home/agent/projects", window, cx));
+            let sub = cx.subscribe(&browser, move |v, _, picked: &crate::guest_folders::Picked, cx| {
+                v.trust_browser = None;
+                v.add_trusted(&scope, target.clone(), picked.0.clone(), cx);
+                cx.notify();
+            });
+            self.trust_browser = Some((row.id.clone(), browser, sub));
+            cx.notify();
+            return;
+        }
         let scope = Attachment::capture(&self.models.host);
         let pick =
             Pick { kind: PickKind::Folder, title: Some("A folder whose projects Codex trusts".into()), start: None, filters: Vec::new() };
@@ -791,18 +1050,28 @@ impl SettingsPanel {
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
                 let path = path.to_string_lossy().into_owned();
-                let _ = this.update(cx, |v, cx| {
-                    let mut roots = v.trusted.clone().unwrap_or_default();
-                    if !roots.contains(&path) {
-                        roots.push(path);
-                        v.set_trusted_on(&scope, roots, cx);
-                    }
-                });
+                let _ = this.update(cx, |v, cx| v.add_trusted(&scope, Target::ThisPc, path, cx));
             }
             Ok(None) => {}
             Err(e) => log::warn!("folder picker: {e}"),
         })
         .detach();
+    }
+
+    fn add_trusted(&mut self, scope: &Attachment, target: Target, path: String, cx: &mut Context<Self>) {
+        let roots = match &target {
+            Target::ThisPc => self.trusted.as_ref(),
+            Target::Docker(id) => self
+                .guest_trust
+                .get(id.as_str())
+                .filter(|guest| guest.scope.same_reader(scope) && self.environment_pending(id.as_str(), cx).is_none())
+                .and_then(|guest| guest.roots.as_ref()),
+        };
+        if let Some(roots) = roots.filter(|roots| !roots.contains(&path)) {
+            let mut roots = roots.clone();
+            roots.push(path);
+            self.set_trusted_on(scope, target, roots, cx);
+        }
     }
 
     fn yes(&mut self, cx: &mut Context<Self>) {
@@ -1094,14 +1363,29 @@ impl SettingsPanel {
                         .selector(|| "environment-update-error".into()),
                 );
             }
+            if let Some(error) = &rows.status_error {
+                group_rows = group_rows.child(ui::note(p, format!("Status check: {error}")));
+            }
             for (i, row) in rows.environments.iter().enumerate() {
-                let guest = crate::identity::EnvironmentId::try_from(row.id.clone())
-                    .ok()
-                    .and_then(|id| crate::target_models(&crate::identity::Target::Docker(id), cx));
+                let guest = EnvironmentId::try_from(row.id.clone()).ok().and_then(|id| crate::target_models(&Target::Docker(id), cx));
                 let connected = guest.as_ref().is_some_and(|g| matches!(g.core.read(cx).link().state, LinkState::Starting | LinkState::Up));
                 let id = row.id.clone();
                 let update_id = id.clone();
                 let revision = rows.revision;
+                let pending = self.environment_pending(&id, cx);
+                let disabled = pending.or_else(|| {
+                    if self.changing_environment {
+                        Some("Wait for the Settings operation to finish.")
+                    } else if row.status == "Checking" {
+                        Some("Luna is checking this environment.")
+                    } else if row.status == "Status unavailable" {
+                        Some("The status check failed. Luna will retry.")
+                    } else if guest.as_ref().is_some_and(|g| g.workspace.read(cx).frozen()) {
+                        Some("The environment workspace is busy.")
+                    } else {
+                        None
+                    }
+                });
                 let offered = row.offered_digest.as_ref();
                 let recovering = row.recovery.is_some();
                 let refresh = offered.is_some() && offered == row.digest.as_ref();
@@ -1134,25 +1418,55 @@ impl SettingsPanel {
                 let (summary, control_error) =
                     self.delivery.get(&row.id).map_or((&row.settings_delivery, &row.control_error), |d| (&d.summary, &d.error));
                 let volume = if legacy { row.volume.as_str() } else { "" };
-                let detail = [row.status.as_str(), volume, attachment, detail, summary.as_deref().unwrap_or_default()]
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
+                let detail = if let Some(label) = pending {
+                    label.to_owned()
+                } else {
+                    [row.status.as_str(), volume, attachment, detail, summary.as_deref().unwrap_or_default()]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                };
+                let tooltip = |reason: Option<&str>| reason.map(|why| vec![SharedString::from(why.to_owned())]).unwrap_or_default();
                 let lifecycle = |command, label: &'static str| {
                     let captured = row.clone();
+                    let reason = disabled.or_else(|| {
+                        row.lifecycle(revision, command).is_none().then_some(match command {
+                            cmd::ENVIRONMENT_START => "The environment must be verified and stopped.",
+                            cmd::ENVIRONMENT_STOP => "The environment must be verified and running.",
+                            cmd::ENVIRONMENT_REMOVE => "Luna cannot verify that these Docker resources can be removed.",
+                            _ => "Luna cannot verify this registration.",
+                        })
+                    });
                     ui::button(
                         &format!("{command}-{i}"),
                         p,
                         label,
-                        !self.changing_environment && row.lifecycle(revision, command).is_some(),
+                        reason.is_none(),
                         self.act(cx, move |v, window, cx| v.lifecycle(&captured, revision, command, window, cx)),
                     )
+                    .tip(tips && reason.is_some(), p, tooltip(reason))
                 };
+                let attach_reason = disabled.or_else(|| {
+                    if connected {
+                        Some("The environment is already connected or connecting.")
+                    } else if !rows.available {
+                        Some("Docker Desktop is unavailable.")
+                    } else if !row.can_attach() || row.status != "Running" {
+                        Some("The environment must be verified and running.")
+                    } else {
+                        None
+                    }
+                });
+                let terminal_reason = disabled.or_else(|| {
+                    (row.status != "Running" || !rows.available || !row.can_attach() || row.recreate || row.container_id.is_none())
+                        .then_some("The environment must be verified and running.")
+                });
+                let terminal_args = json!({"id":row.id,"expectedRevision":revision,"containerId":row.container_id});
                 let controls = div()
                     .flex()
                     .gap(u(6.))
-                    .when(width < 780., |d| d.flex_col().items_end())
+                    .when(width < 1040., |d| d.flex_col().items_end())
                     .when(!legacy, |d| {
                         d.child(
                             div()
@@ -1169,21 +1483,45 @@ impl SettingsPanel {
                                         } else {
                                             "Update"
                                         },
-                                        !self.changing_environment,
+                                        disabled.is_none(),
                                         self.act(cx, move |v, _, cx| v.update_environment(&update_id, revision, command, args.clone(), cx)),
                                     )
+                                    .tip(tips && disabled.is_some(), p, tooltip(disabled))
                                 }))
-                                .child(ui::button(
-                                    &format!("environment-attach-{i}"),
-                                    p,
-                                    "Attach",
-                                    !self.changing_environment
-                                        && rows.available
-                                        && row.can_attach()
-                                        && !connected
-                                        && row.status == "Running",
-                                    self.act(cx, move |v, _, cx| v.attach_environment(id.clone(), cx)),
-                                )),
+                                .child(
+                                    ui::button(
+                                        &format!("environment-attach-{i}"),
+                                        p,
+                                        "Attach",
+                                        attach_reason.is_none(),
+                                        self.act(cx, move |v, _, cx| v.attach_environment(id.clone(), cx)),
+                                    )
+                                    .tip(tips && attach_reason.is_some(), p, tooltip(attach_reason)),
+                                )
+                                .when(cfg!(all(windows, target_arch = "x86_64")), |d| {
+                                    d.child(
+                                        ui::button(
+                                            &format!("environment-terminal-{i}"),
+                                            p,
+                                            "Open in Terminal",
+                                            terminal_reason.is_none(),
+                                            self.act(cx, move |v, _, cx| {
+                                                v.call(
+                                                    Page::General,
+                                                    cmd::ENVIRONMENT_OPEN_TERMINAL,
+                                                    terminal_args.clone(),
+                                                    cx,
+                                                    |_, _: Value, _| {},
+                                                );
+                                            }),
+                                        )
+                                        .tip(
+                                            tips && terminal_reason.is_some(),
+                                            p,
+                                            tooltip(terminal_reason),
+                                        ),
+                                    )
+                                }),
                         )
                     })
                     .when(!recovering || row.can_forget(), |d| {
@@ -1206,19 +1544,36 @@ impl SettingsPanel {
                     });
                 group_rows =
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
+                if pending.is_some() {
+                    continue;
+                }
+                if let Some(EnvironmentWork::Failed(error)) = self.models.core.read(cx).environment_work.get(&row.id) {
+                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                }
                 if let Some(error) = &row.refresh_error {
                     group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · Refresh check failed: {error}", row.name)));
                 }
                 if let Some(error) = guest.as_ref().and_then(|g| g.core.read(cx).link().error.as_ref())
+                    && (row.status != "Stopped" || guest.as_ref().is_some_and(|g| g.core.read(cx).link().state == LinkState::Down))
+                {
+                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                }
+                if let Some(error) = control_error
                     && row.status != "Stopped"
                 {
                     group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
                 }
-                if let Some(error) = control_error {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
-                }
             }
         }
+        let create_reason = if self.changing_environment {
+            Some("Wait for the Settings operation to finish.")
+        } else if !ready.is_some_and(|rows| rows.can_create) {
+            Some("Docker Desktop must be available and the registry readable.")
+        } else if self.environment_name.read(cx).value().trim().is_empty() {
+            Some("Enter an environment name.")
+        } else {
+            None
+        };
         let controls = div()
             .flex()
             .items_center()
@@ -1229,15 +1584,10 @@ impl SettingsPanel {
                     .relative()
                     .selector(|| "environment-name".into()),
             )
-            .child(ui::primary(
-                "environment-create",
-                p,
-                "Create",
-                ready.is_some_and(|r| r.can_create)
-                    && !self.changing_environment
-                    && !self.environment_name.read(cx).value().trim().is_empty(),
-                self.act(cx, |v, _, cx| v.create_environment(cx)),
-            ));
+            .child(
+                ui::primary("environment-create", p, "Create", create_reason.is_none(), self.act(cx, |v, _, cx| v.create_environment(cx)))
+                    .tip(tips && create_reason.is_some(), p, create_reason.map(|why| vec![why.into()]).unwrap_or_default()),
+            );
         group_rows.child(ui::setting_row(
             "environment-create-row",
             p,
@@ -1343,39 +1693,6 @@ impl SettingsPanel {
                 (ready && tokens != 0 && tokens < DELEGATE_COMPACT_MAX)
                     .then(|| self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens + DELEGATE_COMPACT_STEP, cx))),
             ));
-        let roots = self.trusted.clone();
-        let mut list = div().flex().flex_col();
-        match &roots {
-            None => list = list.child(ui::note(p, "…")),
-            Some(r) if r.is_empty() => list = list.child(ui::note(p, "No trusted folders: Codex asks in every project.")),
-            Some(r) => {
-                for (i, root) in r.iter().enumerate() {
-                    let rest: Vec<String> = r.iter().filter(|x| *x != root).cloned().collect();
-                    list = list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(u(6.))
-                            .px(u(10.))
-                            .py(u(2.))
-                            .child(
-                                ui::path_text(p, root.clone()).flex_1().id(SharedString::from(format!("settings-trusted-path-{i}"))).tip(
-                                    tips,
-                                    p,
-                                    vec![root.clone().into()],
-                                ),
-                            )
-                            .child(ui::button(
-                                &format!("settings-trusted-remove-{i}"),
-                                p,
-                                "Remove",
-                                true,
-                                self.act(cx, move |v, _, cx| v.set_trusted(rest.clone(), cx)),
-                            )),
-                    );
-                }
-            }
-        }
         div()
             .flex()
             .flex_col()
@@ -1402,7 +1719,7 @@ impl SettingsPanel {
                 "settings-trust-codex-hooks-row",
                 p,
                 tips,
-                "Trust hooks in trusted Codex folders",
+                "Trust hooks in trusted Codex folders on This PC",
                 "New and edited hooks can run outside the sandbox without review on the next start or resume.",
                 ui::switch(
                     "settings-trust-codex-hooks",
@@ -1416,21 +1733,101 @@ impl SettingsPanel {
                     }),
                 ),
             ))
-            .child(ui::setting_row(
-                "settings-trusted-row",
+            .child(self.trusted_group("This PC", Target::ThisPc, None, p, tips, cx))
+            .children(self.environments.iter().flat_map(|rows| &rows.environments).filter_map(|row| {
+                let target = Target::Docker(EnvironmentId::try_from(row.id.clone()).ok()?);
+                Some(self.trusted_group(&row.name, target, Some(row), p, tips, cx))
+            }))
+    }
+
+    fn trusted_group(
+        &self,
+        name: &str,
+        target: Target,
+        row: Option<&super::Environment>,
+        p: &Palette,
+        tips: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let guest = row.and_then(|row| self.guest_trust.get(&row.id));
+        let unavailable = row.and_then(|row| self.guest_for_trust(row, cx).err());
+        let (key, roots, scope) = match &target {
+            Target::ThisPc => (String::new(), self.trusted.as_ref(), Some(Attachment::capture(&self.models.host))),
+            Target::Docker(id) => (format!("-{}", id.as_str()), guest.and_then(|g| g.roots.as_ref()), guest.map(|g| g.scope.clone())),
+        };
+        let reason = unavailable
+            .as_ref()
+            .map(|why| format!("Unavailable: {why}"))
+            .or_else(|| guest.and_then(|g| g.error.clone()))
+            .or_else(|| {
+                self.trust_writes
+                    .get(&target)
+                    .filter(|pending| pending.ensure_current().is_ok())
+                    .map(|_| "Saving trusted folders...".into())
+            })
+            .or_else(|| roots.is_none().then(|| "Reading trusted folders...".into()));
+        let browser = self.trust_browser.as_ref().filter(|(id, _, _)| row.is_some_and(|row| row.id == *id));
+        let pick_target = target.clone();
+        let mut list = div().flex().flex_col().child(ui::setting_row(
+            &format!("settings-trusted-row{key}"),
+            p,
+            tips,
+            name.to_owned(),
+            reason.clone().unwrap_or_else(|| "Codex trusts projects under these folders.".into()),
+            ui::button(
+                &format!("settings-trusted-add{key}"),
                 p,
-                tips,
-                "Folders whose projects Codex trusts",
-                "Codex sessions under these folders start trusted, loading project config, hooks, and rules.",
-                ui::button(
-                    "settings-trusted-add",
-                    p,
-                    "Add folder...",
-                    roots.is_some(),
-                    self.act(cx, |v, window, cx| v.pick_trusted_folder(window, cx)),
-                ),
-            ))
-            .child(list)
+                if browser.is_some() && reason.is_none() { "Close browser" } else { "Add folder..." },
+                reason.is_none(),
+                self.act(cx, move |v, window, cx| v.pick_trusted_folder(pick_target.clone(), window, cx)),
+            )
+            .tip(tips && reason.is_some(), p, reason.clone().into_iter().map(Into::into).collect()),
+        ));
+        if let (Some(roots), Some(scope), None) = (roots, scope, unavailable) {
+            if roots.is_empty() {
+                list = list.child(ui::note(p, "No trusted folders.").px(u(10.)));
+            }
+            for (i, root) in roots.iter().enumerate() {
+                let rest = roots.iter().filter(|x| *x != root).cloned().collect::<Vec<_>>();
+                let scope = scope.clone();
+                let target = target.clone();
+                let display = if row.is_some() {
+                    root.strip_prefix("/home/agent")
+                        .filter(|tail| tail.is_empty() || tail.starts_with('/'))
+                        .map_or_else(|| root.clone(), |tail| format!("~{tail}"))
+                } else {
+                    root.clone()
+                };
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(u(6.))
+                        .px(u(10.))
+                        .py(u(2.))
+                        .child(ui::path_text(p, display).flex_1().id(SharedString::from(format!("settings-trusted-path{key}-{i}"))).tip(
+                            tips,
+                            p,
+                            vec![root.clone().into()],
+                        ))
+                        .child(
+                            ui::button(
+                                &format!("settings-trusted-remove{key}-{i}"),
+                                p,
+                                "Remove",
+                                reason.is_none(),
+                                self.act(cx, move |v, _, cx| v.set_trusted_on(&scope, target.clone(), rest.clone(), cx)),
+                            )
+                            .tip(
+                                tips && reason.is_some(),
+                                p,
+                                reason.clone().into_iter().map(Into::into).collect(),
+                            ),
+                        ),
+                );
+            }
+        }
+        list.children(browser.filter(|_| reason.is_none()).map(|(_, browser, _)| div().px(u(10.)).child(browser.clone())))
     }
 
     fn cli_group(&self, provider: Provider, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {

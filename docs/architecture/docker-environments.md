@@ -47,6 +47,17 @@ failed UI handshake retries after 2, 4, 8, 16 and then 30 seconds. A stable
 connection of 30 seconds resets the delay. Maintenance cancels the wait for that target.
 Preparation failure or build mismatch requires user action.
 
+Settings publishes a registry-only list while the coordinator inspects
+Docker. A status read has a 45-second response deadline and retries
+transient failures while Settings is open. Image offers are merged into
+matching rows separately, so a slow offer cannot replace inspected status.
+The Agents page uses the same registry to show every target. It reads and
+writes Codex roots through the selected core's attachment and uses that
+target's folder picker. A disconnected guest's previous attachment
+cannot complete a pending edit. The first guest settings write supplies
+`/home/agent/projects` as a default under the settings lock. Later seed
+and live delivery preserve an existing roots list, including an empty one.
+
 ## Guest control
 
 The native core starts `environments/monitor.rs` before publishing its
@@ -529,6 +540,26 @@ or seed version before starting the container. It verifies the executable
 hash and uses `relay-seeded` to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
 as Update, including sealed inspection when the guest core has exited.
+
+After confirmation, the window model tracks Stop and Remove by target.
+Closing Settings releases its view while the command and its workspace
+save continue. The native window suppresses guest disconnection during
+an expected shutdown and publishes Stopped after a successful Stop. A
+failure publishes the current link state, sends a notice, and stays on
+the Settings row. Per-target native busy entries and the coordinator's
+target lock exclude competing maintenance. Quit still uses the coordinator's
+existing shutdown admission and recovery journals.
+
+`environment_open_terminal` is a Windows x64 native window command.
+It accepts a registration and the displayed full container ID at the
+current coordinator revision. The driver rechecks the ID, engine,
+container and volume receipts, and running state. It admits the launch
+through the same gate as the attach-only relay and checks the committed
+receipt again at the gate. The driver's Docker executable, private config
+and explicit local engine endpoint carry into Windows Terminal or a new
+console. The fixed argv selects user `agent` and an interactive Bash login
+shell in `/home/agent/projects`. Other hosts omit the button.
+See [Windows Terminal command-line arguments](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments).
 
 Remove normally refuses pending updates. The lost-candidate recovery path
 checks a ready original for pending Library edits before cleanup, just as
