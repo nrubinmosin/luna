@@ -2,7 +2,7 @@
 //! themselves, so an idle window still draws nothing. gpui renders them at
 //! their end at once where `App::reduce_motion` is set (by the desktop
 //! host in the app, and by the screenshot harness);
-//! the tests, which take frames as they stand, get none at all.
+//! tests get still frames by default.
 
 use crate::scale::u;
 use gpui::{Animation, AnimationExt, AnyElement, App, ElementId, IntoElement, Styled, ease_out_quint};
@@ -43,7 +43,34 @@ impl Curve {
 /// Whether motion is off: the person asked for it so (`App::reduce_motion`),
 /// or the tests, which take frames as they stand.
 pub fn still(cx: &App) -> bool {
-    cfg!(test) || cx.reduce_motion()
+    skip_in_tests() || cx.reduce_motion()
+}
+
+fn skip_in_tests() -> bool {
+    #[cfg(test)]
+    {
+        !TEST_MOTION.get()
+    }
+    #[cfg(not(test))]
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_motion(f: impl FnOnce()) {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_MOTION.set(self.0);
+        }
+    }
+
+    let _restore = Restore(TEST_MOTION.replace(true));
+    f();
 }
 
 /// How long a dialog, a sheet or a panel takes to come in.
@@ -57,7 +84,7 @@ const TRAVEL: f32 = 10.;
 /// margin, which moves an element laid out in the flow and one placed
 /// absolutely alike.
 pub fn come_in<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, from_below: bool, el: E) -> AnyElement {
-    if cfg!(test) {
+    if skip_in_tests() {
         return el.into_any_element();
     }
     el.with_animation(id, Animation::new(COME_IN).with_easing(ease_out_quint()), move |el, d| {
@@ -71,7 +98,7 @@ pub fn come_in<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, from
 /// `el` fading in once, as it first appears under `id`, where it is: for a
 /// layer whose place is the whole window (a dialog over its scrim).
 pub fn fade_in<E: IntoElement + Styled + 'static>(id: impl Into<ElementId>, el: E) -> AnyElement {
-    if cfg!(test) {
+    if skip_in_tests() {
         return el.into_any_element();
     }
     el.with_animation(id, Animation::new(COME_IN).with_easing(ease_out_quint()), |el, d| el.opacity(d)).into_any_element()

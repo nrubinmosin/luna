@@ -798,11 +798,8 @@ impl StatusBar {
                 body = body.child("Nothing to install.").child(buttons(vec![("update-later", "Close", close)]));
             }
         }
-        crate::motion::come_in(
-            "update-panel-in",
-            true,
-            panel_frame(p, "update-panel", &title, max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away)),
-        )
+        let panel = panel_frame(p, "update-panel", &title, max_h, self.close_fn(), body).on_mouse_down_out(cx.listener(Self::away));
+        if v.animate_update_panel() { crate::motion::come_in("update-panel-in", true, panel) } else { panel.into_any_element() }
     }
 }
 

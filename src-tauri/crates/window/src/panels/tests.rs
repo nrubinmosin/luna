@@ -13,7 +13,7 @@ use crate::library::{Audience, Entry, LibraryPanel, Sel};
 use crate::panels::Provider;
 use crate::root::LunaWindow;
 use crate::settings::{Page, SettingsPanel};
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +57,10 @@ fn open_as(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost)) -> Fixture<'_
 }
 
 fn open_with_core(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state: LinkState) -> Fixture<'_> {
+    open_window(cx, first, state, false)
+}
+
+fn open_window(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state: LinkState, wrap: bool) -> Fixture<'_> {
     // A sign-in terminal's parser has a thread of its own.
     cx.executor().allow_parking();
     let host = FakeHost::new();
@@ -70,7 +74,17 @@ fn open_with_core(cx: &mut TestAppContext, first: impl FnOnce(&FakeHost), state:
     host.answer(crate::cmd::CORE_STATE, serde_json::to_value(state).unwrap());
     let (mailbox, inbox) = mailbox();
     let models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
-    let (view, cx) = cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx));
+    let (view, cx) = if wrap {
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let luna = cx.new(|cx| LunaWindow::new(models, window, cx));
+            view = Some(luna.clone());
+            gpui_component::Root::new(luna, window, cx)
+        });
+        (view.unwrap(), cx)
+    } else {
+        cx.add_window_view(move |window, cx| LunaWindow::new(models, window, cx))
+    };
     cx.run_until_parked();
     let started = host.calls().len();
     Fixture { host, mailbox, view, cx, started }
@@ -2131,26 +2145,69 @@ fn closing_a_guest_login_during_replay_cannot_restart_it_after_kill(cx: &mut Tes
 }
 
 #[gpui::test]
-fn a_login_that_failed_stays_for_its_words_and_closing_a_live_one_ends_it(cx: &mut TestAppContext) {
-    let mut f = open(cx);
-    let a = f.accounts();
-    let work = account_of(&mut f, &a, 0);
-    a.update_in(f.cx, |v, window, cx| v.sign_in(work.clone(), window, cx));
-    f.cx.run_until_parked();
-    exit_of(&mut f, "login:claude:work", 1);
-    assert!(a.read_with(f.cx, |v, _| v.login().is_some()), "what the CLI said stays to be read");
-    // Closed by hand: Esc with the terminal not holding the keyboard.
-    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
-    f.cx.run_until_parked();
-    assert!(a.read_with(f.cx, |v, _| v.login().is_none()));
-    assert!(f.calls(crate::cmd::KILL_SESSION).is_empty());
+fn the_sign_in_close_box_is_reachable_from_every_keyboard_state(cx: &mut TestAppContext) {
+    use gpui::{KeyUpEvent, Keystroke};
 
-    // One still running is killed when its window is closed.
-    a.update_in(f.cx, |v, window, cx| v.sign_in(work.clone(), window, cx));
-    f.cx.run_until_parked();
-    a.update_in(f.cx, |v, window, cx| assert!(!v.may_close(window, cx)));
-    f.cx.run_until_parked();
+    let mut f = open_window(cx, |_| {}, LinkState::Up, true);
+    let a = f.accounts();
+    let sign_in = |f: &mut Fixture<'_>, account| {
+        a.update_in(f.cx, |v, window, cx| v.sign_in(account, window, cx));
+        f.cx.run_until_parked();
+        assert!(a.read_with(f.cx, |v, _| v.login().is_some()));
+    };
+    let terminal_has_keyboard = |f: &mut Fixture<'_>| f.cx.update(|window, cx| a.read(cx).login_has_keyboard(window, cx));
+    let close = |f: &mut Fixture<'_>| {
+        f.cx.simulate_keystrokes("shift-f6");
+        f.cx.run_until_parked();
+        f.cx.simulate_keystrokes("enter");
+        let os = f.cx.update(|_, cx| cx.platform_info().os);
+        f.cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse_with_os("enter", os).unwrap() });
+        f.cx.run_until_parked();
+        assert!(a.read_with(f.cx, |v, _| v.login().is_none()), "Enter activates Close");
+        assert!(matches!(f.open(), Some(Open::Accounts(_))));
+    };
+
+    let (work, main) = (account_of(&mut f, &a, 0), account_of(&mut f, &a, 2));
+    for (account, id) in [(work.clone(), "login:claude:work"), (main, "login:codex:main")] {
+        sign_in(&mut f, account);
+        assert!(terminal_has_keyboard(&mut f));
+        f.cx.simulate_keystrokes("tab shift-tab escape");
+        let writes: String =
+            f.host.sends_of(crate::cmd::WRITE_SESSION).iter().filter(|a| a["id"] == id).map(|a| a["data"].as_str().unwrap()).collect();
+        assert_eq!(writes, "\t\x1b[Z\x1b");
+        assert!(terminal_has_keyboard(&mut f));
+        exit_of(&mut f, id, 1);
+        f.cx.simulate_keystrokes("escape");
+        assert!(a.read_with(f.cx, |v, _| v.login().is_some()), "the failed terminal keeps its output and focus");
+        close(&mut f);
+        assert!(f.calls(crate::cmd::KILL_SESSION).is_empty());
+    }
+
+    sign_in(&mut f, work.clone());
+    f.host.defer(crate::cmd::KILL_SESSION);
+    close(&mut f);
     assert_eq!(f.calls(crate::cmd::KILL_SESSION), vec![json!({ "id": "login:claude:work" })]);
+    sign_in(&mut f, work.clone());
+    assert!(!terminal_has_keyboard(&mut f));
+    close(&mut f);
+    assert!(f.host.resolve(crate::cmd::KILL_SESSION, Ok(Value::Null)));
+    f.cx.run_until_parked();
+
+    f.host.defer(crate::cmd::ENSURE_CLAUDE_SESSION);
+    sign_in(&mut f, work.clone());
+    assert!(terminal_has_keyboard(&mut f));
+    close(&mut f);
+    assert!(f.host.resolve(crate::cmd::ENSURE_CLAUDE_SESSION, Ok(crate::demo::attached("", 1))));
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(crate::cmd::KILL_SESSION).len(), 2);
+    assert!(f.host.resolve(crate::cmd::KILL_SESSION, Ok(Value::Null)));
+    f.cx.run_until_parked();
+
+    sign_in(&mut f, work);
+    assert!(f.host.resolve(crate::cmd::ENSURE_CLAUDE_SESSION, Ok(crate::demo::attached("", 1))));
+    f.cx.run_until_parked();
+    exit_of(&mut f, "login:claude:work", 0);
+    assert!(a.read_with(f.cx, |v, _| v.login().is_none()), "success closes automatically");
 }
 
 #[gpui::test]

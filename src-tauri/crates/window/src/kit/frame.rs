@@ -117,6 +117,35 @@ pub fn frame_with_controls(
 
 /// A frame whose title bar carries more than the title.
 pub fn frame_title(p: &Palette, id: &str, title: impl IntoElement, width: Pixels, close: OnClick, body: impl IntoElement) -> Stateful<Div> {
+    let close = close_box(format!("{id}-close"), p, move |window, cx| close(window, cx));
+    frame_parts(p, id, title, width, close, body)
+}
+
+/// A frame whose close box can take keyboard focus.
+pub(crate) fn frame_with_close_focus(
+    p: &Palette,
+    id: &str,
+    title: impl Into<SharedString>,
+    width: Pixels,
+    close: OnClick,
+    body: impl IntoElement,
+    focus: &gpui::FocusHandle,
+) -> Stateful<Div> {
+    let focus_color = p.raise;
+    let close = close_box(format!("{id}-close"), p, move |window, cx| close(window, cx))
+        .track_focus(focus)
+        .focus_visible(move |s| s.bg(focus_color));
+    frame_parts(p, id, div().truncate().font_weight(FontWeight::BOLD).child(title.into()), width, close, body)
+}
+
+fn frame_parts(
+    p: &Palette,
+    id: &str,
+    title: impl IntoElement,
+    width: Pixels,
+    close: Stateful<Div>,
+    body: impl IntoElement,
+) -> Stateful<Div> {
     let bar = div()
         .flex()
         .flex_none()
@@ -130,7 +159,7 @@ pub fn frame_title(p: &Palette, id: &str, title: impl IntoElement, width: Pixels
         .text_color(p.title_fg)
         .shadow(under_bar(p))
         .child(div().flex_1().min_w_0().child(title))
-        .child(close_box(format!("{id}-close"), p, move |window, cx| close(window, cx)));
+        .child(close);
     let selector = id.to_owned();
     div()
         .id(id_of(id))
