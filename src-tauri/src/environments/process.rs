@@ -8,6 +8,8 @@ pub(super) const SHORT: Duration = Duration::from_secs(15);
 const PIPE_MAX: usize = 1 << 20;
 const STDERR_MAX: usize = 16384;
 pub(super) const WELCOME_MAX: usize = 16384;
+#[cfg(any(test, all(windows, target_arch = "x86_64"), target_os = "linux"))]
+pub(super) const TERMINAL_MARK: &str = "LUNA_TERMINAL=1";
 #[cfg(all(windows, target_arch = "x86_64"))]
 // Docker Desktop uses this local endpoint for both VMM and WSL 2. Selecting
 // it directly keeps user contexts and DOCKER_HOST out of the trust decision.
@@ -65,7 +67,11 @@ impl Docker {
         let wt = dirs::data_local_dir().map(|dir| dir.join("Microsoft/WindowsApps/wt.exe"));
         // Windows Terminal also parses semicolons as action separators.
         // A path containing one can still be passed directly to Docker.
-        if wt.filter(|path| path.is_file()).and_then(|wt| windows_terminal(&wt, &docker)).is_some_and(|mut cmd| cmd.spawn().is_ok()) {
+        if wt.filter(|path| path.is_file()).and_then(|wt| windows_terminal(&wt, &docker)).is_some_and(|mut cmd| {
+            cmd.spawn().is_ok_and(|mut child| {
+                terminal_started(|| child.try_wait().map(|state| state.map(|s| s.success())), Duration::from_secs(2))
+            })
+        }) {
             return Ok(());
         }
         use std::os::windows::process::CommandExt;
@@ -145,11 +151,32 @@ impl Docker {
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
-fn terminal_args(id: &str) -> Result<[&str; 10], String> {
+fn terminal_args(id: &str) -> Result<[&str; 12], String> {
     if !super::hex(id, 64) {
         return Err("Invalid Docker container ID.".into());
     }
-    Ok(["exec", "-it", "-u", "agent", "-w", super::PROJECTS, id, "/bin/bash", "--login", "-i"])
+    Ok(["exec", "-it", "-u", "agent", "-e", TERMINAL_MARK, "-w", super::PROJECTS, id, "/bin/bash", "--login", "-i"])
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+fn terminal_started(mut poll: impl FnMut() -> io::Result<Option<bool>>, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        match poll() {
+            Ok(Some(success)) => return success,
+            Err(_) => return true,
+            Ok(None) if Instant::now() >= deadline => return true,
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+#[test]
+fn failed_terminal_activation_uses_the_console_fallback() {
+    assert!(!terminal_started(|| Ok(Some(false)), Duration::ZERO));
+    assert!(terminal_started(|| Err(io::Error::other("launcher state unavailable")), Duration::ZERO));
+    assert!(terminal_started(|| Ok(Some(true)), Duration::ZERO));
+    assert!(terminal_started(|| Ok(None), Duration::ZERO));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -166,6 +193,13 @@ fn windows_terminal(path: &std::path::Path, docker: &Command) -> Option<Command>
         .arg(working_dir)
         .args(["--inheritEnvironment", "--"])
         .args(tokens());
+    // The WindowsApps alias needs standard profile and system locations.
+    // Keep the Terminal process and its Docker child free of session variables.
+    for key in ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "SystemRoot", "SystemDrive", "WINDIR", "TEMP", "TMP", "ProgramData"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
     Some(cmd)
 }
 
@@ -174,7 +208,7 @@ fn terminal_argv_uses_the_pinned_full_id_and_fixed_guest_user_and_directory() {
     let id = "a".repeat(64);
     assert_eq!(
         terminal_args(&id).unwrap(),
-        ["exec", "-it", "-u", "agent", "-w", "/home/agent/projects", &id, "/bin/bash", "--login", "-i"]
+        ["exec", "-it", "-u", "agent", "-e", "LUNA_TERMINAL=1", "-w", "/home/agent/projects", &id, "/bin/bash", "--login", "-i"]
     );
     for bad in ["work-luna", "--help", &id[..12], &format!("{id}; new-tab")] {
         assert!(terminal_args(bad).is_err());

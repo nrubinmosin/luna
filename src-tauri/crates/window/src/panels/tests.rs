@@ -1003,11 +1003,11 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
 
     s.update(f.cx, |v, cx| {
         v.set_max_helpers(9, cx);
-        v.set_trusted(vec!["E:\\Projects".into(), "D:\\work".into()], cx);
+        v.edit_trusted("D:\\work".into(), true, cx);
     });
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::SET_MAX_HELPERS), vec![json!({ "n": 9 })]);
-    assert_eq!(f.calls(cmd::SET_CODEX_TRUSTED_ROOTS), vec![json!({ "roots": ["E:\\Projects", "D:\\work"] })]);
+    assert_eq!(f.calls(cmd::EDIT_CODEX_TRUSTED_ROOT), vec![json!({ "root": "D:\\work", "add": true })]);
     assert_eq!(s.read_with(f.cx, |v, _| v.trusted.clone()), Some(vec!["E:\\Projects".into(), "D:\\work".into()]));
 
     assert_eq!(s.read_with(f.cx, |v, _| v.trust_codex_hooks), Some(true));

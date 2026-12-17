@@ -8,7 +8,6 @@
 
 - Stop and Remove continue after Settings closes. The row shows progress
   and any failure, which also sends a notice.
-- The sidebar's working dot stays still.
 
 ### Fixed
 

@@ -49,11 +49,15 @@ Preparation failure or build mismatch requires user action.
 
 Settings publishes a registry-only list while the coordinator inspects
 Docker. A status read has a 45-second response deadline and retries
-transient failures while Settings is open. Image offers are merged into
+transient failures while Settings is open, starting at three seconds and
+backing off to thirty. Retries ask only about unresolved rows. The core
+holds the per-registration inspection lock across Docker calls, including
+after a window deadline. Image offers are merged into
 matching rows separately, so a slow offer cannot replace inspected status.
 The Agents page uses the same registry to show every target. It reads and
-writes Codex roots through the selected core's attachment and uses that
-target's folder picker. A disconnected guest's previous attachment
+writes Codex roots and the automatic hook grant switch through the selected
+core's attachment and uses that target's folder picker. Root additions and
+removals each apply under the core's settings lock. A disconnected guest's previous attachment
 cannot complete a pending edit. The first guest settings write supplies
 `/home/agent/projects` as a default under the settings lock. Later seed
 and live delivery preserve an existing roots list, including an empty one.
@@ -519,7 +523,9 @@ Closing Settings releases its view while the command and its workspace
 save continue. The native window suppresses guest disconnection during
 an expected shutdown and publishes Stopped after a successful Stop. A
 failure publishes the current link state, sends a notice, and stays on
-the Settings row. Per-target native busy entries and the coordinator's
+the Settings row. The coordinator persists the last Stop or Remove failure
+in the registry metadata. A verified stopped receipt clears a Stop failure,
+and deleting the registration clears a Remove failure. Per-target native busy entries and the coordinator's
 target lock exclude competing maintenance. Quit still uses the coordinator's
 existing shutdown admission and recovery journals.
 
@@ -531,7 +537,10 @@ through the same gate as the attach-only relay and checks the committed
 receipt again at the gate. The driver's Docker executable, private config
 and explicit local engine endpoint carry into Windows Terminal or a new
 console. The fixed argv selects user `agent` and an interactive Bash login
-shell in `/home/agent/projects`. Other hosts omit the button.
+shell in `/home/agent/projects`. Terminal processes and their descendants
+carry `LUNA_TERMINAL=1`. The guest's process scan lets those processes end
+with the container, including survivors of a closed Docker client. Other
+hosts omit the button.
 See [Windows Terminal command-line arguments](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments).
 
 Remove normally refuses pending updates. The lost-candidate recovery path

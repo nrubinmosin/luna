@@ -17,7 +17,7 @@ pub(crate) const OPEN: u8 = 6;
 const ASK: u8 = 7;
 const REPLY: u8 = 8;
 const LIMIT: usize = 4096;
-const VERSION: u16 = 3;
+const VERSION: u16 = 4;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Refresh.";
@@ -157,6 +157,7 @@ enum Outcome {
     Rejected(seed::Failure),
     Stopping,
     Busy,
+    OutsideProcess(String),
     Unsupported,
 }
 
@@ -248,6 +249,27 @@ fn status() -> Status {
 }
 
 #[cfg(target_os = "linux")]
+fn process_outcome(version: u16, error: String) -> Outcome {
+    match error.strip_prefix(super::update::OUTSIDE_WORK) {
+        Some(detail) if version >= 4 => Outcome::OutsideProcess(detail.into()),
+        _ => Outcome::Busy,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn checked_status(version: u16) -> Outcome {
+    let mut state = status();
+    let inspected = (state.idle && crate::core_volume::root().is_some()).then(super::update::guest_idle);
+    if let Some(Err(error)) = inspected {
+        if error.starts_with(super::update::OUTSIDE_WORK) && version >= 4 {
+            return process_outcome(version, error);
+        }
+        state.idle = false;
+    }
+    Outcome::State(state)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn serve(stream: &crate::endpoint::Stream, body: &[u8]) -> io::Result<()> {
     session(stream, body, GuestIdentity::of_this_process(), &ipc::core_dir())
 }
@@ -316,7 +338,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                     Err(why) => Outcome::Rejected(why),
                 },
             },
-            Action::Status => Outcome::State(status()),
+            Action::Status => checked_status(version),
             Action::Seal => match Maintenance::take(dir) {
                 Ok(held) => {
                     seal = Some(held);
@@ -330,7 +352,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
             }
             Action::Stop => match seal.take().ok_or_else(invalid)?.stop() {
                 Ok(()) => Outcome::Stopping,
-                Err(_) => Outcome::Busy,
+                Err(error) => process_outcome(version, error),
             },
             Action::WindDown => {
                 // This request is idle-only. It cannot force a busy guest
@@ -603,6 +625,7 @@ impl Link {
     pub fn status(&mut self) -> Result<Status, String> {
         match self.ask(Action::Status)? {
             Outcome::State(status) => Ok(status),
+            Outcome::OutsideProcess(detail) => Err(outside_process(detail)),
             _ => Err(INVALID.into()),
         }
     }
@@ -623,6 +646,7 @@ impl Link {
                 return Err(refused());
             }
             Outcome::Busy => return Err(refused()),
+            Outcome::OutsideProcess(detail) => return Err(outside_process(detail)),
             _ => return Err(INVALID.into()),
         }
         Ok(Sealed(self, sent))
@@ -647,12 +671,21 @@ fn stopping(outcome: Outcome) -> Result<(), String> {
     match outcome {
         Outcome::Stopping => Ok(()),
         Outcome::Busy => Err(refused()),
+        Outcome::OutsideProcess(detail) => Err(outside_process(detail)),
         _ => Err(INVALID.into()),
     }
 }
 
 fn refused() -> String {
     format!("luna relay: maintenance refused: {}", super::update::BUSY)
+}
+
+fn outside_process(detail: String) -> String {
+    if detail.len() <= 280 && detail.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+        format!("{}{}", super::update::OUTSIDE_WORK, detail)
+    } else {
+        refused()
+    }
 }
 
 #[cfg(test)]
@@ -700,9 +733,17 @@ mod tests {
     #[test]
     fn both_sides_check_the_protocol_range_and_process_binding_independently_of_the_ui_build() {
         let expected = open().guest;
-        for (min, max, compatible) in
-            [(0, 0, false), (0, 1, true), (1, 1, true), (1, 9, true), (2, 9, true), (3, 9, true), (4, 9, false), (2, 1, false)]
-        {
+        for (min, max, compatible) in [
+            (0, 0, false),
+            (0, 1, true),
+            (1, 1, true),
+            (1, 9, true),
+            (2, 9, true),
+            (3, 9, true),
+            (4, 9, true),
+            (5, 9, false),
+            (2, 1, false),
+        ] {
             let client = Open { min, max, ..open() };
             let server = Open { min, max, ..open() };
             let reply = server.accept(Some(expected.clone())).unwrap();
@@ -721,7 +762,7 @@ mod tests {
             incarnation: ipc::incarnation(),
             library: version >= 2,
         };
-        assert!(open().verify(reply(4, ipc::incarnation())).is_err());
+        assert!(open().verify(reply(5, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());
         assert!(open().accept(None).is_err());

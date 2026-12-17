@@ -198,7 +198,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "saved_title" => typed::<Option<workspace::SavedTitle>>(value),
         "claude_folder_trusted" | "trust_codex_hooks" | "set_trust_codex_hooks" => value.is_boolean(),
         "codex_folder_trusted" => typed::<dto::CodexFolderTrust>(value),
-        "codex_trusted_roots" | "set_codex_trusted_roots" => typed::<Vec<String>>(value),
+        "codex_trusted_roots" | "edit_codex_trusted_root" => typed::<Vec<String>>(value),
         "cli_roll_back" => typed::<settings::RolledBack>(value),
         "session_modes" => value.is_string(),
         "get_accounts_root" | "set_accounts_root" => {

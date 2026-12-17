@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 pub(crate) enum EnvironmentWork {
     Pending(&'static str),
-    Failed(String),
+    Failed { reason: String, removal: bool },
 }
 
 pub(super) struct EnvironmentSettled {
@@ -67,6 +67,7 @@ pub(super) struct Environment {
     pub container_id: Option<String>,
     pub digest: Option<String>,
     pub refresh_error: Option<String>,
+    pub lifecycle_failure: Option<String>,
     pub offered_digest: Option<String>,
     pub recovery: Option<RecoveryOffer>,
     pub provisioning: Option<Provisioning>,
@@ -74,6 +75,8 @@ pub(super) struct Environment {
     pub recreate: bool,
     #[serde(default)]
     pub status: String,
+    #[serde(default)]
+    pub status_retry: bool,
     #[serde(default)]
     pub control_error: Option<String>,
     #[serde(default)]
@@ -125,6 +128,10 @@ pub(super) struct RecoveryOffer {
 }
 
 impl Environment {
+    fn retry_status(&self) -> bool {
+        self.status_retry || matches!(self.status.as_str(), "Checking" | "Status unavailable")
+    }
+
     fn other_engine(&self) -> bool {
         self.status == "Different Docker engine"
     }
@@ -253,11 +260,13 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         container_id: Some("original".into()),
         digest: Some("A".into()),
         refresh_error: None,
+        lifecycle_failure: None,
         offered_digest: Some("B".into()),
         recovery: None,
         provisioning: None,
         recreate: false,
         status: "Stopped".into(),
+        status_retry: false,
         control_error: None,
         settings_delivery: None,
         volume: "work-luna".into(),

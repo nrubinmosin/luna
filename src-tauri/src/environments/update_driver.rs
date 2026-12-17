@@ -77,7 +77,7 @@ impl Driver {
         self.update(target, &request, |_| {})
     }
 
-    pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool) -> Result<Vec<Row>, String> {
+    pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool, only: Option<&[EnvironmentId]>) -> Result<Vec<Row>, String> {
         let root = crate::paths::data_dir();
         let entries = Store::snapshot(&root)?;
         let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
@@ -85,11 +85,31 @@ impl Driver {
             .flatten();
         let engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
         let pinned = entries.iter().filter_map(|e| e.source().map(|(id, _)| id.clone())).collect::<Vec<_>>();
+        let failures = Store::lifecycle_failures(&root).unwrap_or_default();
         Ok(entries
             .into_iter()
+            .filter(|e| only.is_none_or(|ids| ids.contains(&e.record.id)))
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
-                let (status, removable, forgettable) = lifecycle::status(&engine, &e, checking);
+                let (status, removable, forgettable) = if checking && engine.is_some() {
+                    if let Ok(_inspection) = Store::observing(&root, &e.record.id) {
+                        let current =
+                            Store::snapshot(&root).ok().and_then(|entries| entries.into_iter().find(|row| row.record.id == e.record.id));
+                        if let Some(current) = current.filter(|row| lifecycle::fingerprint(row) == lifecycle::fingerprint(&e)) {
+                            let checked = lifecycle::status(&engine, &current, true);
+                            if checked.0 == "Stopped" && failures.get(e.record.id.as_str()).is_some_and(|failure| !failure.removal) {
+                                let _ = Store::clear_stopped_failure(&root, &e.record.id);
+                            }
+                            checked
+                        } else {
+                            ("Inspection in progress", false, false)
+                        }
+                    } else {
+                        ("Inspection in progress", false, false)
+                    }
+                } else {
+                    lifecycle::status(&engine, &e, checking)
+                };
                 let pinned = pinned.contains(&e.record.id);
                 let status = if pinned { "Archived source in use" } else { status };
                 Row {

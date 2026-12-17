@@ -43,14 +43,19 @@ Control errors and recovery steps appear under the affected environment.
 
 After you confirm **Stop** or **Remove**, Settings shows **Stopping...**
 or **Removing...**. You can close Settings or use another environment
-while Luna works. A failure stays on the affected row and sends a notice.
+while Luna works. A failure stays on the affected row after reopening
+Settings or restarting Luna and sends a notice. A successful check clears
+the failure once the environment is stopped or gone, as requested.
 If a status check takes too long or fails, Luna shows the reason and checks
 again.
 
 On Windows x64, **Open in Terminal** opens a login shell as `agent` in
 `~/projects` in the running environment. Luna verifies the recorded
 container again when you click. It uses Windows Terminal when available
-and opens a console window otherwise.
+and opens a console window otherwise. **Stop**, **Remove**, **Update**,
+and **Refresh** close open environment terminals and the work launched
+from them. Terminate any unrelated process named in a refusal before
+trying the action again.
 
 When Luna starts, it checks running containers and starts missing guest
 cores so helpers can resume. A guest that exits normally stays down until
@@ -144,8 +149,8 @@ and all environments. Zoom shortcuts change the whole window from any board.
   environment starts with `~/projects` trusted for Codex. Removing it
   keeps it removed through updates and refreshes. Codex loads the
   project settings and automatically approves eligible project hooks
-  under these roots when automatic hook trust is on. The switch shown
-  in Settings controls automatic hook trust on This PC. Claude Code uses
+  under these roots when automatic hook trust is on. Each target has its
+  own **Trust hooks in trusted Codex folders** switch. Claude Code uses
   its own per-account folder trust, including the trust choice in New chat.
 - **New chats start with** sets the defaults for a folder with no choices
   of its own. A change in the dialog applies to that chat alone.

@@ -252,6 +252,8 @@ gate before launch. The Docker executable, config and engine come from the
 driver. Arguments select a fixed non-root guest user, directory and shell.
 Windows Terminal gets individual arguments, and paths with its action
 separator use the direct console path. The launch uses no session secrets.
+An allowlist of standard Windows system and profile directories supports the
+Windows Terminal app alias. An early launcher error falls back to a console.
 
 Each guest host adapter refuses local file reads, local openers,
 native pickers, app updates and power actions before calling a desktop
@@ -618,6 +620,8 @@ automatic hook trust switch stay local. The window binds each roots
 read and write to the selected core; a changed attachment invalidates
 pending picker results. The existing hook eligibility checks still apply
 to linked directories, project layers, and changed declarations.
+A checkout in `/home/agent` enclosing `~/projects` is owned by the same guest
+user who already controls its project configuration.
 
 The guest core derives its private `luna/accounts` tree and Library source
 from the engine-visible volume the driver supplies. It ignores saved
@@ -1020,6 +1024,11 @@ receipt checks as the relay, under the per-target launch gate. It runs
 as `agent` in the projects mount. An external engine client's race after
 the receipt check has the same full-ID/name fallback residual described
 below for ordinary exec. The shell runs directly through Docker.
+`LUNA_TERMINAL=1` drops the marked process's own idle protection and the
+protection of its terminal descendants. It grants no permissions and
+cannot make unrelated guest work or registered Luna sessions eligible for
+maintenance or power. A detached child that removes the marker can still
+veto a stop once its original ancestry is gone.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |

@@ -7,7 +7,7 @@ use super::{
         Driver,
     },
     image,
-    store::Target,
+    store::{LifecycleFailure, Store, Target},
     update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -25,20 +25,67 @@ const CHANGED: &str = "The environment attachment changed.";
 #[serde(tag = "op", deny_unknown_fields)]
 pub(crate) enum Operation {
     LibraryInbox,
-    LibraryPage { id: String, view: String, index: usize },
-    LibraryReview { id: String, view: String, accept: bool },
-    List { status: bool, updates: bool, refresh: Option<EnvironmentId> },
-    Create { name: EnvironmentName },
-    Attach { id: EnvironmentId },
-    Prepare { id: EnvironmentId, generation: u64, incarnation: String },
-    Cancel { id: EnvironmentId, generation: u64, incarnation: String },
-    Lifecycle { action: Action, request: lifecycle::Request },
-    Update { request: maintenance::Request },
-    Recover { request: maintenance::Recover },
-    WindDown { id: EnvironmentId },
-    HeldAnswer { answer: super::approvals::Answer },
-    SettingsDelivery { id: EnvironmentId },
-    Progress { id: EnvironmentId, revision: u64 },
+    LibraryPage {
+        id: String,
+        view: String,
+        index: usize,
+    },
+    LibraryReview {
+        id: String,
+        view: String,
+        accept: bool,
+    },
+    List {
+        status: bool,
+        updates: bool,
+        refresh: Option<EnvironmentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<EnvironmentId>>,
+    },
+    Create {
+        name: EnvironmentName,
+    },
+    Attach {
+        id: EnvironmentId,
+    },
+    Prepare {
+        id: EnvironmentId,
+        generation: u64,
+        incarnation: String,
+    },
+    Cancel {
+        id: EnvironmentId,
+        generation: u64,
+        incarnation: String,
+    },
+    Lifecycle {
+        action: Action,
+        request: lifecycle::Request,
+    },
+    NoteLifecycleFailure {
+        id: EnvironmentId,
+        removal: bool,
+        message: String,
+    },
+    Update {
+        request: maintenance::Request,
+    },
+    Recover {
+        request: maintenance::Recover,
+    },
+    WindDown {
+        id: EnvironmentId,
+    },
+    HeldAnswer {
+        answer: super::approvals::Answer,
+    },
+    SettingsDelivery {
+        id: EnvironmentId,
+    },
+    Progress {
+        id: EnvironmentId,
+        revision: u64,
+    },
 }
 
 #[derive(Default)]
@@ -323,7 +370,7 @@ impl Connection {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
             Operation::LibraryInbox => crate::library::exchange::incoming(true),
             Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
-            Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
+            Operation::List { status, updates, refresh, only } => list(status, updates, refresh.as_ref(), only.as_deref()),
             Operation::HeldAnswer { answer } => {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(CHANGED.into());
@@ -380,12 +427,23 @@ impl Connection {
                     if self.closed.load(Ordering::Acquire) {
                         return Err(CHANGED.into());
                     }
-                    lifecycle::run(target, action, &request, progress)
+                    let result = lifecycle::run(target, action, &request, progress);
+                    if matches!(action, Action::Stop | Action::Remove) {
+                        let failure = result.as_ref().err().map(|message| lifecycle_failure(action == Action::Remove, message));
+                        if let Err(why) = Store::note_lifecycle(&crate::paths::data_dir(), &request.id, failure) {
+                            crate::log::warn("environment", &format!("Could not save the lifecycle outcome: {why}"));
+                        }
+                    }
+                    result
                 })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
+            }
+            Operation::NoteLifecycleFailure { id, removal, message } => {
+                Store::note_lifecycle(&crate::paths::data_dir(), &id, Some(lifecycle_failure(removal, &message)))?;
+                Ok(Value::Null)
             }
             Operation::Update { request } => {
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
@@ -403,6 +461,10 @@ impl Connection {
     }
 }
 
+fn lifecycle_failure(removal: bool, message: &str) -> LifecycleFailure {
+    LifecycleFailure { removal, message: message.chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect() }
+}
+
 fn registered(id: &EnvironmentId) -> Result<super::EnvironmentRecord, String> {
     Driver::registered()?.into_iter().find(|r| r.id == *id).ok_or_else(|| "This Docker environment is not registered on This PC".into())
 }
@@ -417,7 +479,7 @@ fn maintain<T>(
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
     let target = Target::open(root, id)?;
-    let _gate = super::store::Store::relay_gate(root, id, false)?;
+    let _gate = Store::relay_gate(root, id, false)?;
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     let state = targets.entry(id.clone()).or_default();
     if state.busy {
@@ -450,7 +512,7 @@ fn pending_maintenance() -> Vec<EnvironmentId> {
     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, s)| s.busy).map(|(id, _)| id.clone()).collect()
 }
 
-fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>) -> Result<Value, String> {
+fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Option<&[EnvironmentId]>) -> Result<Value, String> {
     // A snapshot, an engine check and the image channel have separate
     // deadlines. The window publishes each local result before asking for the offer.
     let probe = checking.then(Driver::probe).and_then(Result::ok);
@@ -458,14 +520,21 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>) -> Resul
     // Sample before the registry. A removal may finish between reading
     // the row and replying to the reconnected window.
     let pending = pending_maintenance();
-    let mut rows = Driver::update_rows(probe.as_ref(), checking);
+    let mut rows = Driver::update_rows(probe.as_ref(), checking, only);
     let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.supported && row.provisioning.is_none())))
         .then(image::update_offer);
     if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
         // An accepted offer may have raised the floor for an interrupted creation.
-        rows = Driver::update_rows(None, false);
+        rows = Driver::update_rows(None, false, only);
     }
     let mut result = list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str));
+    if let (Ok(failures), Some(rows)) = (Store::lifecycle_failures(&crate::paths::data_dir()), result["environments"].as_array_mut()) {
+        for row in rows {
+            if let Some(failure) = row["id"].as_str().and_then(|id| failures.get(id)) {
+                row["lifecycleFailure"] = json!(failure.message);
+            }
+        }
+    }
     result["pendingMaintenance"] = json!(pending);
     Ok(result)
 }
@@ -492,6 +561,7 @@ fn list_with_offer(
                 "id":rec.id,"name":rec.name.as_str(),"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
                 "settingsDelivery":delivery,
                 "controlError":control_error,"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
+                "statusRetry":lifecycle::retry_status(row.status, row.forget_resources.is_some()),
                 "forgetResources":row.forget_resources,
                 "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })

@@ -93,7 +93,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("agent_blocked_accounts", Lane::Call),
     ("set_agent_account", Lane::Call),
     ("codex_trusted_roots", Lane::Call),
-    ("set_codex_trusted_roots", Lane::Call),
+    ("edit_codex_trusted_root", Lane::Call),
     ("trust_codex_hooks", Lane::Call),
     ("set_trust_codex_hooks", Lane::Call),
     ("copy_on_select", Lane::Call),
@@ -379,14 +379,16 @@ pub fn dispatch_as(
         "set_agent_account" => {
             call!(res args, agents::spawn::account::set_agent_account, provider: Provider, name: String, allowed: bool)
         }
-        "codex_trusted_roots" => call!(ok args, crate::codex::trust::codex_trusted_roots),
-        "set_codex_trusted_roots" => {
+        "codex_trusted_roots" => call!(res args, crate::codex::trust::codex_trusted_roots),
+        "edit_codex_trusted_root" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct A {
-                roots: Vec<AbsPath>,
+                root: AbsPath,
+                add: bool,
             }
-            let A { roots } = parse(args)?;
-            answer(crate::codex::trust::set_codex_trusted_roots(roots.into_iter().map(String::from).collect())?)
+            let A { root, add } = parse(args)?;
+            answer(crate::codex::trust::edit_codex_trusted_root(root.into(), add)?)
         }
         "trust_codex_hooks" => call!(res args, crate::settings::trust_codex_hooks),
         "set_trust_codex_hooks" => call!(res args, crate::settings::set_trust_codex_hooks, on: bool),
@@ -851,7 +853,7 @@ mod tests {
             ("claude_trust_folder", json!({ "accountPath": elsewhere, "folder": elsewhere })),
             ("chat_folder_check", json!({ "folder": up, "worktree": true })),
             ("set_accounts_root", json!({ "path": up })),
-            ("set_codex_trusted_roots", json!({ "roots": [elsewhere, up] })),
+            ("edit_codex_trusted_root", json!({ "root": up, "add": true })),
             ("rename_account", json!({ "provider": "claude", "name": "a", "to": "b", "id": "id", "path": up })),
             ("delete_account_checked", json!({ "provider": "codex", "name": "a", "id": "id", "path": up })),
             ("library_set_source", json!({ "path": up })),

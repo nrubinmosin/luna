@@ -250,7 +250,7 @@ pub(super) enum Stop<'a> {
 #[cfg(target_os = "linux")]
 pub(super) fn stop_container(mode: Stop<'_>) -> Result<(), String> {
     use std::os::fd::AsRawFd;
-    let anchor = guest_anchor()?;
+    let anchor = guest_anchor(false)?;
     // The verified entrypoint exiting takes this PID namespace with it.
     // Keep both locks through exit. Leave no stale discovery on next boot.
     let discovery = crate::ipc::discovery_file();
@@ -314,6 +314,12 @@ impl Drop for IdleSeal {
 }
 
 pub(super) const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
+pub(super) const OUTSIDE_WORK: &str = "A process outside Luna's sessions is still running: ";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn guest_idle() -> Result<(), String> {
+    guest_anchor(true).map(drop)
+}
 
 #[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
@@ -325,7 +331,7 @@ fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
+fn guest_anchor(allow_core_children: bool) -> Result<std::os::fd::OwnedFd, String> {
     use std::path::Path;
 
     if std::fs::read_link("/proc/1/exe").map_err(unverified_process)? != Path::new("/usr/bin/tini") {
@@ -344,7 +350,9 @@ fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
         if pid == 1 || pid == std::process::id() {
             continue;
         }
-        inspect_guest_process(pid, &path, &exe, &children, &mut anchor)?;
+        if !allow_core_children || !guest_ancestors(&path).any(|p| p == std::process::id()) {
+            inspect_guest_process(pid, &path, &exe, &children, &mut anchor)?;
+        }
     }
     anchor.ok_or_else(|| "Cannot verify the environment's idle entrypoint".into())
 }
@@ -352,6 +360,28 @@ fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
 #[cfg(target_os = "linux")]
 fn unverified_process(e: std::io::Error) -> String {
     format!("Cannot verify an idle environment: {e}")
+}
+
+#[cfg(target_os = "linux")]
+fn guest_ancestors(path: &std::path::Path) -> impl Iterator<Item = u32> {
+    fn parent(path: &std::path::Path) -> Option<u32> {
+        let stat = std::fs::read_to_string(path.join("stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok().filter(|pid| *pid > 1)
+    }
+    std::iter::successors(parent(path), |pid| parent(std::path::Path::new(&format!("/proc/{pid}")))).take(32)
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_process(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut env = Vec::new();
+    // Read the exec environment, including for a surviving child reparented to init.
+    std::fs::File::open(path.join("environ")).and_then(|f| f.take(128 * 1024).read_to_end(&mut env)).is_ok() && has_terminal_mark(&env)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn has_terminal_mark(env: &[u8]) -> bool {
+    env.split_inclusive(|&byte| byte == 0).any(|entry| entry.strip_suffix(&[0]) == Some(super::process::TERMINAL_MARK.as_bytes()))
 }
 
 #[cfg(target_os = "linux")]
@@ -385,8 +415,15 @@ pub(crate) fn inspect_guest_process(
     {
         *anchor = Some(fd);
         Ok(())
+    } else if verify_guest_relay(core, &exe, &argv).is_ok()
+        || terminal_process(path)
+        || guest_ancestors(path).any(|parent| terminal_process(Path::new(&format!("/proc/{parent}"))))
+    {
+        Ok(())
     } else {
-        verify_guest_relay(core, &exe, &argv)
+        let program = exe.file_name().unwrap_or(exe.as_os_str()).to_string_lossy();
+        let name: String = program.chars().take(24).flat_map(char::escape_default).collect();
+        Err(format!("{OUTSIDE_WORK}{name}. Close it and retry."))
     }
 }
 
@@ -402,6 +439,14 @@ fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_mark_requires_a_complete_environment_entry() {
+        assert!(has_terminal_mark(b"HOME=/home/agent\0LUNA_TERMINAL=1\0"));
+        for env in [&b"LUNA_TERMINAL=1"[..], b"OTHER=LUNA_TERMINAL=1\0", b"LUNA_TERMINAL=10\0", b"LUNA_TERMINAL=0\0"] {
+            assert!(!has_terminal_mark(env));
+        }
+    }
 
     #[test]
     fn guest_maintenance_refuses_late_requests_and_reopens_on_abort() {

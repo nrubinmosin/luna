@@ -290,6 +290,7 @@ pub(crate) fn coordinate(op: crate::environments::coordinator::Operation) -> Res
     let within = match &op {
         Operation::Cancel { .. } => Some(Duration::from_secs(2)),
         Operation::List { status: true, .. } => Some(Duration::from_secs(45)),
+        Operation::NoteLifecycleFailure { .. } => Some(Duration::from_secs(5)),
         _ => None,
     };
     let args = serde_json::to_value(op).map_err(|e| e.to_string())?;

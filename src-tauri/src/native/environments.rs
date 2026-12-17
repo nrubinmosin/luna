@@ -69,6 +69,29 @@ fn expected_shutdown(all: &Links, id: &EnvironmentId) -> bool {
     matches!(all.busy.get(id), Some(Maintenance::Running { expected_shutdown: true }))
 }
 
+fn publish_guest_state(all: &Links, target: &Target, payload: &Value) -> bool {
+    payload["state"] == "up" || !matches!(target, Target::Docker(id) if expected_shutdown(all, id))
+}
+
+#[test]
+fn expected_shutdown_mutes_only_its_target_until_the_outcome() {
+    let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
+    let target = Target::Docker(id.clone());
+    let other = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let down = json!({"state":"down","error":"Unable to verify guest control"});
+    for action in [Action::Stop, Action::Remove, Action::Start] {
+        let mut all = Links::default();
+        assert!(publish_guest_state(&all, &target, &down));
+        let shutdown = matches!(action, Action::Stop | Action::Remove);
+        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown: shutdown });
+        assert_eq!(publish_guest_state(&all, &target, &down), !shutdown);
+        assert!(publish_guest_state(&all, &other, &down));
+        assert!(publish_guest_state(&all, &target, &json!({"state":"up"})));
+        all.busy.remove(&id);
+        assert!(publish_guest_state(&all, &target, &down));
+    }
+}
+
 fn wake() {
     if let Some(tx) = DISCOVER.get() {
         let _ = tx.try_send(());
@@ -89,9 +112,9 @@ pub(super) fn set_mailbox(mailbox: Mailbox) {
                 let changes = links().changes;
                 // With no registrations, do not probe or wake Docker.
                 let _ = corelink::for_native_attachment(Some(authority.revision), || {
-                    let mut rows = coordinate(Operation::List { status: false, updates: false, refresh: None })?;
+                    let mut rows = coordinate(Operation::List { status: false, updates: false, refresh: None, only: None })?;
                     if rows["environments"].as_array().is_some_and(|r| !r.is_empty()) {
-                        rows = coordinate(Operation::List { status: true, updates: false, refresh: None })?;
+                        rows = coordinate(Operation::List { status: true, updates: false, refresh: None, only: None })?;
                     }
                     reconcile(&mailbox, &authority, changes, &rows);
                     Ok(())
@@ -205,7 +228,7 @@ fn connect(inbox: &Mailbox, id: &EnvironmentId, w: &mut Workspace, attachment: c
                 if !all.workspaces.values().any(|w| w.serial == serial && w.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &read))) {
                     return false;
                 }
-                if matches!(&origin.target, Target::Docker(id) if expected_shutdown(&all, id)) && payload["state"] != "up" {
+                if !publish_guest_state(&all, &origin.target, &payload) {
                     return true;
                 }
                 return inbox.local(origin.target, name, payload);
@@ -280,6 +303,10 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             continue;
         }
         let status = row["status"].as_str().unwrap_or_default();
+        if status == "Inspection in progress" {
+            next += usize::from(all.workspaces.contains_key(&id));
+            continue;
+        }
         // Legacy receipts remain visible in Settings for removal.
         if row["provisioning"] == "legacyLayout" {
             if let Some(w) = all.workspaces.remove(&id) {
@@ -386,6 +413,7 @@ pub(super) const COMMANDS: &[(&str, Command)] = &[
     ("environment_stop", |g, args| lifecycle_for(g, args, Action::Stop)),
     ("environment_remove", |g, args| lifecycle_for(g, args, Action::Remove)),
     ("environment_open_terminal", open_terminal),
+    ("environment_note_lifecycle_failure", note_lifecycle_failure),
     ("environment_forget", |g, args| lifecycle_for(g, args, Action::Forget)),
     ("environment_update", update_for),
     ("environment_recover", recover_for),
@@ -407,6 +435,21 @@ fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, 
     Some(if available() { command(generation, args) } else { Err(DISABLED.into()) })
 }
 
+fn note_lifecycle_failure(generation: u64, args: Value) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        id: EnvironmentId,
+        removal: bool,
+        message: String,
+    }
+    let Args { id, removal, message } = serde_json::from_value(args).map_err(|_| "Invalid lifecycle failure.")?;
+    if native().revision != Some(generation) || message.len() > 2000 {
+        return Err("The coordinator changed or the failure is too long.".into());
+    }
+    coordinate(Operation::NoteLifecycleFailure { id, removal, message })
+}
+
 #[test]
 fn refused_removal_preserves_the_reader_and_acknowledged_chat_list() {
     let native_link = corelink::test_link::TestLink::new();
@@ -420,13 +463,36 @@ fn refused_removal_preserves_the_reader_and_acknowledged_chat_list() {
     let serial = w.serial;
     links().workspaces.insert(id.clone(), w);
     workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
-    let result = maintain(revision, revision, id.clone(), true, true, || Err("busy".into()));
+    let target = Target::Docker(id.clone());
+    let down = json!({"state":"down","error":"Unable to verify guest control"});
+    let result = maintain(revision, revision, id.clone(), true, true, || {
+        assert!(!publish_guest_state(&links(), &target, &down));
+        Err("busy".into())
+    });
     assert_eq!(result.unwrap_err(), "busy");
+    assert!(publish_guest_state(&links(), &target, &down));
     assert!(Arc::ptr_eq(links().workspaces[&id].link.as_ref().unwrap(), &reader));
     assert_eq!(workspace_call(id.as_str(), serial, "flush_window_state").unwrap().unwrap()["seq"], 7);
     links().workspaces.remove(&id);
     retire_workspace(&id);
     assert!(workspace_save(id.as_str(), serial, json!({"seq":8,"text":""})).is_err());
+}
+
+#[test]
+fn refused_stop_releases_disconnect_muting() {
+    let link = corelink::test_link::TestLink::new();
+    link.connect(None);
+    let revision = native().revision.unwrap();
+    let id = EnvironmentId::try_from("c".repeat(32)).unwrap();
+    let target = Target::Docker(id.clone());
+    let down = json!({"state":"down"});
+    assert!(publish_guest_state(&links(), &target, &down));
+    let result = maintain(revision, revision, id, false, true, || {
+        assert!(!publish_guest_state(&links(), &target, &down));
+        Err("busy".into())
+    });
+    assert_eq!(result.unwrap_err(), "busy");
+    assert!(publish_guest_state(&links(), &target, &down));
 }
 
 #[test]
@@ -601,7 +667,9 @@ fn keyless_environment_dispatch_refuses_every_command_before_admission() {
 
 fn list(args: Value) -> Result<Value, String> {
     let updates = args["checkUpdates"] == true;
-    let mut rows = coordinate(Operation::List { status: args["checkStatus"] == true, updates, refresh: None })
+    let only: Option<Vec<EnvironmentId>> =
+        serde_json::from_value(args["only"].clone()).map_err(|_| "Invalid environment status filter.")?;
+    let mut rows = coordinate(Operation::List { status: args["checkStatus"] == true, updates, refresh: None, only })
         .unwrap_or_else(|why| json!({"available":false,"canCreate":false,"registryError":why,"environments":[]}));
     if updates {
         let mismatches =
@@ -612,7 +680,7 @@ fn list(args: Value) -> Result<Value, String> {
             };
             // A Refresh check concerns just this row. Never reuse an
             // offer after the registration changed or the check failed.
-            let offer = coordinate(Operation::List { status: false, updates: true, refresh: Some(id) });
+            let offer = coordinate(Operation::List { status: false, updates: true, refresh: Some(id), only: None });
             refresh_offer(row, offer);
         }
     }

@@ -293,7 +293,11 @@ impl Scene {
         crate::panels::demo::answer_all(&host);
         if matches!(
             self.name,
-            "settings-environments" | "settings-environments-remove" | "settings-environments-stop" | "settings-environments-stopping"
+            "settings-environments"
+                | "settings-environments-remove"
+                | "settings-environments-stop"
+                | "settings-environments-update"
+                | "settings-environments-stopping"
         ) {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
@@ -459,6 +463,7 @@ impl Scene {
                     | "settings-environments"
                     | "settings-environments-remove"
                     | "settings-environments-stop"
+                    | "settings-environments-update"
                     | "settings-environments-stopping"
                     | "settings-agents"
                     | "settings-agents-browser"
@@ -531,6 +536,7 @@ impl Scene {
             }
             if matches!(self.name, "settings-agents" | "settings-agents-browser") {
                 guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
+                guest.answer(crate::panels::cmd::TRUST_CODEX_HOOKS, json!(true));
                 guest.answer(
                     cmd::FOLDER_CHILDREN,
                     json!({

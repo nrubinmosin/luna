@@ -193,7 +193,7 @@ pub fn answer_all(host: &FakeHost) {
         updated
     });
     host.answer(cmd::CODEX_TRUSTED_ROOTS, json!(["E:\\Projects"]));
-    host.answer(cmd::SET_CODEX_TRUSTED_ROOTS, json!(["E:\\Projects", "D:\\work"]));
+    host.answer(cmd::EDIT_CODEX_TRUSTED_ROOT, json!(["E:\\Projects", "D:\\work"]));
     host.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
     host.respond(cmd::SET_TRUST_CODEX_HOOKS, |args| args["on"].clone());
     host.answer(cmd::COPY_ON_SELECT, json!("off"));
@@ -310,6 +310,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
         ("settings-environments-stop", vec!["panel settings", "environment stop work"]),
+        ("settings-environments-update", vec!["panel settings", "environment update work"]),
         ("settings-environments-stopping", vec!["panel settings", "environment stop work", "environment-confirm yes"]),
         ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
