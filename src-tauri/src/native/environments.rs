@@ -66,6 +66,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
 
 fn links() -> std::sync::MutexGuard<'static, Links> {
+    let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::LinkLock);
+    let _time = crate::diagnostics::time("lock-wait", "environment-links");
     LINKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -538,7 +540,12 @@ pub(super) fn dispatch(generation: u64, name: &str, args: Value) -> Option<Resul
 const DISABLED: &str = "Docker environments are unavailable in this build";
 
 fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, args: Value) -> Option<Result<Value, String>> {
-    let (_, command) = COMMANDS.iter().find(|(command, _)| *command == name)?;
+    let &(name, command) = COMMANDS.iter().find(|(command, _)| *command == name)?;
+    let _time = matches!(
+        name,
+        "environment_stop" | "environment_remove" | "environment_update" | "environment_open_terminal" | "library_inbox" | "library_review"
+    )
+    .then(|| crate::diagnostics::time("background-command", name));
     Some(if matches!(name, "library_inbox" | "library_review") || available() { command(generation, args) } else { Err(DISABLED.into()) })
 }
 

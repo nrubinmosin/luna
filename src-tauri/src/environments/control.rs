@@ -365,6 +365,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 if version < 2 {
                     return Err(invalid());
                 }
+                let _time = crate::diagnostics::time("library-exchange", "respond");
                 pipe.extend(Duration::from_secs(12));
                 let body = read_body(&mut pipe, OFFER, size)?;
                 match library::respond(&body, connection) {
@@ -506,6 +507,7 @@ impl Link {
 
     pub fn library(&mut self, target: &str, name: &str) -> Result<String, String> {
         let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs Refresh".into()) };
+        let _time = crate::diagnostics::time("library-exchange", "offer");
         let Ok(body) = library::outbound(target, &mut cursor) else {
             self.library = Some(library::Cursor::connected());
             return Ok("Library failed · Check the source on This PC".into());

@@ -371,9 +371,10 @@ impl Connection {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
             Operation::LibraryInbox => crate::library::exchange::incoming(true),
             Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
-            Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => {
-                STATUS_READS.read(&id, || list(true, false, None, Some(&id)))
-            }
+            Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => STATUS_READS.read(&id, || {
+                let _time = crate::diagnostics::time("background-command", "environment-status");
+                list(true, false, None, Some(&id))
+            }),
             Operation::List { status: true, updates: true, .. } | Operation::List { status: true, refresh: Some(_), .. } => {
                 Err("Check environment status and image offers separately.".into())
             }

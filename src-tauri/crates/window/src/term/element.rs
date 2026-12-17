@@ -251,6 +251,7 @@ struct GlyphOp {
 }
 
 pub struct PaintState {
+    trace: u64,
     font_size: Pixels,
     default_bg: Hsla,
     backgrounds: Vec<gpui::PaintQuad>,
@@ -328,6 +329,7 @@ impl gpui::Element for TermElement {
         window: &mut Window,
         cx: &mut App,
     ) -> PaintState {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::PaintTerminal);
         let scale = window.scale_factor();
         let m = match self.metrics.get() {
             Some(m) if m.font_size == self.font_size && m.scale == scale => m,
@@ -343,11 +345,12 @@ impl gpui::Element for TermElement {
         let mut geom = Geom { origin: bounds.origin, cell_w: m.cell_w, line_h: m.line_h, cols, rows, cursor: None, scale };
         let cell = super::links::modifier(window.modifiers()).then(|| geom.link_cell(window.mouse_position())).flatten();
         let pane = self.view.read(cx);
-        let (snap_, link) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell));
+        let (snap_, link, trace) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell));
         let preview_offset = link.as_ref().map_or(0, |link| pane.link_preview_offset(link));
         geom.cursor = snap_.cursor.map(|(c, r, _)| (c, r));
         self.geom.set(geom);
         let mut st = self.build(&snap_, bounds, m, focused, window);
+        st.trace = trace;
         if let (Some(link), Some((_, row))) = (link, cell) {
             st.link = link_rows(&link, cols, bounds.origin, m, &snap_, window);
             let mut strip = link_target_strip(&link.preview_text(), geom.link_preview_size(row), preview_offset, bounds, m, &snap_);
@@ -369,6 +372,7 @@ impl gpui::Element for TermElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::PaintTerminal);
         window.handle_input(&self.focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
         // A drop ends on the button's release, wherever it is: by position,
         // not by gpui's hover, which a drop from outside does not move.
@@ -437,6 +441,7 @@ impl gpui::Element for TermElement {
                 strip.paint(window, cx);
             }
         });
+        crate::diagnostics::keys::paint(st.trace);
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
             b.borrow_mut().paint_end(Instant::now());
@@ -506,10 +511,13 @@ impl TermElement {
         focused: bool,
         now: Instant,
         (pane, cell): (&TermPane, Option<(usize, usize)>),
-    ) -> (Snap, Option<super::links::Link>) {
+    ) -> (Snap, Option<super::links::Link>, u64) {
         #[cfg(feature = "shots")]
         let asked = Instant::now();
-        let mut term = self.term.lock();
+        let mut term = {
+            let _waiting = crate::diagnostics::doing(crate::diagnostics::Activity::TerminalLock);
+            self.term.lock()
+        };
         #[cfg(feature = "shots")]
         let got = Instant::now();
         if term.columns() != cols || term.screen_lines() != rows {
@@ -529,13 +537,14 @@ impl TermElement {
         }
 
         let snapshot = Snap::read(&term, self.palette, focused);
+        let trace = if focused { crate::diagnostics::keys::snapshot(pane.parser.route()) } else { 0 };
         let candidate = cell.and_then(|(col, row)| pane.file_in_grid(&term, col, row));
         drop(term);
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
             b.borrow_mut().lock(got - asked, got.elapsed());
         }
-        (snapshot, candidate)
+        (snapshot, candidate, trace)
     }
 }
 
@@ -690,6 +699,7 @@ impl TermElement {
         let black = gpui::black();
 
         let mut st = PaintState {
+            trace: 0,
             font_size: m.font_size,
             default_bg: hsla(s.default_bg),
             backgrounds: Vec::new(),

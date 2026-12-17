@@ -378,29 +378,41 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn read_clipboard(&self) -> Pending<Clip> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
         let text_only = self.guest.is_some();
         let permitted = move |clip| if text_only && !matches!(clip, Clip::Text(_)) { Clip::Empty } else { clip };
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
             return off_thread("read the test clipboard", move || test_clip::read(&file).map(permitted));
         }
-        off_thread("read the clipboard", move || clipboard::read().map(clip).map(permitted))
+        off_thread("read the clipboard", move || {
+            let _time = crate::diagnostics::time("clipboard", "read");
+            clipboard::read().map(clip).map(permitted)
+        })
     }
 
     fn read_attachment_clipboard(&self, allow_attachment: bool) -> Pending<Clip> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
             return off_thread("read the test clipboard", move || test_clip::read_attachment(&file, allow_attachment));
         }
-        off_thread("read an attachment from the clipboard", move || clipboard::read_attachment(allow_attachment).map(clip))
+        off_thread("read an attachment from the clipboard", move || {
+            let _time = crate::diagnostics::time("clipboard", "attachment-read");
+            clipboard::read_attachment(allow_attachment).map(clip)
+        })
     }
 
     fn write_clipboard_text(&self, text: String) -> Pending<()> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
             return off_thread("write the test clipboard", move || test_clip::write(&file, &text));
         }
-        off_thread("write the clipboard", move || clipboard::write_text(&text))
+        off_thread("write the clipboard", move || {
+            let _time = crate::diagnostics::time("clipboard", "write");
+            clipboard::write_text(&text)
+        })
     }
 
     fn pick(&self, pick: Pick, parent: Option<&dyn Parent>) -> LocalPending<Option<PathBuf>> {
@@ -433,6 +445,7 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn placement(&self, displays: &[Screen], min: (f64, f64)) -> Option<Placement> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::ReadFile);
         let state = window_state::load()?;
         let displays: Vec<window_state::Display> =
             displays.iter().map(|d| window_state::Display { id: d.id.clone(), area: bounds(d.area) }).collect();

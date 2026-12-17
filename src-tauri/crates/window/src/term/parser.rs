@@ -125,6 +125,12 @@ impl Budget {
     fn said(&self) -> Option<String> {
         let output = self.output_dropped.swap(0, Ordering::AcqRel);
         let replies = self.replies_dropped.swap(0, Ordering::AcqRel);
+        if output != 0 {
+            crate::diagnostics::report("output-dropped", "terminal-parser-budget", output as u64);
+        }
+        if replies != 0 {
+            crate::diagnostics::report("output-dropped", "terminal-reply-budget", replies as u64);
+        }
         let mut what = Vec::new();
         if output > 0 {
             what.push(format!("{} KB of output", output.div_ceil(1024)));
@@ -202,7 +208,7 @@ pub fn valid_parts(parts: &[BacklogPart], end: u64, text: &str) -> bool {
 enum Job {
     /// Output, parsed with the program's queries answered; its bytes count
     /// against `OUTPUT_MAX` until parsed.
-    Live(Vec<u8>, Option<u64>, Option<OutputCharge>),
+    Live(Vec<u8>, Option<u64>, Option<OutputCharge>, u64),
     Replay(Replay),
     Boundary,
     /// Output from before (a backlog) or the pane's own notices: parsed with
@@ -239,6 +245,7 @@ type OnParsed = Arc<std::sync::OnceLock<Box<dyn Fn(usize) + Send + Sync>>>;
 
 /// What the host hands the session's output to.
 pub struct Sink {
+    route: u64,
     state: Mutex<SinkState>,
     budget: Arc<Budget>,
     /// The pane's end, told of a gap (`UiMsg::Gap`).
@@ -318,6 +325,17 @@ impl OutputSink for Sink {
     }
 
     fn metered(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>, charge: Option<OutputCharge>) -> bool {
+        self.metered_timed(data, offset, relay, charge, None)
+    }
+
+    fn metered_timed(
+        &self,
+        data: &[u8],
+        offset: Option<u64>,
+        relay: Option<u64>,
+        charge: Option<OutputCharge>,
+        timing: Option<crate::diagnostics::keys::Arrival>,
+    ) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(jobs) = s.jobs.clone() else { return false };
         if s.relay != relay || data.is_empty() {
@@ -370,7 +388,8 @@ impl OutputSink for Sink {
                 }
             },
         };
-        jobs.send(Job::Live(data[from..].to_vec(), relay, charge)).is_ok()
+        let trace = timing.map_or(0, |timing| crate::diagnostics::keys::arrived(self.route, timing));
+        jobs.send(Job::Live(data[from..].to_vec(), relay, charge, trace)).is_ok()
     }
 }
 
@@ -388,10 +407,14 @@ impl Parser {
         let (jobs, work) = channel();
         let woken = Arc::new(AtomicBool::new(false));
         let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
-        let sink = Arc::new(Sink { state: Mutex::new(state), budget: budget.clone(), tx });
+        static NEXT_ROUTE: AtomicU64 = AtomicU64::new(1);
+        let route = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
+        let sink = Arc::new(Sink { route, state: Mutex::new(state), budget: budget.clone(), tx });
         #[cfg(luna_test)]
         let signin = super::probe::Source::default();
         let thread = Thread {
+            route,
+            trace: std::cell::Cell::new(0),
             #[cfg(luna_test)]
             signin: signin.clone(),
             term: term.clone(),
@@ -431,6 +454,10 @@ impl Parser {
         self.sink.clone()
     }
 
+    pub fn route(&self) -> u64 {
+        self.sink.route
+    }
+
     /// The pane took a wake and is about to draw what was parsed.
     pub fn took_wake(&self) {
         self.woken.store(false, Ordering::Release);
@@ -447,6 +474,7 @@ impl Parser {
     pub fn hold_at(&self, relay: Option<u64>) -> u64 {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.relay != relay {
+            crate::diagnostics::keys::detach(self.route());
             let _ = self.jobs.send(Job::Boundary);
             s.relay = relay;
         }
@@ -507,10 +535,10 @@ impl Parser {
         if !live.is_empty() {
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
             self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-            let _ = self.jobs.send(Job::Live(live, s.relay, None));
+            let _ = self.jobs.send(Job::Live(live, s.relay, None, 0));
         }
         for (chunk, charge) in kept {
-            let _ = self.jobs.send(Job::Live(chunk, s.relay, charge));
+            let _ = self.jobs.send(Job::Live(chunk, s.relay, charge, 0));
         }
         true
     }
@@ -527,6 +555,7 @@ impl Parser {
     }
 
     pub fn replay(&self, replay: Replay) {
+        crate::diagnostics::report("output-replayed", "legacy-terminal-attach", replay.backlog.len() as u64);
         self.attach_legacy(Some(Job::Replay(replay)), false);
     }
 
@@ -538,7 +567,7 @@ impl Parser {
         }
         if keep_held {
             for chunk in held {
-                let _ = self.jobs.send(Job::Live(chunk.data, s.relay, chunk.charge));
+                let _ = self.jobs.send(Job::Live(chunk.data, s.relay, chunk.charge, 0));
             }
         } else {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
@@ -571,11 +600,11 @@ impl Parser {
     pub fn feed(&self, bytes: &[u8]) {
         self.budget.output.fetch_add(bytes.len(), Ordering::AcqRel);
         self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None, None));
+        let _ = self.jobs.send(Job::Live(bytes.to_vec(), None, None, 0));
     }
 
     /// Calls `f` on the parser thread once everything sent before is parsed.
-    #[cfg(any(test, feature = "shots"))]
+    #[cfg(any(test, feature = "shots", luna_test))]
     pub fn mark(&self, f: impl FnOnce() + Send + 'static) {
         let _ = self.jobs.send(Job::Mark(Box::new(f)));
     }
@@ -595,6 +624,7 @@ impl Drop for Parser {
     /// The pane is gone: the host lets go of the sink on its next chunk, and
     /// the thread ends once the last sender has.
     fn drop(&mut self) {
+        crate::diagnostics::keys::detach(self.route());
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         s.jobs = None;
         s.held = None;
@@ -603,6 +633,8 @@ impl Drop for Parser {
 
 /// The parser thread's own.
 struct Thread {
+    route: u64,
+    trace: std::cell::Cell<u64>,
     #[cfg(luna_test)]
     signin: super::probe::Source,
     listener: Listener,
@@ -651,7 +683,10 @@ impl Thread {
                 _ => {}
             }
             let woke = match job {
-                Job::Live(b, relay, _charge) => {
+                Job::Live(b, relay, _charge, trace) => {
+                    if trace != 0 {
+                        self.trace.set(trace);
+                    }
                     Budget::release(&self.listener.budget.output, b.len());
                     Budget::release(&self.listener.budget.pieces, 1);
                     self.listener.relay.store(relay.unwrap_or(0), Ordering::Release);
@@ -803,8 +838,12 @@ impl Thread {
             let mut t = self.term.lock();
             advance(parser, &mut t, &piece);
             note_history(&t, &self.history_truncated);
+            let visible = parser.sync_bytes_count() < before + piece.len();
+            if visible && parser.sync_bytes_count() == 0 {
+                crate::diagnostics::keys::parsed(self.route, self.trace.take());
+            }
             drop(t);
-            shown |= parser.sync_bytes_count() < before + piece.len();
+            shown |= visible;
             if let Some(f) = self.on_parsed.get() {
                 f(piece.len());
             }
@@ -827,6 +866,7 @@ impl Thread {
             let mut t = self.term.lock();
             parser.stop_sync(&mut *t);
             note_history(&t, &self.history_truncated);
+            crate::diagnostics::keys::parsed(self.route, self.trace.take());
         }
         self.listener.quiet.store(false, Ordering::Release);
     }

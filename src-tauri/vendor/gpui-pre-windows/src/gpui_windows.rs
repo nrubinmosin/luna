@@ -1,6 +1,8 @@
 #![cfg(target_os = "windows")]
 
 mod clipboard;
+// luna patch (7): expose an optional draw observer.
+mod diagnostics;
 mod destination_list;
 mod dialog;
 mod direct_manipulation;
@@ -41,6 +43,7 @@ pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
+pub use diagnostics::observe_draws;
 // luna patch: the switch for unattended windows (window.rs).
 pub use window::set_unattended_windows;
 // luna patch: title bar entry points for the native window.

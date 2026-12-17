@@ -100,7 +100,7 @@ impl TermPane {
 
     pub(super) fn probe_reply(&mut self, text: &str, cx: &mut Context<Self>) -> &'static str {
         // Never queue a private reply behind an unfinished clipboard read.
-        if self.queue.is_empty() && self.send_input(&self.paste_framed(text), cx) { "entered" } else { "dropped" }
+        if self.queue.is_empty() && self.send_input(&self.paste_framed(text), false, cx) { "entered" } else { "dropped" }
     }
 }
 

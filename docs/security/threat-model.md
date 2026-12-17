@@ -189,6 +189,15 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+Incident timing uses the admitted `write_session` send and its session's
+output stream. Matching builds can correlate the numeric send ID with
+optional, bounded timing metadata. A malformed timing value is discarded
+while valid output bytes still reach the pane. The existing guest event
+allowlist and frame bounds apply. New `DIAG` lines use fixed activity and
+error kinds, counters and durations. Key text, output, error text,
+attachment paths and names, and settings keys stay outside the new
+incident records.
+
 `project_folder_create` uses the Call lane and requires the matching
 guest UI handshake. It has no MCP entry. A bounded absolute parent
 path and directory identity come from the folder browser. The core

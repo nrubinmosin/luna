@@ -129,6 +129,13 @@ id and chat name, so a deleted one can still be told apart. What is said in a
 chat never goes in. Every line names the version; each launch opens with a
 `START` line naming version and build.
 
+If Luna freezes or stops responding to input, note the approximate local
+time and whether the chat was on This PC or in a Docker environment. Include
+the lines from `luna.log` around that time when you report the problem. If the
+log has just rotated, look in `luna.log.1` in the same folder. Review the
+excerpt before sharing it because existing log lines can include chat names,
+helper error details and local paths.
+
 The log also says how each run ended: Luna's own reasons (tray Quit, an update,
 Windows signing out or shutting down); a small watcher logs the exit code when
 something else ends it, telling a kill from outside (Task Manager, `taskkill`,

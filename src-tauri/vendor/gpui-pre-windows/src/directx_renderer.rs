@@ -260,6 +260,8 @@ impl DirectXRenderer {
 
     #[inline]
     fn present(swap_chain: &IDXGISwapChain1) -> Result<()> {
+        // luna patch (7): identify a stall inside Present.
+        let _diagnostic = crate::diagnostics::Draw::enter(true);
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }

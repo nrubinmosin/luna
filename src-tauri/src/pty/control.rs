@@ -55,7 +55,10 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
         crate::activity::submitting(&id);
     }
     let state = manager();
-    let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let sessions = {
+        let _time = crate::diagnostics::time("lock-wait", "pty-sessions");
+        state.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let s = sessions.get(&id).ok_or("no such session")?;
     if generation.is_some_and(|g| g != s.generation || s.login_owner.is_some() || !s.alive.load(Ordering::SeqCst)) {
         return Err("The attachment destination chat ended.".into());
@@ -63,10 +66,15 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
     if reply {
         return s.input_tx.send(Input::Bytes(data.into_bytes()));
     }
-    if let Some(held) = s.held_keys.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    let mut held = {
+        let _time = crate::diagnostics::time("lock-wait", "pty-held-keys");
+        s.held_keys.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    if let Some(held) = held.as_mut() {
         held.push(data);
         return Ok(());
     }
+    drop(held);
     take_keys(s, data)
 }
 
@@ -149,7 +157,11 @@ fn take_keys(s: &Session, data: String) -> Result<(), String> {
         s.stashing.store(true, Ordering::Relaxed);
     }
     // Queueing, so the command returns at once however busy the pty is.
-    s.input_tx.send(Input::Bytes(data.into_bytes()))
+    let data = data.into_bytes();
+    s.input_tx.send(match crate::diagnostics::keys::take() {
+        Some(key) => Input::Traced(data, key),
+        None => Input::Bytes(data),
+    })
 }
 
 /// Codex on Windows takes its text as key events (`as_key_events`), not as a
@@ -3192,5 +3204,21 @@ pub(super) mod tests {
         assert!(typed > 0 && draft > 0, "{:?}", counts());
         quit.store(true, Ordering::SeqCst);
         manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
+    #[test]
+    fn diagnostics_keys_held_during_start_reach_the_writer_untraced() {
+        let id = "dl-diagnostics-held";
+        let (mut session, quit) = fake_session_built(id, ".", true, None, Box::new(|_, _, _| {}));
+        let (writer, reader, _) = InputTx::new(id);
+        session.input_tx = Arc::new(writer);
+        manager().sessions.lock().unwrap().insert(id.into(), session);
+        let hold = manager().hold_keys(id).unwrap();
+        crate::diagnostics::keys::dispatch(123, || write_session(id.into(), "k".into(), None).unwrap());
+        assert!(reader.try_recv().is_err());
+        drop(hold);
+        assert!(matches!(reader.try_recv().unwrap(), Input::Bytes(bytes) if bytes == b"k"));
+        quit.store(true, Ordering::SeqCst);
+        manager().sessions.lock().unwrap().remove(id);
     }
 }

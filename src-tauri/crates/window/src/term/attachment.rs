@@ -26,6 +26,18 @@ const CHANGED: &str = "An attachment changed while Luna was reading it.";
 const BUSY: &str = "An attachment paste is already in progress.";
 pub(super) const LEFT_BOARD: &str = "Attachment canceled because the chat left the board.";
 
+fn report_failure(message: &str) {
+    let activity = match message {
+        FOLDER => "folder",
+        UNREADABLE => "read",
+        REFUSED => "refused",
+        CHANGED => "changed",
+        BUSY => "busy",
+        _ => "limits",
+    };
+    crate::diagnostics::report("attachment-failed", activity, 1);
+}
+
 #[derive(Default)]
 pub(super) struct ClipboardRead(pub(super) Rc<Cell<bool>>);
 impl gpui::Global for ClipboardRead {}
@@ -320,28 +332,33 @@ impl TermPane {
         matches!(self.attachment, Some(Status::Running(_)))
     }
 
-    pub(super) fn cancel_attachment(&mut self) {
+    fn clear_attachment(&mut self) {
+        self.attachment = None;
+        self.queue.retain(|entry| !matches!(entry, Queued::Attachment(_)));
+    }
+
+    pub(super) fn cancel_attachment(&mut self, reason: &'static str) {
         if self.attachment_running() {
-            self.attachment = None;
-            self.queue.retain(|entry| !matches!(entry, Queued::Attachment(_)));
+            self.clear_attachment();
+            crate::diagnostics::report("attachment-canceled", reason, 1);
         }
     }
 
     pub(super) fn attachment_generation(&mut self, generation: u64) {
         if matches!(&self.attachment, Some(Status::Running(run)) if run.generation != generation) {
-            self.cancel_attachment();
+            self.cancel_attachment("generation-changed");
         }
     }
 
     pub(super) fn attachment_ended(&mut self, generation: u64, cx: &mut Context<Self>) {
         if matches!(&self.attachment, Some(Status::Running(run)) if run.generation == generation) {
-            self.cancel_attachment();
+            self.cancel_attachment("session-ended");
             cx.notify();
         }
     }
 
     pub(super) fn attachment_link_lost(&mut self) {
-        self.cancel_attachment();
+        self.cancel_attachment("link-lost");
     }
 
     pub(super) fn attachment_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -355,6 +372,7 @@ impl TermPane {
     }
 
     pub(super) fn attachment_busy(&mut self, cx: &mut Context<Self>) {
+        report_failure(BUSY);
         self.attachment_error(BUSY, cx);
     }
 
@@ -370,7 +388,7 @@ impl TermPane {
             return;
         }
         if was_busy || self.attachment_running() {
-            return self.attachment_error(BUSY, cx);
+            return self.attachment_busy(cx);
         }
         let progress = Arc::new(Progress::default());
         let (link, chat) = (self.scope.clone(), self.spec.id.clone());
@@ -454,7 +472,12 @@ impl TermPane {
                         }
                     }
                     Err(message) => {
-                        pane.cancel_attachment();
+                        if message == CANCELED {
+                            pane.cancel_attachment("interrupted");
+                        } else {
+                            pane.clear_attachment();
+                            report_failure(message);
+                        }
                         pane.attachment = Some(Status::Error(message.into()));
                     }
                 }
@@ -474,6 +497,7 @@ impl TermPane {
             self.follow_input();
             self.attachment = None;
         } else {
+            crate::diagnostics::report("attachment-failed", "insert", 1);
             self.attachment = Some(Status::Error(REFUSED.into()));
         }
         cx.notify();
@@ -499,7 +523,7 @@ impl TermPane {
                     if matches!(pane.attachment, Some(Status::Error(_))) {
                         pane.attachment = None;
                     } else {
-                        pane.cancel_attachment();
+                        pane.cancel_attachment("user");
                         pane.drain_input(cx);
                     }
                     cx.notify();

@@ -142,6 +142,10 @@ pub fn lane(cmd: &str) -> Option<Lane> {
     COMMANDS.iter().find(|(c, _)| *c == cmd).map(|&(_, l)| l)
 }
 
+pub(crate) fn diagnostic_name(cmd: &str) -> &'static str {
+    COMMANDS.iter().find(|(name, _)| *name == cmd).map_or("other-command", |&(name, _)| name)
+}
+
 /// Shared account policy has a single writer.
 pub(crate) fn shared_account_command(cmd: &str) -> bool {
     matches!(
@@ -426,6 +430,7 @@ pub fn dispatch_as(
             }
         }
         "account_settings_paste" => {
+            let _time = crate::diagnostics::time("background-command", "account_settings_paste");
             let request = serde_json::from_value(args).map_err(|_| "bad arguments: invalid settings paste request")?;
             account_settings::paste::command(request)
         }

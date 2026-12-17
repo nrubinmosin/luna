@@ -812,7 +812,10 @@ impl NewChat {
                         Ok(_) => {
                             let _ = layer.update(cx, |l, cx| l.close(window, cx));
                         }
-                        Err(e) => v.error = Some(e),
+                        Err(e) => {
+                            crate::diagnostics::report("dialog-action-failed", "create-chat", 1);
+                            v.error = Some(e);
+                        }
                     }
                     cx.notify();
                 });

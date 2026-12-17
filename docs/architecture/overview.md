@@ -182,6 +182,8 @@ and the helper goes on as its parent's.
 | Library ledger | core and window | `<data>/library-state.json` |
 | Log | both | `<data>/luna.log` |
 
+The window and core add [incident diagnostics](diagnostics.md) to the log.
+
 A settings file that will not read or parse is an error, never the defaults:
 the cache keeps what it read last (the defaults until a first good read), a
 checked read reports it, and a write refuses (`settings.rs`).

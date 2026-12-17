@@ -21,6 +21,7 @@ mod corecmd;
 mod corelink;
 mod coreproc;
 mod desktop;
+mod diagnostics;
 mod elevation;
 mod emit;
 mod endpoint;

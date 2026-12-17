@@ -789,6 +789,7 @@ impl Board {
 
 impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderBoard);
         self.renders += 1;
         self.tips = tips_on(window);
         // The helpers badges this render draws are the ones there.

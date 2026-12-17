@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const FLAG: &str = "--core";
 /// How long the core waits with no window and no session before it goes.
@@ -63,7 +63,7 @@ struct Window {
 /// window that stopped reading. One frame alone may be larger than the bound.
 #[derive(Clone)]
 struct Outbox {
-    tx: SyncSender<Vec<u8>>,
+    tx: SyncSender<(Instant, Vec<u8>)>,
     /// Bytes queued and not written; the connection's writer gives back
     /// what it has written.
     waiting: Arc<crate::backlog::Backlog>,
@@ -71,7 +71,7 @@ struct Outbox {
 
 impl Outbox {
     /// A queue of `frames` and the end its writer reads.
-    fn new(frames: usize) -> (Outbox, std::sync::mpsc::Receiver<Vec<u8>>) {
+    fn new(frames: usize) -> (Outbox, std::sync::mpsc::Receiver<(Instant, Vec<u8>)>) {
         let (tx, rx) = sync_channel(frames);
         (Outbox { tx, waiting: Arc::default() }, rx)
     }
@@ -81,7 +81,13 @@ impl Outbox {
         if self.waiting.reserve(len, QUEUE_BYTES).is_err() {
             return Err(TrySendError::Full(frame));
         }
-        self.tx.try_send(frame).inspect_err(|_| self.waiting.release(len))
+        self.tx.try_send((Instant::now(), frame)).map_err(|error| {
+            self.waiting.release(len);
+            match error {
+                TrySendError::Full((_, frame)) => TrySendError::Full(frame),
+                TrySendError::Disconnected((_, frame)) => TrySendError::Disconnected(frame),
+            }
+        })
     }
 }
 
@@ -111,6 +117,7 @@ pub fn from_args() -> bool {
     };
     crate::log::set_path(log);
     crate::log::set_role("core");
+    crate::diagnostics::start(false);
     if let Err(why) = crate::core_volume::init(&data) {
         crate::log::error("core", &why);
         eprintln!("luna: {why}");
@@ -544,7 +551,10 @@ pub(crate) fn held_request(id: u64, payload: serde_json::Value) -> bool {
 /// waited for.
 fn broadcast(event: &str, payload: serde_json::Value) {
     let Ok(frame) = ipc::encode(ipc::EVENT, &Event { event: event.to_string(), payload }) else { return };
-    let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut windows = {
+        let _time = crate::diagnostics::time("lock-wait", "broadcast-windows");
+        WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
+    };
     if windows.is_empty() && KEPT_FOR_A_WINDOW.contains(&event) {
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
         return;
@@ -652,7 +662,12 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
     let mut out = stream.try_clone()?;
     let waiting = Arc::clone(&tx.waiting);
     std::thread::spawn(move || {
-        for frame in rx {
+        for (queued, frame) in rx {
+            let waited = queued.elapsed();
+            if waited >= crate::diagnostics::SLOW {
+                crate::diagnostics::record("broadcast-queue-wait", "window-connection", waited.as_millis() as u64);
+            }
+            let _time = crate::diagnostics::time("broadcast-write", "window-connection");
             if out.write_all(&frame).and_then(|()| out.flush()).is_err() {
                 break;
             }
@@ -967,9 +982,16 @@ fn requests(
             }
             cmd if kind == ipc::SEND => {
                 // Nobody waits for the answer to a keystroke.
-                let _ = crate::corecmd::dispatch(cmd, req.args);
+                let _time = crate::diagnostics::time("inline-command", crate::corecmd::diagnostic_name(cmd));
+                let id = if caller.matching && cmd == "write_session" { req.id } else { 0 };
+                crate::diagnostics::keys::dispatch(id, || {
+                    let _ = crate::corecmd::dispatch(cmd, req.args);
+                });
             }
-            cmd if crate::corecmd::in_order(cmd) => answer(replies, req.id, crate::corecmd::dispatch(cmd, req.args)),
+            cmd if crate::corecmd::in_order(cmd) => {
+                let _time = crate::diagnostics::time("inline-command", crate::corecmd::diagnostic_name(cmd));
+                answer(replies, req.id, crate::corecmd::dispatch(cmd, req.args));
+            }
             _ => {
                 // The window an update's stop is asked on is its asker, if
                 // that stop freezes the chats (`agents::freeze_for_update`).
@@ -1067,7 +1089,7 @@ mod tests {
         assert!(tx.try_send(vec![0; half]).is_ok());
         assert!(tx.try_send(vec![0; half]).is_ok());
         assert!(matches!(tx.try_send(vec![0; 1]), Err(TrySendError::Full(_))));
-        let written = rx.recv().unwrap();
+        let (_, written) = rx.recv().unwrap();
         tx.waiting.release(written.len() as u64);
         assert!(tx.try_send(vec![0; 1]).is_ok());
         let (alone, _rx) = Outbox::new(QUEUE);
@@ -1092,7 +1114,7 @@ mod tests {
         let (_listener, c, server) = crate::endpoint::tests::pair();
         let peer = std::thread::spawn(move || client(c));
         let slots = Slots::new(1);
-        let begun = std::time::Instant::now();
+        let begun = Instant::now();
         let got = hello(&server, slots.take().unwrap(), within);
         let took = begun.elapsed();
         assert_eq!(slots.taken(), 0, "the stranger's slot is given back");
@@ -1228,7 +1250,7 @@ mod tests {
         let _ = requests(&mut stream, &replies, 0, stop_only, &caller, None);
         crate::elevation::refuse_here(None);
         peer.join().unwrap();
-        let frame = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
+        let (_, frame) = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
         let (_, payload) = ipc::read_frame(&mut io::Cursor::new(frame)).unwrap();
         serde_json::from_slice(&payload).unwrap()
     }
@@ -1254,7 +1276,7 @@ mod tests {
             let rejected = requests(&mut stream, &replies, 0, stop_only, &caller, None);
             crate::elevation::refuse_here(None);
             assert!(rejected.is_err(), "even info must be refused");
-            let frame = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (_, frame) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
             let reply: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
             assert_eq!(reply.err.as_deref(), Some(ipc::LOCAL_QUIT_ONLY));
             assert!(rx.try_recv().is_err());
@@ -1276,7 +1298,7 @@ mod tests {
         let flushed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&flushed);
         let window = std::thread::spawn(move || {
-            let frame = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (_, frame) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
             let res: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
             assert_eq!(res.ok.unwrap()["flush"], true);
             flag.store(true, Ordering::SeqCst);
@@ -1287,7 +1309,7 @@ mod tests {
             assert!(flushed.load(Ordering::SeqCst));
             vec!["a: sessions ended".into(), "b: not confirmed".into()]
         });
-        let result = window.join().unwrap().try_recv().unwrap();
+        let (_, result) = window.join().unwrap().try_recv().unwrap();
         let res: Res = ipc::recv(&mut io::Cursor::new(result), ipc::RES).unwrap();
         assert_eq!(res.ok.unwrap()["targets"], serde_json::json!(["a: sessions ended", "b: not confirmed"]));
     }
@@ -1325,7 +1347,7 @@ mod tests {
             let _ = requests(&mut stream, &replies, 0, stop_only, &caller, None);
             peer.join().unwrap();
             for id in [8, 9] {
-                let frame = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                let (_, frame) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
                 let res: Res = ipc::recv(&mut io::Cursor::new(frame), ipc::RES).unwrap();
                 assert_eq!(res.id, id);
                 assert!(
@@ -1406,7 +1428,7 @@ mod tests {
         let _ = requests(&mut stream, &replies, 0, false, &caller, None);
         peer.join().unwrap();
         let mut answers = Vec::new();
-        while let Ok(frame) = rx.recv_timeout(Duration::from_millis(500)) {
+        while let Ok((_, frame)) = rx.recv_timeout(Duration::from_millis(500)) {
             let (_, payload) = ipc::read_frame(&mut io::Cursor::new(frame)).unwrap();
             answers.push(serde_json::from_slice::<Res>(&payload).unwrap());
         }
@@ -1431,7 +1453,7 @@ mod tests {
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| requests(&mut stream, &replies, 0, false, &caller, None)));
         let left = ran.is_err_and(|e| e.downcast_ref::<String>().is_some_and(|m| m.starts_with(LEFT)));
         peer.join().unwrap();
-        let frame = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
+        let (_, frame) = rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
         let (_, payload) = ipc::read_frame(&mut io::Cursor::new(frame)).unwrap();
         (serde_json::from_slice(&payload).unwrap(), left)
     }

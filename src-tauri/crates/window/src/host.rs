@@ -196,6 +196,9 @@ pub trait Host: crate::desktop::Desktop + Send + Sync + 'static {
     fn test_tray_quit(&self) {}
 
     #[cfg(luna_test)]
+    fn test_drop_link(&self) {}
+
+    #[cfg(luna_test)]
     fn probe_signin(&self, _challenge: &str, _submit: bool) -> std::io::Result<Option<String>> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
@@ -270,6 +273,17 @@ pub trait OutputSink: Send + Sync + 'static {
 
     fn metered(&self, data: &[u8], offset: Option<u64>, relay: Option<u64>, _charge: Option<OutputCharge>) -> bool {
         self.bytes_at(data, offset, relay)
+    }
+
+    fn metered_timed(
+        &self,
+        data: &[u8],
+        offset: Option<u64>,
+        relay: Option<u64>,
+        charge: Option<OutputCharge>,
+        _timing: Option<crate::diagnostics::keys::Arrival>,
+    ) -> bool {
+        self.metered(data, offset, relay, charge)
     }
 }
 

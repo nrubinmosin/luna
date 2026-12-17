@@ -198,7 +198,7 @@ mod attachments {
     fn guest_attachment_cancels_an_unanswered_begin(cx: &mut TestAppContext) {
         let mut p = guest(cx);
         p.paste_picture(1);
-        p.view.update(p.cx, |pane, _| pane.cancel_attachment());
+        p.view.update(p.cx, |pane, _| pane.cancel_attachment("user"));
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());

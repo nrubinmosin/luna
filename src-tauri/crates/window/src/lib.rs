@@ -15,6 +15,7 @@ mod chat_ids;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 pub mod desktop;
+pub mod diagnostics;
 pub mod dialogs;
 #[cfg(luna_test)]
 mod drive;
@@ -114,6 +115,7 @@ pub fn run(host: Arc<dyn Host>, inbox: Inbox, options: Options) -> Result<(), St
     let failed = Rc::new(RefCell::new(None));
     let failure = failed.clone();
     gpui_platform::application().run(move |cx: &mut App| {
+        diagnostics::start_ui();
         cx.set_reduce_motion(host.reduce_motion());
         let Options {
             title,
@@ -241,6 +243,22 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
             let full = batch.len() >= BATCH;
             cx.update(|cx| {
                 for message in batch {
+                    use diagnostics::Activity;
+                    let activity = match &message {
+                        host::Message::Event { name, .. } | host::Message::Scoped { name, .. } | host::Message::Local(_, name, _)
+                            if name == event::CORE_STATE =>
+                        {
+                            Activity::CoreStateEvent
+                        }
+                        host::Message::Event { name, .. } | host::Message::Scoped { name, .. }
+                            if matches!(name.as_str(), status::event::POWER_STATE | status::event::CLI_STATUS) =>
+                        {
+                            Activity::StatusEvent
+                        }
+                        host::Message::Request(_) => Activity::DesktopAction,
+                        _ => Activity::HostEvent,
+                    };
+                    let _activity = diagnostics::doing(activity);
                     match message {
                         host::Message::Attachment(position, name, host) => {
                             if !host.attachment_current() || target_models(&host.binding().target, cx).is_some() {
@@ -273,6 +291,7 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
                                 cx.global_mut::<Registry>().0.retain(|env| env != id);
                             }
                             cx.global_mut::<Targets>().0.retain(|(_, m)| m.host.binding().target != target);
+                            diagnostic_counts(cx);
                             models.shell.update(cx, |_, cx| cx.notify());
                             models.workspace.update(cx, |w, cx| {
                                 if w.pending_open.as_ref().is_some_and(|place| place.target() == target) {
@@ -330,10 +349,15 @@ fn watch_target(models: &Models, cx: &mut App) {
     })
     .detach();
     let shell = models.shell.clone();
-    cx.observe(&models.core, move |_, cx| shell.update(cx, |_, cx| cx.emit(TargetsChanged))).detach();
+    cx.observe(&models.core, move |_, cx| {
+        diagnostic_counts(cx);
+        shell.update(cx, |_, cx| cx.emit(TargetsChanged));
+    })
+    .detach();
     let shell = models.shell.clone();
     let mut loaded = false;
     cx.observe(&models.workspace, move |ws, cx| {
+        diagnostic_counts(cx);
         if !loaded && ws.read(cx).loaded_yet() {
             loaded = true;
             sync_boards(cx);
@@ -341,6 +365,21 @@ fn watch_target(models: &Models, cx: &mut App) {
         shell.update(cx, |_, cx| cx.emit(TargetsChanged));
     })
     .detach();
+}
+
+fn diagnostic_counts(cx: &App) {
+    let Some(targets) = cx.try_global::<Targets>() else { return };
+    let (mut chats, mut working, mut environments) = (0, 0, 0);
+    for (index, (_, models)) in targets.0.iter().enumerate() {
+        let up = models.core.read(cx).link().state == dto::LinkState::Up;
+        environments += usize::from(index != 0 && up);
+        let workspace = models.workspace.read(cx);
+        for chat in workspace.state.chats() {
+            chats += 1;
+            working += usize::from(up && workspace.shown_status(chat, cx) == state::Status::Working);
+        }
+    }
+    diagnostics::counts(chats, working, environments);
 }
 
 /// Only a complete, authoritative registry can invalidate saved places

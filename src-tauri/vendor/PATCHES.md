@@ -8,7 +8,7 @@ as its `.crate` file on crates.io holds it. Source changes are marked
 files are kept byte for byte (`-text` in
 `.gitattributes`).
 
-41 markers cover seven Rust source files and the Cargo manifest.
+45 markers cover eight Rust source files and the Cargo manifest.
 
 The first three patches were made and measured in a spike before they came
 here (frames, latency and idle CPU on this crate with and without them); they
@@ -172,3 +172,11 @@ paint. If a later primitive covers the title band, the renderer presents
 the opaque root. A failed commit falls back to that root, and the renderer
 requires a known clip before presenting another frame. `src/events.rs`
 reapplies backdrop policy after a device reset.
+
+## 7. Draw and Present breadcrumbs
+
+`src/diagnostics.rs`, `src/gpui_windows.rs`, `src/window.rs`, and
+`src/directx_renderer.rs` add an optional callback around synchronous
+DirectX Draw and Present calls. The window watchdog can name the active
+call when the event loop stalls. The upstream device-loss and draw errors
+still go through the existing logger.

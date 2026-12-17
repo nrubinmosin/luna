@@ -239,8 +239,8 @@ enum Queued {
     Paste { id: u64, clip: Option<Option<Clip>>, guest_busy: Option<bool> },
     /// Blocks input queued after a complete upload while it publishes.
     Attachment(Option<Vec<String>>),
-    /// Typed: the IME, a drop.
-    Input(String),
+    /// Input from the IME or a drop, with whether to trace it as typing.
+    Input(String, bool),
     /// A key, encoded as it goes, by the modes the program has then.
     Key(HeldKey),
 }
@@ -475,7 +475,7 @@ impl TermPane {
         self.shown = false;
         self.attaching = None;
         self.queue.clear();
-        self.cancel_attachment();
+        self.cancel_attachment("login-closed");
         self.io.set_live(false);
         kill.then(|| std::mem::take(&mut self.login_starts))
     }
@@ -673,7 +673,7 @@ impl TermPane {
             // rests, and starts again only when the person shows it again
             // (`Workspace::adopt_refused`).
             Err(e) if adopting => {
-                self.cancel_attachment();
+                self.cancel_attachment("adoption-refused");
                 log::info!("{} {}: {e}", self.spec.start, self.spec.id);
                 self.parser.attach(Vec::new(), true);
                 self.parser.notice(&format!("\r\n\x1b[31m[{e}]\x1b[0m\r\n"));
@@ -784,7 +784,7 @@ impl TermPane {
                 }
                 this.parser.attach(Vec::new(), true);
                 this.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
-                this.cancel_attachment();
+                this.cancel_attachment("start-failed");
                 this.phase = Phase::Ended;
                 cx.notify();
             });
@@ -817,13 +817,16 @@ impl TermPane {
 
     /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            crate::diagnostics::keys::detach(self.parser.route());
+        }
         self.shown = on;
         if !on && self.scope.session_paths().is_guest() {
             if self.attachment_running() {
                 let id = self.spec.id.clone();
                 self.models.workspace.update(cx, |ws, cx| ws.attachment_left_board(id, attachment::LEFT_BOARD, cx));
             }
-            self.cancel_attachment();
+            self.cancel_attachment("left-board");
             for entry in &mut self.queue {
                 if let Queued::Paste { guest_busy, .. } = entry {
                     *guest_busy = None;
@@ -1015,7 +1018,7 @@ impl TermPane {
     /// Its own spawn exited: said in the pane, and the chat rests
     /// (`Workspace::on_exit`).
     fn exited(&mut self, cx: &mut Context<Self>) {
-        self.cancel_attachment();
+        self.cancel_attachment("session-ended");
         self.io.set_live(false);
         self.attaching = None;
         self.queue.clear();
@@ -1121,11 +1124,11 @@ impl TermPane {
     /// Input for the session, from the IME or a drop: typed now, or, while a
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
-    fn send_input(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    fn send_input(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
         if !self.accepts_input(cx) {
             return false;
         }
-        if self.queue.is_empty() { self.type_in(text, cx) } else { self.enqueue(Queued::Input(text.to_owned()), cx) }
+        if self.queue.is_empty() { self.type_in(text, key, cx) } else { self.enqueue(Queued::Input(text.to_owned(), key), cx) }
     }
 
     /// `q` behind the pastes still reading the clipboard, up to `QUEUE_MAX`:
@@ -1157,11 +1160,17 @@ impl TermPane {
         }
     }
 
+    #[cfg(luna_test)]
+    pub(crate) fn hold_parser_for_test(&self) {
+        self.parser.mark(|| std::thread::sleep(Duration::from_secs(6)));
+    }
+
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
-    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    fn type_in(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
         let changed = self.follow_input();
-        let sent = self.io.write(text);
+        let trace = (key && self.shown).then(|| (self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc)));
+        let sent = self.io.write_timed(text, trace);
         if changed {
             cx.notify();
         }
@@ -1169,6 +1178,7 @@ impl TermPane {
     }
 
     fn follow_input(&self) -> bool {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::TerminalLock);
         let mut term = self.parser.term.lock();
         let scrolled = term.grid().display_offset() != 0;
         if scrolled {
@@ -1181,6 +1191,9 @@ impl TermPane {
     /// as a write of its own: the core tells such a write from a person's
     /// keys (docs/cli-compatibility.md, 2.1.325).
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !focused {
+            crate::diagnostics::keys::detach(self.parser.route());
+        }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.io.write(if focused { "\x1b[I" } else { "\x1b[O" });
         }
@@ -1201,6 +1214,7 @@ impl TermPane {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let _input = crate::diagnostics::keys::input_time(0);
         if self.take_key(ev, cx) {
             cx.stop_propagation();
         }
@@ -1214,7 +1228,7 @@ impl TermPane {
         if !self.take_key(ev, cx)
             && let Some(text) = ev.keystroke.key_char.as_deref().filter(|_| !ev.keystroke.modifiers.control)
         {
-            self.send_input(text, cx);
+            self.send_input(text, true, cx);
         }
     }
 
@@ -1260,7 +1274,7 @@ impl TermPane {
         if !self.queue.is_empty() {
             self.enqueue(Queued::Key(HeldKey::of(&key)), cx);
         } else if let Some(bytes) = keys::encode(&key, self.key_modes()) {
-            self.type_in(&String::from_utf8_lossy(&bytes), cx);
+            self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
         }
         true
     }
@@ -1335,6 +1349,7 @@ impl TermPane {
             let _ = this.update(cx, |this, cx| {
                 if let Some(error) = error {
                     if guest && this.queue.iter().any(|q| matches!(q, Queued::Paste { id: n, guest_busy: Some(_), .. } if *n == id)) {
+                        crate::diagnostics::report("attachment-failed", "clipboard", 1);
                         this.attachment_error(error, cx);
                     } else {
                         log::warn!("paste: {error}");
@@ -1392,16 +1407,16 @@ impl TermPane {
                     (Clip::Image, Some(true)) => self.attachment_busy(cx),
                     (clip, _) => {
                         if let Some(text) = self.clip_text(clip) {
-                            self.type_in(&text, cx);
+                            self.type_in(&text, false, cx);
                         }
                     }
                 },
-                Some(Queued::Input(text)) => {
-                    self.type_in(&text, cx);
+                Some(Queued::Input(text, key)) => {
+                    self.type_in(&text, key, cx);
                 }
                 Some(Queued::Key(key)) => {
                     if let Some(bytes) = keys::encode(&key.key(), self.key_modes()) {
-                        self.type_in(&String::from_utf8_lossy(&bytes), cx);
+                        self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
                     }
                 }
                 Some(Queued::Attachment(Some(paths))) => self.paste_attachment(paths, cx),
@@ -1439,7 +1454,7 @@ impl TermPane {
             self.start_attachment(attachment::Source::Files(paths.to_vec()), false, cx);
         } else if let Some(text) = paste::paths_text(paths, Quoting::for_target(target)) {
             let framed = self.paste_framed(&text);
-            self.send_input(&framed, cx);
+            self.send_input(&framed, false, cx);
         }
     }
 
@@ -1805,6 +1820,7 @@ impl Focusable for TermPane {
 
 impl Render for TermPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderTerminal);
         self.renders += 1;
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
@@ -1978,16 +1994,17 @@ impl EntityInputHandler for TermPane {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.marked.take() {
             if !m.text.is_empty() {
-                self.send_input(&m.text, cx);
+                self.send_input(&m.text, true, cx);
             }
             cx.notify();
         }
     }
 
     fn replace_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let _input = crate::diagnostics::keys::input_time(0);
         let changed = self.marked.take().is_some();
         if !text.is_empty() {
-            self.send_input(text, cx);
+            self.send_input(text, true, cx);
         }
         if changed {
             cx.notify();

@@ -115,6 +115,21 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
     let view = view.clone();
     window
         .update(cx, |_, window, cx| match verb {
+            "diagnostics-freeze" if background_fixture() => {
+                let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::TestFreeze);
+                std::thread::sleep(Duration::from_millis(1400));
+            }
+            "diagnostics-hold-parser" if background_fixture() => {
+                if let Some(pane) = view.read(cx).board.read(cx).terminal_in(0, cx) {
+                    pane.read(cx).hold_parser_for_test();
+                }
+            }
+            "diagnostics-drop-link" if background_fixture() => {
+                view.read(cx).models().host.test_drop_link();
+            }
+            "diagnostics-error" if background_fixture() => {
+                log::warn!("drive: diagnostic fixture error: {rest}");
+            }
             "probe-login" => {
                 let state = probe_login(rest, window, cx).unwrap_or("waiting");
                 log::warn!("drive: probe-login {state}");
@@ -284,6 +299,10 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             }
         })
         .is_ok()
+}
+
+fn background_fixture() -> bool {
+    std::env::var("LUNA_TEST_WINDOW").as_deref() == Ok("background") && std::env::var_os("LUNA_TEST_DIAGNOSTICS").is_some()
 }
 
 /// Only the newly provisioned guest of this run. No pane contents, paths or

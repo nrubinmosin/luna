@@ -328,6 +328,7 @@ pub fn start() {
             let mut last = (std::time::Instant::now(), now_ms() as i64);
             loop {
                 std::thread::sleep(READ_EVERY);
+                crate::diagnostics::cpu_tick();
                 let (mono, wall) = (last.0.elapsed(), now_ms() as i64 - last.1);
                 last = (std::time::Instant::now(), now_ms() as i64);
                 if clock_moved(mono, wall) {

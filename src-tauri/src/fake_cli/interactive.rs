@@ -61,6 +61,16 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
             registry.status("busy")?;
         }
         let result = match line {
+            "acceptance-typing-stall" => {
+                write!(out, "\r\nLUNA-FAKE-STALL-ARMED\r\n")?;
+                out.flush()?;
+                std::thread::sleep(Duration::from_secs(6));
+                "LUNA-FAKE-STALL-RECOVERED".into()
+            }
+            "acceptance-diagnostics-delay" => {
+                std::thread::sleep(Duration::from_secs(6));
+                "LUNA-FAKE-ECHO-DELAYED".into()
+            }
             "guard-inventory" => format!("LUNA-FAKE-GUARD inventory {}", if config.guard.is_some() { "present" } else { "absent" }),
             #[cfg(target_os = "linux")]
             "acceptance-compose" | "acceptance-refuse" => config.guard_fixture(provider, false, cwd, line)?,

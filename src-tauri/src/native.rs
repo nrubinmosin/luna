@@ -226,6 +226,11 @@ impl Host for NativeHost {
         }
     }
 
+    #[cfg(luna_test)]
+    fn test_drop_link(&self) {
+        crate::corelink::drop_test_link();
+    }
+
     #[cfg(all(luna_test, windows))]
     fn probe_signin(&self, challenge: &str, submit: bool) -> io::Result<Option<String>> {
         if self.guest.is_none() || !self.attachment_current() || !crate::background() {
@@ -275,7 +280,20 @@ impl NativeHost {
                     "core_state" => environments::guest_state(guest.generation),
                     _ => match environments::workspace_call(&guest.id, guest.generation, &what) {
                         Some(answer) => answer,
-                        None => guest.call(&binding, &what, args, dispatch),
+                        None => {
+                            let _time = if what == luna_window::guest_attachment::COMMAND {
+                                let activity = match args["op"].as_str() {
+                                    Some("begin") => Some("begin"),
+                                    Some("chunk") => Some("chunk"),
+                                    Some("publish") => Some("publish"),
+                                    _ => None,
+                                };
+                                activity.map(|activity| crate::diagnostics::time("attachment-wait", activity))
+                            } else {
+                                None
+                            };
+                            guest.call(&binding, &what, args, dispatch)
+                        }
                     },
                 };
             }
@@ -301,6 +319,8 @@ impl NativeHost {
     }
 
     fn send_on(&self, binding: &Binding, bound: bool, cmd: &str, args: Value) -> Result<(), String> {
+        use luna_window::diagnostics::{doing, Activity};
+        let _activity = doing(if cmd == "save_window_state" { Activity::SaveState } else { Activity::SendCommand });
         let revision = binding.revision;
         let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
             .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));
@@ -392,7 +412,9 @@ impl Outputs {
             sink.dropped(data.len(), offset, origin.revision);
             return;
         };
-        if !sink.metered(data.as_bytes(), offset, origin.revision, Some(charge)) {
+        use luna_window::diagnostics::keys;
+        let timing = keys::tracking().then(|| keys::Arrival { timing: keys::Timing::from_payload(payload), at: keys::now_us() });
+        if !sink.metered_timed(data.as_bytes(), offset, origin.revision, Some(charge), timing) {
             let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
             if sinks.get(&key).is_some_and(|s| Arc::ptr_eq(s, &sink)) {
                 sinks.remove(&key);
@@ -607,6 +629,7 @@ impl<T: Send + 'static> Writer<T> {
 
     /// One attempt at `value`, told.
     fn attempt(&self, value: &T) -> Result<(), String> {
+        let _time = crate::diagnostics::time("file-save", self.what);
         let wrote = (self.write)(value);
         if let Some(told) = self.told {
             told(value, &wrote);
@@ -961,6 +984,7 @@ impl log_facade::Log for ToLunaLog {
 /// compile): nothing was started then (lib.rs `run`). On macOS that never
 /// comes back: gpui ends the process.
 pub(crate) fn run() -> Result<(), String> {
+    crate::diagnostics::start(true);
     if log_facade::set_boxed_logger(Box::new(ToLunaLog)).is_ok() {
         log_facade::set_max_level(log_facade::LevelFilter::Warn);
     }
@@ -978,6 +1002,8 @@ pub(crate) fn run() -> Result<(), String> {
     crate::lifecycle::find_previous();
     let title = crate::desktop::product_name();
     let services = mailbox.clone();
+    let watch = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let running_watch = watch.clone();
     let options = luna_window::Options {
         title: title.into(),
         theme: theme(),
@@ -986,9 +1012,10 @@ pub(crate) fn run() -> Result<(), String> {
         drive_file: std::env::var_os(TEST_DRIVE).map(PathBuf::from),
         on_open: Box::new(move || {
             OPENED.store(true, Ordering::Release);
+            *running_watch.borrow_mut() = Some(crate::diagnostics::watch_window(services.clone()));
             start(services)
         }),
-        on_quit: Box::new(|| {
+        on_quit: Box::new(move || {
             QUITTING.store(true, Ordering::Release);
             // The tray's Quit or Restart window this quit is for, if one:
             // the window wrote its chat list (or the person chose to quit
@@ -1027,6 +1054,7 @@ pub(crate) fn run() -> Result<(), String> {
             }
             crate::emit::stop();
             crate::power::clear();
+            watch.borrow_mut().take();
         }),
     };
     // `mailbox` lives as long as the window: dropping the last one would end

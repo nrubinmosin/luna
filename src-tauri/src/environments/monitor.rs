@@ -296,6 +296,16 @@ pub(super) fn held() -> bool {
     FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(Fleet::holds)
 }
 
+pub(crate) fn diagnostic_connected() -> Option<u64> {
+    let fleet = FLEET.try_lock().ok()?;
+    let Some(fleet) = fleet.as_ref() else { return Some(0) };
+    let mut count = 0;
+    for target in fleet.targets.values() {
+        count += u64::from(target.report.try_lock().ok()?.connected);
+    }
+    Some(count)
+}
+
 pub(super) fn row_status(id: &EnvironmentId) -> (Option<String>, Option<&'static str>) {
     let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
     let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)) else { return (None, None) };

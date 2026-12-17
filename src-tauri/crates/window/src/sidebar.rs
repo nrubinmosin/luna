@@ -679,6 +679,7 @@ impl Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderSidebar);
         self.renders += 1;
         self.update_tab_stops(window, cx);
         self.tips = tips_on(window);

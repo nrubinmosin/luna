@@ -42,6 +42,7 @@ pub struct LunaWindow {
     /// The new-chat, delete, helpers and crash dialogs, over the panels.
     pub(crate) dialogs: Entity<DialogLayer>,
     _attachment: Vec<Subscription>,
+    reported_notices: Vec<(usize, &'static str)>,
     /// The kit's every part over all of it, for the `kit` shot.
     #[cfg(feature = "shots")]
     pub(crate) gallery: bool,
@@ -87,6 +88,8 @@ impl LunaWindow {
             if active {
                 scale::read_system();
                 this.rescale(window, cx);
+            } else {
+                crate::diagnostics::keys::unfocused();
             }
         }));
         let mut this = LunaWindow {
@@ -101,6 +104,7 @@ impl LunaWindow {
             dialogs,
             models,
             _attachment: attachment,
+            reported_notices: Vec::new(),
             #[cfg(feature = "shots")]
             gallery: false,
         };
@@ -238,6 +242,7 @@ impl LunaWindow {
 
 impl Render for LunaWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderWindow);
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);
         let targets = &cx.global::<crate::Targets>().0;
@@ -251,12 +256,20 @@ impl Render for LunaWindow {
         let controls = &self.title_bar.read(cx).controls;
         let frosted = self.primary.workspace.read(cx).prefs().frosted_title_bar && self.primary.host.supports_frosted_title_bar();
         let mut notices = Vec::new();
-        for (_, models) in targets {
+        let mut reported = Vec::new();
+        for (index, (_, models)) in targets.iter().enumerate() {
             for mut n in models.workspace.read(cx).notices() {
+                if matches!(n.key, "quit" | "read" | "save" | "kept" | "aside" | "gpu" | "selectors") {
+                    if !self.reported_notices.contains(&(index, n.key)) {
+                        crate::diagnostics::report("error-notice", n.key, 1);
+                    }
+                    reported.push((index, n.key));
+                }
                 n.text = crate::target_text(&models.host.binding().target, n.text, cx);
                 notices.push(notice(&p, models, n, crate::kit::tips_on(window)));
             }
         }
+        self.reported_notices = reported;
         let unavailable = crate::focused_models(cx).is_none();
         // GPUI paints a div's border after its children. Finish the frame
         // together with the main content, then paint overlays above both.
