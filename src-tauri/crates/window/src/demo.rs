@@ -301,7 +301,7 @@ impl Scene {
                     "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
-                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Waiting for codex/work · Skipped codex Windows sandbox"),
+                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
@@ -339,6 +339,9 @@ impl Scene {
                     ],
                 }),
             );
+        }
+        if self.name.starts_with("accounts-paste-") {
+            crate::panels::demo::account_paste(&host, false);
         }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
@@ -417,7 +420,16 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
-        let accounts_demo = matches!(self.name, "accounts-targets" | "accounts-guest" | "accounts-rules" | "accounts-device");
+        let accounts_demo = matches!(
+            self.name,
+            "accounts-targets"
+                | "accounts-guest"
+                | "accounts-rules"
+                | "accounts-device"
+                | "accounts-paste-sources"
+                | "accounts-paste-review"
+                | "accounts-paste-confirmation"
+        );
         if accounts_demo
             || matches!(
                 self.name,
@@ -472,6 +484,9 @@ impl Scene {
             guest.answer(cmd::WINDOW_STATE, saved);
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
+                if self.name.starts_with("accounts-paste-") {
+                    crate::panels::demo::account_paste(&guest, true);
+                }
                 guest.answer(
                     cmd::LIST_ACCOUNTS,
                     json!([

@@ -112,6 +112,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("move_account_selectors", Lane::Call),
     ("rename_account", Lane::Call),
     ("read_account_config", Lane::Call),
+    ("account_settings_paste", Lane::Call),
     ("check_account_config", Lane::Call),
     ("format_account_config", Lane::Call),
     ("delete_account_checked", Lane::Call),
@@ -140,16 +141,13 @@ pub fn lane(cmd: &str) -> Option<Lane> {
     COMMANDS.iter().find(|(c, _)| *c == cmd).map(|&(_, l)| l)
 }
 
-/// Shared account policy and parent templates have a single writer.
+/// Shared account policy has a single writer.
 pub(crate) fn shared_account_command(cmd: &str) -> bool {
     matches!(
         cmd,
         "account_selectors"
             | "move_account_selectors"
             | "set_agent_account"
-            | "set_settings_parent"
-            | "set_settings_sync_on_start"
-            | "sync_settings_now"
             | "library_set_audience"
             | "library_set_instructions"
             | "library_set_accounts"
@@ -423,6 +421,10 @@ pub fn dispatch_as(
                 }
                 Err(why) => Err(why),
             }
+        }
+        "account_settings_paste" => {
+            let request = serde_json::from_value(args).map_err(|_| "bad arguments: invalid settings paste request")?;
+            account_settings::paste::command(request)
         }
         "read_account_config" => {
             let a = call!(@args args, provider: Provider, name: String, account_id: String);

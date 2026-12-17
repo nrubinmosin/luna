@@ -206,9 +206,7 @@ pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount
     let root = accounts_root()?;
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
-        let account = guest_sync::create(&root, provider, name)?;
-        crate::environments::seed::accounts_changed();
-        return Ok(account);
+        return guest_sync::create(&root, provider, name);
     }
     create_in(&root, provider, name)
 }
@@ -323,8 +321,6 @@ pub(crate) fn rename_account(
         },
     )?;
     drop(_editing);
-    #[cfg(target_os = "linux")]
-    crate::environments::seed::accounts_changed();
     crate::log::info("accounts", &format!("renamed {old_key} to {new_key}"));
     Ok(AccountInfo { provider, name: to, path: dest.to_string_lossy().into_owned() })
 }

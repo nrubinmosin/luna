@@ -39,6 +39,7 @@ mod root;
 mod scale;
 mod selector;
 mod settings;
+pub mod settings_paste;
 pub use settings::{DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
 #[cfg(feature = "shots")]
 mod shots;
