@@ -285,7 +285,7 @@ pub fn dispatch_as(
             approval: String, sandbox: String, worktree: Option<bool>, resume: Option<String>, login: bool,
             tools: Option<bool>, account_id: Option<String>, attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>,
             trust_folder: Option<luna_window::dto::ProjectTrust>),
-        "write_session" => call!(res args, pty::write_session, id: String, data: String, reply: Option<bool>),
+        "write_session" => call!(res args, pty::write_for, id: String, data: String, reply: Option<bool>, generation: Option<u64>),
         "resize_session" => {
             call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
                 reattach: Option<[u64; 2]>)

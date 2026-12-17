@@ -559,18 +559,21 @@ whose local chat list is already gone.
 `guest_attachment` is a Call command on a matching guest UI connection.
 It checks the live PTY generation before opening or advancing a transfer.
 The guest stores chunks in a held private directory and publishes the
-completed batch with a directory rename. It checks the generation again
-when it queues the paste into the PTY. One worker owns the transfer state
+completed batch with a directory rename and replies with its paths.
+The terminal sends the verified paste on the ordinary input lane, where
+the core checks the supplied generation. One worker owns the transfer state
 and handles storage and cleanup through a bounded queue. The request
 reader can revoke a ticket immediately and continues to dispatch keystrokes
 while the worker is in a filesystem operation. Cancellation, EOF or expiry
-removes staging. Startup sweeps staging left by an interrupted core.
-Scans skip unexpected entries and omit their names from logs. When the
-complete batch is ready for publication, the worker scans completed batches
-and evicts the oldest after a successful insert. The 1 GiB and 1,024-batch
-limits apply to completed batches. Active transfers can use extra space.
-A core crash between publication and insertion can leave a completed
-batch for later quota eviction. Chat deletion removes the chat's copies.
+removes staging. A queued Begin has a deadline, checked before staging
+and again before the worker hands back its ticket. Startup sweeps staging
+left by an interrupted core. Quota scans identify completed batches by
+their directory names and include files added afterward. They skip entries
+outside the store's layout without logging names. Successful publication
+evicts the oldest completed batches above 1 GiB or 1,024 batches. Active
+transfers can use extra space. The window can cancel a published batch
+before sending the paste. If the window is gone, the batch remains subject
+to the quota. Chat deletion removes the chat's copies.
 
 ## Limits
 

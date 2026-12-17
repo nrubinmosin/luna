@@ -325,7 +325,12 @@ impl Board {
         let warm: Vec<&Place> = self.recent.iter().rev().filter(|id| !shown.contains(id)).take(WARM).collect();
         let keep: HashSet<Place> = shown.iter().cloned().chain(warm.into_iter().cloned()).collect();
         let gone: Vec<Place> = self.terms.keys().filter(|id| !keep.contains(*id)).cloned().collect();
-        dropped.extend(gone.iter().filter_map(|id| self.terms.remove(id)));
+        for id in gone {
+            if let Some(term) = self.terms.remove(&id) {
+                term.update(cx, |term, cx| term.set_shown(false, cx));
+                dropped.push(term);
+            }
+        }
         for (id, term) in &self.terms {
             let on = shown.contains(id);
             if term.read(cx).shown != on {

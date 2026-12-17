@@ -62,7 +62,7 @@ pub trait Desktop: Send + Sync + 'static {
     /// What a paste would put in a terminal.
     fn read_clipboard(&self) -> Pending<Clip>;
 
-    fn read_attachment_clipboard(&self) -> Pending<Clip> {
+    fn read_attachment_clipboard(&self, _allow_attachment: bool) -> Pending<Clip> {
         self.read_clipboard()
     }
 

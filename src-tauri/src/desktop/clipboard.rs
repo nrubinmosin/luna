@@ -31,18 +31,18 @@ pub enum Clip {
 /// What is on the clipboard now.
 pub fn read() -> Result<Clip, String> {
     #[cfg(windows)]
-    return win::read(false);
+    return win::read(false, false);
     #[cfg(target_os = "macos")]
-    return mac::read(false);
+    return mac::read(false, false);
     #[cfg(not(any(windows, target_os = "macos")))]
     Err("no clipboard on this platform".into())
 }
 
-pub fn read_attachment() -> Result<Clip, String> {
+pub fn read_attachment(_allow_attachment: bool) -> Result<Clip, String> {
     #[cfg(windows)]
-    return win::read(true);
+    return win::read(true, !_allow_attachment);
     #[cfg(target_os = "macos")]
-    return mac::read(true);
+    return mac::read(true, !_allow_attachment);
     #[cfg(not(any(windows, target_os = "macos")))]
     Err("No clipboard on this platform.".into())
 }
@@ -170,6 +170,18 @@ fn files_or_text(files: Result<Vec<PathBuf>, String>, text: impl FnOnce() -> Opt
             None => other.map(|_| None),
         },
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn attachment_files(items: impl Iterator<Item = Option<Option<PathBuf>>>) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for path in items.flatten() {
+        if files.len() == luna_window::guest_attachment::MAX_FILES {
+            return Err("Paste or drop up to 20 files at a time.".into());
+        }
+        files.push(path.ok_or("A clipboard file could not be resolved.")?);
+    }
+    Ok(files)
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -386,7 +398,9 @@ mod win {
             if at.is_null() {
                 return Err(unreadable);
             }
-            let copy = std::slice::from_raw_parts(at, size).to_vec();
+            let header = if matches!(format, CF_DIB | CF_DIBV5) { 14 } else { 0 };
+            let mut copy = Vec::with_capacity(size + header);
+            copy.extend_from_slice(std::slice::from_raw_parts(at, size));
             let _ = GlobalUnlock(global);
             Ok(copy)
         }
@@ -415,10 +429,18 @@ mod win {
     /// does not parse) gives way to the next. An image is only looked for:
     /// a bitmap (CF_DIB, CF_DIBV5, and CF_BITMAP, which Windows makes of
     /// them and they of it) or a browser's PNG on offer, none of it read.
-    pub fn read(attachment: bool) -> Result<Clip, String> {
+    pub fn read(attachment: bool, busy: bool) -> Result<Clip, String> {
         let open = Open::new(None)?;
         // SAFETY: asks about a format; reads nothing of it.
         let offered = |format: u32| format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok();
+        if busy {
+            if let Some(text) = bytes(&open, CF_UNICODETEXT).map(|data| utf16_text(&data)).filter(|text| !text.is_empty()) {
+                return Ok(Clip::Text(text));
+            }
+            // SAFETY: a constant format name. Looking for a format reads no pixels or paths.
+            let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+            return Ok(if [CF_HDROP, CF_DIBV5, CF_DIB, png].into_iter().any(offered) { Clip::Image } else { Clip::Empty });
+        }
         let files = if attachment && offered(CF_HDROP) {
             bytes(&open, CF_HDROP)
                 .ok_or_else(|| "The clipboard's file list could not be read.".to_owned())
@@ -597,43 +619,41 @@ mod mac {
         resolved.map(PathBuf::from).or_else(|| file_url_path(url))
     }
 
-    pub fn read(attachment: bool) -> Result<Clip, String> {
+    pub fn read(attachment: bool, busy: bool) -> Result<Clip, String> {
         // SAFETY: the general pasteboard, read on the calling thread; the
         // type names are AppKit's constants.
         #[allow(unused_unsafe)]
         unsafe {
             let pb = NSPasteboard::generalPasteboard();
-            let mut files = Vec::new();
-            let mut unreadable = false;
-            let limit = if attachment { luna_window::guest_attachment::MAX_FILES } else { MAX_FILES };
-            if attachment
-                && pb.pasteboardItems().is_some_and(|items| items.count() > limit)
-                && pb.types().is_some_and(|types| types.containsObject(NSPasteboardTypeFileURL))
-            {
-                return Err("Paste or drop up to 20 files at a time.".into());
-            }
-            // More items than a paste takes as files: not files, then.
-            if let Some(items) = pb.pasteboardItems().filter(|items| items.count() <= limit) {
-                for i in 0..items.count() {
-                    let item = items.objectAtIndex(i);
-                    if let Some(url) = item.stringForType(NSPasteboardTypeFileURL) {
-                        let path = file_path(&url.to_string());
-                        unreadable |= attachment && path.is_none();
-                        files.extend(path);
-                    }
+            let text = || pb.stringForType(NSPasteboardTypeString).map(|text| text.to_string());
+            let picture =
+                || pb.types().is_some_and(|types| types.containsObject(NSPasteboardTypePNG) || types.containsObject(NSPasteboardTypeTIFF));
+            if busy {
+                if let Some(text) = text().filter(|text| !text.is_empty()) {
+                    return Ok(Clip::Text(text));
                 }
+                let files = pb.types().is_some_and(|types| types.containsObject(NSPasteboardTypeFileURL));
+                return Ok(if files || picture() { Clip::Image } else { Clip::Empty });
             }
-            // A path that cannot be typed as a quoted one, or longer than any
-            // a paste takes: not files, then.
             let fits = |f: &PathBuf| f.to_str().is_some_and(|f| typeable_path(f, false) && f.encode_utf16().count() <= MAX_PATH_UNITS);
-            let files = if unreadable {
-                Err("A clipboard file could not be resolved.".into())
-            } else if attachment || files.iter().all(fits) {
-                Ok(files)
-            } else {
-                Ok(Vec::new())
+            let files = match pb.pasteboardItems() {
+                Some(items) if attachment => attachment_files((0..items.count()).map(|i| {
+                    let item = items.objectAtIndex(i);
+                    item.types()
+                        .containsObject(NSPasteboardTypeFileURL)
+                        .then(|| item.stringForType(NSPasteboardTypeFileURL).and_then(|url| file_path(&url.to_string())))
+                })),
+                Some(items) if items.count() <= MAX_FILES => {
+                    let files: Vec<_> = (0..items.count())
+                        .filter_map(|i| {
+                            items.objectAtIndex(i).stringForType(NSPasteboardTypeFileURL).and_then(|url| file_path(&url.to_string()))
+                        })
+                        .collect();
+                    Ok(if files.iter().all(fits) { files } else { Vec::new() })
+                }
+                _ => Ok(Vec::new()),
             };
-            if let Some(clip) = files_or_text(files, || pb.stringForType(NSPasteboardTypeString).map(|text| text.to_string()))? {
+            if let Some(clip) = files_or_text(files, text)? {
                 return Ok(clip);
             }
             if attachment {
@@ -647,16 +667,16 @@ mod mac {
                     if data.length() > MAX_BYTES {
                         return Err("The clipboard TIFF data is too large.".into());
                     }
-                    let decoder =
-                        image::codecs::tiff::TiffDecoder::new(std::io::Cursor::new(data.to_vec())).map_err(|_| picture::UNREADABLE)?;
-                    return picture::encode(picture::decode(decoder)?);
+                    let bytes = data.to_vec();
+                    drop(data);
+                    let decoder = image::codecs::tiff::TiffDecoder::new(std::io::Cursor::new(bytes)).map_err(|_| picture::UNREADABLE)?;
+                    let rgba = picture::decode(decoder)?;
+                    return picture::encode(rgba);
                 }
             }
             // A PNG, or the TIFF a screenshot or an image app's copy is: on
             // offer, none of it read.
-            let image =
-                pb.types().is_some_and(|types| types.containsObject(NSPasteboardTypePNG) || types.containsObject(NSPasteboardTypeTIFF));
-            if image {
+            if picture() {
                 return Ok(Clip::Image);
             }
             Ok(Clip::Empty)
@@ -681,6 +701,16 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachment_clipboard_counts_file_items_and_preserves_text_on_a_bad_list() {
+        let files = attachment_files(std::iter::repeat_n(None, 45).chain([Some(Some(PathBuf::from("a.png")))]));
+        assert_eq!(files.unwrap(), [PathBuf::from("a.png")]);
+        let oversized = || attachment_files((0..21).map(|_| Some(Some(PathBuf::from("a.png")))));
+        for files in [oversized(), attachment_files([Some(None)].into_iter())] {
+            assert!(matches!(files_or_text(files, || Some("fallback".into())), Ok(Some(Clip::Text(text))) if text == "fallback"));
+        }
+    }
 
     #[test]
     fn clipboard_unreadable_files_allow_offered_text() {

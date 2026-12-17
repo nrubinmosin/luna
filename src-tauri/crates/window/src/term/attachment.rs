@@ -1,7 +1,7 @@
 //! File I/O and transfer run off the UI thread. Only this pane can approve
 //! insertion after the guest's paths have been checked.
 
-use super::{Phase, TermMode, TermPane};
+use super::{Phase, Queued, TermMode, TermPane};
 use crate::guest_attachment::{self as wire, Item, Reply, Request};
 use crate::host::Attachment;
 use crate::selector::Selector;
@@ -9,9 +9,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::future::{Either, select};
 use gpui::prelude::*;
 use gpui::{BackgroundExecutor, Context, Div, SharedString, Stateful, div};
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,6 +24,11 @@ const UNREADABLE: &str = "An attachment could not be read.";
 const REFUSED: &str = "The environment could not receive the attachments.";
 const CHANGED: &str = "An attachment changed while Luna was reading it.";
 const BUSY: &str = "An attachment paste is already in progress.";
+pub(super) const LEFT_BOARD: &str = "Attachment canceled because the chat left the board.";
+
+#[derive(Default)]
+pub(super) struct ClipboardRead(pub(super) Rc<Cell<bool>>);
+impl gpui::Global for ClipboardRead {}
 
 pub(super) enum Source {
     Files(Vec<PathBuf>),
@@ -41,8 +48,8 @@ impl Status {
         };
         let total = run.progress.total.load(Relaxed);
         let written = run.progress.written.load(Relaxed);
-        let mut message = if run.inserting {
-            "Inserting attachments...".into()
+        let mut message = if run.publishing {
+            "Publishing attachments...".into()
         } else if let Some(percent) = (written * 100).checked_div(total) {
             format!("Sending attachments... {}%", percent.min(100))
         } else {
@@ -61,7 +68,7 @@ pub(super) struct Running {
     link: Attachment,
     generation: u64,
     background: BackgroundExecutor,
-    inserting: bool,
+    publishing: bool,
     notice: Option<String>,
 }
 
@@ -210,36 +217,41 @@ async fn cancel(link: &Attachment, ticket: String) {
     let _ = ask(link, Request::Cancel { ticket }).await;
 }
 
-async fn upload(link: &Attachment, chat: String, generation: u64, source: Source, p: Arc<Progress>) -> Result<String, &'static str> {
+async fn upload(
+    link: &Attachment,
+    chat: String,
+    generation: u64,
+    source: Source,
+    p: Arc<Progress>,
+    executor: BackgroundExecutor,
+) -> Result<(String, Vec<Item>), &'static str> {
     let (files, streams) = prepare(source, &p)?;
-    p.check()?;
-    let Reply::Begun { ticket } = ask(link, Request::Begin { chat: chat.clone(), generation, files: files.clone() }).await? else {
-        return Err(REFUSED);
-    };
-    if !wire::valid_ticket(&ticket) {
-        return Err(REFUSED);
-    }
-    let registered = {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|_| REFUSED)?;
+    let ticket = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let begin = {
         let mut active = p.ticket.lock().unwrap();
-        if p.check().is_ok() {
-            *active = Some(ticket.clone());
-            true
-        } else {
-            false
-        }
+        p.check()?;
+        *active = Some(ticket.clone());
+        let request = Request::Begin {
+            chat,
+            generation,
+            files: files.clone(),
+            ticket: ticket.clone(),
+            expires_ms: wire::clock_ms().saturating_add(wire::BEGIN_WAIT.as_millis() as u64),
+        };
+        let args = serde_json::to_value(request).map_err(|_| REFUSED)?;
+        link.call(wire::COMMAND, args)
     };
-    if !registered {
-        cancel(link, ticket).await;
-        return Err(CANCELED);
+    let timer = Box::pin(executor.timer(wire::BEGIN_WAIT));
+    match select(begin, timer).await {
+        Either::Left((Ok(value), _)) if matches!(serde_json::from_value(value.clone()), Ok(Reply::Begun { ticket: returned }) if returned == ticket) =>
+            {}
+        _ => return Err(REFUSED),
     }
     copy(link, &ticket, &files, streams, &p).await?;
     p.check()?;
-    let reply = ask(link, Request::Ready { ticket: ticket.clone() }).await?;
-    if !wire::verify_paths(&chat, &ticket, &files, &reply) {
-        return Err(REFUSED);
-    }
-    p.check()?;
-    Ok(ticket)
+    Ok((ticket, files))
 }
 
 async fn copy(
@@ -293,7 +305,7 @@ impl TermPane {
                     link: self.scope.clone(),
                     generation: 0,
                     background: cx.background_executor().clone(),
-                    inserting: false,
+                    publishing: false,
                     notice: None,
                 }))
             }
@@ -311,6 +323,7 @@ impl TermPane {
     pub(super) fn cancel_attachment(&mut self) {
         if self.attachment_running() {
             self.attachment = None;
+            self.queue.retain(|entry| !matches!(entry, Queued::Attachment(_)));
         }
     }
 
@@ -328,11 +341,7 @@ impl TermPane {
     }
 
     pub(super) fn attachment_link_lost(&mut self) {
-        if matches!(&self.attachment, Some(Status::Running(run)) if run.inserting) {
-            self.attachment = Some(Status::Error(wire::INSERT_UNCERTAIN.into()));
-        } else {
-            self.cancel_attachment();
-        }
+        self.cancel_attachment();
     }
 
     pub(super) fn attachment_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -343,6 +352,16 @@ impl TermPane {
             self.attachment = Some(Status::Error(message));
         }
         cx.notify();
+    }
+
+    pub(super) fn attachment_busy(&mut self, cx: &mut Context<Self>) {
+        self.attachment_error(BUSY, cx);
+    }
+
+    pub(super) fn show_attachment_notice(&mut self, cx: &mut Context<Self>) {
+        if self.models.workspace.update(cx, |ws, _| ws.take_attachment_notice(&self.spec.id)) {
+            self.attachment_error(LEFT_BOARD, cx);
+        }
     }
 
     pub(super) fn start_attachment(&mut self, source: Source, was_busy: bool, cx: &mut Context<Self>) {
@@ -360,13 +379,15 @@ impl TermPane {
             link: link.clone(),
             generation,
             background: cx.background_executor().clone(),
-            inserting: false,
+            publishing: false,
             notice: None,
         }));
         cx.notify();
         let (sender, state) = (link.clone(), progress.clone());
-        let worker = cx.background_spawn(async move { upload(&sender, chat, generation, source, state).await });
         let ticks = cx.background_executor().clone();
+        let executor = ticks.clone();
+        let transfer_chat = chat.clone();
+        let worker = cx.background_spawn(async move { upload(&sender, transfer_chat, generation, source, state, executor).await });
         cx.spawn(async move |this, cx| {
             let mut worker = Box::pin(worker);
             let uploaded = loop {
@@ -389,64 +410,68 @@ impl TermPane {
                             })
                             .unwrap_or(false);
                         if !keep {
-                            // A late Begin still carries a ticket to cancel.
-                            let _ = worker.await;
                             return;
                         }
                     }
                 }
             };
-            let result = match uploaded {
-                Ok(ticket) => {
-                    let insert = loop {
-                        let next = this.update(cx, |pane, cx| {
-                            let run = pane.attachment_run(&progress)?;
-                            if run.link.ensure_current().is_err() {
-                                pane.attachment_link_lost();
-                                cx.notify();
-                                return None;
-                            }
-                            let generation = run.generation;
-                            // A replay of this same PTY can take a moment to
-                            // recover the program's current paste mode.
-                            if pane.phase != Phase::Live(generation) || !pane.io.takes_input() {
-                                return Some(None);
-                            }
-                            let bracketed = pane.mode().contains(TermMode::BRACKETED_PASTE);
-                            let args = serde_json::to_value(Request::Insert { ticket: ticket.clone(), bracketed }).ok()?;
-                            pane.attachment_run(&progress)?.inserting = true;
-                            cx.notify();
-                            Some(Some(link.call(wire::COMMAND, args)))
-                        });
-                        match next {
-                            Ok(Some(Some(insert))) => break insert,
-                            Ok(Some(None)) => ticks.timer(Duration::from_millis(125)).await,
-                            _ => return,
+            let result = async {
+                let (ticket, files) = uploaded?;
+                let queued = this
+                    .update(cx, |pane, cx| {
+                        if pane.attachment_run(&progress).is_none() {
+                            return Err(CANCELED);
                         }
-                    };
-                    match insert.await {
-                        Ok(reply) if reply.is_null() => {
-                            *progress.ticket.lock().unwrap() = None;
-                            Ok(())
+                        if !pane.enqueue(Queued::Attachment(None), cx) {
+                            return Err(REFUSED);
                         }
-                        Err(error) if error == wire::INSERT_UNCERTAIN || link.ensure_current().is_err() => Err(wire::INSERT_UNCERTAIN),
-                        _ => Err(REFUSED),
-                    }
-                }
-                Err(e) => Err(e),
-            };
+                        pane.attachment_run(&progress).expect("still current").publishing = true;
+                        cx.notify();
+                        Ok(())
+                    })
+                    .map_err(|_| CANCELED)?;
+                queued?;
+                let reply = ask(&link, Request::Publish { ticket: ticket.clone() }).await?;
+                if wire::verify_paths(&chat, &ticket, &files, &reply) { Ok(wire::paths(&chat, &ticket, &files)) } else { Err(REFUSED) }
+            }
+            .await;
             let _ = this.update(cx, |pane, cx| {
                 if pane.attachment_run(&progress).is_none() {
                     return;
                 }
-                if result.is_ok() {
-                    pane.follow_input();
+                match result {
+                    Ok(paths) => {
+                        if let Some(slot) = pane.queue.iter_mut().find_map(|queued| match queued {
+                            Queued::Attachment(slot) => Some(slot),
+                            _ => None,
+                        }) {
+                            *slot = Some(paths);
+                        }
+                    }
+                    Err(message) => {
+                        pane.cancel_attachment();
+                        pane.attachment = Some(Status::Error(message.into()));
+                    }
                 }
-                pane.attachment = result.err().map(|message| Status::Error(message.into()));
+                pane.drain_input(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn paste_attachment(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        let Some(Status::Running(run)) = &self.attachment else { return };
+        let current = self.shown && self.phase == Phase::Live(run.generation) && self.scope.same(&run.link);
+        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
+        if current && wire::paste_text(&paths, bracketed).is_some_and(|text| self.io.write_generation(&text, run.generation)) {
+            *run.progress.ticket.lock().unwrap() = None;
+            self.follow_input();
+            self.attachment = None;
+        } else {
+            self.attachment = Some(Status::Error(REFUSED.into()));
+        }
+        cx.notify();
     }
 
     fn attachment_run(&mut self, progress: &Arc<Progress>) -> Option<&mut Running> {
@@ -470,6 +495,7 @@ impl TermPane {
                         pane.attachment = None;
                     } else {
                         pane.cancel_attachment();
+                        pane.drain_input(cx);
                     }
                     cx.notify();
                 }))

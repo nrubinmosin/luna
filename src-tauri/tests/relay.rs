@@ -507,7 +507,14 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
         {"name":"same.txt","size":MAX_FILE}, {"name":"same.txt","size":MAX_FILE},
         {"name":"3.txt","size":MAX_FILE}, {"name":"4.txt","size":MAX_BATCH - 3 * MAX_FILE}
     ]);
-    let begin = |generation, files| json!({"op":"begin","chat":chat,"generation":generation,"files":files});
+    let mut nonce = 100u64;
+    let mut begin = |generation, files| {
+        nonce += 1;
+        json!({
+            "op":"begin","chat":chat,"generation":generation,"files":files,"ticket":format!("{nonce:032x}"),
+            "expires_ms":luna_window::guest_attachment::clock_ms() + 10_000
+        })
+    };
     ui.send(3, COMMAND, begin(generation + 1, files.clone()));
     assert!(ui.error(3).contains("destination chat ended"));
     ui.send(4, COMMAND, begin(generation, json!([{"name":"../foreign","size":1}])));
@@ -577,14 +584,23 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     ui.send(8, COMMAND, begin(generation, json!([{"name":"empty","size":0}])));
     waiting("begin");
     echo_stalled(&mut ui, "begin");
+    let mut queued = guest_ui();
+    let mut expired = begin(generation, json!([{"name":"expired","size":0}]));
+    expired["expires_ms"] = json!(luna_window::guest_attachment::clock_ms() + 1_000);
+    queued.send(2, COMMAND, expired.clone());
+    echo(&mut queued, "begin-waits-in-queue");
+    std::thread::sleep(Duration::from_millis(1_050));
     release("begin");
+    assert!(queued.error(2).contains("preparation expired"));
+    let stale = expired["ticket"].as_str().unwrap();
+    assert!(!chat_dir.join(format!(".pending-{stale}")).exists());
+    queued.input.take();
+    queued.wait();
     let aborted = ui.response(8)["ticket"].as_str().unwrap().to_owned();
     assert!(older.iter().all(|batch| batch.exists()));
-    ui.send(9, COMMAND, json!({"op":"ready","ticket":aborted}));
-    assert_eq!(ui.response(9)["paths"].as_array().unwrap().len(), 1);
     hold("scan");
     hold("publish");
-    ui.send(10, COMMAND, json!({"op":"insert","ticket":aborted,"bracketed":true}));
+    ui.send(10, COMMAND, json!({"op":"publish","ticket":aborted}));
     waiting("scan");
     echo_stalled(&mut ui, "scan");
     release("scan");
@@ -633,7 +649,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
             sequence += 1;
         }
     }
-    ui.send(sequence, COMMAND, json!({"op":"ready","ticket":ticket}));
+    ui.send(sequence, COMMAND, json!({"op":"publish","ticket":ticket}));
     let paths = ui.response(sequence)["paths"].as_array().unwrap().clone();
     let elapsed = started.elapsed();
     samples.sort_unstable();
@@ -644,15 +660,14 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
         samples.last().unwrap()
     );
     assert_ne!(paths[0], paths[1]);
-    sequence += 1;
-    ui.send(sequence, COMMAND, json!({"op":"insert","ticket":ticket,"bracketed":true}));
-    assert!(ui.response(sequence).is_null());
     let installed = chat_dir.join(&ticket);
     assert_eq!(fs::metadata(installed.join("1-same.txt")).unwrap().len(), MAX_FILE);
     assert_eq!(fs::metadata(installed.join("4-4.txt")).unwrap().len(), MAX_BATCH - 3 * MAX_FILE);
     assert_eq!(older.iter().filter(|batch| batch.exists()).count(), 9);
-    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"\r"}}));
     let expected = paths.iter().map(|path| format!("\x1b[200~{}\x1b[201~ ", path.as_str().unwrap())).collect::<String>();
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"wrong generation\r","generation":generation + 1}}));
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":expected,"generation":generation}}));
+    ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"\r"}}));
     let mut pasted = String::new();
     ui.find(|kind, frame| {
         if kind == 3 && frame["payload"]["id"] == chat {
@@ -660,10 +675,32 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
         }
         pasted.contains(&expected).then_some(())
     });
+    assert!(!pasted.contains("wrong generation"));
+
+    sequence += 1;
+    ui.send(sequence, COMMAND, begin(generation, json!([{"name":"never-pasted","size":0}])));
+    let abandoned = ui.response(sequence)["ticket"].as_str().unwrap().to_owned();
+    sequence += 1;
+    ui.send(sequence, COMMAND, json!({"op":"publish","ticket":abandoned}));
+    assert_eq!(ui.response(sequence)["paths"].as_array().unwrap().len(), 1);
+    assert!(chat_dir.join(&abandoned).exists());
+    sequence += 1;
+    ui.send(sequence, COMMAND, json!({"op":"cancel","ticket":abandoned}));
+    assert!(ui.response(sequence).is_null());
+    assert!(!chat_dir.join(&abandoned).exists());
+
+    let added = installed.join("added-by-agent");
+    fs::write(&added, b"an edited attachment batch").unwrap();
+    guest.own(&added, 0o644);
+    let outside = guest.dir.join("keep-after-delete");
+    fs::write(&outside, b"keep").unwrap();
+    std::os::unix::fs::symlink(&outside, installed.join("do-not-follow")).unwrap();
+    guest.own(&installed, 0o555);
     sequence += 1;
     ui.send(sequence, "delete_session", json!({"id":chat}));
     assert!(ui.response(sequence)["removing"].is_boolean());
     assert!(!chat_dir.exists());
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
     ui.send(sequence + 1, "shutdown", json!({}));
     ui.wait();
 }

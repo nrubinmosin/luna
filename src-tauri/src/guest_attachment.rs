@@ -4,7 +4,7 @@ use crate::held::Dir;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use luna_window::guest_attachment::{self as wire, Item, Reply, Request};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -55,8 +55,7 @@ type CallResult = Result<Value, String>;
 type Answer = Box<dyn FnOnce(CallResult) + Send>;
 
 enum Work {
-    Call { client: Arc<Client>, args: Value, answer: Answer },
-    Cancel { answer: Answer },
+    Call { client: Arc<Client>, args: Value, deadline: Option<Instant>, answer: Answer },
     Delete { chat: String, done: mpsc::Sender<()> },
 }
 
@@ -69,17 +68,21 @@ fn work(receive: Receiver<Work>) {
         let next = receive.recv_timeout(Duration::from_secs(2));
         reap(&mut active);
         match next {
-            Ok(Work::Call { client, args, answer }) => {
-                let result = call(&mut active, client, args).and_then(|reply| serde_json::to_value(reply).map_err(|e| e.to_string()));
+            Ok(Work::Call { client, args, deadline, answer }) => {
+                let begin = deadline.and_then(|_| args["ticket"].as_str().map(str::to_owned));
+                let result = call(&mut active, client.clone(), args, deadline)
+                    .and_then(|reply| serde_json::to_value(reply).map_err(|e| e.to_string()));
+                if let Some(ticket) = begin.filter(|_| result.is_err()) {
+                    client.release(&ticket);
+                }
                 answer(result);
             }
-            Ok(Work::Cancel { answer }) => answer(Ok(Value::Null)),
             Ok(Work::Delete { chat, done }) => {
                 active.retain(|_, entry| entry.transfer.chat != chat);
                 let remove = || {
                     let Some(root) = root(false)? else { return Ok(()) };
-                    let Some(dir) = root.private_child(&chat, false)? else { return Ok(()) };
-                    root.remove_tree(&chat, Some(&dir.id()?))?;
+                    let Some(dir) = root.attachment_child(&chat)? else { return Ok(()) };
+                    root.remove_attachment_tree(&chat, &dir.id()?)?;
                     Ok::<_, io::Error>(())
                 };
                 if remove().is_err() {
@@ -101,12 +104,13 @@ struct Client {
 struct ClientState {
     connected: bool,
     ticket: Option<String>,
+    canceled: VecDeque<String>,
 }
 
 impl Client {
     fn register(&self, ticket: &str) -> bool {
         let mut state = self.state.lock().unwrap();
-        if !state.connected {
+        if !state.connected || state.ticket.is_some() || state.canceled.iter().any(|past| past == ticket) {
             return false;
         }
         state.ticket = Some(ticket.to_owned());
@@ -117,17 +121,24 @@ impl Client {
         self.state.lock().unwrap().ticket.as_deref() == Some(ticket)
     }
 
-    // Cancel and Insert compete for this ticket. The worker does all disk
-    // work before claiming it, so neither the reader nor disconnect can wait
-    // on storage, and a canceled ticket cannot make a late PTY write.
-    fn release(&self, ticket: &str) -> bool {
+    // Revoke a queued or currently staging Begin without waiting for disk.
+    fn release(&self, ticket: &str) {
         let mut state = self.state.lock().unwrap();
         if state.ticket.as_deref() == Some(ticket) {
             state.ticket = None;
-            true
-        } else {
-            false
         }
+    }
+
+    fn cancel(&self, ticket: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.ticket.as_deref() == Some(ticket) {
+            state.ticket = None;
+        }
+        // A window can send Cancel before its background Begin reaches us.
+        if state.canceled.len() == QUEUE {
+            state.canceled.pop_front();
+        }
+        state.canceled.push_back(ticket.to_owned());
     }
 }
 
@@ -137,23 +148,33 @@ impl Connection {
     pub(crate) fn new() -> Self {
         Self(Arc::new(Client {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
-            state: Mutex::new(ClientState { connected: true, ticket: None }),
+            state: Mutex::new(ClientState { connected: true, ticket: None, canceled: VecDeque::new() }),
         }))
     }
 
     pub(crate) fn submit(&self, args: Value, answer: impl FnOnce(CallResult) + Send + 'static) -> Result<(), String> {
-        let is_cancel = args["op"] == "cancel" && args.as_object().is_some_and(|fields| fields.len() == 2);
-        let answer = Box::new(answer);
-        let work = if let Some(ticket) = args["ticket"].as_str().filter(|ticket| is_cancel && wire::valid_ticket(ticket)) {
-            if !self.0.release(ticket) {
-                return Err("The attachment transfer is no longer active.".into());
+        let ticket = args["ticket"].as_str().filter(|ticket| wire::valid_ticket(ticket)).ok_or("Invalid attachment ticket.")?.to_owned();
+        let deadline = match args["op"].as_str() {
+            Some("begin") => {
+                let left = args["expires_ms"].as_u64().unwrap_or_default().saturating_sub(wire::clock_ms());
+                if left == 0 || !self.0.register(&ticket) {
+                    return Err("The attachment preparation expired.".into());
+                }
+                Some(Instant::now() + Duration::from_millis(left).min(wire::BEGIN_WAIT))
             }
-            // The reader revoked the ticket. The worker reaps it before replying.
-            Work::Cancel { answer }
-        } else {
-            Work::Call { client: self.0.clone(), args, answer }
+            Some("cancel") if args.as_object().is_some_and(|fields| fields.len() == 2) => {
+                self.0.cancel(&ticket);
+                None
+            }
+            _ => None,
         };
-        worker().try_send(work).map_err(|_| "The environment's attachment worker is busy.".into())
+        let work = Work::Call { client: self.0.clone(), args, deadline, answer: Box::new(answer) };
+        worker().try_send(work).map_err(|_| {
+            if deadline.is_some() {
+                self.0.release(&ticket);
+            }
+            "The environment's attachment worker is busy.".into()
+        })
     }
 }
 
@@ -176,60 +197,101 @@ impl Drop for Active {
     }
 }
 
-fn reap(active: &mut BTreeMap<u64, Active>) {
+fn reap(active: &mut BTreeMap<(u64, String), Active>) {
     active.retain(|_, entry| {
-        let t = &entry.transfer;
-        entry.client.owns(&t.ticket) && !t.expired() && t.session_live()
+        let t = &mut entry.transfer;
+        if t.keep {
+            let state = entry.client.state.lock().unwrap();
+            if state.canceled.iter().any(|ticket| ticket == &t.ticket) {
+                t.keep = false;
+                return false;
+            }
+            state.connected && t.heard.elapsed() < MAX_AGE
+        } else {
+            entry.client.owns(&t.ticket) && !t.expired() && t.session_live()
+        }
     });
 }
 
-fn call(active: &mut BTreeMap<u64, Active>, client: Arc<Client>, args: Value) -> Result<Reply, String> {
+fn call(
+    active: &mut BTreeMap<(u64, String), Active>,
+    client: Arc<Client>,
+    args: Value,
+    deadline: Option<Instant>,
+) -> Result<Reply, String> {
     let id = client.id;
-    let request = serde_json::from_value(args).map_err(|_| {
-        active.remove(&id);
-        "Invalid attachment request."
-    })?;
+    let request = serde_json::from_value(args).map_err(|_| "Invalid attachment request.")?;
     if !client.state.lock().unwrap().connected {
         return Err("The attachment connection closed.".into());
     }
+    if let Request::Cancel { ticket } = request {
+        if let Some(mut entry) = active.remove(&(id, ticket)) {
+            entry.transfer.keep = false;
+        }
+        return Ok(Reply::Done);
+    }
     let _maintenance = crate::environments::update::guest_command()?;
     let (ticket, action) = match request {
-        Request::Begin { chat, generation, files } => {
-            if active.len() >= MAX_ACTIVE || active.contains_key(&id) {
-                return Err("Another attachment transfer is in progress.".into());
+        Request::Begin { chat, generation, files, ticket, .. } => {
+            let canceled = || deadline.is_none_or(|deadline| Instant::now() >= deadline) || !client.owns(&ticket);
+            let begin = || {
+                if canceled() {
+                    return Err("The attachment preparation expired.".into());
+                }
+                if active.values().filter(|entry| !entry.transfer.keep).count() >= MAX_ACTIVE {
+                    return Err("Another attachment transfer is in progress.".into());
+                }
+                let transfer = Transfer::begin(chat, generation, files, ticket.clone(), &canceled)?;
+                if !transfer.session_live() || canceled() {
+                    return Err("The attachment destination closed during preparation.".into());
+                }
+                Ok(transfer)
+            };
+            match begin() {
+                Ok(transfer) => {
+                    active.insert((id, ticket.clone()), Active { client, transfer });
+                    return Ok(Reply::Begun { ticket });
+                }
+                Err(error) => {
+                    client.release(&ticket);
+                    return Err(error);
+                }
             }
-            let transfer = Transfer::begin(chat, generation, files)?;
-            let ticket = transfer.ticket.clone();
-            if !transfer.session_live() || !client.register(&ticket) {
-                return Err("The attachment destination closed during preparation.".into());
-            }
-            active.insert(id, Active { client, transfer });
-            return Ok(Reply::Begun { ticket });
         }
         Request::Chunk { ticket, index, data } => (ticket, Action::Chunk(index, data)),
-        Request::Ready { ticket } => (ticket, Action::Ready),
-        Request::Insert { ticket, bracketed } => (ticket, Action::Insert(bracketed)),
+        Request::Publish { ticket } => (ticket, Action::Publish),
         Request::Cancel { .. } => return Err("Invalid attachment ticket.".into()),
     };
-    if !client.owns(&ticket) || active.get(&id).is_none_or(|entry| entry.transfer.ticket != ticket) {
+    let key = (id, ticket);
+    if !client.owns(&key.1) || active.get(&key).is_none_or(|entry| entry.transfer.keep) {
         return Err("The attachment transfer is no longer active.".into());
     }
-    let mut entry = active.remove(&id).expect("checked by the worker");
+    let mut entry = active.remove(&key).expect("checked by the worker");
     let transfer = &mut entry.transfer;
     let reply = match action {
         Action::Chunk(index, data) => transfer.chunk(index, &data)?,
-        Action::Ready => transfer.ready()?,
-        Action::Insert(bracketed) => return transfer.insert(&client, bracketed),
+        Action::Publish => {
+            let reply = transfer.publish(&client)?;
+            client.release(&key.1);
+            if active.values().filter(|entry| entry.transfer.keep).count() >= MAX_BATCHES {
+                if let Some((oldest, _)) =
+                    active.iter().filter(|(_, entry)| entry.transfer.keep).min_by_key(|(_, entry)| entry.transfer.heard)
+                {
+                    let oldest = oldest.clone();
+                    active.remove(&oldest);
+                }
+            }
+            reply
+        }
     };
     transfer.heard = Instant::now();
-    active.insert(id, entry);
+    active.insert(key, entry);
     Ok(reply)
 }
 
 enum Action {
     Chunk(usize, String),
-    Ready,
-    Insert(bool),
+    Publish,
 }
 
 struct Receiving {
@@ -247,7 +309,6 @@ struct Transfer {
     stage_id: String,
     files: Vec<Item>,
     receiving: Vec<Receiving>,
-    ready: bool,
     keep: bool,
     started: Instant,
     heard: Instant,
@@ -265,7 +326,7 @@ fn warn(message: &str) {
 }
 
 impl Transfer {
-    fn begin(chat: String, generation: u64, files: Vec<Item>) -> Result<Self, String> {
+    fn begin(chat: String, generation: u64, files: Vec<Item>, ticket: String, canceled: &impl Fn() -> bool) -> Result<Self, String> {
         if !wire::valid_chat(&chat) || !crate::pty::manager().attachment_session(&chat, generation) {
             return Err("The attachment destination chat ended.".into());
         }
@@ -275,15 +336,18 @@ impl Transfer {
         }
         #[cfg(luna_test)]
         pause_store("begin");
+        if canceled() {
+            return Err("The attachment preparation expired.".into());
+        }
         let root = disk(root(true))?.ok_or("Missing attachments folder.")?;
-        Self::stage(&root, chat, generation, files, size)
+        Self::stage(&root, chat, generation, files, size, ticket)
     }
 
-    fn stage(root: &Dir, chat: String, generation: u64, files: Vec<Item>, size: u64) -> Result<Self, String> {
+    fn stage(root: &Dir, chat: String, generation: u64, files: Vec<Item>, size: u64, ticket: String) -> Result<Self, String> {
         let chat_dir = disk(root.private_child(&chat, true))?.ok_or("Missing chat attachments folder.")?;
-        let ticket = crate::secret::random_hex(16);
         let stage = format!("{STAGE}{ticket}");
-        let dir = disk(chat_dir.private_child(&stage, true))?.ok_or("Missing attachment staging folder.")?;
+        disk(chat_dir.create_private_directory(&stage))?;
+        let dir = disk(chat_dir.private_child(&stage, false))?.ok_or("Missing attachment staging folder.")?;
         let stage_id = disk(dir.id())?;
         let now = Instant::now();
         let mut transfer = Self {
@@ -296,7 +360,6 @@ impl Transfer {
             stage_id,
             files,
             receiving: Vec::new(),
-            ready: false,
             keep: false,
             started: now,
             heard: now,
@@ -317,7 +380,7 @@ impl Transfer {
     }
 
     fn chunk(&mut self, index: usize, encoded: &str) -> Result<Reply, String> {
-        if self.ready || encoded.is_empty() || encoded.len() > wire::CHUNK.div_ceil(3) * 4 {
+        if encoded.is_empty() || encoded.len() > wire::CHUNK.div_ceil(3) * 4 {
             return Err("Invalid attachment chunk.".into());
         }
         let file = self.receiving.get_mut(index).ok_or("Invalid attachment index.")?;
@@ -330,20 +393,11 @@ impl Transfer {
         Ok(Reply::Done)
     }
 
-    fn ready(&mut self) -> Result<Reply, String> {
+    fn publish(&mut self, client: &Client) -> Result<Reply, String> {
         if self.receiving.iter().any(|f| f.left != 0) {
             return Err("The environment did not receive every attachment byte.".into());
         }
-        self.ready = true;
-        Ok(Reply::Ready { paths: wire::paths(&self.chat, &self.ticket, &self.files) })
-    }
-
-    fn insert(&mut self, client: &Client, bracketed: bool) -> Result<Reply, String> {
-        if !self.ready {
-            return Err("The attachment transfer is incomplete.".into());
-        }
         let paths = wire::paths(&self.chat, &self.ticket, &self.files);
-        let text = wire::paste_text(&paths, bracketed).ok_or("Invalid attachment paths.")?;
         let root = disk(root(false))?.ok_or("Missing attachments folder.")?;
         let batches = disk(scan(&root))?;
         #[cfg(luna_test)]
@@ -354,29 +408,28 @@ impl Transfer {
         }
         disk(self.chat_dir.rename_child_dir(&self.stage, &self.ticket, &self.stage_id))?;
         self.stage.clone_from(&self.ticket);
-        if !client.release(&self.ticket) {
+        if !client.owns(&self.ticket) {
             return Err(stopped());
         }
-        crate::pty::write_attachment_paste(self.chat.clone(), self.generation, text)?;
         self.keep = true;
-        // Only a published batch whose paste reached its PTY can evict others.
         make_room(&root, batches, QUOTA - self.size, MAX_BATCHES - 1);
-        Ok(Reply::Done)
+        Ok(Reply::Published { paths })
     }
 }
 
 impl Drop for Transfer {
     fn drop(&mut self) {
-        if !self.keep && self.chat_dir.remove_tree(&self.stage, Some(&self.stage_id)).is_err() {
+        if !self.keep && self.chat_dir.remove_attachment_tree(&self.stage, &self.stage_id).is_err() {
             warn("Unable to remove attachment staging files.");
         }
     }
 }
 
-fn each_private(
+fn each_directory(
     parent: &Dir,
     accepts: impl Fn(&str) -> bool,
     ignore: impl Fn(&str) -> bool,
+    private: bool,
     mut visit: impl FnMut(&str, &Dir) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut skipped = false;
@@ -392,10 +445,11 @@ fn each_private(
             skipped = true;
             continue;
         }
-        match parent.private_child(name, false) {
-            Ok(Some(dir)) => skipped |= visit(name, &dir).is_err(),
+        let child = if private { parent.private_child(name, false) } else { parent.attachment_child(name) };
+        match child {
+            Ok(Some(dir)) if parent.same_mount(&dir).unwrap_or(false) => skipped |= visit(name, &dir).is_err(),
             Ok(None) => {}
-            Err(_) => skipped = true,
+            _ => skipped = true,
         }
     }
     if skipped {
@@ -408,44 +462,15 @@ fn pending(name: &str) -> bool {
     name.strip_prefix(STAGE).is_some_and(wire::valid_ticket)
 }
 
-fn batch_size(batch: &Dir, staging: bool) -> io::Result<u64> {
-    let entries = batch.child_names()?;
-    let invalid = || io::Error::other("Invalid batch contents");
-    if entries.len() > wire::MAX_FILES || (entries.is_empty() && !staging) {
-        return Err(invalid());
-    }
-    let mut size = 0;
-    let mut seen = 0u32;
-    for entry in &entries {
-        let file = entry.to_str().ok_or_else(invalid)?;
-        let (index, name) = file.split_once('-').ok_or_else(invalid)?;
-        let index = index.parse::<usize>().ok().filter(|i| (1..=entries.len()).contains(i)).ok_or_else(invalid)?;
-        let bit = 1 << (index - 1);
-        if seen & bit != 0 || wire::clean_name(name) != name || wire::file_name(index - 1, name) != file {
-            return Err(invalid());
-        }
-        seen |= bit;
-        let bytes = batch.private_file_len(file)?;
-        if bytes > wire::MAX_FILE {
-            return Err(invalid());
-        }
-        size += bytes;
-    }
-    if size > wire::MAX_BATCH {
-        return Err(invalid());
-    }
-    Ok(size)
-}
-
 fn sweep(root: &Dir) -> io::Result<()> {
-    each_private(
+    each_directory(
         root,
         wire::valid_chat,
         |_| false,
+        false,
         |_, chat| {
-            each_private(chat, pending, wire::valid_ticket, |name, stage| {
-                batch_size(stage, true)?;
-                chat.remove_tree(name, Some(&stage.id()?))?;
+            each_directory(chat, pending, wire::valid_ticket, true, |name, stage| {
+                chat.remove_attachment_tree(name, &stage.id()?)?;
                 Ok(())
             })
         },
@@ -465,18 +490,22 @@ fn scan(root: &Dir) -> io::Result<Vec<Batch>> {
     #[cfg(luna_test)]
     pause_store("scan");
     let mut batches = Vec::new();
-    each_private(
+    each_directory(
         root,
         wire::valid_chat,
         |_| false,
+        false,
         |chat, dir| {
-            each_private(dir, wire::valid_ticket, pending, |name, batch| {
+            each_directory(dir, wire::valid_ticket, pending, false, |name, batch| {
                 batches.push(Batch {
                     modified: batch.modified()?,
                     chat: chat.into(),
                     name: name.into(),
                     id: batch.id()?,
-                    size: batch_size(batch, false)?,
+                    size: batch.attachment_bytes().unwrap_or_else(|_| {
+                        warn("Unable to measure all files in an attachment batch.");
+                        QUOTA
+                    }),
                 });
                 Ok(())
             })
@@ -494,13 +523,15 @@ fn make_room(root: &Dir, batches: Vec<Batch>, limit: u64, max_batches: usize) {
             break;
         }
         let remove = || {
-            let Some(chat) = root.private_child(&batch.chat, false)? else { return Ok(()) };
-            let Some(dir) = chat.private_child(&batch.name, false)? else { return Ok(()) };
+            let Some(chat) = root.attachment_child(&batch.chat)? else { return Ok(()) };
+            let Some(dir) = chat.attachment_child(&batch.name)? else { return Ok(()) };
+            if !root.same_mount(&chat)? || !chat.same_mount(&dir)? {
+                return Err(io::Error::other("Mounted attachment batch"));
+            }
             if dir.id()? != batch.id {
                 return Err(io::Error::other("Replaced batch"));
             }
-            batch_size(&dir, false)?;
-            chat.remove_tree(&batch.name, Some(&batch.id))?;
+            chat.remove_attachment_tree(&batch.name, &batch.id)?;
             Ok::<_, io::Error>(())
         };
         if remove().is_err() {
@@ -530,7 +561,7 @@ mod tests {
     use super::*;
 
     fn stage(root: &Dir, chat: &str, size: u64) -> Transfer {
-        Transfer::stage(root, chat.into(), 7, vec![Item { name: "photo.png".into(), size }], size).unwrap()
+        Transfer::stage(root, chat.into(), 7, vec![Item { name: "photo.png".into(), size }], size, crate::secret::random_hex(16)).unwrap()
     }
 
     #[test]
@@ -541,12 +572,12 @@ mod tests {
         assert!(transfer.chunk(1, "AQ==").is_err());
         assert!(transfer.chunk(0, "AAAAAAAB").is_err());
         assert!(transfer.chunk(0, "AQ==").is_ok());
-        assert!(transfer.ready().is_err());
         let connection = Connection::new();
         let stage = temp.path().join("chat").join(&transfer.stage);
         let client = connection.0.clone();
         assert!(client.register(&transfer.ticket));
-        let mut active = BTreeMap::from([(client.id, Active { client, transfer })]);
+        assert!(transfer.publish(&client).is_err());
+        let mut active = BTreeMap::from([((client.id, transfer.ticket.clone()), Active { client, transfer })]);
         drop(connection);
         reap(&mut active);
         assert!(!stage.exists());
@@ -583,29 +614,33 @@ mod tests {
     fn guest_attachment_scans_and_sweeps_past_foreign_entries() {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, PermissionsExt};
         let temp = tempfile::tempdir().unwrap();
         let root = Dir::open_itself(temp.path()).unwrap();
         let invalid = OsStr::from_bytes(b"\xff");
         std::fs::write(temp.path().join(invalid), b"keep").unwrap();
         symlink(temp.path(), temp.path().join("linked")).unwrap();
-        let mut bad = stage(&root, "chat", 0);
-        let bad_name = temp.path().join("chat").join(&bad.stage);
-        std::fs::write(bad_name.join(invalid), b"keep").unwrap();
+        let mut edited = stage(&root, "chat", 0);
+        edited.chat_dir.rename_child_dir(&edited.stage, &edited.ticket, &edited.stage_id).unwrap();
+        let batch = temp.path().join("chat").join(&edited.ticket);
+        std::fs::write(batch.join(invalid), b"keep").unwrap();
+        std::fs::set_permissions(batch.join("1-photo.png"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&batch, std::fs::Permissions::from_mode(0o555)).unwrap();
         let mut stale = stage(&root, "chat", 0);
         let stale_name = temp.path().join("chat").join(&stale.stage);
         let mut valid = stage(&root, "chat", 0);
         valid.chat_dir.rename_child_dir(&valid.stage, &valid.ticket, &valid.stage_id).unwrap();
-        bad.keep = true;
+        edited.keep = true;
         stale.keep = true;
         valid.keep = true;
         sweep(&root).unwrap();
         assert!(!stale_name.exists());
-        assert!(bad_name.exists());
-        bad.chat_dir.rename_child_dir(&bad.stage, &bad.ticket, &bad.stage_id).unwrap();
         symlink(temp.path(), temp.path().join("chat").join("9".repeat(32))).unwrap();
-        assert_eq!(scan(&root).unwrap().len(), 1);
-        assert!(temp.path().join("chat").join(&bad.ticket).join(invalid).exists());
+        let batches = scan(&root).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches.iter().find(|entry| entry.name == edited.ticket).unwrap().size, 4);
+        make_room(&root, batches, 0, 0);
+        assert!(!batch.exists());
         assert!(temp.path().join("linked").is_symlink());
     }
 

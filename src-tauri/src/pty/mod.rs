@@ -32,11 +32,9 @@ pub(crate) use spawn::test_output_wire;
 mod stand_in;
 mod start;
 
-#[cfg(target_os = "linux")]
-pub(crate) use control::write_attachment_paste;
 pub(crate) use control::{
     delete_session, kill_orphan, kill_session, kill_tree, orphan_live, orphan_sessions, resize_session, stop_all_sessions,
-    update_called_off, write_session, KeyHold, GRACE, REMOVAL_WAIT,
+    update_called_off, write_for, KeyHold, GRACE, REMOVAL_WAIT,
 };
 pub(crate) use folder::folder_refusal;
 pub(crate) use probe::{

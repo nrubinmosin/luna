@@ -9,7 +9,7 @@ pub const MAX_FILE: u64 = 32 << 20;
 pub const MAX_FILES: usize = 20;
 pub const MAX_BATCH: u64 = 100 << 20;
 pub const CHUNK: usize = 64 << 10;
-pub const INSERT_UNCERTAIN: &str = "The paste may have arrived. Check the chat before you try again.";
+pub const BEGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_NAME: usize = 120;
 const ROOT: &str = "/home/agent/.luna/attachments";
 
@@ -23,10 +23,9 @@ pub struct Item {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Begin { chat: String, generation: u64, files: Vec<Item> },
+    Begin { chat: String, generation: u64, files: Vec<Item>, ticket: String, expires_ms: u64 },
     Chunk { ticket: String, index: usize, data: String },
-    Ready { ticket: String },
-    Insert { ticket: String, bracketed: bool },
+    Publish { ticket: String },
     Cancel { ticket: String },
 }
 
@@ -34,14 +33,14 @@ pub enum Request {
 #[serde(untagged, deny_unknown_fields)]
 pub enum Reply {
     Begun { ticket: String },
-    Ready { paths: Vec<String> },
+    Published { paths: Vec<String> },
     Done,
 }
 
 pub fn valid_reply(value: &Value) -> bool {
     match Reply::deserialize(value) {
         Ok(Reply::Begun { ticket }) => valid_ticket(&ticket),
-        Ok(Reply::Ready { paths }) => {
+        Ok(Reply::Published { paths }) => {
             !paths.is_empty() && paths.len() <= MAX_FILES && paths.iter().all(|p| p.len() <= 400 && p.starts_with(ROOT))
         }
         Ok(Reply::Done) => true,
@@ -100,7 +99,11 @@ pub fn paths(chat: &str, ticket: &str, files: &[Item]) -> Vec<String> {
 }
 
 pub fn verify_paths(chat: &str, ticket: &str, files: &[Item], reply: &Reply) -> bool {
-    matches!(reply, Reply::Ready { paths: proposed } if valid_chat(chat) && valid_ticket(ticket) && *proposed == paths(chat, ticket, files))
+    matches!(reply, Reply::Published { paths: proposed } if valid_chat(chat) && valid_ticket(ticket) && *proposed == paths(chat, ticket, files))
+}
+
+pub fn clock_ms() -> u64 {
+    std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64
 }
 
 /// Separate paste events let CLIs recognize each image path by itself.
@@ -137,11 +140,11 @@ mod tests {
         assert_eq!(files[0].name, "a___201_.png");
         let ticket = "1".repeat(32);
         let expected = paths("chat-1", &ticket, &files);
-        assert!(verify_paths("chat-1", &ticket, &files, &Reply::Ready { paths: expected.clone() }));
+        assert!(verify_paths("chat-1", &ticket, &files, &Reply::Published { paths: expected.clone() }));
         for forged in
             ["/tmp/a.png", "/home/agent/.luna/attachments/chat-1/../a.png", "a\x1b[201~", "/home/agent/.luna/attachments/other/a.png"]
         {
-            assert!(!verify_paths("chat-1", &ticket, &files, &Reply::Ready { paths: vec![forged.into(), expected[1].clone()] }));
+            assert!(!verify_paths("chat-1", &ticket, &files, &Reply::Published { paths: vec![forged.into(), expected[1].clone()] }));
         }
         assert!(!valid_chat("../chat"));
         assert!(!valid_reply(&serde_json::json!({"paths": [], "clipboard": true})));

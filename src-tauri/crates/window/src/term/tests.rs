@@ -92,9 +92,7 @@ fn open(cx: &mut TestAppContext) -> Pane<'_> {
 
 mod attachments {
     use super::*;
-    use crate::guest_attachment::{CHUNK, COMMAND, INSERT_UNCERTAIN, Item, paths};
-
-    const TICKET: &str = "0123456789abcdef0123456789abcdef";
+    use crate::guest_attachment::{CHUNK, COMMAND, Item, paths};
 
     fn guest(cx: &mut TestAppContext) -> Pane<'_> {
         let host = FakeHost::new();
@@ -124,18 +122,26 @@ mod attachments {
             self.cx.run_until_parked();
         }
 
+        fn ticket(&self) -> String {
+            self.host.calls_of(COMMAND).into_iter().rev().find(|call| call["op"] == "begin").unwrap()["ticket"].as_str().unwrap().into()
+        }
+
+        fn begin_reply(&mut self) {
+            self.attachment_reply(json!({"ticket": self.ticket()}));
+        }
+
+        fn photo_paths(&self, size: u64) -> Value {
+            json!({"paths": paths("s1", &self.ticket(), &[Item { name: "image.png".into(), size }])})
+        }
+
         fn upload_one_byte(&mut self) {
             self.paste_picture(1);
             assert_eq!(self.attachment_ops(), ["begin"]);
-            self.attachment_reply(json!({"ticket":TICKET}));
+            self.begin_reply();
             assert_eq!(self.attachment_ops(), ["begin", "chunk"]);
             self.attachment_reply(Value::Null);
-            assert_eq!(self.attachment_ops(), ["begin", "chunk", "ready"]);
+            assert_eq!(self.attachment_ops(), ["begin", "chunk", "publish"]);
         }
-    }
-
-    fn photo_paths(size: u64) -> Value {
-        json!({"paths": paths("s1", TICKET, &[Item { name: "image.png".into(), size }])})
     }
 
     #[gpui::test]
@@ -143,13 +149,11 @@ mod attachments {
         let mut p = guest(cx);
         p.output(b"\x1b[?2004h");
         p.paste_picture(2 * CHUNK);
-        assert_eq!(
-            p.host.calls_of(COMMAND)[0],
-            json!({
-                "op":"begin", "chat":"s1", "generation":1, "files":[{"name":"image.png","size":2 * CHUNK}]
-            })
-        );
-        p.attachment_reply(json!({"ticket":TICKET}));
+        let begin = &p.host.calls_of(COMMAND)[0];
+        assert_eq!(begin["chat"], "s1");
+        assert_eq!(begin["generation"], 1);
+        assert_eq!(begin["files"], json!([{"name":"image.png","size":2 * CHUNK}]));
+        p.begin_reply();
         p.attachment_reply(Value::Null);
         assert!(p.attachment_notice().unwrap().contains("50%"));
         p.paste_picture(1);
@@ -162,9 +166,15 @@ mod attachments {
         p.cx.run_until_parked();
         assert_eq!(p.take(), "\x1b[200~typing stays live\x1b[201~");
         p.attachment_reply(Value::Null);
-        p.attachment_reply(photo_paths(2 * CHUNK as u64));
-        assert_eq!(p.host.calls_of(COMMAND).last().unwrap(), &json!({"op":"insert","ticket":TICKET,"bracketed":true}));
-        p.attachment_reply(Value::Null);
+        p.cx.simulate_keystrokes("enter");
+        assert!(p.take().is_empty(), "Enter waits for publication");
+        let published = p.photo_paths(2 * CHUNK as u64);
+        p.attachment_reply(published.clone());
+        let keys = p.take_all();
+        assert_eq!(keys[0]["generation"], 1);
+        let path = published["paths"][0].as_str().unwrap();
+        assert_eq!(keys[0]["data"], format!("\x1b[200~{path}\x1b[201~ "));
+        assert_eq!(keys[1]["data"], "\r");
         assert!(p.attachment_notice().is_none());
     }
 
@@ -177,23 +187,35 @@ mod attachments {
         p.cx.simulate_click(cancel, Modifiers::none());
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "cancel"]);
-        p.attachment_reply(photo_paths(1));
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        p.attachment_reply(p.photo_paths(1));
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
         p.attachment_reply(Value::Null);
     }
 
     #[gpui::test]
-    fn guest_attachment_cancels_the_ticket_returned_after_cancel(cx: &mut TestAppContext) {
+    fn guest_attachment_cancels_an_unanswered_begin(cx: &mut TestAppContext) {
         let mut p = guest(cx);
         p.paste_picture(1);
         p.view.update(p.cx, |pane, _| pane.cancel_attachment());
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
-        p.attachment_reply(json!({"ticket":TICKET}));
         assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
+        assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());
+    }
+
+    #[gpui::test]
+    fn guest_attachment_revokes_a_begin_that_times_out(cx: &mut TestAppContext) {
+        let mut p = guest(cx);
+        p.paste_picture(1);
+        assert_eq!(p.attachment_ops(), ["begin"]);
+        p.cx.executor().advance_clock(crate::guest_attachment::BEGIN_WAIT);
+        p.cx.run_until_parked();
+        assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
+        assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());
+        assert!(p.take().is_empty());
     }
 
     #[gpui::test]
@@ -203,17 +225,28 @@ mod attachments {
         p.reattach(demo::attached("", 2));
         assert_eq!(p.phase(), Phase::Live(2));
         assert!(p.attachment_notice().is_none());
-        p.attachment_reply(photo_paths(1));
+        p.attachment_reply(p.photo_paths(1));
         p.attachment_reply(Value::Null); // Cancel
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
 
         p.paste_picture(1);
-        p.attachment_reply(json!({"ticket":TICKET}));
+        p.begin_reply();
         p.view.update(p.cx, |pane, cx| pane.set_shown(false, cx));
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
         p.attachment_reply(Value::Null); // Chunk
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "cancel", "begin", "chunk", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel", "begin", "chunk", "cancel"]);
+        p.view.update(p.cx, |pane, cx| pane.set_shown(true, cx));
+        assert_eq!(p.attachment_notice().as_deref(), Some("Attachment canceled because the chat left the board."));
+        assert!(
+            p.host
+                .desktop
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.title.contains("Attachment canceled because the chat left the board."))
+        );
     }
 
     #[gpui::test]
@@ -224,9 +257,40 @@ mod attachments {
         p.core(LinkState::Down);
         p.host.reconnect(3);
         p.core(LinkState::Up);
-        p.attachment_reply(photo_paths(1));
+        p.attachment_reply(p.photo_paths(1));
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready"]);
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+    }
+
+    #[gpui::test]
+    fn guest_attachment_clipboard_lock_outlives_timeout_and_repeat_does_not_read(cx: &mut TestAppContext) {
+        let mut p = guest(cx);
+        *p.host.desktop.reads.lock().unwrap() = Some(Vec::new());
+        let keystroke = Keystroke::parse("ctrl-v").unwrap();
+        p.cx.simulate_event(KeyDownEvent { keystroke, is_held: true, prefer_character_input: false });
+        assert!(p.host.desktop.reads.lock().unwrap().as_ref().unwrap().is_empty());
+        p.cx.simulate_keystrokes("ctrl-v");
+        let original = p.host.desktop.reads.lock().unwrap().as_mut().unwrap().pop().unwrap();
+        p.cx.executor().advance_clock(super::super::CLIPBOARD_WAIT);
+        p.cx.run_until_parked();
+
+        p.cx.simulate_keystrokes("ctrl-v");
+        let other = p.host.desktop.reads.lock().unwrap().as_mut().unwrap().pop().unwrap();
+        other.send(Clip::Png(vec![0])).unwrap();
+        p.cx.run_until_parked();
+        assert!(p.attachment_notice().unwrap().contains("already in progress"));
+        assert!(p.attachment_ops().is_empty());
+
+        p.cx.simulate_keystrokes("ctrl-v");
+        let text = p.host.desktop.reads.lock().unwrap().as_mut().unwrap().pop().unwrap();
+        text.send(Clip::Text("text still works".into())).unwrap();
+        p.cx.run_until_parked();
+        assert_eq!(p.take(), "text still works");
+        original.send(Clip::Png(vec![0])).unwrap();
+        p.cx.run_until_parked();
+        p.host.desktop.reads.lock().unwrap().take();
+        p.paste_picture(1);
+        assert_eq!(p.attachment_ops(), ["begin"]);
     }
 
     #[gpui::test]
@@ -235,15 +299,14 @@ mod attachments {
         p.upload_one_byte();
         p.host.defer(cmd::ENSURE_CLAUDE_SESSION);
         p.view.update(p.cx, |pane, cx| pane.start(cx));
-        p.attachment_reply(photo_paths(1));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready"]);
+        p.attachment_reply(p.photo_paths(1));
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
         assert!(p.attachment_notice().is_some());
         assert!(p.host.resolve(cmd::ENSURE_CLAUDE_SESSION, Ok(demo::attached("", 1))));
         p.cx.run_until_parked();
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "insert"]);
-        p.attachment_reply(Value::Null);
+        assert!(p.take().contains("1-image.png"));
         assert!(p.attachment_notice().is_none());
     }
 
@@ -262,10 +325,10 @@ mod attachments {
         let text = p.host.desktop.reads.lock().unwrap().take().unwrap().pop().unwrap();
         text.send(Clip::Text("queued".into())).unwrap();
         p.cx.run_until_parked();
-        assert_eq!(p.take(), "queuedx");
-        p.attachment_reply(photo_paths(1));
-        p.attachment_reply(Value::Null);
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "insert"]);
+        assert!(p.take().is_empty());
+        p.attachment_reply(p.photo_paths(1));
+        assert!(p.take().ends_with("queuedx"));
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
         drop(elsewhere);
     }
 
@@ -273,9 +336,9 @@ mod attachments {
     fn guest_attachment_refuses_a_forged_path(cx: &mut TestAppContext) {
         let mut p = guest(cx);
         p.upload_one_byte();
-        p.attachment_reply(json!({"paths":[format!("/home/agent/.luna/attachments/other/{TICKET}/1-image.png")]}));
+        p.attachment_reply(json!({"paths":[format!("/home/agent/.luna/attachments/other/{}/1-image.png", p.ticket())]}));
         assert!(p.attachment_notice().unwrap().contains("could not receive"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
         assert!(p.take().is_empty());
     }
 
@@ -290,26 +353,11 @@ mod attachments {
         p.cx.run_until_parked();
         assert_eq!(p.host.calls_of(COMMAND)[0]["files"], json!([{"name":"selected.txt","size":5}]));
         std::fs::write(file, b"first and longer").unwrap();
-        p.attachment_reply(json!({"ticket":TICKET}));
+        p.begin_reply();
         assert_eq!(p.host.calls_of(COMMAND)[1]["data"], "Zmlyc3Q=");
         p.attachment_reply(Value::Null);
         assert_eq!(p.attachment_ops(), ["begin", "chunk", "cancel"]);
         assert!(p.attachment_notice().unwrap().contains("changed while Luna was reading"));
-    }
-
-    #[gpui::test]
-    fn guest_attachment_lost_insert_answer_says_the_paste_may_have_arrived(cx: &mut TestAppContext) {
-        let mut p = guest(cx);
-        p.upload_one_byte();
-        p.attachment_reply(photo_paths(1));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "ready", "insert"]);
-        p.host.disconnect();
-        p.core(LinkState::Down);
-        assert_eq!(p.attachment_notice().as_deref(), Some(INSERT_UNCERTAIN));
-        p.attachment_reply(Value::Null); // A late answer cannot clear the notice.
-        p.host.reconnect(3);
-        p.core(LinkState::Up);
-        assert_eq!(p.attachment_notice().as_deref(), Some(INSERT_UNCERTAIN));
     }
 }
 

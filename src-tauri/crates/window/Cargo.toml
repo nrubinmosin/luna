@@ -26,6 +26,7 @@ required-features = ["shots"]
 shots = ["dep:image", "gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
+getrandom = "0.4.3"
 # gpui-component 0.10.0 pins gpui-pre =0.3.12 (its Cargo.toml); the platform
 # crate is pinned to the same snapshot. gpui-pre-windows is patched in the
 # workspace (../../vendor/PATCHES.md). Pre-1.0: the snapshot moves only on

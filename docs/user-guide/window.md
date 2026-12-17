@@ -419,12 +419,13 @@ foreground and background keep their colors.
   transfer runs, and text pastes still work. You can switch focus or open a
   dialog while it runs. The chat leaving the board, ending or restarting,
   or the environment connection closing or changing stops the transfer.
-  **Cancel** closes the progress strip immediately. If the connection drops
-  while Luna is waiting for the insertion answer, check the chat before
-  trying again. You can send up to 20 files at a time, 32 MiB each and
+  Leaving the board shows a Luna notice and leaves a message in that chat
+  when it is shown again. **Cancel** closes the progress strip immediately
+  and stops the paste before Luna sends it. You can send up to 20 files at
+  a time, 32 MiB each and
   100 MiB total. Put folders in `projects` or clone them there. Deleting the
   chat removes its copies. Each environment keeps up to 1 GiB and 1,024
-  completed batches, removing the oldest first on a successful paste.
+  published batches, removing the oldest first when a batch is published.
   Active transfers can temporarily use extra space.
 - **Scrolling:** the wheel, or Shift+PageUp and Shift+PageDown, go through the
   lines above the screen; typing goes back to the bottom. Where the CLI takes

@@ -333,7 +333,6 @@ impl GuestLink {
         let within = within.unwrap_or(LINK_WAIT);
         let started = Instant::now();
         let paste_action = (cmd == "account_settings_paste").then(|| args["action"].as_str().unwrap_or("").to_owned());
-        let inserting = cmd == luna_window::guest_attachment::COMMAND && args["op"] == "insert";
         let (conn, requested) = {
             let slot = self.lock();
             if cmd == "docker_guard_answer" {
@@ -347,13 +346,7 @@ impl GuestLink {
             let asked = submit(&conn, cmd.clone(), args)?;
             (conn, asked)
         };
-        let value = answer_to(&conn, requested, Some(within.saturating_sub(started.elapsed()))).map_err(|why| {
-            if inserting && (conn.ended() || why.starts_with("no answer from the core within ")) {
-                luna_window::guest_attachment::INSERT_UNCERTAIN.into()
-            } else {
-                why
-            }
-        })?;
+        let value = answer_to(&conn, requested, Some(within.saturating_sub(started.elapsed())))?;
         if !self.lock().conn.as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) || conn.ended() {
             return Err("the core attachment changed".into());
         }

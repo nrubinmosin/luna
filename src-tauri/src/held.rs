@@ -378,9 +378,35 @@ impl Dir {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn private_file_len(&self, name: &str) -> io::Result<u64> {
+    pub(crate) fn attachment_bytes(&self) -> io::Result<u64> {
+        sys::attachment_bytes(&self.file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attachment_child(&self, name: &str) -> io::Result<Option<Dir>> {
         one_name(name)?;
-        sys::private_file_len(&self.file, name)
+        let Some(file) = sys::attachment_child(&self.file, name)? else { return Ok(None) };
+        let dir = Dir { file };
+        if !self.same_mount(&dir)? {
+            return Err(not_plain(name));
+        }
+        Ok(Some(dir))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_attachment_tree(&self, name: &str, id: &str) -> io::Result<bool> {
+        let Some(dir) = self.attachment_child(name)? else { return Ok(false) };
+        if dir.id()? != id {
+            return Err(not_plain(name));
+        }
+        sys::restore_attachment_access(&dir.file)?;
+        self.remove_tree(name, Some(id))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_private_directory(&self, name: &str) -> io::Result<()> {
+        one_name(name)?;
+        sys::create_directory_mode(&self.file, name, 0o700)
     }
 
     /// The file `name` in this folder, opened as itself for reading and
@@ -1104,9 +1130,13 @@ mod sys {
 
     #[cfg(target_os = "linux")]
     pub(super) fn create_directory(parent: &File, name: &str) -> io::Result<()> {
+        create_directory_mode(parent, name, 0o777)
+    }
+
+    pub(super) fn create_directory_mode(parent: &File, name: &str, mode: libc::mode_t) -> io::Result<()> {
         let name = c(name)?;
         // SAFETY: the held directory's descriptor and a NUL-terminated component.
-        last(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) }, ())
+        last(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) }, ())
     }
 
     pub fn child_dir(parent: &File, name: &str, make: bool, _delete: bool) -> io::Result<File> {
@@ -1407,26 +1437,68 @@ mod sys {
     #[cfg(target_os = "linux")]
     pub(super) fn child_names(dir: &File) -> io::Result<Vec<std::ffi::OsString>> {
         use std::os::unix::ffi::OsStringExt;
-        Ok(list(dir)?.into_iter().map(|name| std::ffi::OsString::from_vec(name.into_bytes())).collect())
+        let dir = File::open(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        Ok(list(&dir)?.into_iter().map(|name| std::ffi::OsString::from_vec(name.into_bytes())).collect())
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn private_file_len(dir: &File, name: &str) -> io::Result<u64> {
-        let name = c(name)?;
-        // SAFETY: the live directory and NUL-terminated name. O_PATH inspects
-        // links and special files without opening their targets.
-        let file = own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) })?;
-        let metadata = file.metadata()?;
-        // SAFETY: geteuid has no preconditions.
-        if !metadata.is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-            || metadata.nlink() != 1
-            || super::mount(dir)? != super::mount(&file)?
-        {
-            return Err(io::Error::other("The file is not private"));
+    pub(super) fn attachment_bytes(dir: &File) -> io::Result<u64> {
+        let dir = File::open(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        attachment_bytes_here(&dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attachment_bytes_here(dir: &File) -> io::Result<u64> {
+        let mut bytes = 0u64;
+        for name in list(dir)? {
+            let st = lstat_at(dir, &name)?;
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => bytes = bytes.saturating_add(st.st_size.max(0) as u64),
+                libc::S_IFDIR => {
+                    let child = open_dir_at(dir, &name)?;
+                    check_mount(dir, &child, "")?;
+                    bytes = bytes.saturating_add(attachment_bytes_here(&child)?);
+                }
+                _ => {}
+            }
         }
-        Ok(metadata.len())
+        Ok(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn attachment_child(dir: &File, name: &str) -> io::Result<Option<File>> {
+        let name = c(name)?;
+        match attachment_dir_at(dir, &name) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attachment_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
+        // SAFETY: the live directory and NUL-terminated name. O_PATH can
+        // hold a directory whose mode the agent made unreadable.
+        own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore_attachment_access(dir: &File) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let proc = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let mode = dir.metadata()?.mode();
+        if mode & 0o700 != 0o700 {
+            std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        let read = File::open(proc)?;
+        for name in list(&read)? {
+            if lstat_at(&read, &name)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                let child = attachment_dir_at(&read, &name)?;
+                check_mount(&read, &child, "")?;
+                restore_attachment_access(&child)?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

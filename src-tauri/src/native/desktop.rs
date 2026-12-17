@@ -387,12 +387,12 @@ impl luna_window::Desktop for NativeHost {
         off_thread("read the clipboard", move || clipboard::read().map(clip).map(permitted))
     }
 
-    fn read_attachment_clipboard(&self) -> Pending<Clip> {
+    fn read_attachment_clipboard(&self, allow_attachment: bool) -> Pending<Clip> {
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
-            return off_thread("read the test clipboard", move || test_clip::read_attachment(&file));
+            return off_thread("read the test clipboard", move || test_clip::read_attachment(&file, allow_attachment));
         }
-        off_thread("read an attachment from the clipboard", move || clipboard::read_attachment().map(clip))
+        off_thread("read an attachment from the clipboard", move || clipboard::read_attachment(allow_attachment).map(clip))
     }
 
     fn write_clipboard_text(&self, text: String) -> Pending<()> {
@@ -511,15 +511,18 @@ mod test_clip {
         std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    pub(super) fn read_attachment(path: &Path) -> Result<Clip, String> {
+    pub(super) fn read_attachment(path: &Path, allow_attachment: bool) -> Result<Clip, String> {
         use base64::Engine;
         let Ok(bytes) = std::fs::read(path) else { return Ok(Clip::Empty) };
         let file: File = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if !file.files.is_empty() {
+        if allow_attachment && !file.files.is_empty() {
             return Ok(Clip::Files(file.files));
         }
         if let Some(text) = file.text.filter(|t| !t.is_empty()) {
             return Ok(Clip::Text(text));
+        }
+        if !allow_attachment && (file.image || !file.files.is_empty()) {
+            return Ok(Clip::Image);
         }
         if file.image {
             let png = base64::engine::general_purpose::STANDARD

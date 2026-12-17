@@ -233,14 +233,24 @@ The terminal's attachment task reads local files and encodes chunks on a
 background executor. Only one chunk waits for a reply at a time. While the
 clipboard format is being read, the pane's ordinary paste queue still
 preserves input order. During the file transfer, keystrokes travel on Send
-and output follows the normal PTY path. Before confirming insertion, the
-pane checks the connection and PTY generation and compares each response
-path byte for byte with the expected guest folder and sanitized name.
+and output follows the normal PTY path. While publication is pending,
+later input waits behind the attachment paste in the pane's queue.
+The pane compares each returned path with the expected guest folder
+and sanitized name. It sends the paste on the same connection as typing
+and stamps it with the original PTY generation.
 An active transfer survives focus changes while its chat stays on the board.
 Cancel drops its window state immediately and sends cleanup on the original
-connection in the background. The task ignores late replies. When the
-connection drops after insertion was requested, the pane reports the
-uncertain outcome. Guest events cannot start a file read.
+connection in the background. The task ignores late replies. Guest events
+cannot start a file read.
+
+The window admits one full clipboard attachment read at a time through
+decoding and PNG encoding, even after the pane stops waiting for its answer.
+Other pastes can read text and check which attachment formats are offered.
+The largest Windows bitmap copy is 257 MiB. The decoded source and RGBA
+conversion are each limited to 256 MiB. Decoding consumes the bitmap before
+encoding, so the main buffers peak at about 513 MiB during decoding or
+512 MiB during conversion, plus codec scratch and OS clipboard memory.
+Encoded PNGs are limited to 32 MiB each, including those held by uploads.
 See [ADR-0042](../adr/0042-window-link-carries-environment-attachments.md).
 
 Each call runs on a thread of its own. Tests in native.rs hold the dispatch to

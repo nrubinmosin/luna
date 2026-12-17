@@ -23,16 +23,12 @@ use std::sync::Arc;
 /// anything else so labeled takes the keys' path, held and counted as keys
 /// are. The page never sends it: xterm.js's replies take the keys' path as
 /// before.
+#[cfg(test)]
 pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<(), String> {
     write_for(id, data, reply, None)
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn write_attachment_paste(id: String, generation: u64, data: String) -> Result<(), String> {
-    write_for(id, data, None, Some(generation))
-}
-
-fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>) -> Result<(), String> {
+pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>) -> Result<(), String> {
     let reply = reply == Some(true) && terminal_reply(&data);
     // A terminal query response is not a keystroke. A guest cannot send
     // input through a closing lease, even while another guest replies.

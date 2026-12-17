@@ -138,12 +138,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-c", CopyOrInterrupt, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-c", Copy, Some(CONTEXT)),
         KeyBinding::new("ctrl-insert", Copy, Some(CONTEXT)),
-        KeyBinding::new("ctrl-v", Paste, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-v", Paste, Some(CONTEXT)),
-        KeyBinding::new("shift-insert", Paste, Some(CONTEXT)),
     ]);
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-c", Copy, Some(CONTEXT)), KeyBinding::new("cmd-v", Paste, Some(CONTEXT))]);
+    cx.bind_keys([KeyBinding::new("cmd-c", Copy, Some(CONTEXT))]);
+}
+
+fn is_paste_key(key: &gpui::Keystroke) -> bool {
+    let m = key.modifiers;
+    if m.alt || m.function {
+        return false;
+    }
+    match key.key.as_str() {
+        "v" => (m.control && !m.platform) || (cfg!(target_os = "macos") && m.platform && !m.control && !m.shift),
+        "insert" => m.shift && !m.control && !m.platform,
+        _ => false,
+    }
 }
 
 /// The session a pane shows, and how it is started: `start` is
@@ -224,6 +233,8 @@ impl EventEmitter<Exited> for TermPane {}
 enum Queued {
     /// A paste: its clipboard once read, None if it could not be.
     Paste { id: u64, clip: Option<Option<Clip>>, guest_busy: Option<bool> },
+    /// Blocks input queued after a complete upload while it publishes.
+    Attachment(Option<Vec<String>>),
     /// Typed: the IME, a drop.
     Input(String),
     /// A key, encoded as it goes, by the modes the program has then.
@@ -432,6 +443,7 @@ impl TermPane {
             _events: events,
             _subscriptions: subscriptions,
         };
+        pane.show_attachment_notice(cx);
         pane.on_core(cx);
         pane
     }
@@ -600,8 +612,9 @@ impl TermPane {
         self.epoch = self.models.core.read(cx).epoch();
         self.cli_absent = self.cli_installed != Some(true);
         self.io.set_live(false);
-        // Typed for the session before: none of it goes to this one.
-        self.queue.clear();
+        // The attachment checks the generation after replay. Other queued
+        // input belongs to the previous input stream and is discarded.
+        self.queue.retain(|entry| matches!(entry, Queued::Attachment(_)));
         self.attaching = None;
         self.phase = Phase::Starting;
         self.heard.clear();
@@ -705,6 +718,7 @@ impl TermPane {
             }
             self.io.set_live(true);
             self.io.set_typing(true);
+            self.drain_input(cx);
             cx.notify();
             return;
         }
@@ -801,14 +815,20 @@ impl TermPane {
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         self.shown = on;
         if !on && self.scope.session_paths().is_guest() {
+            if self.attachment_running() {
+                let id = self.spec.id.clone();
+                self.models.workspace.update(cx, |ws, cx| ws.attachment_left_board(id, attachment::LEFT_BOARD, cx));
+            }
             self.cancel_attachment();
             for entry in &mut self.queue {
                 if let Queued::Paste { guest_busy, .. } = entry {
                     *guest_busy = None;
                 }
             }
+            self.drain_input(cx);
         }
         if on {
+            self.show_attachment_notice(cx);
             if self.phase == Phase::Waiting {
                 self.on_core(cx);
             } else {
@@ -951,6 +971,7 @@ impl TermPane {
         }
         self.attaching = None;
         self.io.set_typing(true);
+        self.drain_input(cx);
         self.nudge_repaint(end, cx);
         cx.notify();
     }
@@ -1194,6 +1215,12 @@ impl TermPane {
     /// (text, which comes through the IME, or one it has no encoding for).
     fn take_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let ks = &ev.keystroke;
+        if !ev.prefer_character_input && is_paste_key(ks) {
+            if !ev.is_held || !self.scope.session_paths().is_guest() {
+                self.paste_from_clipboard(cx);
+            }
+            return true;
+        }
         if ks.modifiers.platform || ks.modifiers.function {
             return false;
         }
@@ -1263,23 +1290,33 @@ impl TermPane {
     /// not back within `CLIPBOARD_WAIT` is given up on: its answer, if it
     /// ever comes, is dropped with it.
     fn paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_from_clipboard(cx);
+    }
+
+    fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
         if !self.accepts_input(cx) {
             return;
         }
         self.pastes += 1;
         let id = self.pastes;
         let guest = self.scope.session_paths().is_guest();
-        let guest_busy = (guest && self.login_scope.is_none()).then(|| self.attachment_running());
+        let lock = (guest && self.login_scope.is_none()).then(|| cx.default_global::<attachment::ClipboardRead>().0.clone());
+        let guest_busy = lock.as_ref().map(|lock| lock.get() || self.attachment_running());
         if !self.enqueue(Queued::Paste { id, clip: None, guest_busy }, cx) {
             return;
         }
-        let read = if guest_busy.is_some() { self.models.host.read_attachment_clipboard() } else { self.models.host.read_clipboard() };
+        let held = lock.filter(|_| guest_busy == Some(false));
+        if let Some(lock) = &held {
+            lock.set(true);
+        }
+        let read =
+            if let Some(busy) = guest_busy { self.models.host.read_attachment_clipboard(!busy) } else { self.models.host.read_clipboard() };
         let timer = Box::pin(cx.background_executor().timer(CLIPBOARD_WAIT));
         cx.spawn(async move |this, cx| {
-            let (clip, error) = match futures::future::select(read, timer).await {
-                Either::Left((Ok(clip), _)) => (Some(Some(clip)), None),
-                Either::Left((Err(error), _)) => (Some(None), Some(error)),
-                Either::Right(_) => (None, None),
+            let (clip, error, late) = match futures::future::select(read, timer).await {
+                Either::Left((Ok(clip), _)) => (Some(Some(clip)), None, None),
+                Either::Left((Err(error), _)) => (Some(None), Some(error), None),
+                Either::Right(((), read)) => (None, None, Some(read)),
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(error) = error {
@@ -1291,6 +1328,12 @@ impl TermPane {
                 }
                 this.pasted(id, clip, cx);
             });
+            if let Some(lock) = held {
+                if let Some(read) = late {
+                    let _ = read.await;
+                }
+                lock.set(false);
+            }
         })
         .detach();
     }
@@ -1315,7 +1358,15 @@ impl TermPane {
             self.parser.notice(&format!("\r\n\x1b[31m{said}\x1b[0m\r\n"));
             cx.notify();
         }
-        while self.queue.front().is_some_and(|q| !matches!(q, Queued::Paste { clip: None, .. })) {
+        self.drain_input(cx);
+    }
+
+    fn drain_input(&mut self, cx: &mut Context<Self>) {
+        while self.queue.front().is_some_and(|q| match q {
+            Queued::Paste { clip: None, .. } | Queued::Attachment(None) => false,
+            Queued::Attachment(Some(_)) => self.io.takes_input(),
+            _ => true,
+        }) {
             match self.queue.pop_front() {
                 Some(Queued::Paste { clip: Some(Some(clip)), guest_busy, .. }) => match (clip, guest_busy) {
                     (Clip::Files(paths), Some(busy)) => {
@@ -1324,6 +1375,7 @@ impl TermPane {
                     (Clip::Png(png), Some(busy)) => {
                         self.start_attachment(attachment::Source::Picture(png), busy, cx);
                     }
+                    (Clip::Image, Some(true)) => self.attachment_busy(cx),
                     (clip, _) => {
                         if let Some(text) = self.clip_text(clip) {
                             self.type_in(&text, cx);
@@ -1338,6 +1390,7 @@ impl TermPane {
                         self.type_in(&String::from_utf8_lossy(&bytes), cx);
                     }
                 }
+                Some(Queued::Attachment(Some(paths))) => self.paste_attachment(paths, cx),
                 _ => {}
             }
         }
