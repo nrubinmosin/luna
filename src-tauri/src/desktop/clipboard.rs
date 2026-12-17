@@ -451,9 +451,30 @@ mod win {
         Ok(Clip::Empty)
     }
 
-    fn dib(data: Vec<u8>) -> Result<Clip, String> {
-        let decoder =
-            image::codecs::bmp::BmpDecoder::new_without_file_header(std::io::Cursor::new(data)).map_err(|_| picture::UNREADABLE)?;
+    fn dib(mut data: Vec<u8>) -> Result<Clip, String> {
+        use image::codecs::bmp::BmpDecoder;
+        use std::io::Cursor;
+        let packed_bitfields = matches!(data.get(..4), Some([108 | 124, 0, 0, 0])) && data.get(16..20) == Some(&[3, 0, 0, 0]);
+        let decoder = if packed_bitfields {
+            // V4/V5 keep the bit masks inside the header. In DIB mode the
+            // BMP decoder skips another three masks, so give it the pixel
+            // offset in an explicit BMP file header.
+            let colors = u32::from_le_bytes(data.get(32..36).ok_or(picture::UNREADABLE)?.try_into().unwrap());
+            let offset = u64::from(data[0]) + 4 * u64::from(colors);
+            if offset > data.len() as u64 {
+                return Err(picture::UNREADABLE.into());
+            }
+            let mut file_header = [0; 14];
+            file_header[..2].copy_from_slice(b"BM");
+            file_header[2..6].copy_from_slice(&((data.len() + 14) as u32).to_le_bytes());
+            file_header[10..14].copy_from_slice(&((offset + 14) as u32).to_le_bytes());
+            data.reserve_exact(14);
+            drop(data.splice(..0, file_header));
+            BmpDecoder::new(Cursor::new(data))
+        } else {
+            BmpDecoder::new_without_file_header(Cursor::new(data))
+        }
+        .map_err(|_| picture::UNREADABLE)?;
         let mut rgba = picture::decode(decoder)?;
         // Windows screen captures can leave the entire alpha channel zero.
         if rgba.chunks_exact(4).all(|pixel| pixel[3] == 0) {
