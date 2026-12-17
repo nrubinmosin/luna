@@ -16,7 +16,6 @@ use gpui_base::text::{TextView, TextViewStyle};
 use gpui_component::input::{Editor, EditorState, GutterDecoration, RangeDecoration, RangeDecorationStyle};
 use serde::Deserialize;
 use serde_json::json;
-use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -365,7 +364,7 @@ impl Render for Viewer {
             .bg(kit::head(&p))
             .shadow(kit::under_bar(&p));
         let name = Path::new(&view.path).file_name().and_then(|name| name.to_str()).unwrap_or(&view.path);
-        let path = if paths.is_guest() { paths.display(&view.path) } else { display_path(&view.path) };
+        let path = if paths.is_guest() { paths.display(&view.path).into_owned() } else { kit::text::visible(&view.path) };
         header = header.child(
             div()
                 .flex()
@@ -373,11 +372,11 @@ impl Render for Viewer {
                 .min_w(u(if show_editor { 98. } else { 130. }))
                 .items_center()
                 .gap(u(8.))
-                .child(label("viewer-name", display_path(name).into_owned().into(), tips, &p).max_w(u(175.)).font_weight(FontWeight::BOLD))
-                .child(kit::path_text(&p, path.into_owned()).flex_1().min_w(u(if show_editor { 20. } else { 34. })).id("viewer-path").tip(
+                .child(label("viewer-name", kit::text::visible(name).into(), tips, &p).max_w(u(175.)).font_weight(FontWeight::BOLD))
+                .child(kit::path_text(&p, path).flex_1().min_w(u(if show_editor { 20. } else { 34. })).id("viewer-path").tip(
                     tips,
                     &p,
-                    vec![display_path(&view.path).into_owned().into()],
+                    vec![kit::text::visible(&view.path).into()],
                 )),
         );
         if view.markdown && matches!(view.read, Some(Ok(_))) {
@@ -627,20 +626,6 @@ fn read_error(
     (body.into_any_element(), footer.into(), color)
 }
 
-pub(crate) fn display_path(path: &str) -> Cow<'_, str> {
-    // Keep a filename's Unicode letters, but expose bidi overrides and
-    // invisible formatting characters in the label that names the file.
-    let mut shown = String::new();
-    for ch in path.chars() {
-        if matches!(ch, '\\' | '\'' | '"') {
-            shown.push(ch);
-        } else {
-            shown.extend(ch.escape_debug());
-        }
-    }
-    if shown == path { path.into() } else { shown.into() }
-}
-
 fn label(id: &'static str, text: SharedString, tips: bool, p: &Palette) -> gpui::Stateful<Div> {
     div().id(id).min_w_0().truncate().child(text.clone()).tip(tips, p, vec![text])
 }
@@ -703,7 +688,7 @@ fn rendered(path: &str, text: &SharedString, p: &Palette, cx: &mut Context<Viewe
         })
         .link_tooltip(move |destination, window, cx| {
             let label = match markdown_target(destination, &current) {
-                Ok(path) => display_path(&path).into_owned().into(),
+                Ok(path) => kit::text::visible(&path).into(),
                 Err(reason) => reason.into(),
             };
             kit::tip::tip(&palette, vec![label])(window, cx)

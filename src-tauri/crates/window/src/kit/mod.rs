@@ -18,6 +18,7 @@ pub mod list;
 mod menu;
 pub(crate) mod paint;
 mod scroll;
+pub(crate) mod text;
 pub mod tip;
 mod window_controls;
 

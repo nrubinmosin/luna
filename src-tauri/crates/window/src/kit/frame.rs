@@ -30,7 +30,7 @@ impl SessionPaths {
     }
 
     pub(crate) fn full_display(self, path: &str) -> Cow<'_, str> {
-        if self.is_guest() { crate::viewer::display_path(path) } else { path.into() }
+        if self.is_guest() { super::text::visible(path).into() } else { path.into() }
     }
 
     /// The editable spelling still resolves to the same folder when submitted.
@@ -435,8 +435,8 @@ mod tests {
         assert_eq!(paths.display("/home/agent"), "~");
         assert_eq!(paths.display("/home/agent/projects/site"), "~/projects/site");
         assert_eq!(paths.display("/home/agent2/projects/site"), "/home/agent2/projects/site");
-        assert_eq!(paths.display("/home/agent/projects/é\u{202e}\u{200b}"), "~/projects/é\\u{202e}\\u{200b}");
-        assert_eq!(paths.full_display("/home/agent/projects/a\nb"), "/home/agent/projects/a\\nb");
+        assert_eq!(paths.display("/home/agent/projects/é\u{202e}\u{a0}\u{fe0f}"), r"~/projects/é\u{202e}\u{a0}\u{fe0f}");
+        assert_eq!(paths.full_display("/home/agent/projects/a\nb"), r"/home/agent/projects/a\u{a}b");
         assert_eq!(paths.expand("~/projects/site"), "/home/agent/projects/site");
         assert_eq!(paths.expand("~"), "/home/agent");
         assert_eq!(paths.expand("~other/x"), "~other/x");
