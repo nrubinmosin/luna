@@ -303,7 +303,8 @@ impl NativeHost {
     }
 
     fn send_on(&self, binding: &Binding, bound: bool, cmd: &str, args: Value) -> Result<(), String> {
-        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::SendCommand);
+        use luna_window::diagnostics::{doing, Activity};
+        let _activity = doing(if cmd == "save_window_state" { Activity::SaveState } else { Activity::SendCommand });
         let revision = binding.revision;
         let _writes = matches!(cmd, "save_window_state" | "set_library_draft" | "set_account_config_draft")
             .then(|| environments::WRITES.lock().unwrap_or_else(|e| e.into_inner()));

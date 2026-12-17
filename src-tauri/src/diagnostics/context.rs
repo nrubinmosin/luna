@@ -203,7 +203,7 @@ fn memory() -> (Option<u64>, Option<u64>) {
         let status = libc::host_statistics64(mach_host(), libc::HOST_VM_INFO64, stats.as_mut_ptr().cast(), &mut count);
         let free = (status == libc::KERN_SUCCESS).then(|| {
             let stats = stats.assume_init();
-            u64::from(stats.free_count) * libc::getpagesize().max(0) as u64 / 1024
+            u64::from(stats.free_count) * libc::sysconf(libc::_SC_PAGESIZE).max(0) as u64 / 1024
         });
         (rss, free)
     }

@@ -667,7 +667,11 @@ pub(super) async fn spawn(
                             #[cfg(luna_test)]
                             slow_test_write();
                         }
-                        if let Err(e) = write_input(&mut writer, &chunk) {
+                        let wrote = write_input(&mut writer, &chunk);
+                        if let Some(key) = key {
+                            key_output.written(key, wrote.is_ok());
+                        }
+                        if let Err(e) = wrote {
                             crate::diagnostics::record("pty-write-failed", crate::diagnostics::io_kind(e.kind()), 1);
                             writable = false;
                         }
@@ -777,7 +781,6 @@ pub(super) async fn spawn(
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let mut timing = key_output.read();
                         let thread_changed = {
                             let mut modes = modes.lock().unwrap_or_else(|e| e.into_inner());
                             let before = (provider == Provider::Codex).then(|| modes.thread().map(str::to_owned)).flatten();
@@ -815,7 +818,8 @@ pub(super) async fn spawn(
                                 sb.bytes.extend(piece.iter().copied());
                                 sb.written += piece.len() as u64;
                                 drop(sb);
-                                if !hand_on(&tx, (piece, timing.take()), &mut behind, &reading) {
+                                let timing = key_output.read();
+                                if !hand_on(&tx, (piece, timing), &mut behind, &reading) {
                                     break 'read;
                                 }
                             }

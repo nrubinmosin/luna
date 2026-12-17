@@ -326,10 +326,11 @@ fn run(probe: bool) {
         };
         // Past the cap the connection is closed at once, with nothing said.
         let Some(slot) = strangers.take() else { continue };
-        std::thread::spawn(move || {
-            if let Err(e) = serve_mode(stream, slot, started, probe) {
-                crate::log::info("core", &format!("connection ended: {e}"));
+        std::thread::spawn(move || match serve_mode(stream, slot, started, probe) {
+            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => {
+                crate::diagnostics::record("core-reader-ended", crate::diagnostics::io_kind(e.kind()), 1);
             }
+            _ => {}
         });
     }
 }
@@ -1297,7 +1298,7 @@ mod tests {
             assert!(flushed.load(Ordering::SeqCst));
             vec!["a: sessions ended".into(), "b: not confirmed".into()]
         });
-        let result = window.join().unwrap().try_recv().unwrap();
+        let (_, result) = window.join().unwrap().try_recv().unwrap();
         let res: Res = ipc::recv(&mut io::Cursor::new(result), ipc::RES).unwrap();
         assert_eq!(res.ok.unwrap()["targets"], serde_json::json!(["a: sessions ended", "b: not confirmed"]));
     }

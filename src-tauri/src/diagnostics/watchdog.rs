@@ -122,6 +122,12 @@ fn label(activity: ui::Activity) -> &'static str {
         TerminalLock => "terminal-grid-lock",
         ReadFile => "read-file",
         KeyDispatch => "dispatch-key",
+        RenderBoard => "render-board",
+        RenderSidebar => "render-sidebar",
+        RenderSettings => "render-settings",
+        RenderDialog => "render-dialog",
+        CoreStateEvent => "host-event-core-state",
+        StatusEvent => "host-event-status",
     }
 }
 

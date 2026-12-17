@@ -29,6 +29,12 @@ pub enum Activity {
     TerminalLock,
     ReadFile,
     KeyDispatch,
+    RenderBoard,
+    RenderSidebar,
+    RenderSettings,
+    RenderDialog,
+    CoreStateEvent,
+    StatusEvent,
 }
 
 impl Activity {
@@ -52,6 +58,12 @@ impl Activity {
             Self::TerminalLock,
             Self::ReadFile,
             Self::KeyDispatch,
+            Self::RenderBoard,
+            Self::RenderSidebar,
+            Self::RenderSettings,
+            Self::RenderDialog,
+            Self::CoreStateEvent,
+            Self::StatusEvent,
         ][index]
     }
 }

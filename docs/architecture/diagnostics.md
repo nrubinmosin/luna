@@ -25,6 +25,9 @@ The pane finishes the sample when a frame paints the parsed output. Output
 may include an unrelated CLI redraw. The sample ends at GPUI paint, before
 presentation. After five seconds without output, the record describes an
 ordinary no-output sample. At most one sample is pending per window.
+Core-to-PTY time includes the write. When the CLI outputs before the write
+returns, the first read bounds that stage and the separate write incident
+records the full call.
 
 For This PC, both processes use the same host monotonic clock. For a guest,
 the core reports durations measured inside the guest, including output

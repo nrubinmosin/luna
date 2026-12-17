@@ -26,14 +26,26 @@ pub(crate) fn take() -> Option<Key> {
 #[derive(Default)]
 pub(crate) struct Output {
     pending: AtomicBool,
-    input: Mutex<Option<(Key, u64)>>,
+    input: Mutex<Option<(Key, Option<u64>)>>,
 }
 
 impl Output {
     pub(crate) fn arm(&self, key: Key) {
         let Ok(mut input) = self.input.try_lock() else { return };
-        *input = Some((key, monotonic_us()));
+        *input = Some((key, None));
         self.pending.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn written(&self, key: Key, ok: bool) {
+        let Ok(mut input) = self.input.try_lock() else { return };
+        if let Some((_, write_us)) = input.as_mut().filter(|(pending, _)| pending.id == key.id) {
+            if ok {
+                *write_us = Some(monotonic_us());
+            } else {
+                *input = None;
+                self.pending.store(false, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn read(&self) -> Option<CoreOutput> {
@@ -42,8 +54,12 @@ impl Output {
         }
         let mut input = self.input.try_lock().ok()?;
         self.pending.store(false, Ordering::Release);
-        let (key, write_us) = input.take()?;
+        let (key, written_us) = input.take()?;
         let read_us = monotonic_us();
+        // The CLI can emit while its write is still returning. In that case
+        // input reached the PTY by this read. The separate write incident
+        // measures the entire OS call.
+        let write_us = written_us.unwrap_or(read_us);
         let write_to_read_us = read_us.saturating_sub(write_us);
         (write_to_read_us < 60_000_000).then_some(CoreOutput {
             id: key.id,

@@ -541,6 +541,7 @@ pub(crate) fn new_chat_for(models: Models, folder: Option<String>, window: &mut 
 
 impl Render for DialogLayer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderDialog);
         let Some(open) = &self.open else { return div().id("dialogs").into_any_element() };
         let p = self.models.shell.read(cx).palette();
         let popover = matches!(open, Dialog::Helpers(_));

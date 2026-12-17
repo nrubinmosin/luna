@@ -240,7 +240,22 @@ fn pump(models: Models, mut inbox: Inbox, cx: &mut App) {
             let full = batch.len() >= BATCH;
             cx.update(|cx| {
                 for message in batch {
-                    let _activity = diagnostics::doing(diagnostics::Activity::HostEvent);
+                    use diagnostics::Activity;
+                    let activity = match &message {
+                        host::Message::Event { name, .. } | host::Message::Scoped { name, .. } | host::Message::Local(_, name, _)
+                            if name == event::CORE_STATE =>
+                        {
+                            Activity::CoreStateEvent
+                        }
+                        host::Message::Event { name, .. } | host::Message::Scoped { name, .. }
+                            if matches!(name.as_str(), status::event::POWER_STATE | status::event::CLI_STATUS) =>
+                        {
+                            Activity::StatusEvent
+                        }
+                        host::Message::Request(_) => Activity::DesktopAction,
+                        _ => Activity::HostEvent,
+                    };
+                    let _activity = diagnostics::doing(activity);
                     match message {
                         host::Message::Attachment(position, name, host) => {
                             if !host.attachment_current() || target_models(&host.binding().target, cx).is_some() {
@@ -355,9 +370,10 @@ fn diagnostic_counts(cx: &App) {
     for (index, (_, models)) in targets.0.iter().enumerate() {
         let up = models.core.read(cx).link().state == dto::LinkState::Up;
         environments += usize::from(index != 0 && up);
-        for chat in models.workspace.read(cx).state.chats() {
+        let workspace = models.workspace.read(cx);
+        for chat in workspace.state.chats() {
             chats += 1;
-            working += usize::from(up && chat.status == state::Status::Working);
+            working += usize::from(up && workspace.shown_status(chat, cx) == state::Status::Working);
         }
     }
     diagnostics::counts(chats, working, environments);

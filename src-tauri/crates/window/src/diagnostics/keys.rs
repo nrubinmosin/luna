@@ -240,10 +240,7 @@ mod tests {
     #[test]
     fn same_host_stages_add_up_to_key_to_paint() {
         let (sample, output) = sample(false);
-        assert_eq!(
-            stages(&sample, output, 600_000),
-            ("this-pc", [Some(10_000), Some(100_000), Some(400_000), Some(40_000), Some(40_000)])
-        );
+        assert_eq!(stages(&sample, output, 600_000), ("this-pc", [Some(10_000), Some(100_000), Some(400_000), Some(40_000), Some(40_000)]));
     }
 
     #[test]

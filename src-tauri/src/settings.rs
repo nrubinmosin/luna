@@ -637,6 +637,7 @@ fn save(
     seen: &LegacyNotices,
     log: impl FnMut(&str) -> std::io::Result<()>,
 ) -> Result<(), String> {
+    let _time = crate::diagnostics::time("file-save", "settings");
     notice_legacy_choices(settings, seen, log).map_err(|e| format!("Could not log the old library folder instructions: {e}"))?;
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     crate::secret::write_private(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;

@@ -827,6 +827,7 @@ impl SettingsPanel {
 
 impl Render for SettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderSettings);
         self.advance_jump(window, cx);
         if !self.editor_loaded
             && let Some(prefs) = self.models.workspace.read(cx).settled_prefs()
