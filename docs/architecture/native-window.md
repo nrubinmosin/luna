@@ -1714,6 +1714,11 @@ their code.
 
 ## Panels
 
+Library and shared Settings use the This PC model even when a guest pane
+has focus. Accounts opens on the focused target. Paste from captures
+the source and destination links independently. The trusted-folders
+groups in Settings read and write through each target's own link.
+
 The library, settings and accounts panels open one at a time on a layer
 over the whole window (root.rs
 `panels`, `panels/mod.rs` `PanelLayer`) that takes every click and hover

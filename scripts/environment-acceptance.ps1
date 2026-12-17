@@ -1,10 +1,4 @@
 # Dot-sourced by environment-tests.ps1 within its isolated window run.
-function Start-Chat([string]$Path, [int]$Account) {
-    Drive @("dialog new-chat $Path", "newchat account $Account", 'newchat worktree', 'newchat tools')
-    Expect-Drive 'dialogs' 'new-chat up.*worktree false, tools true, can create true'
-    Drive @('newchat create')
-}
-
 function Assert-AcceptanceAccounts {
     $pc = 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
     $guestList = 'target ' + $name + ' accounts \[claude/claude-fake,codex/codex-fake\]'
@@ -43,12 +37,161 @@ function Start-ChatOnStoppedEnvironment {
     Drive @("newchat target $name")
     Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
-    Drive @("newchat folder $root/projects", 'newchat account 1', 'newchat worktree', 'newchat tools')
-    Expect-Drive 'dialogs' "new-chat up.*worktree false, tools true, can create true.*target $name Ready"
+    Drive @('newchat account 1', 'newchat worktree off', 'newchat tools on')
+    Expect-Drive 'dialogs' "new-chat up, folder `"$root/projects`".*worktree false, tools true, can create true.*target $name Ready"
     Drive @('newchat create')
     Expect-Drive 'links' "This PC Up, $name Up board Docker"
     Until 'first guest chat after Start' { (@(Guest-Fakes $id) -join ',') -match '^claude:[0-9]+$' }
     Record-Acceptance 'newChatOnStoppedEnvironment'
+}
+
+function Assert-AcceptancePasteSettings {
+    $pc = Join-Path $stage 'accounts/anthropic/native-fake/settings.json'
+    $guest = "$($fixtureAccounts.claude)/settings.json"
+    [IO.File]::WriteAllText($pc, '{"model":"acceptance-native-model"}')
+    Guest @('/bin/sh', '-ec', 'umask 077; printf %s "$1" > "$2"', 'sh', '{"spinnerTipsEnabled":false}', $guest) | Out-Null
+    Drive @('panel accounts', "accounts-target $name")
+    Expect-Drive 'panels' "target $name accounts \[claude/claude-fake,codex/codex-fake\]"
+    Drive @('paste-settings 0')
+    Expect-Drive 'paste-settings state' 'paste sources .*"This PC"'
+    Drive @('paste-settings source This PC')
+    Expect-Drive 'paste-settings state' 'reviewing true, confirming false, saving false'
+    Drive @('paste-settings apply')
+    Expect-Drive 'paste-settings state' 'confirming true, saving false'
+    Drive @('paste-settings apply')
+    Until 'selected This PC setting in the guest account' {
+        $settings = Guest @('/usr/bin/cat', $guest) | ConvertFrom-Json -AsHashtable
+        $settings['model'] -ceq 'acceptance-native-model' -and $settings['spinnerTipsEnabled'] -ceq $false
+    }
+    if ([IO.File]::ReadAllText($pc) -cne '{"model":"acceptance-native-model"}') { throw 'Paste changed its This PC source' }
+    Record-Acceptance 'pasteSettingsToGuest'
+    $before = Guest @('/usr/bin/cat', $guest)
+    Expect-Drive 'paste-settings state' 'reviewing false, confirming false, saving false'
+    Drive @('panel close', 'panel accounts', 'accounts-target This PC')
+    Expect-Drive 'panels' 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
+    Drive @('paste-settings 0')
+    Expect-Drive 'paste-settings state' "paste sources .*`"$name`""
+    Drive @("paste-settings source $name")
+    Expect-Drive 'paste-settings state' 'reviewing true, confirming false, saving false'
+    Drive @('paste-settings check-safe', 'paste-settings apply')
+    Expect-Drive 'paste-settings state' 'confirming true, saving false'
+    Drive @('paste-settings apply')
+    Until 'selected guest setting in the This PC account' {
+        $settings = Get-Content -LiteralPath $pc -Raw | ConvertFrom-Json -AsHashtable
+        $settings['model'] -ceq 'acceptance-native-model' -and $settings['spinnerTipsEnabled'] -ceq $false
+    }
+    if ((Guest @('/usr/bin/cat', $guest)) -cne $before) { throw 'Paste changed its guest source' }
+    Expect-Drive 'paste-settings state' 'reviewing false, confirming false, saving false'
+    Drive @('panel close')
+    Record-Acceptance 'pasteSettingsBothDirections'
+}
+
+function Start-ChatInNewFolder {
+    $project = "$root/projects/acceptance-folder"
+    Drive @('dialog new-chat', 'newchat browse')
+    Until 'project folder from the window browser' {
+        Drive @('newchat new-folder', 'newchat create-folder acceptance-folder')
+        (Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/test', '-d', $project) -AllowFailure).Code -eq 0
+    }
+    Expect-Drive 'dialogs' "new-chat up, folder `"$project`""
+    $hook = '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo s4-hook"}]}]}}'
+    Guest @('/bin/sh', '-ec', 'umask 077; mkdir "$1/.codex"; printf %s "$2" > "$1/.codex/hooks.json"', 'sh', $project, $hook) | Out-Null
+    Drive @('newchat account 2', 'newchat worktree off', 'newchat tools on')
+    Expect-Drive 'dialogs' 'account Some\("codex-fake"\), worktree false, tools true, can create true'
+    Drive @('newchat create')
+}
+
+function Assert-AcceptanceAttachments($Chat) {
+    $file = Join-Path $stage 'acceptance-file.txt'
+    [IO.File]::WriteAllText($file, 'environment acceptance attachment')
+    foreach ($clip in @(@{ image = $true }, @{ files = @($file) })) {
+        $kind = if ($clip['image']) { 'PNG' } else { 'FILE' }
+        $published = if ($clip['image']) { '1-image.png' } else { '1-acceptance-file.txt' }
+        [IO.File]::WriteAllText($clipboard, ($clip | ConvertTo-Json -Compress))
+        Drive @('focus 1', 'keys ctrl-v')
+        # Upload leaves the composer usable. Once the guest has published
+        # the file, the window already has an input slot for its path.
+        Until "$kind to be published in the guest" {
+            $check = 'for file in "$1"/*/"$2"; do if test -f "$file"; then exit 0; fi; done; exit 1'
+            (Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $check, 'sh',
+                "$root/.luna/attachments/$($Chat.id)", $published) -AllowFailure).Code -eq 0
+        } 40
+        Drive @('keys enter')
+        Until "fake CLI read the transferred $kind" {
+            $receipt = Observe @{ op = 'inspect'; id = $Chat.id; marker = "LUNA-FAKE-ATTACHMENT-$kind" }
+            if (!$receipt.alive -and !$receipt.screen) { throw "The fake CLI exited while reading the transferred $kind" }
+            $receipt.screen
+        }
+        Record-Acceptance "attachmentRead$kind"
+    }
+    [IO.File]::WriteAllText($clipboard, '{}')
+}
+
+function Assert-LibraryPropagation {
+    $mirrorName = "library-$nonce"
+    $item = 'skills/acceptance-review'
+    $edit = Join-Path $fixtureSkill 'edited.txt'
+    $laidOut = Join-Path $stage "accounts/anthropic/native-fake/$item/edited.txt"
+    $guestEdit = "$root/library/$item/edited.txt"
+    Drive @('panel settings')
+    Expect-Drive 'environment state' 'available: true, can_create: true'
+    try {
+        # Checking the primary environment has already accepted the higher
+        # image version. Seed the mirror from that same signed update offer.
+        $createdMirror = Driver @('create-signed', $mirrorName, 'offered')
+        Expect-Drive 'links' "$mirrorName Up" 180
+        $mirror = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+            Where-Object { $_.record.name -ceq $mirrorName }
+        if (!$mirror.ready -or $mirror.record.id -cne $createdMirror.id -or $mirror.record.engineId -cne $engine) {
+            throw 'Missing second environment receipt'
+        }
+        $mirrorId = $mirror.record.containerId
+        $null = Assert-Container $mirrorId $mirror.record.id 'container' $updateImageId
+        Until 'original Library item in the second environment' {
+            (Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/usr/bin/test', '-f', "$root/library/$item/SKILL.md") -AllowFailure).Code -eq 0
+        } 75
+        Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/bin/sh', '-ec',
+            'test ! -e "$1"', 'sh', $guestEdit) | Out-Null
+        Drive @('panel library', 'library-incoming')
+        Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
+        if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged proposal changed This PC before a click' }
+        Drive @("library-accept $item")
+        Until 'Library return accepted and laid out' {
+            (Test-Path -LiteralPath $laidOut) -and [IO.File]::ReadAllText($edit) -ceq 'guest MCP proposal' -and
+                [IO.File]::ReadAllText($laidOut) -ceq 'guest MCP proposal'
+        } 40
+        Record-Acceptance 'libraryStagedUntilWindowAcceptance'
+        Until 'accepted Library edit in the second environment' {
+            (Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/bin/sh', '-ec',
+                'if test -f "$1"; then cat "$1"; fi', 'sh', $guestEdit)) -ceq 'guest MCP proposal'
+        } 75
+        Record-Acceptance 'libraryProposalReachedSecondEnvironment' $mirror.record.id
+    } catch {
+        Write-Warning "Library propagation check failed: $_"
+        throw
+    } finally {
+        $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+            Where-Object { $_.record.name -ceq $mirrorName }
+        if ($pending) {
+            Drive @('panel close', 'panel settings')
+            Expect-Drive 'environment state' "name: `"$mirrorName`"[^}]*status: `"(Running|Stopped)`"[^}]*removable: true" 90
+            Drive @("environment remove $mirrorName")
+            Expect-Drive 'dialogs' 'environment-remove up'
+            Drive @('environment-confirm yes', 'panel close')
+            Until 'second environment removal' {
+                !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName })
+            } 120
+            Assert-Engine
+            foreach ($kind in 'volume', 'network', 'container') {
+                $opts = if ($kind -eq 'container') { @('-a') } else { @() }
+                if (Docker-Checked (@($kind, 'ls', '-q', '--filter', "label=$owner=$($pending.record.id)") + $opts)) {
+                    throw "Second environment removal left resources ($kind)"
+                }
+            }
+        } else {
+            Drive @('panel close')
+        }
+    }
 }
 
 function Guest([string[]]$Arguments, [int]$Seconds = 20) {
@@ -509,7 +652,7 @@ function Assert-CorelessReplacement($Updated) {
     }
 }
 
-function Invoke-AcceptanceLifecycle([string[]]$Actions) {
+function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) {
     foreach ($action in $Actions) {
         $success = "drive: environment_$action succeeded"
         $busy = "environment_${action}: another Docker environment operation is in progress"
@@ -518,10 +661,14 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
         $steps = @("environment $action $name")
         if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
         Drive $steps
+        if ($CloseSettings) {
+            Drive @('panel close')
+            Expect-Drive 'panels' 'no panel up'
+        }
         Until "$action to complete successfully" {
             if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
             $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
-            if ($now -gt $observed.busy) {
+            if ($now -gt $observed.busy -and !$CloseSettings) {
                 # The guest monitor can briefly own the operation lock after
                 # replacement. Let the test window read the latest row again.
                 $observed.busy = $now
@@ -532,6 +679,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
             $false
         } 120
         $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
+        if ($CloseSettings) { Drive @('panel settings') }
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
         $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
         Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
@@ -624,6 +772,9 @@ function Invoke-AcceptanceChats {
         Remove-Item -LiteralPath $node -ErrorAction SilentlyContinue
         Guest @('/usr/bin/rm', '-f', '--', $guestNode) | Out-Null
     }
+    $versions = Guest @('/bin/bash', '--login', '-ec',
+        'test "$(id -un)" = agent; for tool in node pnpm python uv go cargo gh mise; do case "$tool" in go) go version;; *) "$tool" --version;; esac; done') 60
+    Record-Acceptance 'agentShellToolchain' ($versions -split "`n")
     # Keep both panes on the board through reattachment so each is laid out
     # and can receive its own repaint resize when the target comes back.
     Drive @('put 1 1', 'put 2 2')
@@ -635,7 +786,9 @@ function Invoke-AcceptanceChats {
     for ($i = 0; $i -lt 2; $i++) {
         $chat = $chats[$i]
         $row = $i + 1
-        if ($chat.account -cne $fixtureAccounts[$chat.provider] -or $chat.cwd -cne "$root/projects") { throw 'Chat used an unexpected account or work path' }
+        $folder = if ($chat.provider -ceq 'claude') { "$root/projects" } else { "$root/projects/acceptance-folder" }
+        if ($chat.account -cne $fixtureAccounts[$chat.provider] -or $chat.cwd -cne $folder) { throw 'Chat used an unexpected account or project folder' }
+        Record-Acceptance "$($chat.provider)ChatFolder" $chat.cwd
         Guest @('/bin/sh', '-ec', 'umask 077; kill -0 "$1"; printf %s "$2" > "$3/acceptance-sentinel"', 'sh', "$($chat.pid)", $nonce, $chat.account) | Out-Null
         Observe @{ op = 'arm'; id = $chat.id } | Out-Null
         Until 'Luna composer and conversation reader' {
@@ -647,8 +800,15 @@ function Invoke-AcceptanceChats {
         # This wait runs outside a real caller turn. Run it before the
         # first prompt so a late Codex activity sample cannot publish
         # the previous turn's end during the wait and signal a dropped call.
-        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
+        Observe @{ op = 'helper'; id = $chat.id } 60 | Out-Null
         Record-Acceptance "$($chat.provider)HelperTurn"
+        if ($chat.provider -ceq 'codex') {
+            Type-Chat $row 'acceptance-project-hook'
+            Until 'Codex fake checked the project hook grant' {
+                (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-PROJECT-HOOK' }).screen
+            }
+            Record-Acceptance 'individualCodexProjectHookInChatAndHelper'
+        }
         Type-Chat $row 'acceptance-tools-path'
         Until 'guest chat tool PATH' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-TOOLS-PATH' }).screen }
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
@@ -686,21 +846,15 @@ function Invoke-AcceptanceChats {
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
-    $edit = Join-Path $fixtureSkill 'edited.txt'
-    $laidOut = Join-Path $stage 'accounts/anthropic/native-fake/skills/acceptance-review/edited.txt'
-    if ((Guest @('/usr/bin/cat', "$root/library/skills/acceptance-review/edited.txt")) -cne 'guest helper edit') {
-        throw 'A guest helper did not edit the seeded skill'
+    Assert-AcceptanceAttachments $chats[0]
+    Type-Chat 1 'acceptance-library-proposal'
+    Until 'guest MCP proposal receipt' {
+        (Observe @{ op = 'inspect'; id = $chats[0].id; marker = 'LUNA-FAKE-LIBRARY-PROPOSED' }).screen
     }
-    Drive @('panel library', 'library-incoming')
-    Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
-    if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged return changed This PC before a click' }
-    Drive @('library-accept skills/acceptance-review')
-    Until 'Library return accepted and laid out' {
-        (Test-Path -LiteralPath $laidOut) -and [IO.File]::ReadAllText($edit) -ceq 'guest helper edit' -and
-            [IO.File]::ReadAllText($laidOut) -ceq 'guest helper edit'
-    } 40
-    Record-Acceptance 'libraryStagedUntilWindowAcceptance'
-    Drive @('panel close')
+    if ((Guest @('/usr/bin/cat', "$root/library/skills/acceptance-review/edited.txt")) -cne 'guest MCP proposal') {
+        throw 'The guest MCP proposal did not edit the seeded skill'
+    }
+    Assert-LibraryPropagation
     Invoke-AcceptanceBind
     Assert-GuestPower
 
@@ -773,7 +927,7 @@ function Invoke-AcceptanceChats {
     Drive @('unseat 3', "board-target $name")
     Record-Acceptance 'mixedBoardNativeAndGuestPanes'
     Expect-Drive 'links' "This PC Up, $name Up"
-    Expect-Drive 'dump' "$seats.*chats 2 folders 1"
+    Expect-Drive 'dump' "$seats.*chats 2 folders 2"
     $again = (Driver @('status', $entry.record.id)).welcome
     if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2) { throw 'Guest core was replaced' }
     $reattached = @(Observe @{ op = 'list' } | Sort-Object provider)

@@ -9,8 +9,10 @@ own role and note texts.
 ## Edits from Docker environments
 
 This PC owns the Library. Every environment gets an editable copy in
-`library` beside `projects` in its volume. A helper can work in a skill's
-folder there. An edit takes effect in that environment, even offline.
+`/home/agent/library`, beside the separately mounted `~/projects`.
+A helper can work in a skill's folder there. An edit or
+[MCP proposal](#proposals-from-sessions) takes effect in its originating
+environment, even offline.
 Luna checks for edits when turns and sessions end, on connection, before
 layout and about once a minute. Changes on This PC reach clean items in
 connected environments automatically. Refresh older guest builds first.

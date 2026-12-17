@@ -1,8 +1,8 @@
 ### Added
 
 - Paste selected Claude Code or Codex settings from an account on any
-  connected target. Choose entries, review the exact changes, and confirm the paste. Suspected secrets stay
-  hidden whole.
+  connected target. Choose entries and review the exact changes before
+  applying them. Luna masks values that may contain secrets.
 
 ### Changed
 

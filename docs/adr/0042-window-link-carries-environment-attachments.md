@@ -10,6 +10,10 @@ A Docker chat's CLI can see files in its own container. Giving the guest
 access to the desktop's clipboard or filesystem would let it read material
 outside the person's paste or drop.
 
+The separate guest UI links come from
+[ADR-0040](0040-one-window-for-all-targets.md), and the storage location
+follows the home layout in [ADR-0041](0041-short-environment-paths.md).
+
 ## Decision
 
 The terminal pane captures its current chat, PTY generation and guest UI

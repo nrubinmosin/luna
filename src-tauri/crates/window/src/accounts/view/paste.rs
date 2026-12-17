@@ -720,6 +720,17 @@ impl AccountsPanel {
         }
         if let Some(paste) = &self.paste {
             match action {
+                "state" => {
+                    let paste = paste.read(cx);
+                    let sources: Vec<_> = paste.groups.iter().filter(|group| group.accounts.is_some()).map(|group| &group.name).collect();
+                    let confirming = paste.review.as_ref().is_some_and(|review| review.confirmation.is_some());
+                    log::warn!(
+                        "drive: paste sources {sources:?}, reviewing {}, confirming {confirming}, saving {}",
+                        paste.review.is_some(),
+                        paste.saving
+                    );
+                }
+                "check-safe" => paste.update(cx, |v, cx| v.set_checks(true, cx)),
                 "source" => paste.update(cx, |v, cx| v.pick_first(None, cx)),
                 "apply" => paste.update(cx, Paste::confirm),
                 action if action.starts_with("check ") => paste.update(cx, |v, cx| {

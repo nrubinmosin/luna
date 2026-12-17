@@ -320,6 +320,9 @@ its identity against the browse result, and calls `mkdirat` on that
 handle. The projects mount is the only permitted transition. A rename
 within that mount cannot redirect creation to a replacement directory.
 The window applies a successful reply only to the original attachment.
+The new-chat dialog selects the directory on that reply. The launched
+chat keeps the full Linux path, while the window presents it under
+`~/projects`.
 
 The guest runs as `agent` with all capabilities dropped and
 no-new-privileges. It joins its own bridge and mounts the filtered socket
@@ -610,6 +613,10 @@ the row for retry. A crash before publishing the registry can leave a row
 whose local chat list is already gone.
 
 ## Terminal attachments
+
+[ADR-0042](../adr/0042-window-link-carries-environment-attachments.md)
+uses the guest UI link for the bytes and the layout 3 home volume for
+storage. Refresh reuses that volume and keeps completed batches.
 
 `guest_attachment` is a Call command on a matching guest UI connection.
 It checks the live PTY generation before opening or advancing a transfer.

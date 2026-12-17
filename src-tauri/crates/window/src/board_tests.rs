@@ -137,7 +137,7 @@ fn tab_moves_focus_outside_the_terminal_with_the_component_root(cx: &mut TestApp
     w.focus("c-parser");
     w.keys("f6 tab");
     check(&mut w, "chat list");
-    sidebar_keys(&mut w, "shift-f10 tab tab enter");
+    sidebar_keys(&mut w, "shift-f10 tab tab tab enter");
     assert_eq!(*w.host.desktop.written.lock().unwrap(), ["0d6f1c2e-0000-4000-8000-000000000001"]);
     w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
     w.cx.run_until_parked();

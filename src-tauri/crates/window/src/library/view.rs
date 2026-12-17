@@ -152,7 +152,6 @@ pub struct LibraryPanel {
     /// Text not saved when the window last went (`library_draft`), offered
     /// until it is restored or thrown away.
     pub offer: Option<Draft>,
-    browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
     library_sub: Subscription,
     _subs: Vec<Subscription>,
 }
@@ -210,7 +209,6 @@ impl LibraryPanel {
             ask: None,
             compare: None,
             offer: None,
-            browser: None,
             library_sub,
             _subs: subs,
         };
@@ -228,7 +226,6 @@ impl LibraryPanel {
         self.library = cx.new(|_| Library::new(self.scope_host.clone()));
         self.library_sub = cx.observe(&self.library, |_, _, cx| cx.notify());
         self.ask = None;
-        self.browser = None;
         self.renaming = None;
         self.creation = None;
         self.menu = None;
@@ -607,10 +604,6 @@ impl LibraryPanel {
     /// picked, guarded (`guard`).
     fn pick_folder(&mut self, title: &str, window: &mut Window, cx: &mut Context<Self>, then: fn(String) -> Next) {
         let scope = self.scope_host.clone();
-        let target = self.models.host.session_paths();
-        if target.is_guest() {
-            return;
-        }
         let pick = Pick { kind: PickKind::Folder, title: Some(title.to_owned()), start: None, filters: Vec::new() };
         let picked = self.models.host.pick(pick, Some(window));
         cx.spawn_in(window, async move |this, cx| match picked.await {
@@ -774,7 +767,6 @@ impl Render for LibraryPanel {
                 .p(u(8.))
                 .gap(u(6.))
                 .child(self.header(o, error.as_deref(), &sync, busy, &p, cx))
-                .children(self.browser.as_ref().map(|(browser, _)| browser.clone()))
                 .when(!self.inbox.open && !self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
                     d.child(match self.tab {
                         Tab::Placement => self.placement(o, busy, window.viewport_size().height < u(520.), &p, cx),
@@ -1543,18 +1535,6 @@ impl LibraryPanel {
 
     /// Add folder...: one picked in the system's picker, listed and picked.
     pub(crate) fn add_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.models.host.session_paths().is_guest() {
-            if self.browser.take().is_none() {
-                let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), "", window, cx));
-                let sub = cx.subscribe_in(&browser, window, |v, _, picked: &crate::guest_folders::Picked, window, cx| {
-                    v.browser = None;
-                    v.guard(Next::AddFolder(picked.0.clone()), window, cx);
-                });
-                self.browser = Some((browser, sub));
-            }
-            cx.notify();
-            return;
-        }
         self.pick_folder("Give skills to the sessions Luna starts in a folder", window, cx, Next::AddFolder);
     }
 

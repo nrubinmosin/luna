@@ -308,6 +308,8 @@ deletion.
 - **B6.** A board can mix panes labeled with their targets. Old layouts migrate.
 - **B7.** Only This PC can open files and links, install, control power or
   issue desktop notifications. Environment chat paths never open on the host.
+  [ADR-0042](0042-window-link-carries-environment-attachments.md) adds
+  desktop-initiated paste and drop into a specific guest chat on this link.
 - **B8.** Accounts has a target selector. In a guest, use the device code
   in the Codex pane or paste the code into Claude.
 - **B9.** Edit the shared Settings and Library pages on This PC. Guests

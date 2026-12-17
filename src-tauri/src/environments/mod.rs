@@ -54,9 +54,7 @@ fn fresh_id() -> EnvironmentId {
 pub(crate) struct EnvironmentName(String);
 
 impl EnvironmentName {
-    // The socket path is fixed. The local volume driver stores names as
-    // single path components (255 bytes), and "-projects" is the longest suffix.
-    pub(crate) const MAX: usize = 255 - "-projects".len() - TEST_SUFFIX.len();
+    pub(crate) const MAX: usize = luna_window::identity::MAX_ENVIRONMENT_NAME - TEST_SUFFIX.len();
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0

@@ -99,7 +99,8 @@ goes back to following Settings. Picking another folder starts the boxes the
 way that one does, and a chat made with Ctrl+Shift+N takes that start. The folder list is the folders you launched chats in, adopted orphans
 into or browsed to; the **x** beside a folder takes it off the list.
 
-In an environment, New chat starts in `~/projects`. The sidebar's **+**
+In an environment, New chat starts in `~/projects` (`/home/agent/projects`).
+The sidebar's **+**
 opens the dialog in that group's folder. **Browse...** accepts absolute
 Linux paths, `~`, and paths starting with `~/`. To make a project
 folder, open its parent under `~/projects`, choose **New folder**, enter
@@ -409,8 +410,9 @@ What does not come along:
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
-movement. Files paste as quoted paths. In a Docker chat, Luna copies the
-files into the environment before pasting their paths.
+movement. Files paste as quoted paths. In a Docker chat, Luna copies
+pictures and files into the environment before pasting their paths.
+See [The terminal](window.md#the-terminal) for transfer progress and limits.
 
 ## Opening a file from a chat
 

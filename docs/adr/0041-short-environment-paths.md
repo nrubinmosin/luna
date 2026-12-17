@@ -5,9 +5,10 @@
 
 ## Context
 
-The original environment mounted its volume at its engine-visible path
+The original environment ([ADR-0039](0039-docker-environments.md)) mounted its volume at its engine-visible path
 to let Docker workloads bind its workspace. Layout 2 kept that guest
-path for CLI history and to preserve the socket path during migration.
+path for CLI history and to preserve the socket path during migration
+([ADR-0040](0040-one-window-for-all-targets.md)).
 The Docker proxy now rewrites both bind forms to Docker volume mounts
 with a subpath. The engine sees the volume name and a relative path.
 
@@ -39,3 +40,5 @@ Projects, sign-ins, and Luna data survive image and core replacement
 in layout 3. People must back up older environments before removing them
 and sign in again when they create a new environment. Explicit removal
 keeps the existing Docker check-and-act limits.
+[ADR-0042](0042-window-link-carries-environment-attachments.md) stores
+chat attachment copies in this home volume as well.
