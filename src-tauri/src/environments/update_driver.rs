@@ -1,4 +1,5 @@
 use super::*;
+use crate::environments::control;
 use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::ipc::GuestIdentity;
 
@@ -286,7 +287,7 @@ fn replace(
                 Ok(())
             },
         ) {
-            if super::control::maintenance_refused(&why) {
+            if control::maintenance_refused(&why) {
                 store.entry.update.as_mut().unwrap().phase = Phase::Planned;
                 store.save()?;
             }
@@ -584,7 +585,7 @@ fn stop_after(
         if engine.existing(entry)? == State::Stopped {
             return Ok(());
         }
-        if admitted.as_ref().is_err_and(|e| super::control::maintenance_refused(e)) || std::time::Instant::now() >= until {
+        if admitted.as_ref().is_err_and(|e| control::maintenance_refused(e)) || std::time::Instant::now() >= until {
             return admitted.and(Err("The idle environment did not stop.".into()));
         }
         std::thread::sleep(Duration::from_millis(100));
