@@ -539,6 +539,7 @@ impl Sidebar {
 
     fn section(&self, p: &Palette, folder: &Folder, chats: &[Chat], group: &Group, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let ws = group.models.workspace.clone();
+        let paths = group.models.host.session_paths();
         let folder_id = folder.id.clone();
         let label = key(&group.target, format!("folder-{folder_id}"));
         let new_here = {
@@ -573,15 +574,16 @@ impl Sidebar {
             .mt(u(4.))
             .text_color(p.text_dim)
             .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.toggle_folder(&folder_id, cx)))
-            .tip(self.tips, p, vec![SharedString::from(folder.path.clone())])
+            .tip(self.tips, p, vec![paths.full_display(&folder.path).into_owned().into()])
             .child(div().w(u(10.)).flex_none().child(if folder.open { "▾" } else { "▸" }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(paths.is_guest(), |d| d.text_ellipsis_start())
                     .font_weight(FontWeight::BOLD)
-                    .child(group.models.host.session_paths().leaf(&folder.path).to_owned()),
+                    .child(if paths.is_guest() { paths.display(&folder.path).into_owned() } else { paths.leaf(&folder.path).to_owned() }),
             )
             .child(div().flex_none().child(chats.len().to_string()))
             .child(new_here);

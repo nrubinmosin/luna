@@ -18,10 +18,11 @@ use super::choice::{
 };
 use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
+use crate::SessionPaths;
 use crate::desktop::{Pick, PickKind};
 use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Attachment;
-use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tone};
+use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tipped, Tone};
 use crate::models::Models;
 use crate::panels::ask;
 use crate::scale::u;
@@ -30,6 +31,7 @@ use crate::state::FolderStart;
 use crate::term::paste::Provider;
 use crate::theme::Palette;
 use crate::workspace::{Account, provider_label};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
@@ -87,7 +89,7 @@ pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &s
 }
 
 /// A folder's last two parts, "parent / leaf".
-fn tail2(paths: crate::SessionPaths, path: &str) -> (String, String) {
+fn tail2(paths: SessionPaths, path: &str) -> (String, String) {
     let parts: Vec<&str> = path.trim_end_matches(|c| paths.separator(c)).split(|c| paths.separator(c)).filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
         [] => (String::new(), path.to_owned()),
@@ -139,12 +141,14 @@ pub struct NewChat {
     /// Why no chat can be made yet: the chat list has not come
     /// (`Workspace::list_wait`).
     pub list_wait: Option<String>,
-    browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
+    pub(super) browser: Option<(Entity<crate::guest_folders::Browser>, Subscription)>,
     _subs: Vec<Subscription>,
 }
 
 impl NewChat {
     pub fn new(models: Models, layer: WeakEntity<DialogLayer>, folder: Option<String>, cx: &mut Context<Self>) -> NewChat {
+        let paths = models.host.session_paths();
+        let folder = folder.map(|path| paths.expand(&path).into_owned());
         let mut subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.target_changed(cx)),
@@ -159,7 +163,13 @@ impl NewChat {
         let (start, last) = {
             let ws = models.workspace.read(cx);
             let first = ws.offered_folders(folder.as_deref()).into_iter().next();
-            let start = folder.clone().or_else(|| ws.state.new_chat.last_folder.clone()).or(first).unwrap_or_default();
+            let start = folder.clone().unwrap_or_else(|| {
+                if paths.is_guest() {
+                    SessionPaths::PROJECTS.into()
+                } else {
+                    ws.state.new_chat.last_folder.clone().or(first).unwrap_or_default()
+                }
+            });
             (start, ws.state.new_chat.last_account.clone())
         };
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
@@ -441,8 +451,8 @@ impl NewChat {
     /// Another folder: the boxes start the way its own start does, so a flip
     /// made for the first was not made for this one.
     pub fn choose_folder(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.folder = path.to_owned();
-        let (worktree, tools) = self.models.workspace.read(cx).start_in(path);
+        self.folder = self.models.host.session_paths().expand(path).into_owned();
+        let (worktree, tools) = self.models.workspace.read(cx).start_in(&self.folder);
         self.worktree = worktree;
         self.tools = tools;
         self.error = None;
@@ -664,7 +674,8 @@ impl NewChat {
     /// A folder looked for is one that will be looked for again, even if
     /// this dialog is closed now.
     pub fn picked(&mut self, path: &str, cx: &mut Context<Self>) {
-        let saved = self.models.workspace.update(cx, |w, cx| w.remember_folder(path, cx));
+        let path = self.models.host.session_paths().expand(path);
+        let saved = self.models.workspace.update(cx, |w, cx| w.remember_folder(&path, cx));
         self.choose_folder(&saved, cx);
     }
 
@@ -868,7 +879,7 @@ impl Render for NewChat {
                     Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
                 },
             ));
-            body = body.child(self.folders(&p, cx)).child(self.account_row(&p, cx));
+            body = body.child(self.folders(&p, ui::tips_on(window), cx)).child(self.account_row(&p, cx));
             body = match provider {
                 Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
                 Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
@@ -904,7 +915,7 @@ impl Render for NewChat {
 }
 
 impl NewChat {
-    fn folders(&self, p: &Palette, cx: &Context<Self>) -> Div {
+    fn folders(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
         let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
         let paths = self.models.host.session_paths();
         let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
@@ -914,6 +925,13 @@ impl NewChat {
         for (i, path) in offered.into_iter().enumerate() {
             let on = paths.same(&path, &self.folder);
             let (parent, leaf) = tail2(paths, &path);
+            let label = if paths.is_guest() {
+                paths.display(&path).into_owned()
+            } else if parent.is_empty() {
+                leaf
+            } else {
+                format!("{parent} / {leaf}")
+            };
             let (pick, forget) = (path.clone(), path.clone());
             let id = format!("newchat-folder-{i}");
             let sel = id.clone();
@@ -925,10 +943,11 @@ impl NewChat {
                 ui::list::row(p, on)
                     .id(SharedString::from(id))
                     .selector(move || sel.clone())
+                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(&path).into_owned().into()])
                     .on_click(move |_, _, cx| {
                         let _ = this.update(cx, |v, cx| v.choose_folder(&pick, cx));
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(if parent.is_empty() { leaf } else { format!("{parent} / {leaf}") }))
+                    .child(div().flex_1().min_w_0().truncate().when(paths.is_guest(), |d| d.text_ellipsis_start()).child(label))
                     .child(
                         div()
                             .id(SharedString::from(x_id))
@@ -963,7 +982,10 @@ impl NewChat {
                         self.act(cx, Self::pick_folder),
                     ))
                     .child(
-                        ui::path_text(p, if self.folder.is_empty() { "no folder chosen".to_owned() } else { self.folder.clone() }).flex_1(),
+                        ui::target_path(p, paths, if self.folder.is_empty() { "no folder chosen" } else { &self.folder })
+                            .flex_1()
+                            .id("newchat-selected-folder")
+                            .tip(tips && paths.is_guest(), p, vec![paths.full_display(&self.folder).into_owned().into()]),
                     ),
             )
             .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
@@ -992,7 +1014,12 @@ impl NewChat {
                 .child(ui::check("newchat-trust", p, label, ticked, true, self.act(cx, |v, _, cx| v.tick_trust(cx))))
                 .child(ui::note(p, note));
             if let Some(project) = self.trust_project().filter(|project| !paths.same(&project.key, &self.folder)) {
-                trust = trust.child(ui::note(p, format!("Project folder: {}", project.key)));
+                trust =
+                    trust.child(ui::note(p, format!("Project folder: {}", paths.display(&project.key))).id("newchat-trust-project").tip(
+                        tips && paths.is_guest(),
+                        p,
+                        vec![paths.full_display(&project.key).into_owned().into()],
+                    ));
             }
             if self.trust_needed() {
                 trust = trust
@@ -1001,16 +1028,22 @@ impl NewChat {
             section = section.child(trust);
         }
         if let Some(why) = self.check().and_then(|c| c.refusal.as_ref()) {
-            section = section.child(ui::alert(p, Tone::Trouble, why.clone()).id("newchat-refusal").selector(|| "newchat-refusal".into()));
+            section = section.child(
+                ui::alert(p, Tone::Trouble, paths.display_message(why).into_owned())
+                    .id("newchat-refusal")
+                    .selector(|| "newchat-refusal".into())
+                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(why).into_owned().into()]),
+            );
         }
         if let Some(why) = &self.list_wait {
             section = section.child(ui::alert(p, Tone::Working, why.clone()).id("newchat-loading").selector(|| "newchat-loading".into()));
         }
         if let Some(e) = &self.error {
             section = section.child(
-                ui::alert(p, Tone::Trouble, format!("Could not create the chat: {e}"))
+                ui::alert(p, Tone::Trouble, format!("Could not create the chat: {}", paths.display_message(e)))
                     .id("newchat-error")
-                    .selector(|| "newchat-error".into()),
+                    .selector(|| "newchat-error".into())
+                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(e).into_owned().into()]),
             );
         }
         section

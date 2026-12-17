@@ -212,7 +212,8 @@ luna_lib is the host (`src/native.rs`):
 | PTYs, login, helper operations, saved titles and folder checks | Core Call, with PTY input and resize on Send | Uses the originating core, including Linux path rules |
 | Account listing, mutations, defaults, models, limits, trust, helper settings, CLI install, refresh and rollback | Core Call | Reads and writes only on the receiving core |
 | Account settings editor and sync, Library data and layout | Core Call | Core-local files. Settings editor text has a bounded wire encoding |
-| `folder_children` | Core Call | Starts in guest `work` if no path is given. Returns a bounded page, parent and continuation cursor. Typed absolute paths go through normal core validation |
+| `folder_children` | Core Call | Starts in guest `~/projects` if no path is given. Returns a bounded page, its directory identity, parent and continuation cursor. Typed absolute paths go through normal core validation |
+| `project_folder_create` | Guest UI Core Call | Creates one named folder beneath a browsed parent in `~/projects` after checking the parent identity. The matching guest UI attachment can select it on success |
 | Account and Library drafts | Window Call and Send | Keyed by stable target identity. Window clears matching account drafts only after a successful core mutation |
 | Theme, preferences, tray, chrome and window recovery | Window Call and Send, or desktop service | Regular chrome stays local. Guest power and updater events cannot invoke it |
 | File viewer, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |

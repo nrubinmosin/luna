@@ -146,6 +146,52 @@ fn environments_keep_identical_ids_in_separate_workspaces(cx: &mut TestAppContex
     assert_eq!(guest.workspace.read_with(w.cx, |v, _| v.state.find("c-parser").unwrap().name.clone()), "Guest rename");
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn both_guest_providers_copy_the_cwd_reported_by_the_cli(cx: &mut TestAppContext) {
+    let mut state = demo::chats_state(2, true);
+    for (i, folder) in state.folders.iter_mut().enumerate() {
+        folder.path = format!("/home/agent/projects/launch-{i}");
+    }
+    let saved = ["c-parser", "c-codex"].map(|id| state.folder_of(id).unwrap().path.clone());
+    let cwd = "/home/agent/projects/current";
+    let looks = json!([
+        {"id":"c-parser","meta":{"cwd":cwd,"status":"working"}},
+        {"id":"c-codex","meta":{"cwd":cwd,"status":"working"}},
+    ]);
+    let mut w = open_as(cx, demo::kept(&state), up(), looks, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        *host.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    });
+    w.cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(840.)));
+    w.cx.run_until_parked();
+    let copy_folder = |w: &mut W<'_>, pane, expected| {
+        for selector in [pane, "menu-copy-folder"] {
+            let at = w.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
+            w.cx.simulate_click(at, gpui::Modifiers::none());
+            w.cx.run_until_parked();
+        }
+        assert_eq!(w.host.desktop.written.lock().unwrap().last().map(String::as_str), Some(expected));
+    };
+    let panes = ["pane-1-menu", "pane-2-menu"];
+    for pane in panes {
+        copy_folder(&mut w, pane, cwd);
+    }
+    w.host.answer(
+        cmd::SESSIONS_META,
+        json!([
+            {"id":"c-parser","meta":{"cwd":"/home/agent/projects/a\nname","status":"working"}},
+            {"id":"c-codex","meta":{"cwd":"/home/agent/projects/b\u{001b}name","status":"working"}},
+        ]),
+    );
+    w.cx.executor().advance_clock(workspace::EVERY);
+    w.cx.run_until_parked();
+    for ((id, pane), saved) in ["c-parser", "c-codex"].into_iter().zip(panes).zip(saved.iter()) {
+        assert!(w.models.workspace.read_with(w.cx, |ws, _| ws.live(id).cwd.is_none()));
+        copy_folder(&mut w, pane, saved);
+    }
+}
+
 #[gpui::test]
 fn a_new_coordinator_does_not_restart_the_healthy_guest_pane(cx: &mut TestAppContext) {
     use crate::Host;
