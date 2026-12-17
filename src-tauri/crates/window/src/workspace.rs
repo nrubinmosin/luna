@@ -170,6 +170,8 @@ pub struct Live {
     pub held: u64,
     /// Codex has no readable prompt for those messages.
     pub prompt_hidden: bool,
+    /// The current directory reported by the CLI.
+    pub cwd: Option<String>,
 }
 
 impl Live {
@@ -2653,8 +2655,9 @@ impl Workspace {
             }
             self.last_guest_notice = Some(now);
         }
-        let title = crate::target_text(&origin.target, title, cx);
-        let notice = Notice { origin, title, body, chat_id, sound: self.prefs.sound };
+        let paths = self.host.session_paths();
+        let title = crate::target_text(&origin.target, paths.display_message(&title).into_owned(), cx);
+        let notice = Notice { origin, title, body: paths.display_message(&body).into_owned(), chat_id, sound: self.prefs.sound };
         if let Err(e) = native.host.notify(notice) {
             log::warn!("notify: {e}");
         }
@@ -2878,6 +2881,8 @@ impl Workspace {
             } else if let Some(prompt) = meta.first_prompt.as_deref() {
                 changed |= self.state.set_name(id, prompt, NameSource::Prompt);
             }
+            let paths = self.state.session_paths;
+            let cwd = meta.cwd.filter(|cwd| paths.valid_reported_cwd(cwd));
             let live = Live {
                 context: meta.context,
                 context_auto_compact: meta.context_auto_compact,
@@ -2885,6 +2890,7 @@ impl Workspace {
                 draft: meta.draft,
                 held: meta.held,
                 prompt_hidden: meta.prompt_hidden,
+                cwd: cwd.clone(),
             };
             if self.live.get(id) != Some(&live) {
                 self.live.insert(id.clone(), live);
@@ -2914,14 +2920,13 @@ impl Workspace {
                     cx,
                 );
             }
-            let paths = self.state.session_paths;
             let c = self.state.find_mut(id).expect("found");
             if next != c.status {
                 c.status = next;
                 changed = true;
             }
             // Where the CLI's own worktree is, to resume in.
-            if let Some(cwd) = meta.cwd.filter(|cwd| is_worktree(paths, chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
+            if let Some(cwd) = cwd.filter(|cwd| is_worktree(paths, chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
                 c.worktree_path = Some(cwd);
                 changed = true;
             }

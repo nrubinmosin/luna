@@ -91,22 +91,26 @@ loopback misses Codex's listener. Use `codex login --device-auth` there and
 explain how to enable device login in the pane. Keep native login and
 Claude Code's paste flow unchanged.
 
-This PC owns settings and provider templates. Push on connection, edits
-and account creation. Give each private, chunked snapshot a revision,
-content hash and required Library revision. Settings may contain secrets
-such as MCP tokens. Exclude account credentials and local trust, redact
-diagnostics and retain local account roots and health. Ignore guest power
-settings. Map known paths, report skipped Windows paths, executables,
-PowerShell hooks and Windows sandbox tables, and leave opaque commands alone.
+**Operator decision, 2026-12-17.** Account settings belong to each target.
+A parent syncs only to accounts of the same CLI on its own target, including
+in an environment. It still requires two accounts and offers Copy on every
+start. Settings installed by the previous delivery system belong to their
+accounts. This PC supplies shared Luna settings and the Library, with
+revision checks, bounded transfers and redacted diagnostics.
 
-Disable guest parent sync. A dedicated writer accepts template bytes
-without a local parent, preserves Codex `[projects]` and `[hooks.state]`,
-tracks desired and applied revisions per account and retries busy accounts
-with only the latest revision. Reconcile creation, rename and missing
-parents. Shared `provider/name` selectors (blocked accounts and reaches)
-apply to matching names everywhere. Route renames through Accounts on This
-PC, show affected targets and ask whether to move each shared selector
-everywhere or leave it.
+Accounts offers Paste from for a deliberate, one-time copy. The window
+reads from the source attachment and writes to the destination attachment.
+Both CLIs use the same flow. Select individual settings, then review the
+fetched values locally. The destination receives the exact payload only
+after confirmation, then checks its own revision before writing. A
+guest-to-PC copy shows each selected key and value whole, except for a
+fixed list of plain credential fields. Other suspected secrets must be
+copied by hand in that direction. Login, trust and MCP credentials stay
+on their accounts. A busy Codex account or changed revision refuses the write.
+
+Shared provider/name selectors for blocked accounts and Library reach
+apply to matching names everywhere. Accounts asks whether to move shared
+selectors across targets when renaming an account.
 
 ### Library copies and returns
 
@@ -308,8 +312,7 @@ deletion.
   in the Codex pane or paste the code into Claude.
 - **B9.** Edit the shared Settings and Library pages on This PC. Guests
   receive a seed before core start and live updates thereafter. This PC
-  shows delivery status per environment (applied, pending or failed),
-  affected accounts and skipped Windows paths where mapping failed.
+  shows shared settings and Library delivery status per environment.
 - **B10.** A guest agent's edit takes effect in that environment at once.
   This PC stages it for review in Library. Only acceptance applies it on
   This PC and sends it to other environments. Concurrent versions survive

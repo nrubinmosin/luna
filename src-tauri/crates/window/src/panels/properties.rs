@@ -362,11 +362,11 @@ impl PropertiesPanel {
                 .into_any_element()
         });
         let mut section = card(p, "Launch")
-            .child(view.row("folder", "Folder", unavailable(folder, "Luna has no folder for this ID"), folder_buttons))
-            .child(view.row(
+            .child(view.path_row("folder", "Folder", &unavailable(folder, "Luna has no folder for this ID"), folder_buttons))
+            .child(view.path_row(
                 "repository",
                 "Repository",
-                unavailable(repo, "no Git checkout was verified"),
+                &unavailable(repo, "no Git checkout was verified"),
                 checkout.filter(|checkout| checkout.linked).map(|_| ui::badge(p, Some(p.ok), "Linked worktree").into_any_element()),
             ))
             .child(view.row(
@@ -484,10 +484,10 @@ impl PropertiesPanel {
                 pid.as_ref().map(|pid| self.copy_button("pid", pid, p, cx)),
             ))
             .child(view.row("context", "Context use", unavailable(context.as_deref(), "the CLI has no token sample"), meter))
-            .child(view.row(
+            .child(view.path_row(
                 "transcript",
                 "Transcript",
-                unavailable(data.transcript.as_deref(), "the CLI has not provided a transcript path"),
+                &unavailable(data.transcript.as_deref(), "the CLI has not provided a transcript path"),
                 transcript_actions,
             ))
     }
@@ -686,7 +686,8 @@ impl Render for PropertiesPanel {
                     .selector(move || id.clone())
                     .on_click(cx.listener(move |panel, _, _, cx| panel.go_to(i, cx)))
             }));
-        let rows = Rows { p: &p, namespace: format!("{}-{}", cx.entity_id(), self.reading), tips: self.tips };
+        let rows =
+            Rows { p: &p, namespace: format!("{}-{}", cx.entity_id(), self.reading), tips: self.tips, paths: self.scope.session_paths() };
         let sections = [
             self.identity(&rows, &p, cx),
             self.launch(&rows, &p, cx),
@@ -784,12 +785,25 @@ struct Rows<'a> {
     p: &'a Palette,
     namespace: String,
     tips: bool,
+    paths: crate::SessionPaths,
 }
 
 impl Rows<'_> {
+    fn path_row(&self, key: &str, label: &str, path: &str, action: Option<AnyElement>) -> Div {
+        if self.paths.is_guest() && path.starts_with('/') {
+            let value = div()
+                .text_sm()
+                .child(self.paths.display(path).into_owned())
+                .id(SharedString::from(format!("props-path-{key}")))
+                .tip(self.tips, self.p, vec![self.paths.full_display(path).into_owned().into()]);
+            self.row_element(label, value, action)
+        } else {
+            self.row(key, label, path, action)
+        }
+    }
+
     fn row(&self, key: &str, label: &str, value: impl AsRef<str>, action: Option<AnyElement>) -> Div {
-        let value = self.value(key, value.as_ref());
-        self.row_element(label, value, action)
+        self.row_element(label, self.reading(key, value.as_ref()), action)
     }
 
     fn row_element(&self, label: &str, value: impl IntoElement, action: Option<AnyElement>) -> Div {
@@ -821,12 +835,26 @@ impl Rows<'_> {
     fn ledger(&self, index: usize, key: &str, value: &str, why: &str) -> Div {
         let columns = [("key", key), ("value", value), ("why", why)];
         div().flex().flex_col().child(ui::fade(self.p)).child(div().flex().min_w_0().children(
-            columns.map(|(column, value)| div().flex_1().min_w_0().child(self.value(&format!("applied-{index}-{column}"), value))),
+            columns.map(|(column, value)| div().flex_1().min_w_0().child(self.reading(&format!("applied-{index}-{column}"), value))),
         ))
     }
 
     fn value(&self, key: &str, value: &str) -> PropertyValue {
         PropertyValue { key: format!("props-value-{}-{key}", self.namespace).into(), value: value.to_owned(), color: None }
+    }
+
+    fn reading(&self, key: &str, value: &str) -> AnyElement {
+        let shown = self.paths.display_message(value);
+        let reading = self.value(key, &shown);
+        if shown == value {
+            reading.into_any_element()
+        } else {
+            div()
+                .child(reading)
+                .id(SharedString::from(format!("props-reading-{key}")))
+                .tip(self.tips, self.p, vec![self.paths.full_display(value).into_owned().into()])
+                .into_any_element()
+        }
     }
 
     fn pill(&self, key: &str, value: &str, fill: gpui::Hsla) -> Div {

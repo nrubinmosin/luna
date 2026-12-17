@@ -194,6 +194,9 @@ const OPENS: &[Opens] = &[
     popup("accounts-guest", "accounts-signin-1", "accounts"),
     popup("accounts-device", "login-close", "login"),
     popup("accounts-rules", "selectors-move", "selectors"),
+    popup("accounts-paste-sources", "paste-source-0-1", "account-paste"),
+    popup("accounts-paste-review", "paste-key-0", "account-paste"),
+    popup("accounts-paste-confirmation", "paste-confirm-apply", "account-paste"),
     popup("accounts-add", "accounts-create", "accounts"),
     popup("accounts-parent", "accounts-parent-claude-0", "accounts-parent-claude-list"),
     popup("accounts-rename", "accounts-rename-ok-0", "accounts"),
@@ -221,6 +224,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-starting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-connecting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
+    popup("dialog-new-chat-guest-folder-create", "guest-folder-create", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
     popup("dialog-new-chat-models", "newchat-model-0", "newchat-model-list"),
@@ -677,6 +681,71 @@ fn library_split_has_usable_content_at_the_smallest_size(cx: &mut TestAppContext
 }
 
 #[cfg(debug_assertions)]
+#[test]
+fn demo_scenes_do_not_render_docker_engine_paths() {
+    use gpui::{
+        DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem, PlatformTextSystem, RenderGlyphParams,
+        TestDispatcher, TextRenderingMode,
+    };
+    use std::{borrow::Cow, sync::Arc};
+
+    #[derive(Default)]
+    struct CheckedText {
+        engine_path: Mutex<Option<String>>,
+    }
+
+    impl PlatformTextSystem for CheckedText {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> gpui::Result<()> {
+            NoopTextSystem.add_fonts(fonts)
+        }
+        fn all_font_names(&self) -> Vec<String> {
+            NoopTextSystem.all_font_names()
+        }
+        fn font_id(&self, descriptor: &Font) -> gpui::Result<FontId> {
+            NoopTextSystem.font_id(descriptor)
+        }
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> gpui::Result<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> gpui::Result<Size<f32>> {
+            NoopTextSystem.advance(font_id, glyph_id)
+        }
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem.glyph_for_char(font_id, ch)
+        }
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> gpui::Result<Bounds<DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+        fn rasterize_glyph(&self, params: &RenderGlyphParams, bounds: Bounds<DevicePixels>) -> gpui::Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, bounds)
+        }
+        fn layout_line(&self, text: &str, size: Pixels, runs: &[FontRun]) -> LineLayout {
+            if text.contains("/var/lib/docker") {
+                *self.engine_path.lock().unwrap() = Some(text.into());
+            }
+            NoopTextSystem.layout_line(text, size, runs)
+        }
+        fn recommended_rendering_mode(&self, font_id: FontId, font_size: Pixels) -> TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    let text = Arc::new(CheckedText::default());
+    let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), Some("demo paths"), text.clone());
+    cx.executor().allow_parking();
+    for scene in demo::scenes().iter().filter(|s| s.theme == ThemePref::Light) {
+        let (_, vcx) = open(&mut cx, scene, SIZES[0]);
+        let leaked = text.engine_path.lock().unwrap().take();
+        assert!(leaked.is_none(), "{} rendered a Docker engine path: {leaked:?}", scene.name);
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
+#[cfg(debug_assertions)]
 #[gpui::test]
 fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppContext) {
     // A sign-in terminal's parser has a thread of its own.
@@ -805,15 +874,16 @@ fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
 /// is intentionally blocked, and scrolling away from a menu dismisses it.
 fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
     match frame {
-        Some("environment-remove") => {
-            selector.starts_with("settings-")
-                || selector.starts_with("environment_")
-                || selector.starts_with("environment-attach-")
-                || selector.starts_with("environment-terminal-")
-                || matches!(selector, "environment-name" | "environment-create")
+        Some("environment-remove" | "settings-trusted-browser") => {
+            selector != "settings-trusted-browser-close"
+                && (selector.starts_with("settings-")
+                    || selector.starts_with("environment_")
+                    || selector.starts_with("environment-attach-")
+                    || selector.starts_with("environment-terminal-")
+                    || matches!(selector, "environment-name" | "environment-create"))
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
-        Some("selectors" | "login" | "account-editor" | "config-question" | "config-kept") => {
+        Some("selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept") => {
             selector == "accounts"
                 || selector.starts_with("accounts-")
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
@@ -829,6 +899,31 @@ fn caption_buttons_are_required_when_gpui_draws_them() {
         assert!(required_selectors(false).any(|s| s == selector), "{selector}");
         assert!(!required_selectors(true).any(|s| s == selector), "{selector}");
     }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_paste_review_scrolls_to_the_last_key_and_keeps_its_footer(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-paste-review" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    let bounds = size(px(at.0), px(at.1));
+    let footer = vcx.debug_bounds("paste-apply").unwrap();
+    assert!(vcx.debug_bounds("paste-key-4").is_some());
+    assert_eq!(out_of_reach(vcx, scene.name, &["paste-key-4"], bounds, Reach::Within("account-paste")), [],);
+    assert_eq!(vcx.debug_bounds("paste-apply"), Some(footer));
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_paste_confirmation_button_fits_the_small_window(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-paste-confirmation" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    let bounds = size(px(at.0), px(at.1));
+    assert_eq!(out_of_reach(vcx, scene.name, &["paste-confirm-apply"], bounds, Reach::Within("account-paste")), []);
 }
 
 /// A frame with a Send button in it, for the check's own test: the frame on

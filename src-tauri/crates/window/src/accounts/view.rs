@@ -1,5 +1,6 @@
 //! The accounts window's view, and what each of its controls asks of the host.
 
+mod paste;
 mod selectors;
 mod targets;
 
@@ -8,7 +9,7 @@ use super::login::{Closed, LoginWindow};
 use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badge, label};
 use crate::desktop::{Pick, PickKind};
 use crate::host::{Answer, Attachment};
-use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tone};
+use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, OnClick, Tipped, Tone};
 use crate::models::{Models, NewEpoch};
 use crate::panels::{PanelLayer, Provider, ask, cmd};
 use crate::scale::u;
@@ -83,6 +84,10 @@ pub struct AccountsPanel {
     /// The sign-in window over this one, and its end told.
     login: Option<(Entity<LoginWindow>, Subscription)>,
     editor: Option<Entity<ConfigEditor>>,
+    paste: Option<Entity<paste::Paste>>,
+    paste_offer: Option<Account>,
+    checking_login: bool,
+    login_offer: Option<String>,
     pub error: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -142,6 +147,10 @@ impl AccountsPanel {
             deleting: None,
             login: None,
             editor: None,
+            paste: None,
+            paste_offer: None,
+            checking_login: false,
+            login_offer: None,
             error: None,
             _subs: subs,
         };
@@ -165,10 +174,10 @@ impl AccountsPanel {
         self.error = None;
         self.menu = None;
         self.load(cx);
+        self.load_sync(cx);
         if !self.native() {
             return;
         }
-        self.load_sync(cx);
         let scope = Attachment::capture(&self.models.host);
         let root = ask::<AccountsRoot>(&scope, cmd::GET_ACCOUNTS_ROOT, json!({}));
         let request = self.root_request;
@@ -275,6 +284,9 @@ impl AccountsPanel {
     }
 
     pub(crate) fn set_access(&mut self, provider: Provider, name: &str, allowed: bool, cx: &mut Context<Self>) {
+        if !self.native() {
+            return;
+        }
         if let Err(why) = self.models.workspace.read(cx).unfrozen() {
             self.error = Some(why);
             cx.notify();
@@ -377,6 +389,10 @@ impl AccountsPanel {
             login.update(cx, |l, cx| l.close(cx));
             return false;
         }
+        if self.paste.is_some() {
+            self.close_paste(window, cx);
+            return false;
+        }
         if self.editor.is_some() {
             self.close_editor(window, cx);
             return false;
@@ -428,8 +444,7 @@ impl AccountsPanel {
     }
 
     fn edit_scope(&mut self, cx: &mut Context<Self>) -> Option<Attachment> {
-        if self.native()
-            && self.models.core.read(cx).link().state == crate::dto::LinkState::Up
+        if self.models.core.read(cx).link().state == crate::dto::LinkState::Up
             && let Some(scope) = self.displayed_on.as_ref().filter(|scope| self.still_displayed_on(scope))
         {
             return Some(scope.clone());
@@ -675,9 +690,40 @@ impl AccountsPanel {
     /// The login of `a`; `bound`, the identity its folder must still have
     /// where it is the one just made.
     fn open_login(&mut self, scope: Attachment, a: Account, bound: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.login.is_some() || scope.ensure_current().is_err() {
+        if self.login.is_some() || self.checking_login || scope.ensure_current().is_err() {
             return;
         }
+        if self.native() {
+            self.start_login(scope, a, bound, None, window, cx);
+            return;
+        }
+        self.checking_login = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let offer = paste::before_login(&scope, &a, bound.as_deref()).await;
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.checking_login = false;
+                if v.still_displayed_on(&scope) {
+                    let bound = bound.or_else(|| offer.as_ref().map(|(id, _)| id.clone()));
+                    let offer = offer.and_then(|(id, eligible)| eligible.then_some(id));
+                    v.start_login(scope, a, bound, offer, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_login(
+        &mut self,
+        scope: Attachment,
+        a: Account,
+        bound: Option<String>,
+        offer: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.login_offer = offer;
         let models = self.models.clone();
         let login = cx.new(|cx| LoginWindow::new(models, scope, a, bound, window, cx));
         let sub = cx.subscribe(&login, |this, _, _: &Closed, cx| this.login_closed(cx));
@@ -693,7 +739,21 @@ impl AccountsPanel {
         let (account, scope) = (login.read(cx).account().clone(), login.read(cx).scope());
         login.update(cx, |l, cx| l.end(cx));
         self.load(cx);
-        self.ask_limits_on(scope, &account, true, cx);
+        self.ask_limits_on(scope.clone(), &account, true, cx);
+        if let Some(id) = self.login_offer.take() {
+            let offer = paste::after_login(&scope, &account, &id);
+            cx.spawn(async move |this, cx| {
+                if offer.await == Ok(true) {
+                    let _ = this.update(cx, |v, cx| {
+                        if v.still_displayed_on(&scope) {
+                            v.paste_offer = Some(account);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -805,13 +865,21 @@ impl Render for AccountsPanel {
             }
         });
         let mut rows = Vec::new();
+        if let Some(account) = &self.paste_offer {
+            rows.push(self.paste_offer_row(account, &p, cx));
+        }
         rows.extend(self.target_row(&p, tips, cx));
         if let Some(why) = self.offline(cx) {
             rows.push(ui::note(&p, why));
         } else {
             rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
             if let Some(e) = &self.error {
-                rows.push(ui::alert(&p, Tone::Trouble, e.clone()));
+                let paths = self.models.host.session_paths();
+                rows.push(div().child(ui::alert(&p, Tone::Trouble, paths.display_message(e).into_owned()).id("accounts-error").tip(
+                    tips && paths.is_guest(),
+                    &p,
+                    vec![paths.full_display(e).into_owned().into()],
+                )));
             }
             if self.native() {
                 let other = self.other_blocks();
@@ -847,9 +915,7 @@ impl Render for AccountsPanel {
                                 .child(format!("{n} {}", if n == 1 { "account" } else { "accounts" })),
                         );
                         rows.extend(mine.iter().map(|(i, a)| self.account(*i, a, &p, tips, cx)));
-                        if self.native() {
-                            rows.push(self.shared(provider, n, &p, tips, cx));
-                        }
+                        rows.push(self.shared(provider, n, &p, tips, cx));
                     }
                 }
             }
@@ -857,10 +923,7 @@ impl Render for AccountsPanel {
                 rows.push(heading(&p, "Accounts folder"));
                 rows.push(self.folder(&p, tips, cx));
             } else {
-                rows.push(ui::note(
-                    &p,
-                    "Sign-in and account files stay in this environment. Manage shared settings and agent access on This PC.",
-                ));
+                rows.push(ui::note(&p, "Sign-in and account files stay in this environment. Manage agent access on This PC."));
             }
         }
         // The menu is deferred past the scroll mask. Dismiss it when the
@@ -890,6 +953,7 @@ impl Render for AccountsPanel {
             .children(self.deleting.clone().map(|(a, id, scope)| self.question(a, id, scope, cx).render(&p, "accounts-ask")))
             .children(self.login.as_ref().map(|(login, _)| login.clone()))
             .children(self.editor.clone())
+            .children(self.paste.clone())
     }
 }
 
@@ -997,6 +1061,7 @@ impl AccountsPanel {
                 _ => None,
             });
         let enabled = !self.changing_root && !self.mutating_account;
+        let paste = a.clone();
         let (rename, refresh, delete, sign_in, edit) = (a.clone(), a.clone(), a.clone(), a.clone(), a.clone());
         let actions = div()
             .flex()
@@ -1008,7 +1073,7 @@ impl AccountsPanel {
                     &format!("accounts-signin-{i}"),
                     p,
                     "Sign in",
-                    enabled && self.login.is_none(),
+                    enabled && self.login.is_none() && !self.checking_login,
                     self.act_on_display(cx, move |v, window, cx| v.sign_in(sign_in.clone(), window, cx)),
                 )
             }))
@@ -1037,6 +1102,13 @@ impl AccountsPanel {
                 "Edit settings",
                 enabled,
                 self.act_on_display(cx, move |v, window, cx| v.open_editor(edit.clone(), window, cx)),
+            ))
+            .child(ui::button(
+                &format!("accounts-paste-{i}"),
+                p,
+                "Paste from...",
+                enabled,
+                self.act_on_display(cx, move |v, window, cx| v.open_paste(paste.clone(), window, cx)),
             ))
             .child(
                 Button::new(format!("accounts-delete-{i}"), "Delete...")
@@ -1197,7 +1269,11 @@ impl AccountsPanel {
             || if self.root_error.is_some() { "Accounts folder unavailable" } else { "Reading the accounts folder..." },
             |r| r.path.as_str(),
         );
-        ui::card(p).children(self.root_error.as_ref().map(|error| ui::alert(p, Tone::Trouble, error.clone()))).child(
+        let paths = self.models.host.session_paths();
+        ui::card(p).children(self.root_error.as_ref().map(|error| {
+            ui::alert(p, Tone::Trouble, paths.display_message(error).into_owned())
+                .id("accounts-root-error").tip(tips && paths.is_guest(), p, vec![paths.full_display(error).into_owned().into()])
+        })).child(
             div()
                 .flex()
                 .items_center()
@@ -1206,7 +1282,7 @@ impl AccountsPanel {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(label("accounts-root-path", p, path, true, tips))
+                        .child(super::path_label("accounts-root-path", p, paths, path, tips))
                         .child(ui::note(
                             p,
                             "Claude Code accounts live under anthropic/, Codex accounts under openai/. Move your account folders before changing the location. Running sessions keep their paths.",
@@ -1246,7 +1322,7 @@ impl AccountsPanel {
     fn question_text(&self, a: &Account, id: &Identity, cx: &gpui::App) -> String {
         let mut text = format!(
             "Deletes the folder {} and the login stored in it. Nothing signs you out anywhere else, and nothing here can bring it back.",
-            id.path
+            self.models.host.session_paths().full_display(&id.path)
         );
         let chats = self.models.workspace.read(cx).chats_on(a.provider.into(), &a.name);
         if !chats.is_empty() {

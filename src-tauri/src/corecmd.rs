@@ -109,6 +109,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("move_account_selectors", Lane::Call),
     ("rename_account", Lane::Call),
     ("read_account_config", Lane::Call),
+    ("account_settings_paste", Lane::Call),
     ("check_account_config", Lane::Call),
     ("format_account_config", Lane::Call),
     ("delete_account_checked", Lane::Call),
@@ -125,6 +126,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("claude_folder_trusted", Lane::Call),
     ("list_accounts", Lane::Call),
     ("folder_children", Lane::Call),
+    ("project_folder_create", Lane::Call),
     ("saved_title", Lane::Call),
     ("sync_settings_now", Lane::Call),
     ("save_account_config", Lane::Call),
@@ -137,16 +139,13 @@ pub fn lane(cmd: &str) -> Option<Lane> {
     COMMANDS.iter().find(|(c, _)| *c == cmd).map(|&(_, l)| l)
 }
 
-/// Shared account policy and parent templates have a single writer.
+/// Shared account policy has a single writer.
 pub(crate) fn shared_account_command(cmd: &str) -> bool {
     matches!(
         cmd,
         "account_selectors"
             | "move_account_selectors"
             | "set_agent_account"
-            | "set_settings_parent"
-            | "set_settings_sync_on_start"
-            | "sync_settings_now"
             | "library_set_audience"
             | "library_set_instructions"
             | "library_set_accounts"
@@ -418,6 +417,10 @@ pub fn dispatch_as(
                 Err(why) => Err(why),
             }
         }
+        "account_settings_paste" => {
+            let request = serde_json::from_value(args).map_err(|_| "bad arguments: invalid settings paste request")?;
+            account_settings::paste::command(request)
+        }
         "read_account_config" => {
             let a = call!(@args args, provider: Provider, name: String, account_id: String);
             let mut file = answer(account_settings::read_account_config(a.provider, a.name, a.account_id)?)?;
@@ -510,6 +513,8 @@ pub fn dispatch_as(
             Ok(Value::Array(listed))
         }
         "folder_children" => folders::children(args),
+        "project_folder_create" if guest_ui.is_some() => folders::create(args),
+        "project_folder_create" => Err("Creating project folders requires an environment window connection".into()),
         "saved_title" => saved_title(args),
         "sync_settings_now" => call!(res args, account_settings::sync_settings_now, provider: Provider),
         "save_account_config" => call!(
@@ -806,7 +811,8 @@ mod tests {
         // Arguments of the wrong shape: each listed command gets as far as
         // reading them, and none runs.
         for (cmd, _) in COMMANDS {
-            let err = dispatch(cmd, json!("not an object")).unwrap_err();
+            let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
+            let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
             assert!(err.contains("bad arguments"), "{cmd}: {err}");
         }
         // The call dispatcher refuses protocol commands and retired calls.

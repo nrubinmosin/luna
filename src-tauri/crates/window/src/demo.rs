@@ -301,7 +301,7 @@ impl Scene {
                     "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
-                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Waiting for codex/work · Skipped codex Windows sandbox"),
+                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
@@ -354,16 +354,19 @@ impl Scene {
                 }),
             );
         }
+        if self.name.starts_with("accounts-paste-") {
+            crate::panels::demo::account_paste(&host, false);
+        }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
         crate::dialogs::demo::answer_all(&host);
-        if self.name == "dialog-new-chat-guest-folder" {
+        if self.name.starts_with("dialog-new-chat-guest-folder") {
             host.session_paths_as(crate::SessionPaths::GuestLinux(1));
             host.answer(
                 cmd::FOLDER_CHILDREN,
                 json!({
-                    "path": "/work", "parent": "/", "entries": ["Project", "project"], "next": null
+                    "path": "/home/agent/projects", "parent": "/home/agent", "entries": ["Project", "project"], "next": null, "id": "projects"
                 }),
             );
         }
@@ -418,6 +421,9 @@ impl Scene {
             // The panels' scenes list the panels' accounts.
             host.answer(cmd::LIST_ACCOUNTS, crate::panels::demo::accounts());
         }
+        if self.name.starts_with("dialog-new-chat-guest-folder") {
+            host.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
+        }
         if matches!(self.name, "accounts" | "accounts-shared-single") {
             crate::panels::demo::account_cards(&host);
         }
@@ -431,7 +437,16 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
-        let accounts_demo = matches!(self.name, "accounts-targets" | "accounts-guest" | "accounts-rules" | "accounts-device");
+        let accounts_demo = matches!(
+            self.name,
+            "accounts-targets"
+                | "accounts-guest"
+                | "accounts-rules"
+                | "accounts-device"
+                | "accounts-paste-sources"
+                | "accounts-paste-review"
+                | "accounts-paste-confirmation"
+        );
         if accounts_demo
             || matches!(
                 self.name,
@@ -453,8 +468,7 @@ impl Scene {
             guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
             *guest.target.lock().unwrap() = work_target();
             guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
-            let mut catalog = chats_state(1, true);
-            catalog.folders[0].path = "/work/parser".into();
+            let mut catalog = guest_catalog(1);
             let parser = catalog.find_mut("c-parser").unwrap();
             parser.worktree_path = None;
             parser.worktree = false;
@@ -465,7 +479,7 @@ impl Scene {
             }
             if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
                 crate::dialogs::demo::answer_all(&guest);
-                catalog.new_chat.last_folder = Some("/work/parser".into());
+                catalog.new_chat.last_folder = Some("/home/agent/projects/parser".into());
                 compact_catalog(&mut catalog);
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
@@ -480,43 +494,53 @@ impl Scene {
                 }
                 let mut saved = catalog.clone();
                 saved.clear_board(0);
-                saved.folders[0].path = "/work/site".into();
+                saved.folders[0].path = "/home/agent/projects/site".into();
                 saved.find_mut("c-parser").unwrap().name = "Site layout".into();
                 stopped.answer(cmd::WINDOW_STATE, kept(&saved));
                 // Attach out of order. The registry puts work first.
                 mailbox.attachment(2, "staging".into(), stopped);
             }
-            let saved = if self.name == "chats-targets-notices" { json!({"readError": "Access denied."}) } else { kept(&catalog) };
+            let saved = if self.name == "chats-targets-notices" {
+                json!({"readError":"Access denied reading /home/agent/.luna/window-state.json."})
+            } else {
+                kept(&catalog)
+            };
             guest.answer(cmd::WINDOW_STATE, saved);
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
+                if self.name.starts_with("accounts-paste-") {
+                    crate::panels::demo::account_paste(&guest, true);
+                }
+                guest.answer(crate::panels::cmd::GET_ACCOUNTS_ROOT, json!({"path":"/home/agent/.luna/accounts","isDefault":true}));
                 guest.answer(
                     cmd::LIST_ACCOUNTS,
                     json!([
-                        {"provider":"claude","name":"work","path":"/luna/accounts/anthropic/work"},
-                        {"provider":"codex","name":"main","path":"/luna/accounts/openai/main"}
+                        {"provider":"claude","name":"work","path":"/home/agent/.luna/accounts/anthropic/work"},
+                        {"provider":"codex","name":"main","path":"/home/agent/.luna/accounts/openai/main"}
                     ]),
                 );
                 if self.name == "accounts-rules" {
                     guest.answer(
                         cmd::LIST_ACCOUNTS,
-                        json!([{"provider":"claude","name":"office","path":"/luna/accounts/anthropic/office"}]),
+                        json!([{"provider":"claude","name":"office","path":"/home/agent/.luna/accounts/anthropic/office"}]),
                     );
                 }
                 guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
             } else {
-                guest.answer(cmd::LIST_ACCOUNTS, accounts());
+                guest.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
             }
             if matches!(self.name, "settings-agents" | "settings-agents-browser") {
                 guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
                 guest.answer(
                     cmd::FOLDER_CHILDREN,
                     json!({
-                        "path":"/home/agent/projects","parent":"/home/agent","entries":["parser"],"next":null
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["parser"],"next":null,"id":"projects"
                     }),
                 );
             }
-            guest.answer(cmd::SESSIONS_META, looks());
+            let mut observed = looks();
+            observed[0]["meta"]["cwd"] = json!("/home/agent/projects/parser");
+            guest.answer(cmd::SESSIONS_META, observed);
             guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));
             #[cfg(feature = "shots")]
             let _ = host.guest.set(guest.clone());
@@ -568,6 +592,21 @@ pub fn accounts() -> Value {
         { "provider": "claude", "name": "work", "path": "C:\\accounts\\anthropic\\work" },
         { "provider": "codex", "name": "personal", "path": "C:\\accounts\\openai\\personal" },
     ])
+}
+
+fn guest_chat_accounts() -> Value {
+    json!([
+        { "provider": "claude", "name": "work", "path": "/home/agent/.luna/accounts/anthropic/work" },
+        { "provider": "codex", "name": "personal", "path": "/home/agent/.luna/accounts/openai/personal" },
+    ])
+}
+
+fn guest_catalog(layout: usize) -> crate::state::WindowState {
+    let mut catalog = chats_state(layout, true);
+    for folder in &mut catalog.folders {
+        folder.path = format!("/home/agent/projects/{}", crate::state::folder_leaf(&folder.path));
+    }
+    catalog
 }
 
 /// What `sessions_meta` answers for the fixture's chats: one waiting with a
@@ -1016,6 +1055,7 @@ pub fn scenes() -> Vec<Scene> {
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
                 "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
+                n if n.starts_with("dialog-new-chat-guest-folder") => scene.kept = kept(&guest_catalog(2)),
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
                 "accounts-signin" => scene.output = Some((Qualified(Target::ThisPc, "login:codex:main"), login_output())),
                 "accounts-device" => {

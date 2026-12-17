@@ -331,7 +331,7 @@ fn saved_left_seen_out(e: &Entry) -> bool {
 #[cfg(target_os = "linux")]
 mod recovery;
 #[cfg(target_os = "linux")]
-pub(crate) use recovery::{retire_guest, Retired, Waiting as GuestJobs};
+pub(crate) use recovery::{blocks_guest_account, retire_guest, Retired};
 
 /// Takes up the helpers the last core left, and keeps them saved from here
 /// on. A turn that core was in the middle of is over, stopped with it; the
@@ -493,16 +493,17 @@ pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Vec<crate::procs::K
 /// `resumeOnRestart`: each starts its next turn by itself. Off this thread,
 /// and only once the hub listens: a turn's MCP config names its port.
 pub fn resume_stopped() {
-    #[cfg(target_os = "linux")]
-    let blocked = crate::environments::seed::blocked_resumes();
     let (ids, unsure): (Vec<(String, bool)>, Vec<(String, bool)>) = lock()
         .entries
         .iter()
         .filter(|(_, e)| e.cut_short && e.run.is_none())
         .filter(|(_id, _entry)| {
             #[cfg(target_os = "linux")]
-            if blocked.contains(_entry.spec.provider, &_entry.spec.account_path) {
-                crate::log::warn("background", &format!("{}: not resumed because account settings failed", crate::agents::label(_id)));
+            if blocks_guest_account(&_entry.spec.account_path) {
+                crate::log::warn(
+                    "background",
+                    &format!("{}: not resumed because a previous helper exit is unconfirmed", crate::agents::label(_id)),
+                );
                 return false;
             }
             true

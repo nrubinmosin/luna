@@ -546,16 +546,16 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
     }
 }
 
-function Assert-GuestTemplates([string]$Effort) {
+function Assert-GuestSettingsIsolated {
+    Until 'shared Luna settings to settle' {
+        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
+        $delivery.state.status -ceq 'applied' -and $delivery.desired.hash -ceq $delivery.applied.hash
+    } 60
     $claudeFile = "$($fixtureAccounts.claude)/settings.json"
     $codexFile = "$($fixtureAccounts.codex)/config.toml"
-    Until "both fake accounts to receive $Effort effort" {
-        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
-        if ($delivery.state.status -cne 'applied' -or $delivery.desired.hash -cne $delivery.applied.hash) { return $false }
-        $check = 'test -f "$1" && test -f "$2" && grep -q "$3" "$1" && grep -q "$3" "$2" && echo ready || echo waiting'
-        (Guest @('/bin/sh', '-c', $check, 'sh', $claudeFile, $codexFile, $Effort)) -ceq 'ready'
-    } 60
-    Record-Acceptance "providerTemplates-$Effort"
+    $check = 'for file; do if test -f "$file" && grep -q "native-parent-fixture" "$file"; then exit 1; fi; done'
+    Guest @('/bin/sh', '-ec', $check, 'sh', $claudeFile, $codexFile) | Out-Null
+    Record-Acceptance 'providerSettingsIsolated'
 }
 
 # Only the disposable test build registers this caller. Require a dry
@@ -788,16 +788,14 @@ function Invoke-AcceptanceChats {
     }
     Record-Acceptance 'scrollbackAfterNativePane' $markers
     if ((@(Get-GuestControlProcess) -join ',') -cne $controlProcess) { throw 'The UI reconnect replaced guest control' }
-    # Change only provider files. Both running CLIs keep their original
-    # copies until exit. A revision must identify both waiting accounts.
-    [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"high"}')
-    [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "high"')
-    Until 'both active accounts to defer the template edit' {
-        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
-        $delivery.state.status -ceq 'pending' -and $delivery.accounts.pending -ccontains 'claude/claude-fake' -and
-            $delivery.accounts.pending -ccontains 'codex/codex-fake'
-    } 60
-    Record-Acceptance 'providerTemplatesBusy'
+    # Provider-only edits do not create a shared settings revision.
+    $revision = (Driver @('SettingsDelivery', $entry.record.id)).result.desired.hash
+    [IO.File]::WriteAllText($claudeParentFile, '{"model":"native-parent-fixture","effortLevel":"high"}')
+    [IO.File]::WriteAllText($codexParentFile, "model = 'native-parent-fixture'")
+    if ((Driver @('SettingsDelivery', $entry.record.id)).result.desired.hash -cne $revision) {
+        throw 'A native account edit changed shared settings delivery'
+    }
+    Assert-GuestSettingsIsolated
     Record-Acceptance 'persistentControlRelay' $controlProcess
     Record-Acceptance 'mixedBoardAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
@@ -818,7 +816,7 @@ function Assert-AcceptanceExit {
         Guest @('/bin/sh', '-ec', $check, 'sh', $chat.account, "$($chat.pid)", $expected) | Out-Null
     }
     Until 'zero remaining guest session work' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
-    Assert-GuestTemplates 'high'
+    Assert-GuestSettingsIsolated
     Record-Acceptance 'exitsAndTranscriptFiles'
 }
 

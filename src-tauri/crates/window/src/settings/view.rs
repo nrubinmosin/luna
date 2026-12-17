@@ -1028,11 +1028,11 @@ impl SettingsPanel {
             let Ok(guest) = self.guest_for_trust(row, cx) else { return };
             let id = row.id.clone();
             let scope = Attachment::capture(&guest.host);
-            let browser = cx.new(|cx| crate::guest_folders::Browser::new(guest, "/home/agent/projects", window, cx));
+            let browser = cx.new(|cx| crate::guest_folders::Browser::new(guest, crate::SessionPaths::PROJECTS, window, cx));
             browser.update(cx, |picker, cx| picker.focus_path(window, cx));
             let sub = cx.subscribe(&browser, move |v, _, picked: &crate::guest_folders::Picked, cx| {
                 v.trust_browser = None;
-                v.add_trusted(&scope, target.clone(), picked.0.clone(), cx);
+                v.add_trusted(&scope, target.clone(), &picked.0, cx);
                 cx.notify();
             });
             self.trust_browser = Some((id, browser, sub));
@@ -1045,8 +1045,7 @@ impl SettingsPanel {
         let picked = self.models.host.pick(pick, Some(window));
         cx.spawn_in(window, async move |this, cx| match picked.await {
             Ok(Some(path)) => {
-                let path = path.to_string_lossy().into_owned();
-                let _ = this.update(cx, |v, cx| v.add_trusted(&scope, Target::ThisPc, path, cx));
+                let _ = this.update(cx, |v, cx| v.add_trusted(&scope, Target::ThisPc, &path.to_string_lossy(), cx));
             }
             Ok(None) => {}
             Err(e) => log::warn!("folder picker: {e}"),
@@ -1054,7 +1053,8 @@ impl SettingsPanel {
         .detach();
     }
 
-    fn add_trusted(&mut self, scope: &Attachment, target: Target, path: String, cx: &mut Context<Self>) {
+    fn add_trusted(&mut self, scope: &Attachment, target: Target, path: &str, cx: &mut Context<Self>) {
+        let path = scope.session_paths().expand(path);
         let roots = match &target {
             Target::ThisPc => self.trusted.as_ref(),
             Target::Docker(id) => self
@@ -1063,9 +1063,9 @@ impl SettingsPanel {
                 .filter(|guest| guest.scope.same_reader(scope) && self.environment_pending(id.as_str(), cx).is_none())
                 .and_then(|guest| guest.roots.as_ref()),
         };
-        if let Some(roots) = roots.filter(|roots| !roots.contains(&path)) {
+        if let Some(roots) = roots.filter(|roots| !roots.iter().any(|root| root == path.as_ref())) {
             let mut roots = roots.clone();
-            roots.push(path);
+            roots.push(path.into_owned());
             self.set_trusted_on(scope, target, roots, cx);
         }
     }
@@ -1806,13 +1806,7 @@ impl SettingsPanel {
                 let rest = roots.iter().filter(|x| *x != root).cloned().collect::<Vec<_>>();
                 let scope = scope.clone();
                 let target = target.clone();
-                let display = if row.is_some() {
-                    root.strip_prefix("/home/agent")
-                        .filter(|tail| tail.is_empty() || tail.starts_with('/'))
-                        .map_or_else(|| root.clone(), |tail| format!("~{tail}"))
-                } else {
-                    root.clone()
-                };
+                let paths = scope.session_paths();
                 list = list.child(
                     div()
                         .flex()
@@ -1820,11 +1814,13 @@ impl SettingsPanel {
                         .gap(u(6.))
                         .px(u(10.))
                         .py(u(2.))
-                        .child(ui::path_text(p, display).flex_1().id(SharedString::from(format!("settings-trusted-path{key}-{i}"))).tip(
-                            tips,
-                            p,
-                            vec![root.clone().into()],
-                        ))
+                        .child(
+                            ui::target_path(p, paths, root).flex_1().id(SharedString::from(format!("settings-trusted-path{key}-{i}"))).tip(
+                                tips,
+                                p,
+                                vec![paths.full_display(root).into_owned().into()],
+                            ),
+                        )
                         .child(
                             ui::button(
                                 &format!("settings-trusted-remove{key}-{i}"),

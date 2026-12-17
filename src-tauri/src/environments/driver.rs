@@ -698,7 +698,7 @@ impl<'a> Engine<'a> {
             || info["Architecture"] != "x86_64"
             || info["DockerRootDir"] != VOLUME_PARENT.trim_end_matches("/volumes/")
         {
-            return Err("unsupported Docker engine; use local Docker Desktop Linux x86-64 with /var/lib/docker".into());
+            return Err("unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory".into());
         }
         Ok(id)
     }
