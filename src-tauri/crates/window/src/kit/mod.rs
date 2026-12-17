@@ -27,7 +27,6 @@ pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, p
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use choice::{check, radio, stepper, switch};
 pub(crate) use frame::alert_content;
-pub(crate) use frame::target_path;
 pub use frame::{
     Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, meter, note, path_text, row, section,
     setting_row, well,
@@ -40,6 +39,8 @@ pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, h
 pub use scroll::scroll;
 pub use tip::{Tipped, tips_on};
 pub use window_controls::{Control, control, native_controls};
+
+pub(crate) use frame::target_path;
 
 // Not on Windows, whose tests are built in Docker and run elsewhere, away
 // from the sources; Linux runs them where it builds.

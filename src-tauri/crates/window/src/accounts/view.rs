@@ -812,11 +812,11 @@ impl Render for AccountsPanel {
             rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
             if let Some(e) = &self.error {
                 let paths = self.models.host.session_paths();
-                rows.push(ui::alert(&p, Tone::Trouble, paths.display_message(e).into_owned()).id("accounts-error").tip(
+                rows.push(div().child(ui::alert(&p, Tone::Trouble, paths.display_message(e).into_owned()).id("accounts-error").tip(
                     tips && paths.is_guest(),
                     &p,
                     vec![paths.full_display(e).into_owned().into()],
-                ));
+                )));
             }
             if self.native() {
                 let other = self.other_blocks();

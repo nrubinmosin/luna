@@ -31,6 +31,7 @@ use crate::state::FolderStart;
 use crate::term::paste::Provider;
 use crate::theme::Palette;
 use crate::workspace::{Account, provider_label};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
