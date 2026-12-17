@@ -27,6 +27,7 @@ impl Drop for Watch {
 #[derive(Clone, Copy)]
 struct ProbeAge {
     posted: u64,
+    epoch: u64,
     replied: Option<u64>,
     work: (ui::Activity, u64),
 }
@@ -56,34 +57,39 @@ impl WatchState {
         activity: ui::Activity,
         longest: Option<(ui::Activity, u64)>,
     ) -> Option<Finding> {
-        let changed = self.epoch != epoch;
+        let interrupted = self.epoch != epoch || suppressed;
         self.epoch = epoch;
-        if changed || suppressed {
-            self.freeze = None;
+        if interrupted {
             self.resumed_at = now;
-            return None;
         }
-        let last_round = last_round.max(self.resumed_at);
-        let probe = probe.filter(|probe| probe.posted >= self.resumed_at);
         if let Some((start, stalled, busy)) = self.freeze {
             if busy {
-                let probe = probe?;
-                let end = probe.replied?;
+                let probe = probe.filter(|probe| probe.posted == start);
+                let end = probe
+                    .and_then(|probe| probe.replied)
+                    .or_else(|| interrupted.then(|| if last_round > start { last_round } else { now }))?;
                 self.freeze = None;
+                let work = probe.map(|probe| probe.work).filter(|(_, tasks)| *tasks != 0);
                 return Some(Finding {
                     kind: "window-freeze-ended",
-                    activity: probe.work.0,
+                    activity: work.map_or(stalled, |(activity, _)| activity),
                     duration: end.saturating_sub(start),
-                    tasks: Some(probe.work.1),
+                    tasks: work.map(|(_, tasks)| tasks),
                 });
             }
-            if last_round > start {
+            if last_round > start || interrupted {
                 self.freeze = None;
-                let duration = longest.filter(|(activity, _)| *activity == stalled).map_or(last_round - start, |(_, took)| took);
+                let end = if last_round > start { last_round } else { now };
+                let duration = longest.filter(|(activity, _)| *activity == stalled).map_or(end.saturating_sub(start), |(_, took)| took);
                 return Some(Finding { kind: "window-freeze-ended", activity: stalled, duration, tasks: None });
             }
             return None;
         }
+        if interrupted {
+            return None;
+        }
+        let last_round = last_round.max(self.resumed_at);
+        let probe = probe.filter(|probe| probe.epoch == epoch && probe.posted >= self.resumed_at);
         if let Some((activity, duration)) = longest {
             return Some(Finding { kind: "window-freeze-ended", activity, duration, tasks: None });
         }
@@ -97,13 +103,13 @@ impl WatchState {
         if duration < threshold {
             return None;
         }
+        let (activity, tasks) = if probe.work.1 == 0 { (ui::Activity::Dispatch, None) } else { (probe.work.0, Some(probe.work.1)) };
         let kind = if probe.replied.is_none() {
-            self.freeze = Some((probe.posted, probe.work.0, true));
+            self.freeze = Some((probe.posted, activity, true));
             "window-freeze-started"
         } else {
             "window-freeze-ended"
         };
-        let (activity, tasks) = if probe.work.1 == 0 { (activity, None) } else { (probe.work.0, Some(probe.work.1)) };
         Some(Finding { kind, activity, duration, tasks })
     }
 }
@@ -135,9 +141,9 @@ pub(crate) fn watch_window(mailbox: Mailbox) -> Watch {
             let epoch = ui::suppression_epoch();
             let suppressed = ui::suppressed();
             let reply = probe.as_ref().and_then(|probe| probe.reply.get()).copied();
-            let age = probe.as_ref().filter(|probe| probe.epoch == epoch).map(|probe| {
+            let age = probe.as_ref().map(|probe| {
                 let work = reply.map_or_else(ui::work_totals, |(_, work)| work).since(probe.work);
-                ProbeAge { posted: probe.posted, replied: reply.map(|(at, _)| at), work }
+                ProbeAge { posted: probe.posted, epoch: probe.epoch, replied: reply.map(|(at, _)| at), work }
             });
             if let Some(finding) =
                 state.inspect(ui::elapsed_ms(), ui::last_round(), age, (epoch, suppressed), ui::activity(), ui::longest_since_tick())
@@ -170,7 +176,7 @@ pub(crate) fn watch_window(mailbox: Mailbox) -> Watch {
 fn label(activity: ui::Activity) -> &'static str {
     use ui::Activity::*;
     match activity {
-        Dispatch => "window-dispatch",
+        Dispatch => "unattributed",
         RenderWindow => "render-window",
         RenderTerminal => "render-terminal",
         PaintTerminal => "paint-terminal",
@@ -204,7 +210,7 @@ mod tests {
     use ui::Activity::{Clipboard, Dispatch, StatusEvent};
 
     fn probe(posted: u64, replied: Option<u64>, work: (ui::Activity, u64)) -> Option<ProbeAge> {
-        Some(ProbeAge { posted, replied, work })
+        Some(ProbeAge { posted, epoch: 0, replied, work })
     }
 
     #[test]
@@ -254,5 +260,36 @@ mod tests {
         assert_eq!(state.inspect(600, 100, pending, (1, true), Dispatch, None), None);
         assert_eq!(state.inspect(1200, 1000, pending, (2, false), Dispatch, Some((Clipboard, 900))), None);
         assert_eq!(state.inspect(1300, 1000, pending, (2, false), Dispatch, None), None);
+    }
+
+    #[test]
+    fn suppression_ends_an_announced_freeze_before_discarding_its_probe() {
+        for (blocked, tasks) in [(true, None), (false, Some(5))] {
+            let mut state = WatchState::default();
+            let pending = probe(100, None, (Clipboard, tasks.unwrap_or(0)));
+            let last_round = if blocked { 100 } else { 580 };
+            assert_eq!(state.inspect(600, last_round, pending, (0, false), Clipboard, None).unwrap().kind, "window-freeze-started");
+            assert_eq!(
+                state.inspect(850, 740, pending, (1, true), Dispatch, None),
+                Some(Finding { kind: "window-freeze-ended", activity: Clipboard, duration: 640, tasks })
+            );
+            assert_eq!(state.inspect(1100, 740, pending, (1, true), Dispatch, None), None);
+        }
+    }
+
+    #[test]
+    fn a_stalled_probe_without_tasks_is_unattributed() {
+        let mut state = WatchState::default();
+        let pending = probe(100, None, (Dispatch, 0));
+        let started = state.inspect(600, 100, pending, (0, false), Dispatch, None).unwrap();
+        assert_eq!(started.kind, "window-freeze-started");
+        assert_eq!(label(started.activity), "unattributed");
+        assert_eq!(started.tasks, None);
+        let replied = probe(100, Some(755), (Dispatch, 0));
+        let ended = state.inspect(850, 755, replied, (0, false), Dispatch, None).unwrap();
+        assert_eq!(ended.kind, "window-freeze-ended");
+        assert_eq!(label(ended.activity), "unattributed");
+        assert_eq!(ended.duration, 655);
+        assert_eq!(ended.tasks, None);
     }
 }

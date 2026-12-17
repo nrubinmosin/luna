@@ -79,6 +79,13 @@ impl Run {
     fn stalled(self, now: u64) -> bool {
         self.keys >= RUN_KEYS && (SLOW_US..=SAMPLE_US).contains(&now.saturating_sub(self.first.at))
     }
+
+    fn includes_later(self, id: u64, newest: u64) -> bool {
+        // The high bits identify the window process. The low sequence wraps.
+        let span = (newest as u32).wrapping_sub(self.first.id as u32);
+        let distance = (id as u32).wrapping_sub(self.first.id as u32);
+        id >> 32 == self.first.id >> 32 && id & FIRST_KEY == 0 && distance != 0 && distance <= span
+    }
 }
 
 struct Sample {
@@ -96,6 +103,7 @@ struct PendingPaint {
     trace: u64,
     output: Arrival,
     first: Option<CoreOutput>,
+    closes_run: bool,
     parsed: bool,
 }
 
@@ -215,6 +223,8 @@ pub fn tracking() -> bool {
     CURRENT.load(Relaxed) != 0
 }
 
+// Both arrived and parsed can take SAMPLE directly. Its holders do a few
+// in-memory updates and acquire no other lock while the guard is held.
 /// The parser calls this only for live bytes it is about to queue.
 pub(crate) fn arrived(route: u64, output: Arrival) -> u64 {
     if !tracking() {
@@ -222,17 +232,21 @@ pub(crate) fn arrived(route: u64, output: Arrival) -> u64 {
     }
     let mut slot = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(sample) = slot.as_mut().filter(|s| s.route == route && awaiting(s.id)) else { return 0 };
-    let first = sample.run.and_then(|run| {
-        [output.timing.first, output.timing.newest].into_iter().flatten().find(|key| key.id == run.first.id && !key.raced_write)
-    });
+    let tags = [output.timing.first, output.timing.newest].into_iter().flatten().filter(|key| !key.raced_write);
+    let first = sample.run.and_then(|run| tags.clone().find(|key| key.id == run.first.id));
+    let closes_run = first.is_some() || sample.run.is_some_and(|run| tags.clone().any(|key| run.includes_later(key.id, sample.id)));
     let newest = !sample.newest_reported && output.timing.newest.is_some_and(|key| key.id == sample.id);
-    match &sample.paint {
-        Some(pending) if pending.first.is_some() || first.is_none() => return 0,
-        None if first.is_none() && !newest => return 0,
-        _ => {}
+    if !closes_run && !newest {
+        return 0;
+    }
+    if let Some(pending) = &sample.paint {
+        let improves = (first.is_some() && pending.first.is_none()) || (closes_run && !pending.closes_run);
+        if !improves {
+            return 0;
+        }
     }
     let trace = NEXT_PAINT.fetch_add(1, Relaxed);
-    sample.paint = Some(PendingPaint { trace, output, first, parsed: false });
+    sample.paint = Some(PendingPaint { trace, output, first, closes_run, parsed: false });
     trace
 }
 
@@ -302,18 +316,15 @@ fn completed(sample: &mut Sample, pending: PendingPaint, paint: u64) -> [Option<
             stages: Some(stages(sample.remote, sample.key, core, output.at, paint)),
         })
     });
-    let run = pending.first.and_then(|core| {
-        let run = sample.run.take()?;
-        (run.announced || run.stalled(paint)).then(|| {
-            let stages = stages(sample.remote, run.first, core, output.at, paint);
-            Latency {
-                kind: "typing-stalled-ended",
-                detail: path(sample.remote),
-                total_us: paint.saturating_sub(run.first.at),
-                keys: Some(run.keys),
-                stage: Some(slowest(sample.remote, stages)),
-                stages: Some(stages),
-            }
+    let run = sample.run.take_if(|_| pending.closes_run).and_then(|run| {
+        let stages = pending.first.map(|core| stages(sample.remote, run.first, core, output.at, paint));
+        (run.announced || (stages.is_some() && run.stalled(paint))).then(|| Latency {
+            kind: "typing-stalled-ended",
+            detail: path(sample.remote),
+            total_us: paint.saturating_sub(run.first.at),
+            keys: Some(run.keys),
+            stage: Some(stages.map_or("unconfirmed", |stages| slowest(sample.remote, stages))),
+            stages,
         })
     });
     [newest, run]
@@ -357,7 +368,7 @@ fn onset(sample: &mut Sample, now: u64) -> Option<Latency> {
         return None;
     }
     run.announced = true;
-    let stage = if sample.paint.as_ref().is_some_and(|pending| pending.first.is_some()) { "awaiting-paint" } else { "awaiting-output" };
+    let stage = if sample.paint.as_ref().is_some_and(|pending| pending.closes_run) { "awaiting-paint" } else { "awaiting-output" };
     Some(Latency {
         kind: "typing-stalled-started",
         detail: path(sample.remote),
@@ -411,20 +422,21 @@ pub fn expire() {
     let now = now_us();
     let Ok(mut slot) = SAMPLE.try_lock() else { return };
     let Some(sample) = slot.as_mut() else { return };
-    if !awaiting(sample.id) || now.saturating_sub(sample.key.at) >= SAMPLE_US {
+    let line = if !awaiting(sample.id) || now.saturating_sub(sample.key.at) >= SAMPLE_US {
         let line = abandon(sample, now);
         CURRENT.store(0, Relaxed);
         *slot = None;
         HAS_SAMPLE.store(false, Relaxed);
-        report(line);
+        line
     } else if sample.run.is_some_and(|run| now.saturating_sub(run.first.at) >= SAMPLE_US) {
         let line = abandon(sample, now);
         sample.run = None;
-        report(line);
+        line
     } else {
-        // Publish the onset before a concurrent paint can retire the run.
-        report(onset(sample, now));
-    }
+        onset(sample, now)
+    };
+    drop(slot);
+    report(line);
 }
 
 #[cfg(test)]
@@ -632,5 +644,37 @@ mod tests {
         let refused = begin(route, false);
         assert!(!sending(refused, || false));
         assert!(!awaiting(refused));
+
+        // The core missed the first tag. An echo of the middle key only
+        // closes the run once painted, and only an onset needs an end line.
+        for announced in [false, true] {
+            let start = 170_000_000 + u64::from(announced) * 1_000_000;
+            TIME.store(start, Relaxed);
+            assert_ne!(begin(route, false) & FIRST_KEY, 0);
+            TIME.store(start + 150_000, Relaxed);
+            let middle = begin(route, false);
+            TIME.store(start + 300_000, Relaxed);
+            let newest = begin(route, false);
+            let at = start + if announced { 600_000 } else { 350_000 };
+            TIME.store(at, Relaxed);
+            expire();
+            assert_eq!(arrived(route, Arrival { timing: Timing::default(), at }), 0);
+            let trace = arrived(route, echo(middle, start + 151_000, 1_000, 1_000, at));
+            assert_ne!(trace, 0);
+            parsed(route, trace);
+            assert!(awaiting(newest));
+            paint(trace);
+            assert!(!awaiting(newest));
+            let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
+            if announced {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[0].kind, "typing-stalled-started");
+                assert_eq!(lines[1].kind, "typing-stalled-ended");
+                assert_eq!(lines[1].stage, Some("unconfirmed"));
+                assert_eq!(lines[1].stages, None);
+            } else {
+                assert!(lines.is_empty());
+            }
+        }
     }
 }
