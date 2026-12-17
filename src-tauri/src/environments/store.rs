@@ -5,14 +5,48 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub(super) const LEGACY: &str = "This environment was made by an older Luna version. Remove it and create it again.";
+
 pub(crate) const DIRECTORY: &str = "docker-environments";
 const REGISTRY: &str = "registry.json";
 const LOCK: &str = "registry.lock";
 const MAX: u64 = 1 << 20;
 // Older journals could have recorded IDs recovered by name. Do not trust
 // those receipts under the create-output-only rule.
-const SCHEMA: u32 = 5;
+const SCHEMA: u32 = 6;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
+const FAILURES: &str = "lifecycleFailures";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LifecycleFailures {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove: Option<String>,
+}
+
+type Failures = std::collections::BTreeMap<String, LifecycleFailures>;
+
+fn failures(extra: &Extra) -> Failures {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Previous { removal: bool, message: String },
+        Current(LifecycleFailures),
+    }
+    let rows: std::collections::BTreeMap<String, Stored> =
+        extra.get(FAILURES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
+    rows.into_iter()
+        .map(|(id, row)| {
+            let row = match row {
+                Stored::Previous { removal: true, message } => LifecycleFailures { remove: Some(message), ..Default::default() },
+                Stored::Previous { removal: false, message } => LifecycleFailures { stop: Some(message), ..Default::default() },
+                Stored::Current(row) => row,
+            };
+            (id, row)
+        })
+        .collect()
+}
 
 // An additive field must survive another build's checkpoint. Sorted keys
 // also keep the serialized receipt stable across independent reads.
@@ -117,24 +151,14 @@ pub(super) enum Migration {
 }
 
 impl Sidecar {
-    pub fn new() -> Option<Self> {
-        #[cfg(luna_test)]
-        if std::env::var("LUNA_TEST_LEGACY_LAYOUT").as_deref() == Ok("1") {
-            return None;
-        }
-        Some(Self {
-            version: if super::image::layout_enabled() { 2 } else { 1 },
-            work_created: None,
-            volumes: vec![],
-            network: None,
-            process: None,
-        })
+    pub fn new() -> Self {
+        Self { version: 3, work_created: None, volumes: vec![], network: None, process: None }
     }
 
     fn valid(&self, e: &Entry) -> bool {
         (match self.version {
             1 => self.work_created.is_none(),
-            2 => self.work_created.as_ref().map_or(e.seed_id.is_none(), |stamp| !stamp.is_empty() && e.volume_created.is_some()),
+            2 | 3 => self.work_created.as_ref().map_or(e.seed_id.is_none(), |stamp| !stamp.is_empty() && e.volume_created.is_some()),
             _ => false,
         }) && self.volumes.len() <= 3
             && self.volumes.iter().all(|stamp| !stamp.is_empty())
@@ -158,11 +182,42 @@ impl Entry {
     pub fn layout2(&self) -> bool {
         self.sidecar.as_ref().is_some_and(|s| s.version == 2)
     }
+    pub fn layout3(&self) -> bool {
+        self.sidecar.as_ref().is_some_and(|s| s.version == 3)
+    }
+    pub fn separate_projects(&self) -> bool {
+        self.layout2() || self.layout3()
+    }
+    pub fn root(&self) -> String {
+        if self.layout3() {
+            super::HOME.into()
+        } else {
+            format!("{}{}/_data", super::VOLUME_PARENT, self.record.name.volume())
+        }
+    }
+    pub fn home(&self) -> String {
+        if self.layout3() {
+            self.root()
+        } else {
+            format!("{}/home", self.root())
+        }
+    }
+    pub fn projects(&self) -> String {
+        if self.layout3() {
+            super::PROJECTS.into()
+        } else {
+            format!("{}/work", self.root())
+        }
+    }
+    pub fn data(&self) -> String {
+        if self.layout3() {
+            super::DATA.into()
+        } else {
+            format!("{}/luna", self.root())
+        }
+    }
     pub fn archive(&self) -> bool {
         matches!(self.migration, Some(Migration::Archive))
-    }
-    pub fn retiring(&self) -> bool {
-        matches!(self.migration, Some(Migration::Retiring))
     }
     pub fn source(&self) -> Option<(&super::EnvironmentId, &str)> {
         match &self.migration {
@@ -171,17 +226,13 @@ impl Entry {
         }
     }
     pub fn require_current(&self) -> Result<(), String> {
-        self.require_layout(super::image::layout_enabled())
-    }
-    pub fn require_layout(&self, enabled: bool) -> Result<(), String> {
-        if enabled && !self.layout2() && !self.ready {
-            return Err("Creation stopped before the layout change. Remove this entry and create it again.".into());
+        if self.layout3() {
+            Ok(())
+        } else {
+            Err(LEGACY.into())
         }
-        if self.archive() || self.retiring() || (enabled && !self.layout2()) {
-            return Err("Recreate to continue. Legacy Docker environments cannot start or attach.".into());
-        }
-        Ok(())
     }
+
     fn valid_layout(&self, entries: &[Entry]) -> bool {
         let r = &self.record;
         if r.volume != if self.layout2() { r.name.versioned("luna") } else { r.name.volume() } {
@@ -189,7 +240,7 @@ impl Entry {
         }
         match &self.migration {
             Some(Migration::Archive | Migration::Retiring) => {
-                !self.layout2() && self.ready && self.update.is_none() && (!self.recovery || self.missing_receipt())
+                !self.separate_projects() && self.ready && self.update.is_none() && (!self.recovery || self.missing_receipt())
             }
             Some(Migration::CopyFrom { id, stamp }) => {
                 self.layout2()
@@ -211,14 +262,6 @@ impl Entry {
     pub fn lost_candidate(&self) -> bool {
         self.recovery_reason == Some(RecoveryReason::NameConflict)
             && self.update.as_ref().is_some_and(|j| j.phase == super::update::Phase::Creating && j.candidate.is_none())
-    }
-
-    pub fn retry_copy_create(&self) -> bool {
-        self.failed_copy()
-            && matches!(
-                self.recovery_reason,
-                Some(RecoveryReason::NameConflict | RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt)
-            )
     }
 
     pub fn failed_copy(&self) -> bool {
@@ -317,6 +360,46 @@ impl Loaded {
 }
 
 impl Store {
+    pub(super) fn lifecycle_failures(root: &Path) -> Result<Failures, String> {
+        Ok(failures(&Self::read(root)?.current()?.extra))
+    }
+
+    pub(super) fn note_lifecycle(root: &Path, id: &super::EnvironmentId, removal: bool, failure: Option<&str>) -> Result<(), String> {
+        let failure = failure.map(|message| message.chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect());
+        Self::edit_failures(root, id, |row| {
+            *if removal { &mut row.remove } else { &mut row.stop } = failure;
+        })
+    }
+
+    pub(super) fn clear_stopped_failure(root: &Path, id: &super::EnvironmentId, observed: &str) -> Result<(), String> {
+        Self::edit_failures(root, id, |row| {
+            if row.stop.as_deref() == Some(observed) {
+                row.stop = None;
+            }
+        })
+    }
+
+    fn edit_failures(root: &Path, id: &super::EnvironmentId, edit: impl FnOnce(&mut LifecycleFailures)) -> Result<(), String> {
+        let mut store = Self::open(root)?;
+        let mut all = failures(&store.extra);
+        let before = all.get(id.as_str()).cloned().unwrap_or_default();
+        let mut row = before.clone();
+        if store.entries.iter().any(|entry| &entry.record.id == id) {
+            edit(&mut row);
+        } else {
+            row = LifecycleFailures::default();
+        }
+        if row == before {
+            return Ok(());
+        }
+        if row == LifecycleFailures::default() {
+            all.remove(id.as_str());
+        } else {
+            all.insert(id.as_str().into(), row);
+        }
+        store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+        store.save()
+    }
     /// Settings only needs the last committed registry. The writer renames
     /// whole files into place, so an attach holding the lock cannot hide
     /// either the selected target or the route back to This PC.
@@ -412,7 +495,8 @@ impl Store {
         for (i, entry) in registry.entries.iter().enumerate() {
             let r = &entry.record;
             if (header.schema == 3 && entry.sidecar.is_some())
-                || (header.schema < SCHEMA && (entry.migration.is_some() || entry.layout2()))
+                || (header.schema < 5 && (entry.migration.is_some() || entry.layout2()))
+                || (header.schema < SCHEMA && entry.layout3())
                 || entry.sidecar.as_ref().is_some_and(|s| !s.valid(entry))
                 || !entry.valid_layout(&registry.entries)
                 || !digest(&r.image_digest)
@@ -510,9 +594,11 @@ impl Target {
 
     pub fn insert(root: &Path, entry: Entry) -> Result<Self, String> {
         let mut store = Store::open(root)?;
-        if store.entries.iter().any(|e| {
-            (e.record.name == entry.record.name && !e.archive()) || e.record.volume == entry.record.volume || e.record.id == entry.record.id
-        }) {
+        if store
+            .entries
+            .iter()
+            .any(|e| e.record.name == entry.record.name || e.record.volume == entry.record.volume || e.record.id == entry.record.id)
+        {
             return Err("The environment was already registered. Check Settings again.".into());
         }
         let target = Self::lock(root, entry)?;
@@ -549,39 +635,16 @@ impl Target {
         Ok(())
     }
 
-    // A single registry rename archives the old ID and claims the name
-    // for the replacement. No scan can see two active copies.
-    pub fn replace(self, mut next: Entry) -> Result<Self, String> {
-        let (mut store, i) = self.current()?;
-        if !(self.entry.retiring() || self.entry.archive())
-            || next.record.engine_id != self.entry.record.engine_id
-            || next.record.name != self.entry.record.name
-            || !next.layout2()
-            || store.entries.iter().any(|e| {
-                e.record.id == next.record.id
-                    || e.record.volume == next.record.volume
-                    || (!e.archive() && e.record.id != self.entry.record.id && e.record.name == next.record.name)
-            })
-        {
-            return Err("Invalid replacement receipt".into());
-        }
-        next.migration = Some(Migration::CopyFrom {
-            id: self.entry.record.id.clone(),
-            stamp: self.entry.volume_created.clone().ok_or("Missing source stamp")?,
-        });
-        store.entries[i].migration = Some(Migration::Archive);
-        let target = Self::lock(&self.root, next)?;
-        store.entries.push(target.entry.clone());
-        store.save()?;
-        Ok(target)
-    }
-
     pub fn remove(self) -> Result<(), String> {
         let (mut store, i) = self.current()?;
         if store.entries.iter().any(|e| e.source().is_some_and(|(id, _)| id == &self.entry.record.id)) {
             return Err("The replacement still needs its source archive.".into());
         }
         store.entries.remove(i);
+        let mut all = failures(&store.extra);
+        if all.remove(self.entry.record.id.as_str()).is_some() {
+            store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+        }
         store.save()
     }
 }
@@ -589,6 +652,33 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_failure_survives_reopen_until_its_goal_is_verified() {
+        use super::super::{coordinator::record_lifecycle, driver::lifecycle::Action};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        drop(Target::insert(root, entry).unwrap());
+        let refused = record_lifecycle::<()>(root, &id, Action::Remove, || Err("Remove refused".into()));
+        assert_eq!(refused.unwrap_err(), "Remove refused");
+        let refused = record_lifecycle::<()>(root, &id, Action::Stop, || Err("Stop refused".into()));
+        assert_eq!(refused.unwrap_err(), "Stop refused");
+        Store::clear_stopped_failure(root, &id, "Earlier refusal").unwrap();
+        assert_eq!(Store::lifecycle_failures(root).unwrap()[id.as_str()].stop.as_deref(), Some("Stop refused"));
+        record_lifecycle(root, &id, Action::Stop, || Ok(())).unwrap();
+        let reopened = Store::open(root).unwrap();
+        let remembered = &failures(&reopened.extra)[id.as_str()];
+        assert_eq!(remembered.remove.as_deref(), Some("Remove refused"));
+        assert_eq!(remembered.stop, None);
+        drop(reopened);
+        Store::note_lifecycle(root, &id, true, None).unwrap();
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+        Store::note_lifecycle(root, &id, true, Some("Still busy")).unwrap();
+        Target::open(root, &id).unwrap().remove().unwrap();
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+    }
 
     #[test]
     fn legacy_receipts_omit_new_fields_and_checkpoints_keep_extensions() {
@@ -661,12 +751,22 @@ mod tests {
         assert!(Store::snapshot(root).is_err());
         let four = |e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":4,"flavor":FLAVOR,"entries":[e]})).unwrap();
         store.replace(REGISTRY, &four(&entry)).unwrap();
-        assert!(Store::snapshot(root).unwrap()[0].require_layout(true).is_err());
+        assert!(Store::snapshot(root).unwrap()[0].require_current().is_err());
         let mut split = entry.clone();
         split.sidecar.as_mut().unwrap().version = 2;
         split.record.volume = split.record.name.versioned("luna");
         store.replace(REGISTRY, &four(&split)).unwrap();
         assert!(Store::snapshot(root).is_err());
+        let encode = |schema, e: &Entry| serde_json::to_vec(&serde_json::json!({"schema":schema,"flavor":FLAVOR,"entries":[e]})).unwrap();
+        store.replace(REGISTRY, &encode(5, &split)).unwrap();
+        assert!(Store::snapshot(root).unwrap()[0].require_current().is_err());
+        let mut current = super::super::driver::test_creation_entry("modern");
+        current.sidecar = Some(Sidecar::new());
+        store.replace(REGISTRY, &encode(5, &current)).unwrap();
+        assert!(Store::snapshot(root).is_err(), "layout 3 requires the new schema");
+        store.replace(REGISTRY, &encode(SCHEMA, &current)).unwrap();
+        assert!(Store::snapshot(root).unwrap()[0].require_current().is_ok());
+
         store.entries[0] = entry;
         store.save().unwrap();
         let bytes = store.dir.open_file(REGISTRY).unwrap().unwrap();

@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 /// `include_str!` or `include_bytes!` outside a test reaches outside `src/` —
 /// the system texts Luna serves: its roles' defaults and notes
 /// (library/system.rs), and the updater's endpoint and key
-/// (desktop/updater.rs). The CLI floors, which a release may raise alone, are in
-/// `src/` (cli.rs `floor`).
+/// (desktop/updater.rs), and the environment tool check run by the fake CLIs.
+/// The CLI floors, which a release may raise alone, are in `src/` (cli.rs `floor`).
 /// The exe's icon and version resource (build.rs) and the tray's icon in
 /// `icons/` (desktop/tray.rs) are the window's: the core never makes a window
 /// or a tray.
@@ -29,6 +29,7 @@ pub const INPUTS: &[&str] = &[
     "resources/system/role-helper.md",
     "resources/system/note.md",
     "updater.json",
+    "../scripts/env-image-tools.test.sh",
 ];
 
 /// The fingerprint of the crate at `root`, its `LUNA_FLAVOR` being `flavor`.
@@ -171,8 +172,9 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn every_file_the_core_compiles_in_is_fingerprinted() {
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let src = crate_dir.join("src");
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let src = crate_dir.join("src").canonicalize().unwrap();
+        let inputs: Vec<_> = INPUTS.iter().map(|input| crate_dir.join(input).canonicalize().unwrap()).collect();
         let mut files = Vec::new();
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -195,17 +197,16 @@ mod tests {
                     let rel = &rest[..rest.find('"').unwrap()];
                     let target = f.parent().unwrap().join(rel);
                     let target = std::fs::canonicalize(&target).unwrap_or_else(|e| panic!("{}: {rel}: {e}", f.display()));
-                    if !target.starts_with(std::fs::canonicalize(&src).unwrap()) {
-                        let rel = target.strip_prefix(std::fs::canonicalize(crate_dir).unwrap()).unwrap_or(&target);
-                        outside.push(rel.to_string_lossy().replace('\\', "/"));
+                    if !target.starts_with(&src) {
+                        outside.push(target);
                     }
                 }
             }
         }
         assert!(!outside.is_empty(), "the scan found nothing: the role texts at least are compiled in");
         // The window's icons are no input of the core's (INPUTS).
-        for f in outside.iter().filter(|f| !f.starts_with("icons/")) {
-            assert!(INPUTS.contains(&f.as_str()), "{f} is compiled into the core but not in fingerprint::INPUTS");
+        for f in outside.iter().filter(|f| !f.starts_with(crate_dir.join("icons"))) {
+            assert!(inputs.contains(f), "{} is compiled into the core but not in fingerprint::INPUTS", f.display());
         }
     }
 }

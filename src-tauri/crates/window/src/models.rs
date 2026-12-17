@@ -31,6 +31,8 @@ pub struct CoreLink {
     last_up: Option<(u32, u64)>,
     /// A state other than `up` was taken since that one.
     left: bool,
+    pub(crate) environment_work: std::collections::HashMap<String, crate::settings::EnvironmentWork>,
+    pub(crate) expected_shutdown: Option<&'static str>,
 }
 
 impl CoreLink {
@@ -206,7 +208,15 @@ impl Models {
     }
 
     pub(crate) fn with_shell(host: Arc<dyn Host>, shell: Entity<Shell>, home: gpui::FocusHandle, cx: &mut App) -> Models {
-        let core = cx.new(|_| CoreLink { link: CoreState::default(), was_up: false, epoch: 0, last_up: None, left: false });
+        let core = cx.new(|_| CoreLink {
+            link: CoreState::default(),
+            was_up: false,
+            epoch: 0,
+            last_up: None,
+            left: false,
+            environment_work: Default::default(),
+            expected_shutdown: None,
+        });
         let workspace = cx.new(|cx| Workspace::new(host.clone(), core.clone(), cx));
         let panes: Rc<RefCell<Vec<WeakEntity<TermPane>>>> = Rc::default();
         let status = cx.new(|cx| Vitals::new(host.clone(), workspace.clone(), core.clone(), panes.clone(), cx));

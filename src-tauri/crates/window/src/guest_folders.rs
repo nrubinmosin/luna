@@ -2,12 +2,12 @@
 //! turn a guest pathname into a native PathBuf or ask the desktop to open it.
 
 use crate::host::{Attachment, cmd};
-use crate::kit::{self as ui, OnClick};
+use crate::kit::{self as ui, OnClick, Tipped};
 use crate::models::Models;
 use crate::panels::ask;
 use crate::scale::u;
 use crate::selector::Selector;
-use gpui::{AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
+use gpui::{App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
 use gpui_component::input::{Input, InputState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,6 +20,7 @@ pub(crate) struct Page {
     parent: Option<String>,
     entries: Vec<String>,
     next: Option<String>,
+    id: Option<String>,
 }
 
 fn name(s: &str) -> bool {
@@ -38,6 +39,7 @@ impl Page {
             && self.entries.iter().all(|n| name(n))
             && self.entries.windows(2).all(|pair| pair[0] < pair[1])
             && self.next.as_ref().is_none_or(|n| self.entries.last() == Some(n))
+            && self.id.as_ref().is_none_or(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
             && serde_json::to_vec(&self).is_ok_and(|v| v.len() <= 32 * 1024)
         {
             Ok(self)
@@ -54,28 +56,42 @@ pub(crate) struct Browser {
     models: Models,
     target: Attachment,
     field: Entity<InputState>,
+    new_name: Option<Entity<InputState>>,
     page: Option<Page>,
     error: Option<String>,
     ask: u64,
     waiting: bool,
+    creating: bool,
 }
 
 impl Browser {
     pub fn new(models: Models, initial: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let target = Attachment::capture(&models.host);
-        let field = cx.new(|cx| InputState::new(window, cx).placeholder("/absolute/path").default_value(initial.to_owned()));
-        let mut picker = Self { models, target, field, page: None, error: None, ask: 0, waiting: false };
+        let label = target.session_paths().abbreviate(initial).into_owned();
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("~/projects").default_value(label));
+        let mut picker = Self { models, target, field, new_name: None, page: None, error: None, ask: 0, waiting: false, creating: false };
         picker.browse(initial.to_owned(), None, cx);
         picker
     }
 
+    pub(crate) fn focus_path(&self, window: &mut Window, cx: &mut App) {
+        self.field.update(cx, |field, cx| field.focus(window, cx));
+    }
+
     fn browse(&mut self, path: String, cursor: Option<String>, cx: &mut Context<Self>) {
-        if self.target.ensure_current().is_err() {
+        if self.target.ensure_current().is_err() || self.creating {
+            return;
+        }
+        let path = self.target.session_paths().expand(&path).into_owned();
+        if !path.is_empty() && !absolute(&path) {
+            self.error = Some("Enter an absolute Linux folder path without . or .. parts, or begin it with ~/.".into());
+            cx.notify();
             return;
         }
         self.ask += 1;
         self.waiting = true;
         self.error = None;
+        self.new_name = None;
         cx.notify();
         let (host, ask_id) = (self.target.clone(), self.ask);
         cx.spawn(async move |this, cx| {
@@ -96,28 +112,90 @@ impl Browser {
     }
 
     fn choose(&mut self, path: String, cx: &mut Context<Self>) {
-        if self.target.ensure_current().is_err() {
+        if self.target.ensure_current().is_err() || self.creating {
             return;
         }
+        let path = self.target.session_paths().expand(&path).into_owned();
         if absolute(&path) {
             cx.emit(Picked(path));
         } else {
-            self.error = Some("Enter an absolute Linux folder path without . or .. parts.".into());
+            self.error = Some("Enter an absolute Linux folder path without . or .. parts, or begin it with ~/.".into());
             cx.notify();
         }
     }
 
-    fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Context<Self>) + 'static) -> OnClick {
+    fn project_page(&self) -> Option<(&str, &str)> {
+        let page = self.page.as_ref()?;
+        let projects = crate::SessionPaths::PROJECTS;
+        if page.path == projects || page.path.strip_prefix(projects).is_some_and(|tail| tail.starts_with('/')) {
+            Some((page.path.as_str(), page.id.as_deref()?))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.waiting || self.creating || self.project_page().is_none() {
+            return;
+        }
+        let field = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name"));
+        field.update(cx, |f, cx| f.focus(window, cx));
+        self.new_name = Some(field);
+        self.error = None;
+        cx.notify();
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_create(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = &self.new_name {
+            field.update(cx, |field, cx| field.set_value(name.to_owned(), window, cx));
+            self.create(cx);
+        }
+    }
+
+    fn create(&mut self, cx: &mut Context<Self>) {
+        if self.waiting || self.creating || self.target.ensure_current().is_err() {
+            return;
+        }
+        let (Some((parent, id)), Some(field)) = (self.project_page(), &self.new_name) else { return };
+        let name = field.read(cx).value().to_string();
+        let args = json!({"parent": parent, "parent_id": id, "name": name});
+        let path = self.target.session_paths().child(parent, &name);
+        let host = self.target.clone();
+        self.creating = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = ask::<()>(&host, cmd::PROJECT_FOLDER_CREATE, args).await;
+            let _ = this.update(cx, |v, cx| {
+                if host.ensure_current().is_err() {
+                    return;
+                }
+                v.creating = false;
+                match reply {
+                    Ok(()) => v.choose(path, cx),
+                    Err(e) => v.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
         let this = cx.weak_entity();
-        Rc::new(move |_, cx| {
-            let _ = this.update(cx, |v, cx| f(v, cx));
+        Rc::new(move |window, cx| {
+            let _ = this.update(cx, |v, cx| f(v, window, cx));
         })
     }
 }
 
 impl Render for Browser {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
+        let paths = self.target.session_paths();
+        let idle = !self.waiting && !self.creating;
+        let tips = ui::tips_on(window);
         let mut box_ = div().flex().flex_col().gap(u(4.)).selector(|| "guest-folders".into());
         box_ = box_.child(
             div()
@@ -129,8 +207,8 @@ impl Render for Browser {
                     "guest-folder-go",
                     &p,
                     "Go",
-                    !self.waiting,
-                    self.act(cx, |v, cx| {
+                    idle,
+                    self.act(cx, |v, _, cx| {
                         v.browse(v.field.read(cx).value().to_string(), None, cx);
                     }),
                 ))
@@ -138,26 +216,36 @@ impl Render for Browser {
                     "guest-folder-use",
                     &p,
                     "Use path",
-                    true,
-                    self.act(cx, |v, cx| {
+                    idle,
+                    self.act(cx, |v, _, cx| {
                         v.choose(v.field.read(cx).value().to_string(), cx);
                     }),
                 )),
         );
         if let Some(page) = &self.page {
-            let alt = |path: String, cursor: Option<String>| self.act(cx, move |v, cx| v.browse(path.clone(), cursor.clone(), cx));
+            let alt = |path: String, cursor: Option<String>| {
+                self.act(cx, move |v, window, cx| {
+                    if cursor.is_none() {
+                        let label = v.target.session_paths().abbreviate(&path).into_owned();
+                        v.field.update(cx, |f, cx| f.set_value(label, window, cx));
+                    }
+                    v.browse(path.clone(), cursor.clone(), cx);
+                })
+            };
             let current = page.path.clone();
             let mut rows = div().flex().flex_col().max_h(u(112.));
             for name in &page.entries {
                 let path = self.target.session_paths().child(&page.path, name);
                 let browse = alt(path.clone(), None);
-                let use_path = self.act(cx, move |v, cx| v.choose(path.clone(), cx));
+                let tip = paths.full_display(&path).into_owned().into();
+                let use_path = self.act(cx, move |v, _, cx| v.choose(path.clone(), cx));
                 rows = rows.child(
                     ui::list::row(&p, false)
                         .id(gpui::SharedString::from(format!("guest-dir-{name}")))
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .child(ui::button("guest-dir-browse", &p, "Open", !self.waiting, browse))
-                        .child(ui::button("guest-dir-select", &p, "Use", true, use_path)),
+                        .tip(tips, &p, vec![tip])
+                        .child(div().flex_1().min_w_0().truncate().child(paths.full_display(name).into_owned()))
+                        .child(ui::button("guest-dir-browse", &p, "Open", idle, browse))
+                        .child(ui::button("guest-dir-select", &p, "Use", idle, use_path)),
                 );
             }
             box_ = box_
@@ -166,25 +254,64 @@ impl Render for Browser {
                         .flex()
                         .items_center()
                         .gap(u(4.))
-                        .child(ui::path_text(&p, current.clone()).flex_1())
+                        .child(ui::target_path(&p, paths, &current).flex_1().id("guest-folder-path").tip(
+                            tips,
+                            &p,
+                            vec![paths.full_display(&current).into_owned().into()],
+                        ))
                         .child(ui::button(
                             "guest-folder-current",
                             &p,
                             "Use this folder",
-                            true,
-                            self.act(cx, move |v, cx| v.choose(current.clone(), cx)),
+                            idle,
+                            self.act(cx, move |v, _, cx| v.choose(current.clone(), cx)),
                         ))
                         .children(
-                            page.parent
-                                .as_ref()
-                                .map(|parent| ui::button("guest-folder-up", &p, "Up", !self.waiting, alt(parent.clone(), None))),
+                            page.parent.as_ref().map(|parent| ui::button("guest-folder-up", &p, "Up", idle, alt(parent.clone(), None))),
                         )
-                        .children(page.next.as_ref().map(|next| {
-                            ui::button("guest-folder-next", &p, "More", !self.waiting, alt(page.path.clone(), Some(next.clone())))
-                        })),
+                        .children(
+                            page.next
+                                .as_ref()
+                                .map(|next| ui::button("guest-folder-next", &p, "More", idle, alt(page.path.clone(), Some(next.clone())))),
+                        ),
                 )
                 .child(ui::scroll("guest-folders-list", &p, rows));
         }
-        box_.children(self.error.as_ref().map(|e| ui::note(&p, e.clone())))
+        if let Some(name) = &self.new_name {
+            box_ = box_.child(
+                div()
+                    .flex()
+                    .gap(u(4.))
+                    .items_center()
+                    .child(ui::field(&p, Input::new(name).appearance(false)).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
+                    .child(ui::button("guest-folder-create", &p, "Create", idle, self.act(cx, |v, _, cx| v.create(cx))))
+                    .child(ui::button(
+                        "guest-folder-cancel",
+                        &p,
+                        "Cancel",
+                        idle,
+                        self.act(cx, |v, _, cx| {
+                            v.new_name = None;
+                            v.error = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        } else if self.project_page().is_some() {
+            box_ = box_.child(div().flex().justify_end().child(ui::button(
+                "guest-folder-new",
+                &p,
+                "New folder",
+                idle,
+                self.act(cx, Self::new_folder),
+            )));
+        }
+        box_.children(self.error.as_ref().map(|e| {
+            ui::note(&p, paths.display_message(e).into_owned()).id("guest-folder-error").selector(|| "guest-folder-error".into()).tip(
+                tips,
+                &p,
+                vec![paths.full_display(e).into_owned().into()],
+            )
+        }))
     }
 }

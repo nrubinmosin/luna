@@ -3,11 +3,11 @@
 use super::{Dialog, DialogLayer, Layer, cmd};
 use crate::{
     host::Attachment,
-    identity::{EnvironmentId, Target},
-    kit::{self as ui, OnClick},
+    identity::{EnvironmentId, MAX_ENVIRONMENT_NAME, Target},
+    kit::{self as ui, OnClick, Tipped},
     scale::u,
 };
-use gpui::{App, AppContext, Context, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
+use gpui::{App, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -150,7 +150,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                 }
                 return;
             }
-            let Some(name) = name.filter(|n| !n.is_empty() && n.len() <= 64) else { return };
+            let Some(name) = name.filter(|n| !n.is_empty() && n.len() <= MAX_ENVIRONMENT_NAME) else { return };
             // Only one question per environment can be current. A new
             // attachment can arrive before the disconnect timer fires.
             l.held.retain(|p| p.q.environment != q.environment);
@@ -203,7 +203,7 @@ fn show(s: &str) -> String {
 }
 
 impl Render for View {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
         let action = |allow| {
             let layer = self.layer.clone();
@@ -217,12 +217,21 @@ impl Render for View {
             }) as OnClick
         };
         let q = &self.ask.q;
+        let name = show(&self.ask.name);
         let mut body = div()
             .flex()
             .flex_col()
             .gap(u(8.))
             .p(u(14.))
-            .child(div().font_weight(gpui::FontWeight::BOLD).child(format!("Environment   {}", show(&self.ask.name))))
+            .child(
+                div()
+                    .id("held-environment")
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(format!("Environment   {name}"))
+                    .tip(ui::tips_on(window), &p, vec![name.into()]),
+            )
             .child(format!("ID   {}", q.environment.as_str()));
         for field in &q.fields {
             body = body.child(div().font_weight(gpui::FontWeight::BOLD).child(show(field)));

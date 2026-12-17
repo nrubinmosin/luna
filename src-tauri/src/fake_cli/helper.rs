@@ -181,6 +181,10 @@ fn codex_stream_with_args(account: &Path, cwd: &Path, args: &[String], input: im
 
 fn fixture_reply(provider: Provider, args: &[String], cwd: &Path, prompt: &str) -> Result<String> {
     #[cfg(target_os = "linux")]
+    if prompt.lines().any(|line| line.trim() == "acceptance-tools-path") {
+        interactive::environment_tools(cwd)?;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(fixture) = prompt.lines().map(str::trim).find(|line| matches!(*line, "guard-fixture" | "guard-retry" | "guard-replay")) {
         if std::env::var_os("LUNA_MCP_TOKEN").is_some() {
             return Err("the fake guard helper must not have a Luna MCP token".into());
@@ -188,14 +192,8 @@ fn fixture_reply(provider: Provider, args: &[String], cwd: &Path, prompt: &str) 
         return interactive::Config::load(provider, args)?.guard_fixture(provider, true, cwd, fixture);
     }
     #[cfg(target_os = "linux")]
-    if prompt.lines().any(|line| line.trim() == "acceptance-library-edit") {
-        use std::io::Write as _;
-        if !cwd.ends_with("library/skills/acceptance-review") {
-            return Err("unexpected fake fixture directory".into());
-        }
-        let dir = crate::held::Dir::open_itself(cwd)?;
-        let mut file = dir.create_new("edited.txt", true)?;
-        file.write_all(b"guest helper edit")?;
+    if prompt.lines().any(|line| line.trim() == "acceptance-project-hook") {
+        return interactive::project_hook(provider, args, cwd).map(str::to_owned);
     }
     let _ = (provider, args, cwd, prompt);
     Ok(ANSWER.into())

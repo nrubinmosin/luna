@@ -202,9 +202,10 @@ number. With one pane, the number is its place in the focused target's list (wha
 **Ctrl+digit** reaches). Folded groups and folders have no row shortcuts. On the selected row or the row under the pointer,
 the pencil and bin take the place of the account. Use them to rename a
 chat or open the delete confirmation. The right-click menu also offers
-**Copy ID**, with a short ID as a hint. It copies the full Claude Code
-session ID or Codex thread ID. [Luna's tools](agents.md#talking-to-sessions)
-can use it to find the chat. Rest the
+**Copy Luna ID** and **Copy session ID**, each with an ID hint. The second
+item copies the full Claude Code session ID or Codex thread ID and is
+disabled until Luna knows that ID. [Luna's tools](agents.md#talking-to-sessions)
+can use either full ID to find the chat. Rest the
 pointer on a row or dot for the full chat name, account, and any draft
 badge, or on a folder header for its path.
 
@@ -221,7 +222,8 @@ Click the folder chip to open the launch folder, or hover for its label and
 full path. A Git folder's chip
 shows its repository name, with ⎇ for a worktree.
 
-The **…** menu always offers **Copy ID**, **Rename** and **Delete**. Use
+The **…** menu always offers **Copy Luna ID**, **Copy session ID**,
+**Rename** and **Delete**. Use
 **Move to pane N** and **Swap with pane N** to arrange chats on the board.
 **Minimize** takes the chat off the board. As a pane narrows, the helper
 counts shorten and effort, context, Minimize and then model move into **…**.
@@ -397,22 +399,37 @@ foreground and background keep their colors.
 - **Paste:** Ctrl+V, Ctrl+Shift+V or Shift+Insert (Cmd+V on macOS). Text goes
   in as a paste the CLI can tell from typing, without the control characters
   it may hold (all but tabs and line breaks), so a pasted text never acts as
-  keys. What you type while a paste is on its way goes in after it. If the
+  keys. What you type while the clipboard is being read goes in after it. If the
   clipboard does not answer within 5 seconds the paste is dropped, the
   terminal says `[paste dropped: …]`, and what you typed goes on. While
   the terminal is coming back to a running chat it says
   `Reattaching to the session...` and takes no keys until it has caught up;
   if that takes too long, or output went missing on the way, it starts the
   chat over.
-- **Files:** files copied in Explorer and pasted, or dropped on a terminal from
+- **Files on This PC:** files copied in Explorer and pasted, or dropped on a terminal from
   outside the window, are typed in as their paths, each in quotes, the way
   the CLI attaches them. The paths point to the original files. A path with a
   control character in it (or, on Windows, a `"`) cannot be typed whole, and
   the files are not pasted.
-- **Images:** a screenshot or another picture on the clipboard, with no text
+- **Images on This PC:** a screenshot or another picture on the clipboard, with no text
   and no file beside it, presses the CLI's own image-paste key (Alt+V for
   Claude Code, Ctrl+V for Codex), which reads the clipboard itself; so does a
   paste when the window can read no clipboard format.
+- **Files and pictures in Docker chats:** paste a picture or copied files,
+  or drop files on the terminal. Luna copies the selected files into the
+  environment and pastes their guest paths into the original pane. If the CLI recognizes a path
+  as an image, it attaches the picture. You can keep typing while the
+  transfer runs, and text pastes still work. You can switch focus or open a
+  dialog while it runs. The chat leaving the board, ending or restarting,
+  or the environment connection closing or changing stops the transfer.
+  Leaving the board shows a Luna notice and leaves a message in that chat
+  when it is shown again. **Cancel** closes the progress strip immediately
+  and stops the paste before Luna sends it. You can send up to 20 files at
+  a time, 32 MiB each and
+  100 MiB total. Put folders in `projects` or clone them there. Deleting the
+  chat removes its copies. Each environment keeps up to 1 GiB and 1,024
+  published batches, removing the oldest first when a batch is published.
+  Active transfers can temporarily use extra space.
 - **Scrolling:** the wheel, or Shift+PageUp and Shift+PageDown, go through the
   lines above the screen; typing goes back to the bottom. Where the CLI takes
   the mouse, the wheel is its.

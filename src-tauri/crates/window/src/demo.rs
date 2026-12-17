@@ -46,7 +46,9 @@ pub struct FakeHost {
 
 impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
-        Arc::new(FakeHost::default())
+        let host = Arc::new(FakeHost::default());
+        host.answer(crate::panels::cmd::LIBRARY_INBOX, json!([]));
+        host
     }
 
     pub fn session_paths_as(&self, paths: crate::SessionPaths) {
@@ -283,6 +285,9 @@ pub enum TermDemo {
     Exited,
     /// The core being found: the pane waits and says so.
     Waiting,
+    AttachmentProgress,
+    AttachmentError,
+    AttachmentFolder,
 }
 
 impl Scene {
@@ -291,24 +296,45 @@ impl Scene {
         let host = FakeHost::new();
         host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
-        if matches!(self.name, "settings-environments" | "settings-environments-remove") {
+        if matches!(
+            self.name,
+            "settings-environments"
+                | "settings-environments-remove"
+                | "settings-environments-stop"
+                | "settings-environments-update"
+                | "settings-environments-stopping"
+        ) {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
                     "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
-                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Waiting for codex/work · Skipped codex Windows sandbox"),
+                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
             );
         }
-        if matches!(self.name, "settings-environments-legacy" | "settings-environments-recreate") {
+        if matches!(self.name, "settings-agents" | "settings-agents-browser") {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision":0,"available":true,"canCreate":true,"environments":[
+                        {"id":"0123456789abcdef0123456789abcdef","name":"work","status":"Running","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown"},
+                        {"id":"b".repeat(32),"name":"staging","status":"Stopped","volume":"staging-luna","fingerprint":"stopped"}
+                    ]
+                }),
+            );
+        }
+        if self.name == "settings-environments-stopping" {
+            host.defer(crate::panels::cmd::ENVIRONMENT_STOP);
+        }
+        if matches!(self.name, "settings-environments-legacy" | "settings-environments-remove-legacy") {
             host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
                 "revision":0,"available":true,"canCreate":true,"environments":[
-                    {"id":"a".repeat(32),"name":"work","status":"Recreate to continue","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
-                    {"id":"b".repeat(32),"name":"docs (archive)","status":"Archived","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
+                    {"id":"a".repeat(32),"name":"work","status":"Older environment layout","provisioning":"legacyLayout","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
+                    {"id":"b".repeat(32),"name":"docs","status":"Older environment layout","provisioning":"legacyLayout","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
                 ]
             }));
         }
@@ -323,22 +349,33 @@ impl Scene {
                         {"id":"retry","name":"sandbox","status":"Needs recovery","fingerprint":"partial","volume":"sandbox-luna","removable":true,"provisioning":"retryCreation"},
                         {"id":"gone","name":"detached","containerId":"gone","status":"Needs recovery","fingerprint":"gone","volume":"detached-luna","removable":true},
                         {"id":"wrong","name":"replaced","status":"Needs recovery","fingerprint":"wrong","volume":"replaced-luna","provisioning":"replacedVolume"},
-                        {"id":"other","name":"previous","containerId":"recorded","status":"Different Docker engine","fingerprint":"other","volume":"previous-luna"},
-                        {"id":"receipt","name":"archive","status":"Needs recovery","fingerprint":"lost","volume":"archive-luna","provisioning":"missingReceipt"},
+                        {
+                            "id":"other","name":"previous","containerId":"recorded","status":"Different Docker engine",
+                            "fingerprint":"other","volume":"previous-luna",
+                            "forgetResources":["container previous-luna (recorded)","volume previous-luna","volume previous-projects"],
+                        },
+                        {
+                            "id":"receipt","name":"archive","status":"Cleanup blocked by a receipt or resource mismatch",
+                            "fingerprint":"lost","volume":"archive-luna","provisioning":"legacyLayout","recreate":true,
+                            "forgetResources":["container archive-luna","volume archive-luna","volume archive-projects"],
+                        },
                     ],
                 }),
             );
+        }
+        if self.name.starts_with("accounts-paste-") {
+            crate::panels::demo::account_paste(&host, false);
         }
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
         crate::dialogs::demo::answer_all(&host);
-        if self.name == "dialog-new-chat-guest-folder" {
+        if self.name.starts_with("dialog-new-chat-guest-folder") {
             host.session_paths_as(crate::SessionPaths::GuestLinux(1));
             host.answer(
                 cmd::FOLDER_CHILDREN,
                 json!({
-                    "path": "/work", "parent": "/", "entries": ["Project", "project"], "next": null
+                    "path": "/home/agent/projects", "parent": "/home/agent", "entries": ["Project", "project"], "next": null, "id": "projects"
                 }),
             );
         }
@@ -393,6 +430,9 @@ impl Scene {
             // The panels' scenes list the panels' accounts.
             host.answer(cmd::LIST_ACCOUNTS, crate::panels::demo::accounts());
         }
+        if self.name.starts_with("dialog-new-chat-guest-folder") {
+            host.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
+        }
         if matches!(self.name, "accounts" | "accounts-shared-single") {
             crate::panels::demo::account_cards(&host);
         }
@@ -406,7 +446,16 @@ impl Scene {
             host.fail(command, Some(why));
         }
         let (mailbox, inbox) = mailbox();
-        let accounts_demo = matches!(self.name, "accounts-targets" | "accounts-guest" | "accounts-rules" | "accounts-device");
+        let accounts_demo = matches!(
+            self.name,
+            "accounts-targets"
+                | "accounts-guest"
+                | "accounts-rules"
+                | "accounts-device"
+                | "accounts-paste-sources"
+                | "accounts-paste-review"
+                | "accounts-paste-confirmation"
+        );
         if accounts_demo
             || matches!(
                 self.name,
@@ -418,14 +467,18 @@ impl Scene {
                     | "chats-targets-empty"
                     | "settings-environments"
                     | "settings-environments-remove"
+                    | "settings-environments-stop"
+                    | "settings-environments-update"
+                    | "settings-environments-stopping"
+                    | "settings-agents"
+                    | "settings-agents-browser"
             )
         {
             let guest = FakeHost::new();
             guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
             *guest.target.lock().unwrap() = work_target();
             guest.answer(cmd::CORE_STATE, json!({"state":"up","core":core(),"revision":1}));
-            let mut catalog = chats_state(1, true);
-            catalog.folders[0].path = "/work/parser".into();
+            let mut catalog = guest_catalog(1);
             let parser = catalog.find_mut("c-parser").unwrap();
             parser.worktree_path = None;
             parser.worktree = false;
@@ -436,7 +489,7 @@ impl Scene {
             }
             if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
                 crate::dialogs::demo::answer_all(&guest);
-                catalog.new_chat.last_folder = Some("/work/parser".into());
+                catalog.new_chat.last_folder = Some("/home/agent/projects/parser".into());
                 compact_catalog(&mut catalog);
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
@@ -451,34 +504,54 @@ impl Scene {
                 }
                 let mut saved = catalog.clone();
                 saved.clear_board(0);
-                saved.folders[0].path = "/work/site".into();
+                saved.folders[0].path = "/home/agent/projects/site".into();
                 saved.find_mut("c-parser").unwrap().name = "Site layout".into();
                 stopped.answer(cmd::WINDOW_STATE, kept(&saved));
                 // Attach out of order. The registry puts work first.
                 mailbox.attachment(2, "staging".into(), stopped);
             }
-            let saved = if self.name == "chats-targets-notices" { json!({"readError": "Access denied."}) } else { kept(&catalog) };
+            let saved = if self.name == "chats-targets-notices" {
+                json!({"readError":"Access denied reading /home/agent/.luna/window-state.json."})
+            } else {
+                kept(&catalog)
+            };
             guest.answer(cmd::WINDOW_STATE, saved);
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
+                if self.name.starts_with("accounts-paste-") {
+                    crate::panels::demo::account_paste(&guest, true);
+                }
+                guest.answer(crate::panels::cmd::GET_ACCOUNTS_ROOT, json!({"path":"/home/agent/.luna/accounts","isDefault":true}));
                 guest.answer(
                     cmd::LIST_ACCOUNTS,
                     json!([
-                        {"provider":"claude","name":"work","path":"/luna/accounts/anthropic/work"},
-                        {"provider":"codex","name":"main","path":"/luna/accounts/openai/main"}
+                        {"provider":"claude","name":"work","path":"/home/agent/.luna/accounts/anthropic/work"},
+                        {"provider":"codex","name":"main","path":"/home/agent/.luna/accounts/openai/main"}
                     ]),
                 );
                 if self.name == "accounts-rules" {
                     guest.answer(
                         cmd::LIST_ACCOUNTS,
-                        json!([{"provider":"claude","name":"office","path":"/luna/accounts/anthropic/office"}]),
+                        json!([{"provider":"claude","name":"office","path":"/home/agent/.luna/accounts/anthropic/office"}]),
                     );
                 }
                 guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
             } else {
-                guest.answer(cmd::LIST_ACCOUNTS, accounts());
+                guest.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
             }
-            guest.answer(cmd::SESSIONS_META, looks());
+            if matches!(self.name, "settings-agents" | "settings-agents-browser") {
+                guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
+                guest.answer(crate::panels::cmd::TRUST_CODEX_HOOKS, json!(true));
+                guest.answer(
+                    cmd::FOLDER_CHILDREN,
+                    json!({
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["parser"],"next":null,"id":"projects"
+                    }),
+                );
+            }
+            let mut observed = looks();
+            observed[0]["meta"]["cwd"] = json!("/home/agent/projects/parser");
+            guest.answer(cmd::SESSIONS_META, observed);
             guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));
             #[cfg(feature = "shots")]
             let _ = host.guest.set(guest.clone());
@@ -530,6 +603,21 @@ pub fn accounts() -> Value {
         { "provider": "claude", "name": "work", "path": "C:\\accounts\\anthropic\\work" },
         { "provider": "codex", "name": "personal", "path": "C:\\accounts\\openai\\personal" },
     ])
+}
+
+fn guest_chat_accounts() -> Value {
+    json!([
+        { "provider": "claude", "name": "work", "path": "/home/agent/.luna/accounts/anthropic/work" },
+        { "provider": "codex", "name": "personal", "path": "/home/agent/.luna/accounts/openai/personal" },
+    ])
+}
+
+fn guest_catalog(layout: usize) -> crate::state::WindowState {
+    let mut catalog = chats_state(layout, true);
+    for folder in &mut catalog.folders {
+        folder.path = format!("/home/agent/projects/{}", crate::state::folder_leaf(&folder.path));
+    }
+    catalog
 }
 
 /// What `sessions_meta` answers for the fixture's chats: one waiting with a
@@ -702,7 +790,13 @@ pub fn term_output(demo: TermDemo) -> String {
             s += "\x1b[2m─────────────────────────────────────────────────\x1b[0m\r\n";
             s += "  \x1b[2m? for shortcuts\x1b[0m\x1b[14;3H";
         }
-        TermDemo::Selection | TermDemo::Ime | TermDemo::Exited | TermDemo::Waiting => {
+        TermDemo::Selection
+        | TermDemo::Ime
+        | TermDemo::Exited
+        | TermDemo::Waiting
+        | TermDemo::AttachmentProgress
+        | TermDemo::AttachmentError
+        | TermDemo::AttachmentFolder => {
             s += "\x1b[1m> \x1b[0mwhat does the parser thread do?\r\n\r\n";
             s += "\x1b[38;2;217;119;87m⏺\x1b[0m It parses the session's output into the pane's grid, off the\r\n";
             s += "  window's thread, and wakes the pane once it has: the window\r\n";
@@ -777,6 +871,10 @@ pub fn scenes() -> Vec<Scene> {
         peek.click = Some("c-notes");
         let mut menu = chats("pane-menu", chats_state(2, true));
         menu.menu = Some(crate::board::MenuAt::Pane(0));
+        let mut narrow_left = chats_state(2, false);
+        narrow_left.set_split(0, 2, crate::state::Split::Col, crate::state::SPLIT_MIN);
+        let mut menu_narrow_left = chats("pane-menu-narrow-left", narrow_left);
+        menu_narrow_left.menu = Some(crate::board::MenuAt::Pane(0));
         // A bottom pane's, which opens over its bar where it does not fit
         // under it.
         let mut menu_bottom = chats("pane-menu-bottom", chats_state(4, true));
@@ -830,14 +928,14 @@ pub fn scenes() -> Vec<Scene> {
         let folder = bottom_state.folders.last_mut().unwrap();
         folder.open = true;
         folder.chats.extend((1..=36).map(|n| crate::state::Chat {
-            id: format!("sidebar-chat-{n}"),
+            id: format!("a81a02c7-0000-4000-8000-{n:012}"),
             name: format!("Chat {n}"),
             session_id: None,
             ..example.clone()
         }));
         let mut bottom_menu = chats("sidebar-menu-bottom", bottom_state);
         bottom_menu.window_act = Some(|w, window, cx| {
-            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("sidebar-chat-36", window, cx));
+            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("a81a02c7-0000-4000-8000-000000000036", window, cx));
         });
         let mut renaming = chats("sidebar-rename", chats_state(2, true));
         renaming.window_act = Some(|w, window, cx| w.sidebar.update(cx, |s, cx| s.rename("c-notes", window, cx)));
@@ -876,6 +974,9 @@ pub fn scenes() -> Vec<Scene> {
             term("term-ime", TermDemo::Ime),
             term("term-exited", TermDemo::Exited),
             term("term-waiting", TermDemo::Waiting),
+            term("term-attachment-progress", TermDemo::AttachmentProgress),
+            term("term-attachment-error", TermDemo::AttachmentError),
+            term("term-attachment-folder", TermDemo::AttachmentFolder),
             chats("chats-1", chats_state(1, true)),
             chats("chats-targets", chats_state(1, true)),
             chats("chats-targets-three", compact_native()),
@@ -891,6 +992,7 @@ pub fn scenes() -> Vec<Scene> {
             bottom_menu,
             peek,
             menu,
+            menu_narrow_left,
             menu_bottom,
             peek_menu,
             pane_header("pane-header-wide", 1, false),
@@ -933,6 +1035,8 @@ pub fn scenes() -> Vec<Scene> {
                         json!([
                             {"id":"1","target":"work","item":"skills/code-review","conflict":true,
                             "request":"notes requested Accept","view":"shown","ageSeconds":42,
+                            "authors":[{"session":"notes","why":"Give reviewers a way to reproduce the issue."},
+                                       {"session":"checks","why":"Record the tests that ran."}],"moreAuthors":2,"directEdits":true,
                             "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
                             {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."}
                         ]),
@@ -973,6 +1077,7 @@ pub fn scenes() -> Vec<Scene> {
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
                 "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
+                n if n.starts_with("dialog-new-chat-guest-folder") => scene.kept = kept(&guest_catalog(2)),
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
                 "accounts-signin" => scene.output = Some((Qualified(Target::ThisPc, "login:codex:main"), login_output())),
                 "accounts-device" => {

@@ -99,6 +99,18 @@ goes back to following Settings. Picking another folder starts the boxes the
 way that one does, and a chat made with Ctrl+Shift+N takes that start. The folder list is the folders you launched chats in, adopted orphans
 into or browsed to; the **x** beside a folder takes it off the list.
 
+In an environment, New chat starts in `~/projects` (`/home/agent/projects`).
+The sidebar's **+**
+opens the dialog in that group's folder. **Browse...** accepts absolute
+Linux paths, `~`, and paths starting with `~/`. To make a project
+folder, open its parent under `~/projects`, choose **New folder**, enter
+its name, and choose **Create**. Luna selects the new folder.
+
+The window uses `~` for `/home/agent`. Hover over a shortened path to
+see the full path. The pane menu's **Copy folder path** copies the full
+working directory Claude Code or Codex reports. Docker approval always
+shows the full working directory.
+
 The account decides which CLI runs, and the rest of the dialog follows. An
 account the status bar knows to be signed out is marked "signed out" in the
 list: a chat on it opens on the CLI's own sign-in. Renaming the account the
@@ -328,8 +340,11 @@ launch folder in the file manager, or hover for its label and full path. The chi
 shows the repository name for a folder in Git. For a worktree it shows the
 main repository's name with ⎇.
 
-Open **…** for **Copy ID**, **Rename**, **Delete**, and the details and
-controls that do not fit. **Minimize** takes the chat off the board.
+Open **…** for **Copy Luna ID**, **Copy session ID**, **Rename**,
+**Delete**, and the details and controls that do not fit. The copy items
+copy the full IDs and show hints where space permits. **Copy session ID** is disabled
+until the Claude Code session ID or Codex thread ID is known.
+**Minimize** takes the chat off the board.
 **Close** asks before deleting the chat.
 See [The window and panes](window.md#chats-and-boards) for board controls.
 
@@ -395,7 +410,9 @@ What does not come along:
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
-movement. Files paste as quoted paths.
+movement. Files paste as quoted paths. In a Docker chat, Luna copies
+pictures and files into the environment before pasting their paths.
+See [The terminal](window.md#the-terminal) for transfer progress and limits.
 
 ## Opening a file from a chat
 

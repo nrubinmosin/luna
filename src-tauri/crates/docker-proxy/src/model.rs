@@ -435,6 +435,11 @@ impl Mount {
                 } else if let Some(part) = source.strip_prefix(&cfg.guest_work).and_then(|s| s.strip_prefix('/')) {
                     (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, Some(part.to_owned()))
                 } else {
+                    // The guest home is an alias for a private data volume.
+                    // Give its parent and siblings no outside-mount exception.
+                    if Path::new(source).starts_with("/home/agent") || Path::new("/home/agent").starts_with(source) {
+                        return deny("the environment home is private");
+                    }
                     risks.push(outside(source, target, self.ReadOnly.unwrap_or(false))?);
                     return Ok(());
                 };

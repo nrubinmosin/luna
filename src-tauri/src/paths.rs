@@ -144,7 +144,8 @@ const OWN_NAMES: &[&str] = &[
     "settings.json",
     "settings.json.lock",
     "guest-settings.json",
-    "template-marker.key",
+    // Luna 0.28.x wrote this key for the account template projection.
+    TEMPLATE_MARKER,
     // The installer's, beside the exe (windows/installer.nsi). Lowercase:
     // names are compared so.
     "third-party-notices.txt",
@@ -157,6 +158,8 @@ const OWN_NAMES: &[&str] = &[
     "window-state.json",
     "window.json",
 ];
+
+const TEMPLATE_MARKER: &str = "template-marker.key";
 
 /// Whether a top-level name in the data dir is Luna's: one of `OWN_NAMES`,
 /// one of those being written through a temp file, `exe` or the uninstaller.
@@ -307,6 +310,9 @@ pub fn protect_data_dir() -> Result<(), String> {
         };
         remove_handoff_drafts(&dir);
         let done = make_private(&targets, &label, &verified_marker());
+        if done.is_ok() && label == "whole" {
+            remove_template_marker(&dir);
+        }
         let exposed = provider_storage_problems(&dir);
         let done = if exposed.is_empty() {
             done
@@ -344,6 +350,16 @@ pub fn protect_data_dir() -> Result<(), String> {
     }
     #[cfg(not(windows))]
     Ok(())
+}
+
+#[cfg(windows)]
+fn remove_template_marker(dir: &Path) {
+    if dir.ancestors().any(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| crate::boundary::is_link(&meta))) {
+        return;
+    }
+    if let Err(e) = crate::held::Dir::open_itself(dir).and_then(|held| held.remove_single_file(TEMPLATE_MARKER)) {
+        crate::log::warn("app", &format!("could not remove the obsolete account template key: {e}"));
+    }
 }
 
 /// The provider's storage may still hold an old, open inherited DACL even
@@ -736,10 +752,13 @@ mod tests {
         let receipts = install.join(crate::procs::KEPT_JOBS_DIR);
         std::fs::create_dir_all(&receipts).unwrap();
         std::fs::write(receipts.join("0123456789abcdef0123456789abcdef"), "").unwrap();
-        for f in [exe.as_str(), "uninstall.exe", "settings.json"] {
+        for f in [exe.as_str(), "uninstall.exe", "settings.json", "guest-settings.json", "luna.run", TEMPLATE_MARKER] {
             std::fs::write(install.join(f), "").unwrap();
         }
         assert!(matches!(scope(&install), Scope::Whole));
+        remove_template_marker(&install);
+        assert!(!install.join(TEMPLATE_MARKER).exists());
+        std::fs::write(install.join(TEMPLATE_MARKER), [0; 32]).unwrap();
         std::fs::create_dir(install.join(crate::environments::artifact::CACHE)).unwrap();
         assert!(matches!(scope(&install), Scope::Whole), "the environment core cache belongs to the portable install");
         std::fs::write(install.join("notes.txt"), "").unwrap();
@@ -761,6 +780,8 @@ mod tests {
         let made = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).arg(&link).arg(&base).output().unwrap();
         assert!(made.status.success());
         assert!(matches!(scope(&link.join("Luna")), Scope::Own(_, why) if why.contains("link")));
+        remove_template_marker(&link.join("Luna"));
+        assert!(install.join(TEMPLATE_MARKER).is_file());
         std::fs::remove_dir(&link).unwrap();
         assert!(matches!(scope(Path::new("C:\\")), Scope::Own(_, why) if why.contains("root of a drive")));
         let _ = std::fs::remove_dir_all(&base);

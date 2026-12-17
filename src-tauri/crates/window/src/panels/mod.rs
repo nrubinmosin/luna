@@ -88,7 +88,7 @@ pub mod cmd {
     pub const TRUST_CODEX_HOOKS: &str = "trust_codex_hooks";
     pub const SET_TRUST_CODEX_HOOKS: &str = "set_trust_codex_hooks";
     pub const CODEX_TRUSTED_ROOTS: &str = "codex_trusted_roots";
-    pub const SET_CODEX_TRUSTED_ROOTS: &str = "set_codex_trusted_roots";
+    pub const EDIT_CODEX_TRUSTED_ROOT: &str = "edit_codex_trusted_root";
     /// `{}`: copy on select as Settings has it, `off`, `on` or
     /// `account` (left as the account has it).
     pub const COPY_ON_SELECT: &str = "copy_on_select";
@@ -108,6 +108,7 @@ pub mod cmd {
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
     pub const ACCOUNT_IDENTITY: &str = "account_identity";
+    pub const ACCOUNT_SETTINGS_PASTE: &str = "account_settings_paste";
     pub const EDIT_ACCOUNT_IDENTITY: &str = "edit_account_identity";
     pub const READ_ACCOUNT_CONFIG: &str = "read_account_config";
     pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
@@ -136,7 +137,7 @@ pub mod cmd {
     pub const ENVIRONMENT_ATTACH: &str = "environment_attach";
     pub const ENVIRONMENT_START: &str = "environment_start";
     pub const ENVIRONMENT_STOP: &str = "environment_stop";
-    pub const ENVIRONMENT_RECREATE: &str = "environment_recreate";
+    pub const ENVIRONMENT_OPEN_TERMINAL: &str = "environment_open_terminal";
     pub const ENVIRONMENT_REMOVE: &str = "environment_remove";
     pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
@@ -149,7 +150,7 @@ pub mod cmd {
         ENVIRONMENT_ATTACH,
         ENVIRONMENT_START,
         ENVIRONMENT_STOP,
-        ENVIRONMENT_RECREATE,
+        ENVIRONMENT_OPEN_TERMINAL,
         ENVIRONMENT_REMOVE,
         ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,
@@ -187,7 +188,7 @@ pub mod cmd {
         SET_MAX_HELPERS,
         SET_DELEGATE_AUTO_COMPACT_TOKENS,
         CODEX_TRUSTED_ROOTS,
-        SET_CODEX_TRUSTED_ROOTS,
+        EDIT_CODEX_TRUSTED_ROOT,
         TRUST_CODEX_HOOKS,
         SET_TRUST_CODEX_HOOKS,
         COPY_ON_SELECT,
@@ -202,6 +203,7 @@ pub mod cmd {
         RENAME_ACCOUNT,
         ACCOUNT_IDENTITY,
         EDIT_ACCOUNT_IDENTITY,
+        ACCOUNT_SETTINGS_PASTE,
         READ_ACCOUNT_CONFIG,
         CHECK_ACCOUNT_CONFIG,
         FORMAT_ACCOUNT_CONFIG,
@@ -902,6 +904,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.edit_nth(i, window, cx));
             true
         }
+        ("paste-settings", Some(Open::Accounts(v))) => v.update(cx, |v, cx| v.paste_drive(rest, window, cx)),
         ("config", Some(Open::Accounts(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))

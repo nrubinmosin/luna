@@ -230,13 +230,44 @@ with a parent set. Sync replaces each child's settings with the parent's.
 It preserves logins, Codex trusted projects, and each Codex account's hook
 grants. An invalid Codex child config is left in place.
 
-**Copy on every start** controls local copies on **This PC**. A selected
-parent also supplies a [template to environments](settings.md) on startup
-and after edits, even with that checkbox off. The guest has no separate
-parent. New and renamed accounts receive the latest template. Account
-files, sign-in and unsaved editor drafts stay separate for each target.
+Parent sync applies within the selected target. Each environment and
+This PC have their own parents and Copy on every start choice.
 
 Docker settings sync needs a guest volume on ext4, XFS, Btrfs, overlayfs,
 or tmpfs that reports file birth times. On an unsupported filesystem,
 including network filesystems, FUSE, 9p, and virtiofs, guest sync never
-writes settings. Failed accounts skip automatic helper resumes. Check the delivery status in **Settings → Environments**.
+writes settings.
+
+## Paste settings from another account
+
+Open **Accounts**, choose the destination target, then select **Paste from...**
+on the account you want to update. Pick a source of the same CLI on
+This PC or in a connected environment. Either can be the destination.
+Unavailable targets appear disabled. Luna offers this once after the first environment
+sign-in if the account still has no settings. Select **Dismiss** to skip it.
+
+Choose the new or changed entries you want. **Check all safe** selects
+eligible settings that need no warning or secret review. **Clear** unchecks
+everything. Choose **Review checked settings** to see what the destination
+will replace, then **Paste reviewed settings** to write those values. Other
+entries in a table stay in place. A checked array replaces the whole array.
+
+Environment variables and suspected secrets start unchecked. Luna hides
+suspected secrets whole. When copying from an environment to This PC, only
+a few exact credential fields such as `env.ANTHROPIC_API_KEY` can stay hidden
+and still be pasted. For any other suspected secret in this direction,
+copy the setting by hand. Review commands, permissions, routing and
+unknown settings before accepting them. Sign-ins, Codex trusted projects,
+hook trust, and MCP configuration stay local.
+
+Paste shows up to 1,024 entries that fit its preview. A value larger than
+8 KiB or an array with more than 256 items is unavailable for paste.
+You can still select other entries. One selection can carry up to 128 KiB.
+Luna names the setting if a paste would remove any TOML comment. Edit that
+setting by hand. Commands with non-ASCII characters also show their escaped
+ASCII form in the review.
+
+Close active Codex sessions on the destination account before pasting to it.
+If the destination changed during review, start a fresh preview.
+Existing environment settings from earlier Luna versions stay in the
+account.

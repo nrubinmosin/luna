@@ -82,7 +82,8 @@ Both operations require an idle guest. If a running guest cannot answer the
 maintenance check, Luna will not assume it is idle. After a failed
 replacement, Luna restores the original container when it can verify it.
 If the engine is unavailable or the replacement cannot be identified, the
-row offers **Recover**. The update never deletes the volume.
+row offers **Recover**. Update and Refresh keep the projects and data
+volumes, including the guest accounts, sign-ins, and Luna settings.
 
 ## Uninstalling Luna on Windows
 

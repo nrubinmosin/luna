@@ -11,6 +11,7 @@
 mod accounts;
 mod banner;
 mod board;
+mod chat_ids;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 pub mod desktop;
@@ -20,6 +21,7 @@ mod drive;
 pub mod dto;
 mod font;
 mod glow;
+pub mod guest_attachment;
 mod guest_folders;
 pub mod guest_wire;
 mod host;
@@ -37,6 +39,7 @@ mod root;
 mod scale;
 mod selector;
 mod settings;
+pub mod settings_paste;
 pub use settings::{DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
 #[cfg(feature = "shots")]
 mod shots;

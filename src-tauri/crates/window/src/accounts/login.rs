@@ -259,7 +259,7 @@ impl Render for LoginWindow {
                     .py(u(4.))
                     .child(badge(&p, a.provider))
                     .child(label("login-account", &p, a.name.clone(), false, tips).max_w(u(140.)))
-                    .child(label("login-path", &p, a.path.clone(), true, tips).flex_1()),
+                    .child(super::path_label("login-path", &p, self.scope.session_paths(), &a.path, tips).flex_1()),
             )
             .children(self.scope.session_paths().is_guest().then(|| {
                 let name = crate::target_name(self.scope.target(), cx).unwrap_or("Unavailable");

@@ -57,8 +57,8 @@ mod linux {
         use std::os::unix::fs::OpenOptionsExt as _;
 
         let denied = || io::Error::other("Cannot enumerate the environment accounts and work roots");
-        let volume = data.parent().filter(|_| data.file_name() == Some("luna".as_ref())).ok_or_else(denied)?;
-        for root in [data.join("accounts"), volume.join("work")] {
+        let volume = data.parent().filter(|_| data.file_name() == Some(".luna".as_ref())).ok_or_else(denied)?;
+        for root in [data.join("accounts"), volume.join("projects")] {
             let held = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -626,9 +626,9 @@ mod linux {
         #[test]
         fn readback_requires_both_plain_roots() {
             let volume = tempfile::tempdir().unwrap();
-            let data = volume.path().join("luna");
+            let data = volume.path().join(".luna");
             let accounts = data.join("accounts");
-            let work = volume.path().join("work");
+            let work = volume.path().join("projects");
             std::fs::create_dir_all(&accounts).unwrap();
             std::fs::write(accounts.join("private-filename"), b"").unwrap();
             assert!(readback(&data).is_err());
@@ -657,9 +657,9 @@ mod linux {
                 return;
             }
             let volume = tempfile::tempdir().unwrap();
-            let data = volume.path().join("luna");
+            let data = volume.path().join(".luna");
             let accounts = data.join("accounts");
-            let work = volume.path().join("work");
+            let work = volume.path().join("projects");
             std::fs::create_dir_all(&accounts).unwrap();
             std::fs::create_dir(&work).unwrap();
             for root in [accounts, work] {
@@ -676,8 +676,8 @@ mod linux {
         #[test]
         fn readback_accepts_a_large_work_root() {
             let volume = tempfile::tempdir().unwrap();
-            let data = volume.path().join("luna");
-            let work = volume.path().join("work");
+            let data = volume.path().join(".luna");
+            let work = volume.path().join("projects");
             std::fs::create_dir_all(data.join("accounts")).unwrap();
             std::fs::create_dir(&work).unwrap();
             for i in 0..16_385 {

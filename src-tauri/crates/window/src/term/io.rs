@@ -108,7 +108,11 @@ impl Io {
 
     /// Input for the session: dropped while it takes none.
     pub fn write(&self, data: &str) -> bool {
-        self.takes_input() && self.write_as(data, false)
+        self.takes_input() && self.write_as(data, false, None)
+    }
+
+    pub fn write_generation(&self, data: &str, generation: u64) -> bool {
+        self.takes_input() && self.write_as(data, false, Some(generation))
     }
 
     /// A reply to the program's query (a size, a color, the device's
@@ -117,15 +121,21 @@ impl Io {
     /// runs, input or not.
     pub fn reply(&self, relay: Option<u64>, data: &str) {
         if self.relay() == relay {
-            self.write_as(data, true);
+            self.write_as(data, true, None);
         }
     }
 
-    fn write_as(&self, data: &str, reply: bool) -> bool {
+    fn write_as(&self, data: &str, reply: bool, generation: Option<u64>) -> bool {
         if !self.live.get() || data.is_empty() {
             return false;
         }
-        let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
+        let args = if reply {
+            json!({ "id": self.id, "data": data, "reply": true })
+        } else if let Some(generation) = generation {
+            json!({ "id": self.id, "data": data, "generation": generation })
+        } else {
+            json!({ "id": self.id, "data": data })
+        };
         if let Err(e) = self.host.borrow().send(cmd::WRITE_SESSION, args) {
             log::warn!("write_session: {e}");
             return false;

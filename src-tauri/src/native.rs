@@ -252,7 +252,10 @@ impl NativeHost {
                 return Err("the core attachment changed".into());
             }
             if environments::handles(&what) {
-                if host.guest.is_some() || host.binding() != binding {
+                // A confirmed shutdown records a stale-link refusal in the
+                // registry. Its own admission still requires the captured revision.
+                let shutdown = matches!(what.as_str(), "environment_stop" | "environment_remove");
+                if host.guest.is_some() || (!shutdown && host.binding() != binding) {
                     return Err("Environment management requires the current This PC link.".into());
                 }
                 return crate::corelink::for_native_attachment(Some(revision), || {
@@ -1134,7 +1137,8 @@ mod tests {
             "set_agent_account",
             "library_set_accounts",
             "library_set_audience",
-            "set_settings_parent",
+            "library_overview",
+            "library_write_checked",
             "read_text_file",
             "open_text_file_editor",
             "open_text_file_folder",
@@ -1201,6 +1205,16 @@ mod tests {
         {
             let own = OWN.iter().chain(panels::OWN).chain(dialogs::OWN).any(|(c, _)| c == cmd);
             assert!(own || environments::handles(cmd) || corecmd::lane(cmd) == Some(Lane::Call), "{cmd} has no answer in native.rs");
+            let guest_call = if corecmd::lane(cmd) == Some(Lane::Call) && target::guard(cmd).is_ok() {
+                Some(*cmd)
+            } else if *cmd == "write_account_config_checked" {
+                Some("save_account_config")
+            } else {
+                None
+            };
+            if let Some(guest_call) = guest_call {
+                assert!(luna_window::guest_wire::has_reply_shape(guest_call), "{guest_call} has no guest reply shape");
+            }
         }
         for cmd in luna_window::cmd::SENT.iter().chain(luna_window::desktop::cmd::SENT).chain(luna_window::panels::cmd::SENT) {
             let own = OWN_SENT.iter().chain(panels::OWN_SENT).any(|(c, _)| c == cmd);

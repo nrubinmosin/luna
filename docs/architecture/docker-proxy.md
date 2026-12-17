@@ -1,20 +1,10 @@
 # Docker API proxy
 
 [ADR-0040](../adr/0040-one-window-for-all-targets.md) defines the destination.
-The [environment driver](docker-environments.md) runs the proxy from
-the same verified Linux asset as the guest core. The two processes share
-no executable volume. The `luna-docker-proxy` crate also supplies the small
-standalone binary used in isolated proxy tests. Claude Code, Codex, their
-child processes and direct socket clients encounter the same checks.
-
-## Sidecar contract
-
-The [environment driver](docker-environments.md#recreate-and-the-archive)
-requires sidecar version 2 for startup and attachment when the env-v3
-release switch is on. Older entries must be recreated. The driver mounts
-the socket directory read-only at `/run`. The image's `/var/run` symlink
-resolves `/var/run/docker.sock` there. The guest runs as UID and GID 1000
-without group 0. Only the dedicated work volume can supply work subpaths.
+The [environment driver](docker-environments.md#older-environment-layouts)
+requires layout 3 for startup and attachment. The management container
+mounts the filtered socket directory read-only at `/run` and runs without
+group 0. Only the dedicated work volume can supply work subpaths.
 The sidecar has no mount of the account or Luna data volume.
 
 The driver records the creation stamps of private binary, private state
@@ -66,7 +56,7 @@ own mode 0700 tmpfs at `/control`, the isolated work volume at `/work` and
 the socket volume at `/shared`. Give the sidecar UID write access to
 these directories. Give it engine group access and membership in the
 guest's nonzero shared group. The guest sees only the socket directory
-read-only and work read-write. Never share private data or the executable
+read-only and projects read-write. Never share private data or the executable
 volume. Make work directories group writable for both users.
 
 `/private/config.json` is a strict object supplied by the provisioner.
@@ -78,8 +68,8 @@ For example,
   "control_uid": 1001,
   "gid": 1000,
   "default_network": "luna-env-1-bridge",
-  "guest_work": "/work",
-  "work_volume": "env-1-work",
+  "guest_work": "/home/agent/projects",
+  "work_volume": "env-1-projects",
   "socket_volume": "env-1-ipc",
   "private_volumes": ["env-1-data", "env-1-bin", "env-1-state"]
 }
@@ -165,12 +155,18 @@ A container appearing after its stamp expires remains hidden.
 Limit outstanding exec receipts to 256. An independent
 engine client still controls all resources and can race these operations.
 
-Rewrite both work bind syntaxes to volume mounts. Only after network
-resolution, approval when required and final validation, create missing directories
+Compose resolves relative binds against the project directory before
+sending the absolute source to the engine API. Rewrite both bind syntaxes
+under `/home/agent/projects` to projects-volume mounts, using
+`VolumeOptions.Subpath` for descendants. The proxy refuses the rest of
+`/home/agent` and its ancestors before any approval request. The engine
+does not have to resolve a guest-visible path. The bind policy covers mount
+sources. Build context uploads can contain any files the guest client can read.
+Only after network resolution, approval when required and final validation, create missing directories
 as UID 1000 relative to open work directory descriptors, refuse symlink components,
 preserve existing regular files and disable copy-up. The engine resolves
 Subpath again on start. The host writes the verified sidecar ID on its
-private control tmpfs. For layout 2 the proxy uses that ID for an internal
+private control tmpfs. The proxy uses that ID for an internal
 exec of the same read-only binary as 1000:1000 without group 0. Only the list of relative
 paths varies. This handles a missing directory below a migrated 0755
 project without making user files group-writable. A failed check blocks

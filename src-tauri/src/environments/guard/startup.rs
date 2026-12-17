@@ -1,21 +1,10 @@
-//! The driver supplies the environment ID with the engine-visible volume.
-//! Neither marker is a session setting.
+//! The disposable provider test fixture for the old shell guard.
 
 use super::EnvironmentPolicy;
 #[cfg(target_os = "linux")]
 use crate::environments::{EnvironmentId, EnvironmentName, GUEST_ENV, SUFFIX};
 #[cfg(target_os = "linux")]
 use std::path::Path;
-
-#[cfg(target_os = "linux")]
-pub(super) fn configured() -> Result<Option<EnvironmentPolicy>, &'static str> {
-    read(crate::core_volume::root())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn configured() -> Result<Option<EnvironmentPolicy>, &'static str> {
-    Ok(None)
-}
 
 #[cfg(target_os = "linux")]
 pub(super) fn read(volume: Option<&Path>) -> Result<Option<EnvironmentPolicy>, &'static str> {

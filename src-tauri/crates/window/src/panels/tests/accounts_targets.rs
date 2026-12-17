@@ -53,7 +53,7 @@ fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &m
     assert_eq!(choose(&mut f, "staging"), pc);
     assert_eq!(stopped.calls().len(), calls);
     let panel = choose(&mut f, "work");
-    assert!(panel.read_with(f.cx, |v, _| v.belongs_to(&models) && v.sync.is_none()));
+    assert!(panel.read_with(f.cx, |v, _| v.belongs_to(&models) && v.sync.is_some()));
     let work = account_of(&mut f, &panel, 0);
     panel.update(f.cx, |v, cx| {
         v.ask_limits(&work, true, cx);
@@ -66,15 +66,11 @@ fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &m
     f.cx.run_until_parked();
     assert_eq!(guest.calls_of(cmd::ACCOUNT_LIMITS).last().unwrap()["force"], true);
     assert!(!f.host.calls_of(cmd::ACCOUNT_LIMITS).iter().any(|a| a["force"] == true));
-    for cmd in [
-        cmd::SETTINGS_SYNC_STATE,
-        cmd::SET_AGENT_ACCOUNT,
-        cmd::SET_SETTINGS_PARENT,
-        cmd::SET_SETTINGS_SYNC_ON_START,
-        cmd::SYNC_SETTINGS_NOW,
-        cmd::SET_ACCOUNTS_ROOT,
-    ] {
+    for cmd in [cmd::SET_AGENT_ACCOUNT, cmd::SET_ACCOUNTS_ROOT] {
         assert!(guest.calls_of(cmd).is_empty(), "{cmd}");
+    }
+    for cmd in [cmd::SETTINGS_SYNC_STATE, cmd::SET_SETTINGS_PARENT, cmd::SET_SETTINGS_SYNC_ON_START, cmd::SYNC_SETTINGS_NOW] {
+        assert_eq!(guest.calls_of(cmd).len(), 1, "{cmd}");
     }
     f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2,"error":"Engine unavailable"}));
     f.cx.run_until_parked();

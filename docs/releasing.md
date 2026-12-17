@@ -332,6 +332,41 @@ The same GHCR digest identifies the provenance subject, the signed
 descriptor, and the engine pull and create reference. GHCR retention must
 keep the per-run tags for every digest still used by a supported app.
 
+### Tool and package pins
+
+Bump these pins by hand with their checksums in
+`docker/env-luna/install-tools.sh`, following
+[ADR-0029](adr/0029-dependencies-move-by-hand.md). Pick the Linux x86-64
+artifact and compare its SHA-256 with the publisher's checksum or release
+asset digest before updating the recipe. Verify the signed checksum list or
+release attestation where listed below. The build checks each download
+against the digest committed in the recipe before using it.
+
+| What ships | Where to get the next version and checksum |
+| --- | --- |
+| Git, GCC, G++, make, libc headers, unzip, xz, and OpenSSH client | Use a new [Debian snapshot](https://snapshot.debian.org/) when refreshing Debian packages. Update both archive timestamps in the Dockerfile and record the checksums of the three authenticated suite indexes in `docker/env-luna/inrelease.sha256`. Review the installed versions and verify the corresponding Debian copyright files. |
+| Node.js LTS and its bundled npm | Use the active LTS in the [Node release index](https://nodejs.org/dist/index.json). Follow [Node's binary verification instructions](https://github.com/nodejs/node#verifying-binaries) for `SHASUMS256.txt`, then take the `linux-x64.tar.xz` entry. |
+| pnpm | Use the [pnpm release](https://github.com/pnpm/pnpm/releases) digest for `pnpm-linux-x64.tar.gz` and verify the release asset attestation. Check and pin the tagged license file too. |
+| CPython, pip and venv | Keep CPython on **3.15 throughout layout 3**. Take patch updates from [Astral's Python Build Standalone releases](https://github.com/astral-sh/python-build-standalone/releases), which package upstream CPython with pip and license texts. Update the patch version, build date and SHA-256 of the glibc `install_only_stripped` archive and verify its release asset attestation. A minor change requires a new image line and a release note explaining which Python installs to recreate. |
+| Go | Use the [Go download list](https://go.dev/dl/) and the listed checksum for `linux-amd64.tar.gz`. The image omits Go's upstream compiler tests and API release checks. |
+| Rust | Verify the dated [stable channel manifest](https://forge.rust-lang.org/infra/channel-layout.html#channel-manifests) with its detached `.asc` signature and the [Rust release signing key](https://forge.rust-lang.org/infra/other-installation-methods.html#standalone-installers). Take the release date and the five Linux `xz_hash` entries for rustc, rust-std, cargo, rustfmt and clippy from the verified manifest. |
+| GitHub CLI, uv, mise | Use the Linux release asset digests from [GitHub CLI](https://github.com/cli/cli/releases), [uv](https://github.com/astral-sh/uv/releases) and [mise](https://github.com/jdx/mise/releases), and verify the release asset attestations. Check the tagged uv license files when moving uv. |
+| SBOM scanner | Update the [Syft](https://github.com/anchore/syft/releases) version and Linux amd64 image digest together in `scripts/env-image-sbom.ps1`. |
+
+For the GitHub release assets, run
+`gh release verify-asset <tag> <downloaded-file> --repo <publisher/repo>`
+against the named upstream release. This verifies the immutable release
+attestation and checks that it includes the downloaded file's digest.
+
+Debian's notices are under `/usr/share/doc`. The upstream archives retain
+their bundled notices under `/opt`, with copies of the notices for pnpm,
+GitHub CLI, uv and mise under `/usr/local/share/doc`. The image's SPDX SBOM
+includes the scanned OS and application packages and the image recipe's tool
+inventory for executables the scanner cannot identify.
+The image smoke test uses a second Node.js release to check mise's project
+selection. Its version and SHA-256 are in `scripts/env-image-verify.ps1`.
+Use the signed Node release checksums when refreshing the fixture.
+
 ### Bootstrap once
 
 1. In GitHub's repository settings, create the `env-release` environment.
@@ -391,8 +426,9 @@ descriptor in its `--load` metadata. The preliminary `--load` recipe check
 builds a separate image with a random label, so its digest differs from
 the release digest. The tag build verifies the `--push` descriptor, resolves
 the pushed digest from the registry with `docker pull`, and smoke-tests
-that image. The workflow then attests and signs the pushed digest. Clients
-pull the image by that same digest.
+that image. The workflow scans the tested image with pinned Syft, attests
+the SPDX SBOM and build provenance against the pushed digest, and signs the
+same digest for Luna clients. The workflow retains the SBOM as an artifact.
 
 For local rehearsal, enable the same image store. **Switching from the
 classic store hides its existing images and containers until you switch
@@ -402,19 +438,20 @@ images**, and select **Apply**. For Docker Engine, set
 `features.containerd-snapshotter` to `true` in `daemon.json` and restart
 Docker. Then run
 `./scripts/env-image-dry-run.ps1 -Out test-build`.
-It verifies an independently published OCI provenance fixture with `gh`
+It scans the locally built image without publishing it, verifies an
+independently published OCI provenance fixture with `gh`
 and proves that a mismatched Debian index pin prevents package installation.
 It never executes or publishes the external OCI fixture.
 
 `env-v1` was tagged but never published because its build failed before the
-image push. Use `env-v3` for layout 2 with the proxy. A failed tag build
+image push. Layout 3 starts at `env-v4`, with Luna 0.29.0 as its floor. A failed tag build
 uses up its number. If `env-v<N>` fails, tag the next build as `env-v<N+1>`.
 Never reuse a number.
 
 ```sh
-git tag -a env-v3 origin/master -m "Luna environment image 3"
-git push origin refs/tags/env-v3
-gh run list --workflow env-image.yml --branch env-v3
+git tag -a env-v4 origin/master -m "Luna environment image 4"
+git push origin refs/tags/env-v4
+gh run list --workflow env-image.yml --branch env-v4
 ```
 
 The build job has Contents read and Packages write. Attest has Contents
@@ -486,10 +523,12 @@ For the first app build that offers environments, copy the prepared
 `test-build/image-verify/image-baseline.json` into
 `src-tauri/src/environments/image-baseline.json` after verification. The
 file embeds the public key and whole signed descriptor, preserving all
-claims. Commit it with the app release. A verified env-v3 or newer baseline with installer
-contract 1 and its image key turns on Environments in Settings on Windows x64
-with a supported Docker Desktop Linux engine (VMM or WSL 2). Without it,
-release builds hide the section and do not choose an unofficial image.
+claims. Commit it with the app release. The verified env-v3 baseline keeps
+the signing key and shows Environments on Windows x64 with supported Docker
+Desktop Linux engines (VMM and WSL 2). Creation needs a verified env-v4 or
+newer descriptor and a layout 3 image. Embed a verified layout 3 baseline
+for offline creation. A build without the verified signing baseline hides
+the section.
 Include the user-facing Environments note in the release that enables it,
 covering creation, switching, and image updates. Subsequent app releases keep
 a compiled known-good baseline at or above the floor. If discovery is unavailable,

@@ -694,6 +694,16 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }
                 "folder" => v.picked(arg, cx),
                 "browse" => v.pick_folder(window, cx),
+                "new-folder" => {
+                    if let Some((browser, _)) = &v.browser {
+                        browser.update(cx, |browser, cx| browser.new_folder(window, cx));
+                    }
+                }
+                "create-folder" => {
+                    if let Some((browser, _)) = &v.browser {
+                        browser.update(cx, |browser, cx| browser.drive_create(arg, window, cx));
+                    }
+                }
                 "account" => {
                     let account = arg.parse::<usize>().ok().and_then(|n| v.accounts(cx).get(n.wrapping_sub(1)).cloned());
                     if let Some(a) = account {
@@ -701,11 +711,19 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     }
                 }
                 "worktree" => {
-                    v.worktree = !v.worktree;
+                    v.worktree = match arg {
+                        "on" => true,
+                        "off" => false,
+                        _ => !v.worktree,
+                    };
                     cx.notify();
                 }
                 "tools" => {
-                    v.tools = !v.tools;
+                    v.tools = match arg {
+                        "on" => true,
+                        "off" => false,
+                        _ => !v.tools,
+                    };
                     cx.notify();
                 }
                 "trust" => v.tick_trust(cx),

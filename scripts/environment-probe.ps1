@@ -106,7 +106,7 @@ function Start-ProbeSignIn {
     if ((Invoke-ProbeLogin submit) -cne 'entered') { throw 'Claude sign-in prompt changed' }
     Drive @('keys enter')
     Until 'Claude login to finish' {
-        (Guest @('/bin/sh', '-c', 'if test -s "$1/.credentials.json"; then echo ready; fi', 'sh', "$root/luna/accounts/anthropic/acceptance-claude")) -match 'ready'
+        (Guest @('/bin/sh', '-c', 'if test -s "$1/.credentials.json"; then echo ready; fi', 'sh', "$root/.luna/accounts/anthropic/acceptance-claude")) -match 'ready'
     } 90
     [IO.File]::Delete((Join-Path $handoff 'out.txt'))
     # Claude continues into onboarding after login. Closing the panel ends
@@ -130,7 +130,7 @@ function Start-ProbeChats {
         $provider = @('claude', 'codex')[$n - 1]
         Drive @('dialog new-chat', "newchat target $name")
         Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready"
-        Drive @("newchat folder $root/work", "newchat account $n")
+        Drive @("newchat folder $root/projects", "newchat account $n")
         $flags = Get-ProbeReply 'dialogs' ('account Some\("acceptance-' + $provider + '"\), (worktree \w+, tools \w+).*target ' + $name + ' Ready')
         if ($flags -match 'worktree true') { Drive @('newchat worktree') }
         if ($flags -match 'tools false') { Drive @('newchat tools') }
@@ -224,12 +224,12 @@ function Stop-InterruptedProbe {
     $live = @(Observe @{ op = 'list' } | Where-Object { $_.id -and !$_.id.StartsWith('login:') } | Sort-Object provider)
     if (!$live.Count) { Remove-ProbeAccounts; return }
     $accounts = @{
-        claude = "$root/luna/accounts/anthropic/acceptance-claude"
-        codex = "$root/luna/accounts/openai/acceptance-codex"
+        claude = "$root/.luna/accounts/anthropic/acceptance-claude"
+        codex = "$root/.luna/accounts/openai/acceptance-codex"
     }
     foreach ($chat in $live) {
         if ($chat.provider -cnotin $accounts.Keys -or $chat.id -cnotmatch '^[a-zA-Z0-9_-]{1,96}\z' -or
-            $chat.cwd -cne "$root/work" -or $chat.account -cne $accounts[$chat.provider]) {
+            $chat.cwd -cne "$root/projects" -or $chat.account -cne $accounts[$chat.provider]) {
             throw 'Incomplete probe chat identities'
         }
         $accounts.Remove($chat.provider)

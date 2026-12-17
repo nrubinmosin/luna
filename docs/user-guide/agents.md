@@ -272,8 +272,9 @@ can type into it and answer its model's questions with `scope: "all"`
 
 ## Talking to sessions
 
-- **Copy ID** copies the Claude Code session ID or Codex thread ID. Give
-  that full ID to another chat in the same Luna core to find or message
+- **Copy Luna ID** copies the chat's Luna ID. **Copy session ID** copies the
+  Claude Code session ID or Codex thread ID once it is known. Give either
+  full ID to another chat in the same Luna core to find or message
   the chat. `luna_session_get`, `luna_session_send`, `luna_message_list`,
   `luna_report_get` and `luna_session_wait` accept it as `id` with the same
   rights as Luna's ID. For example, to find another chat, use

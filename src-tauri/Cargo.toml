@@ -61,6 +61,7 @@ hmac = "=0.12.1"
 httparse = "1.10.1"
 toml = "1"
 toml_edit = "0.25"
+toml_parser = "1"
 flate2 = "1"
 tar = "0.4"
 # A terminal emulator in memory, for showing an agent what its helper's
@@ -95,6 +96,9 @@ png = "0.18"
 # The one import of 0.19's chat list (native/import.rs): a copy of the
 # WebView's Local Storage, which Chromium keeps in LevelDB, read in pure Rust.
 rusty-leveldb = "3"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+image = { version = "0.25", default-features = false, features = ["bmp", "png", "tiff"] }
 
 # Subclassing the windows — the Alt menu and WM_ENDSESSION (src/sysmenu.rs);
 # Job Objects and process counters for what a session has running under it

@@ -24,7 +24,12 @@ pub(crate) use store::DIRECTORY;
 use serde::{Deserialize, Serialize};
 
 const VOLUME_PARENT: &str = "/var/lib/docker/volumes/";
-const SOCKET_TAIL: &str = "/_data/luna/core/core-0000000000000000.sock";
+pub(crate) const HOME: &str = "/home/agent";
+pub(crate) const PROJECTS: &str = "/home/agent/projects";
+pub(crate) const DATA: &str = "/home/agent/.luna";
+const TEST_SUFFIX: &str = if cfg!(luna_test) { "-test" } else { "" };
+const SOCKET_PATH: &str = "/home/agent/.luna/core/core-0000000000000000.sock";
+const _: () = assert!(SOCKET_PATH.len() <= 107);
 pub(crate) use image_claims::PLATFORM;
 use image_claims::REPOSITORY;
 const SUFFIX: &str = if cfg!(luna_test) { "-luna-test" } else { "-luna" };
@@ -49,8 +54,7 @@ fn fresh_id() -> EnvironmentId {
 pub(crate) struct EnvironmentName(String);
 
 impl EnvironmentName {
-    // Linux sockaddr_un.sun_path holds 108 bytes including the NUL.
-    pub(crate) const MAX: usize = 107 - VOLUME_PARENT.len() - SUFFIX.len() - SOCKET_TAIL.len();
+    pub(crate) const MAX: usize = luna_window::identity::MAX_ENVIRONMENT_NAME - TEST_SUFFIX.len();
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0
@@ -59,6 +63,10 @@ impl EnvironmentName {
     fn versioned(&self, role: &str) -> String {
         let test = if cfg!(luna_test) { "-test" } else { "" };
         format!("{}-{role}-v2{test}", self.0)
+    }
+
+    fn projects(&self) -> String {
+        format!("{}-projects{TEST_SUFFIX}", self.0)
     }
 
     fn volume(&self) -> String {
@@ -103,12 +111,6 @@ pub(crate) struct EnvironmentRecord {
 impl EnvironmentRecord {
     fn mountpoint(&self) -> String {
         format!("{VOLUME_PARENT}{}/_data", self.volume)
-    }
-
-    // The guest paths stay stable across Recreate. This keeps old absolute
-    // account paths valid and the longest core socket within sun_path.
-    fn root(&self) -> String {
-        format!("{VOLUME_PARENT}{}/_data", self.name.volume())
     }
 }
 

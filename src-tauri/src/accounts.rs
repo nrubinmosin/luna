@@ -43,7 +43,7 @@ pub(crate) fn accounts_root_for(
 }
 
 fn guest_accounts_root(volume: &Path) -> Result<PathBuf, String> {
-    let path = volume.join("luna/accounts");
+    let path = volume.join(".luna/accounts");
     if fs::canonicalize(&path).is_ok_and(|real| real == path) && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
         Ok(path)
     } else {
@@ -128,7 +128,7 @@ pub(crate) struct GuestProvider {
 fn guest_child(parent: &crate::held::Dir, name: &str) -> Result<Option<crate::held::Dir>, String> {
     let child = parent.read_child(name).map_err(|e| format!("{name}: {e}"))?;
     if let Some(dir) = &child {
-        if !parent.same_device(dir).map_err(|e| e.to_string())? {
+        if !parent.same_mount(dir).map_err(|e| e.to_string())? {
             return Err(format!("{name} is on another filesystem"));
         }
     }
@@ -139,10 +139,10 @@ fn guest_child(parent: &crate::held::Dir, name: &str) -> Result<Option<crate::he
 pub(crate) fn guest_provider(volume: &Path, provider: Provider) -> Result<Option<GuestProvider>, String> {
     use crate::held::Dir;
     let root = Dir::open_itself(volume).map_err(|e| e.to_string())?;
-    let data = guest_child(&root, "luna")?.ok_or("The environment's data folder is missing")?;
+    let data = guest_child(&root, ".luna")?.ok_or("The environment's data folder is missing")?;
     let accounts = guest_child(&data, "accounts")?.ok_or("The environment's accounts folder is missing")?;
     let provider_name = provider.accounts_dir();
-    let path = volume.join("luna/accounts").join(provider_name);
+    let path = volume.join(".luna/accounts").join(provider_name);
     Ok(guest_child(&accounts, provider_name)?.map(|dir| GuestProvider { dir, path, provider }))
 }
 
@@ -206,9 +206,7 @@ pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount
     let root = accounts_root()?;
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
-        let account = guest_sync::create(&root, provider, name)?;
-        crate::environments::seed::accounts_changed();
-        return Ok(account);
+        return guest_sync::create(&root, provider, name);
     }
     create_in(&root, provider, name)
 }
@@ -323,8 +321,6 @@ pub(crate) fn rename_account(
         },
     )?;
     drop(_editing);
-    #[cfg(target_os = "linux")]
-    crate::environments::seed::accounts_changed();
     crate::log::info("accounts", &format!("renamed {old_key} to {new_key}"));
     Ok(AccountInfo { provider, name: to, path: dest.to_string_lossy().into_owned() })
 }
@@ -349,7 +345,7 @@ mod tests {
     fn guest_account_listing_ignores_non_account_names() {
         use std::os::unix::ffi::OsStrExt;
         let volume = std::env::temp_dir().join(format!("luna-guest-names-{}", crate::secret::random_hex(8)));
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         fs::create_dir_all(tree.join("work")).unwrap();
         fs::create_dir(tree.join(std::ffi::OsStr::from_bytes(b"invalid-\xff"))).unwrap();
         fs::create_dir(tree.join("work.lock")).unwrap();
@@ -634,7 +630,7 @@ fn held_account_at(root: &Path, dir: &Path, opened: std::io::Result<crate::held:
         .child_dir(name, false)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .ok_or_else(|| format!("{} is not there", dir.display()))?;
-    if !provider.same_device(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
+    if !provider.same_mount(&account).map_err(|e| format!("{}: {e}", dir.display()))? {
         return Err(format!("{} is another drive mounted in the accounts folder", dir.display()));
     }
     Ok(account)
@@ -713,7 +709,7 @@ fn held_parent_at<'a>(
     };
     let held = root_dir.child_dir(provider_name, false).map_err(|e| format!("{}: {e}", provider.display()))?;
     if let Some(held) = &held {
-        if !root_dir.same_device(held).map_err(|e| format!("{}: {e}", provider.display()))? {
+        if !root_dir.same_mount(held).map_err(|e| format!("{}: {e}", provider.display()))? {
             return Err(format!("{} is another drive mounted in the accounts folder — Luna deletes nothing there", provider.display()));
         }
     }
