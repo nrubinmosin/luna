@@ -196,6 +196,9 @@ desktop matches the ID to its one outstanding sample and the receiving
 pane. The guest event allowlist and frame bounds still apply. The private
 app log records durations and fixed activity and error kinds. Neither
 timing metadata nor the log takes a key's text or the output frame's data.
+Power holds in the app log identify a local session by ID or a guest by
+environment. Guest titles and process descriptions stay in the power UI's
+status data.
 
 The Windows test build's opt-in background ProviderProbe exposes one
 operator sign-in prompt at a time in a private local directory. Only the

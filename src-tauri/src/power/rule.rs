@@ -24,14 +24,17 @@ fn last_of(summary: &Summary, now: Instant) -> Instant {
     summary.last_activity.unwrap_or(now)
 }
 
-/// One line naming every session that is active, or "" when none is.
+/// The log identifies local sessions by ID and guests by environment.
 fn blockers(summary: &Summary) -> String {
     summary
         .sessions
         .iter()
         .filter(|s| s.busy)
-        .map(|s| format!("{} {}", crate::agents::label(&s.id), s.why()))
-        .chain(summary.remote.iter().map(Holder::line))
+        .map(|s| format!("{} {:?}", s.id, s.life.phase))
+        .chain(summary.remote.iter().map(|holder| {
+            let state = if holder.waiting { "waiting" } else { "active" };
+            format!("{} ({state})", holder.target)
+        }))
         .collect::<Vec<_>>()
         .join(" | ")
 }
@@ -473,6 +476,21 @@ pub(super) fn verb(a: Action) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_log_omits_guest_titles_error_text_and_process_names() {
+        let summary = Summary {
+            remote: vec![Holder {
+                target: "lab".into(),
+                name: "TITLE_CANARY".into(),
+                reason: "ERROR_CANARY".into(),
+                processes: vec!["PROCESS_CANARY".into()],
+                waiting: true,
+            }],
+            ..Summary::default()
+        };
+        assert_eq!(blockers(&summary), "lab (waiting)");
+    }
 
     const END: u64 = 60_000 + COUNTDOWN_MS;
 
