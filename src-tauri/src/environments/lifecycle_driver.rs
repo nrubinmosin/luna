@@ -33,7 +33,7 @@ pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
 
 pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> (&'static str, bool, bool) {
     if !checking {
-        return (if e.layout3() { "Checking" } else { "Older environment layout" }, false, false);
+        return (if e.layout2() || e.layout3() { "Checking" } else { "Older environment layout" }, false, false);
     }
     let Some(probe) = engine.as_ref().filter(|probe| probe.check_current().is_ok()) else {
         return ("Engine unavailable", false, offline_forget(e));
@@ -81,6 +81,9 @@ pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> 
                 ("Running", !e.recovery && e.update.is_none(), false)
             }
             Ok(Some(State::Running)) if e.ready => ("Docker guest is running. Check Docker Desktop and retry.", false, false),
+            Ok(Some(State::Stopped)) if e.layout2() && e.ready && !e.recovery && e.update.is_none() && e.removal.is_none() => {
+                ("Stopped", true, false)
+            }
             Ok(_) if !e.recovery || e.update.is_some() || e.source().is_some() || e.missing_receipt() => {
                 ("Older environment layout", true, false)
             }

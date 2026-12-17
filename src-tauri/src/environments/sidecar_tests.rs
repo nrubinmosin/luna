@@ -1,6 +1,6 @@
 //! The fake engine survives each simulated host crash, including the
 //! interval between a successful Docker command and the registry write.
-use super::super::tests::{container_fixture, engine_fixture};
+use super::super::tests::{container_fixture, engine_fixture, label_values};
 use super::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -18,10 +18,6 @@ pub(in crate::environments::driver) struct Resources {
     removed: Vec<String>,
 }
 
-fn fake_labels(e: &Entry, role: &str) -> Value {
-    json!({ (OWNER):e.record.id.as_str(), (ROLE):role, (FLAVOR_LABEL):FLAVOR, (LAYOUT_LABEL):if e.layout3(){"3"}else{"1"} })
-}
-
 fn process(e: &Entry, p: &Process, running: bool) -> Value {
     let mut c = container_fixture(e, &p.id, p.installer, running);
     c["Image"] = json!(p.image);
@@ -29,7 +25,7 @@ fn process(e: &Entry, p: &Process, running: bool) -> Value {
     c["Name"] = json!(format!("/{}", name(e, "proxy")));
     c["Config"] = json!({"Image":p.image,"Entrypoint":["/bin/sh"],"Cmd":command(e,p),
         "OpenStdin":p.installer,"Tty":false,"User":if p.installer{"0:0"}else{USER},
-        "Labels":fake_labels(e,if p.installer{"install"}else{"proxy"})});
+        "Labels":label_values(e,if p.installer{"install"}else{"proxy"})});
     let socket = json!({"Type":"bind", "Source":SOCKET, "Destination":SOCKET, "RW":true, "Propagation":"rprivate"});
     c["Mounts"] = json!([]);
     c["HostConfig"]["NetworkMode"] = json!("none");
@@ -115,12 +111,12 @@ impl Resources {
                 .chain(sidecar.work_created.as_ref().map(|stamp| ("work", stamp)))
             {
                 let n = name(e, role);
-                resources.volumes.insert(n.clone(), json!({"Name":n,"Driver":"local","Scope":"local","Labels":fake_labels(e,role),"CreatedAt":stamp,"Mountpoint":format!("{VOLUME_PARENT}{n}/_data")}));
+                resources.volumes.insert(n.clone(), json!({"Name":n,"Driver":"local","Scope":"local","Labels":label_values(e,role),"CreatedAt":stamp,"Mountpoint":format!("{VOLUME_PARENT}{n}/_data")}));
             }
             resources.bridge = sidecar
                 .network
                 .as_ref()
-                .map(|id| json!({"Id":id,"Name":name(e,"bridge"),"Driver":"bridge","Scope":"local","Labels":fake_labels(e,"bridge")}));
+                .map(|id| json!({"Id":id,"Name":name(e,"bridge"),"Driver":"bridge","Scope":"local","Labels":label_values(e,"bridge")}));
         }
         resources
     }
@@ -156,7 +152,7 @@ impl Resources {
             ["network", "inspect", ..] => data(r.bridge.as_ref().unwrap()),
             ["network", "create", .., n] => {
                 let id = "f".repeat(64);
-                r.bridge = Some(json!({"Id":id,"Name":n,"Scope":"local","Driver":"bridge","Labels":fake_labels(e,"bridge")}));
+                r.bridge = Some(json!({"Id":id,"Name":n,"Scope":"local","Driver":"bridge","Labels":label_values(e,"bridge")}));
                 reply(&id)
             }
             ["network", "rm", id] => {
@@ -454,7 +450,7 @@ fn forged_occupant_is_never_deleted_and_forget_cleans_receipts() {
                 }
                 _ => {
                     r.process = Some(json!({"Id":"e".repeat(64),"Name":format!("/{}",name(&e,"proxy")),
-                        "Config":{"Labels":fake_labels(&e,"foreign")}}));
+                        "Config":{"Labels":label_values(&e,"foreign")}}));
                     store.entry.seed_removed = true;
                     store.entry.ready = true;
                 }
@@ -505,7 +501,7 @@ fn no_dangling_candidate_image_can_be_published() {
 fn creation_stamp_detects_same_second_volume_replacement() {
     let e = tests::sample();
     let n = name(&e, "state");
-    let mut v = json!({"Name":n,"Driver":"local","Scope":"local","Labels":fake_labels(&e,"state"),
+    let mut v = json!({"Name":n,"Driver":"local","Scope":"local","Labels":label_values(&e,"state"),
         "CreatedAt":"stamp","Mountpoint":format!("{VOLUME_PARENT}{n}/_data")});
     v["Labels"][STAMP] = json!("a".repeat(32));
     let stamp = volume(&e, "state", &v).unwrap();

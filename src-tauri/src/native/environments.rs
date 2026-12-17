@@ -682,6 +682,28 @@ fn unavailable_receipts_report_the_reason_from_startup_and_after_stop() {
 }
 
 #[test]
+fn stopped_legacy_environment_stays_out_of_quit_while_rechecking() {
+    let native_link = corelink::test_link::TestLink::new();
+    native_link.connect_coordinator();
+    let (inbox, _rx) = luna_window::mailbox();
+    let id = EnvironmentId::try_from("9".repeat(32)).unwrap();
+    let authority = native();
+    for (status, expected) in [("Running", true), ("Stopped", false), ("Checking", false)] {
+        let changes = links().changes;
+        assert!(reconcile(
+            &inbox,
+            &authority,
+            changes,
+            &json!({"registryError":null, "pendingMaintenance":[], "environments":[{
+                "id":id,"name":"work","status":status,"provisioning":"legacyLayout"
+            }]}),
+        ));
+        assert_eq!(quit_names().iter().any(|name| name == "work"), expected);
+        assert!(!links().workspaces.contains_key(&id));
+    }
+}
+
+#[test]
 fn missing_receipts_clear_stale_links_and_show_stopped_or_unavailable() {
     let native_link = corelink::test_link::TestLink::new();
     native_link.connect_coordinator();

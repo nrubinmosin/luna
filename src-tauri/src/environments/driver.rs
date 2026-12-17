@@ -1457,8 +1457,15 @@ mod tests {
         }
     }
 
-    fn label_values(e: &Entry, role: &str) -> Value {
-        json!({ (OWNER): e.record.id.as_str(), (FLAVOR_LABEL): FLAVOR, (ROLE): role, (LAYOUT_LABEL): if e.layout3() {"3"} else {"1"} })
+    pub(super) fn label_values(e: &Entry, role: &str) -> Value {
+        let layout = if e.layout3() {
+            "3"
+        } else if e.layout2() {
+            "2"
+        } else {
+            "1"
+        };
+        json!({ (OWNER): e.record.id.as_str(), (FLAVOR_LABEL): FLAVOR, (ROLE): role, (LAYOUT_LABEL): layout })
     }
 
     pub(super) fn volume(e: &Entry) -> Value {

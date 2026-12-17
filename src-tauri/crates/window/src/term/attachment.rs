@@ -382,6 +382,7 @@ impl TermPane {
             publishing: false,
             notice: None,
         }));
+        let mut displayed = self.attachment.as_ref().map(Status::message);
         cx.notify();
         let (sender, state) = (link.clone(), progress.clone());
         let ticks = cx.background_executor().clone();
@@ -403,7 +404,11 @@ impl TermPane {
                                     false
                                 }
                                 Some(_) => {
-                                    cx.notify();
+                                    let message = pane.attachment.as_ref().map(Status::message);
+                                    if message != displayed {
+                                        displayed = message;
+                                        cx.notify();
+                                    }
                                     true
                                 }
                                 None => false,

@@ -1320,6 +1320,9 @@ archived log alone under an already private data root. The repair neither
 takes ownership nor rewrites existing ACLs. Original contents might have changed while the directory
 was exposed. `secret::set_aside` refuses to rename a file whose name ends in
 the generated quarantine suffix, including one at the end of a chain.
+An upgraded install still owns the `template-marker.key` written by
+0.28.x. Once the whole data folder passes protection, startup removes the
+obsolete key if it is a plain file with one link.
 
 ### 7.1 Installer (`src-tauri/windows/hooks.nsh`)
 

@@ -83,8 +83,12 @@ impl Fixture {
     }
 
     fn with_layout(fault: Fault, legacy: bool) -> Self {
+        Self::with_entry(fault, if legacy { entry("work") } else { current_fixture("work") })
+    }
+
+    fn with_entry(fault: Fault, mut old: Entry) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let mut old = if legacy { entry("work") } else { current_fixture("work") };
+        let legacy = !old.layout3();
         old.record.container_id = Some(OLD.into());
         old.volume_created = Some(verify_volume(&old, &volume(&old)).unwrap());
         old.seed_id = Some("d".repeat(64));
@@ -140,7 +144,7 @@ impl Fixture {
         let proxy = Arc::new(Mutex::new(sidecar::interruptions::Resources::recorded(&old)));
         let resources = proxy.clone();
         let docker = Docker::scripted(move |args| {
-            if old.layout3() && sidecar::interruptions::Resources::handles(&old, args) {
+            if old.separate_projects() && sidecar::interruptions::Resources::handles(&old, args) {
                 if matches!(args, ["volume", "inspect", .., name] if *name == sidecar::name(&old, "work"))
                     && engine.lock().unwrap().fault == Fault::WorkTimeout
                 {
@@ -1390,6 +1394,19 @@ fn legacy_environment_refuses_start_and_ui_attach_and_removes_verified_resources
     f.lifecycle(Action::Remove, &request).unwrap();
     assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
     assert_eq!(f.actions(), ["stop old", "rm old", "rm volume"]);
+}
+
+#[test]
+fn stopped_layout_two_environment_has_a_verified_stopped_status() {
+    let mut entry = current_fixture("work");
+    entry.sidecar.as_mut().unwrap().version = 2;
+    entry.record.volume = entry.record.name.versioned("luna");
+    let f = Fixture::with_entry(Fault::None, entry);
+    f.runtime.lock().unwrap().old = Some(false);
+    let old = f.saved();
+    let engine = Engine::new(&f.driver.docker).unwrap();
+    assert_eq!(lifecycle::status(&Some(engine), &old, true), ("Stopped", true, false));
+    assert_eq!(lifecycle::status(&None, &old, false), ("Checking", false, false));
 }
 
 #[test]
