@@ -786,9 +786,10 @@ The guest core uses the Library lock, rechecks the base, and publishes
 each changed file through a temporary sibling and a held rename. It
 preserves the mode of an existing file. Deletion removes the known files
 and records any remaining skill directory as absent from exchange while it
-contains only local files or empty folders. A failed patch reports failure
-and the next scan reads the resulting files. Proposed keys are excluded
-from rename pairing.
+contains only local files or empty folders. A system text override is
+absent when its `TEXT.md` is missing, so its directory can keep local
+metadata too. A failed patch reports failure and the next scan reads the
+resulting files. Proposed keys are excluded from rename pairing.
 
 The guest journals contributors in `guest.json` before writing. Each
 pending item can carry eight session labels and reasons, further session

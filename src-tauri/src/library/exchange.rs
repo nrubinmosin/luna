@@ -98,6 +98,7 @@ impl Attribution {
         self.reasons.iter().map(|p| p.session.as_str()).chain(self.other_sessions.iter().map(String::as_str))
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     fn record(&mut self, author: Proposal) -> Result<()> {
         if let Some(first) = self.reasons.iter_mut().find(|p| p.session == author.session) {
             *first = author;

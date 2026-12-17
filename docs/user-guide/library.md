@@ -76,7 +76,7 @@ session can have up to eight proposals awaiting review per target.
 On This PC, a proposal goes straight to **Library → Review**. In an
 environment, it changes that environment's working copy at once and goes
 through the same exchange as a direct file edit. An environment proposal
-writes only its changed files. Deleting a skill there removes its Library
+writes only its changed files. Deleting an item there removes its Library
 files and preserves local metadata such as `.git` and remaining folders.
 Review shows the target and up to eight contributing sessions with their
 reasons as untrusted text. It also marks further authors and direct file

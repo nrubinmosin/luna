@@ -279,6 +279,40 @@ fn guest_patch_keeps_local_files_and_reports_partial_writes() {
 }
 
 #[test]
+fn guest_system_delete_keeps_local_files_and_can_be_proposed_again() {
+    let pc = fixture("system-patch-pc");
+    let guest = fixture("system-patch-guest");
+    let key = "system/role-lead";
+    let originals = pc.dirs.root.join(key);
+    fs::create_dir_all(&originals).unwrap();
+    fs::write(originals.join("TEXT.md"), "previous override").unwrap();
+    let host = snapshot(&pc);
+    assert!(deliver(&guest, host.clone(), vec![]).is_none());
+    let local = guest.dirs.root.join(key);
+    fs::write(local.join("notes"), "local metadata").unwrap();
+
+    let delete = tools::Change::parse(&json!({"key":key,"base":host.hashes[key],"action":"delete"})).unwrap();
+    assert_eq!(guest::propose(&guest.dirs, delete, author()).unwrap(), (true, false));
+    let edit = guest_save(&guest);
+    assert!(edit.bytes.is_none());
+    let ack = Ack { id: edit.op.id.clone(), submitted: edit.op.submitted.clone() };
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let id = stage(&mut queue, &vault, edit);
+    let view = rows(&queue, &vault, &pc)[0]["view"].as_str().unwrap().to_owned();
+    assert!(queue.decide(&pc.dirs, &vault, &id, &view, true).unwrap());
+    let host = snapshot(&pc);
+    assert!(!host.hashes.contains_key(key) && !host.excluded(key));
+    assert!(deliver(&guest, host, vec![ack]).is_none());
+    assert_eq!(fs::read_to_string(local.join("notes")).unwrap(), "local metadata");
+    assert!(!local.join("TEXT.md").exists());
+
+    guest::propose(&guest.dirs, write(key, None, "TEXT.md", "another override"), author()).unwrap();
+    assert_eq!(guest_save(&guest).bytes.unwrap().0[""], STANDARD.encode("another override"));
+    assert_eq!(fs::read_to_string(local.join("notes")).unwrap(), "local metadata");
+}
+
+#[test]
 fn guest_review_keeps_each_author_and_direct_edits() {
     let pc = fixture("authors-pc");
     let guest = fixture("authors-guest");

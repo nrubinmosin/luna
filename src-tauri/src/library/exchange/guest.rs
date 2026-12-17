@@ -331,9 +331,10 @@ pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) ->
     pending.attribution.direct |= pending.submitted != edit.op.base;
     pending.attribution.record(proposal)?;
     pending.submitted.clone_from(&edit.op.submitted);
-    let preserve = edit.bytes.is_none() && item(key)?.0 == Kind::Skill;
+    let kind = item(key)?.0;
+    let leaves_directory = edit.bytes.is_none() && kind != Kind::Instructions;
     let shell = journal.preserved.contains(key);
-    if preserve {
+    if leaves_directory && kind == Kind::Skill {
         journal.preserved.insert(key.clone());
     }
     let reverted = base == edit.op.submitted && (!journal.source.is_empty() || edit.bytes.is_none());
@@ -341,7 +342,7 @@ pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) ->
     vault.put(JOURNAL, &journal)?;
     patch_item(dirs, &root, key, local.items.get(key), edit.bytes.as_ref(), shell)
         .map_err(|error| format!("The Library patch failed. The next scan will report any files that changed. {error}"))?;
-    Ok((preserve, reverted))
+    Ok((leaves_directory, reverted))
 }
 
 pub(super) fn update(dirs: &Dirs, offer: &Offer) -> Result<Receipt> {

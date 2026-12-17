@@ -239,7 +239,10 @@ impl Budget {
                     self.file(group, name, "")?
                 };
                 let Some(bytes) = text else {
-                    self.reason = Some("Item's text file is missing.");
+                    // A system folder can hold local metadata after its optional override is removed.
+                    if kind == Kind::Instructions {
+                        self.reason = Some("Item's text file is missing.");
+                    }
                     return Ok(None);
                 };
                 content.0.insert(String::new(), bytes);
@@ -548,7 +551,7 @@ pub(super) fn inventory(root: &Dir, source: String) -> Result<(Manifest, BTreeMa
                     continue;
                 }
                 skipped.insert(key, "Library snapshot limit exceeded.");
-            } else {
+            } else if group != "system" || budget.reason.is_some() {
                 skipped.insert(key, budget.reason.unwrap_or("Item could not be read safely."));
             }
         }
