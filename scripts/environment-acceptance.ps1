@@ -136,15 +136,22 @@ function Assert-LibraryPropagation {
     Drive @('panel settings')
     Expect-Drive 'environment state' 'available: true, can_create: true'
     try {
-        Drive @("environment create $mirrorName")
+        # Checking the primary environment has already accepted the higher
+        # image version. Seed the mirror from that same signed update offer.
+        $createdMirror = Driver @('create-signed', $mirrorName, 'offered')
         Expect-Drive 'links' "$mirrorName Up" 180
         $mirror = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
-        if (!$mirror.ready -or $mirror.record.engineId -cne $engine) { throw 'Missing second environment receipt' }
+        if (!$mirror.ready -or $mirror.record.id -cne $createdMirror.id -or $mirror.record.engineId -cne $engine) {
+            throw 'Missing second environment receipt'
+        }
         $mirrorId = $mirror.record.containerId
         $null = Assert-Container $mirrorId $mirror.record.id 'container'
+        Until 'original Library item in the second environment' {
+            (Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/usr/bin/test', '-f', "$root/library/$item/SKILL.md") -AllowFailure).Code -eq 0
+        } 75
         Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/bin/sh', '-ec',
-            'test -f "$1/SKILL.md"; test ! -e "$1/edited.txt"', 'sh', "$root/library/$item") | Out-Null
+            'test ! -e "$1"', 'sh', $guestEdit) | Out-Null
         Drive @('panel library', 'library-incoming')
         Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
         if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged proposal changed This PC before a click' }
@@ -163,7 +170,7 @@ function Assert-LibraryPropagation {
         $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if ($pending) {
-            Drive @('panel settings')
+            Drive @('panel close', 'panel settings')
             Expect-Drive 'environment state' "name: `"$mirrorName`""
             Drive @("environment remove $mirrorName")
             Expect-Drive 'dialogs' 'environment-remove up'

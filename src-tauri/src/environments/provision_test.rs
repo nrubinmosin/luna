@@ -137,11 +137,20 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             let envelope: serde_json::Value = serde_json::from_slice(&envelope).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "envelope": envelope, "key": key }))
         }
-        [op, name, version, port] if op == "create-signed" => {
-            let image = creation_fixture(
-                port.parse().map_err(|_| "invalid loopback registry port")?,
-                version.parse().map_err(|_| "invalid fixture version")?,
-            )?;
+        [op, name, source @ ..] if op == "create-signed" => {
+            let image = match source {
+                [version, port] => creation_fixture(
+                    port.parse().map_err(|_| "invalid loopback registry port")?,
+                    version.parse().map_err(|_| "invalid fixture version")?,
+                )?,
+                [offered] if offered == "offered" => {
+                    if std::env::var_os("LUNA_TEST_UPDATE_REGISTRY").is_none() {
+                        return Err("missing signed test update registry".into());
+                    }
+                    super::image::update_offer()?
+                }
+                _ => return Err("expected create-signed <name> <version> <port> or create-signed <name> offered".into()),
+            };
             let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
             let record = Driver::new()?.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
             serde_json::to_value(record).map_err(|e| e.to_string())
