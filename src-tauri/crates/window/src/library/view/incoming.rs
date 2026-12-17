@@ -108,11 +108,11 @@ impl Inbox {
     }
 
     fn select(&mut self, shown: &Edit) {
-        if !self.busy {
-            if let Some(index) = self.rows.iter().position(|r| r.id == shown.id && r.view == shown.view) {
-                self.selected = Some(index);
-                self.replaced = false;
-            }
+        if !self.busy
+            && let Some(index) = self.rows.iter().position(|r| r.id == shown.id && r.view == shown.view)
+        {
+            self.selected = Some(index);
+            self.replaced = false;
         }
     }
 

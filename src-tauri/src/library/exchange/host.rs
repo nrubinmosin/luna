@@ -30,6 +30,27 @@ struct Row {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     first_source: bool,
 }
+impl Row {
+    fn item_label(&self, loaded: bool) -> String {
+        let mut label = match &self.op.from {
+            Some(from) => format!("{} → {}", escaped(from), escaped(&self.op.key)),
+            None => escaped(&self.op.key),
+        };
+        if !loaded && label.len() > 512 {
+            label.truncate(label.floor_char_boundary(512));
+            label.push('…');
+        }
+        label
+    }
+
+    fn budget_bytes(&self) -> Result<usize> {
+        let index = serde_json::to_vec(self)?.len() + 70;
+        // A window summary escapes names again and may include a notice.
+        // Charge the larger representation to the same target.
+        let summary = serde_json::to_vec(&(self.item_label(false), &self.name))?.len() + 384;
+        Ok(index.max(summary))
+    }
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layout {
@@ -97,12 +118,17 @@ impl Queue {
         self.pending
             .iter()
             .filter(|(id, row)| row.target == target && Some(id.as_str()) != except)
-            .try_fold(0, |sum, (_, row)| -> Result<_> { Ok(sum + serde_json::to_vec(row)?.len() + 70) })
+            .try_fold(0, |sum, (_, row)| -> Result<_> { Ok(sum + row.budget_bytes()?) })
     }
 
     fn target_bytes(&self, target: &str) -> Result<usize> {
         let acks = self.acks.get(target).map(|a| a.len()).unwrap_or_default();
-        let layout = self.layouts.get(target).map(serde_json::to_vec).transpose()?.map_or(0, |b| b.len() + 70);
+        let layout = self
+            .layouts
+            .get(target)
+            .map(|layout| -> Result<_> { Ok((serde_json::to_vec(layout)?.len() + 70).max(layout.name.len() + 384)) })
+            .transpose()?
+            .unwrap_or_default();
         Ok(self.pending_bytes(target, None)? + layout + acks * 448)
     }
 
@@ -201,7 +227,7 @@ impl Queue {
         }
         let row = Row { target: target.into(), name: name.into(), op, at, prompt: None, first_source: false };
         let allowance = if target == LOCAL { LOCAL_BYTES } else { TARGET_BYTES };
-        if self.pending_bytes(target, prior.as_deref())? + serde_json::to_vec(&row)?.len() + 70 > allowance {
+        if self.pending_bytes(target, prior.as_deref())? + row.budget_bytes()? > allowance {
             return Err(INBOX_FULL.into());
         }
         if let Some(key) = prior {
@@ -266,11 +292,15 @@ impl Queue {
 
     fn commit(&self, vault: &Vault) -> Result<()> {
         vault.put(JOURNAL, self)?;
+        self.prune_staging(vault);
+        Ok(())
+    }
+
+    fn prune_staging(&self, vault: &Vault) {
         let live = self.pending.iter().flat_map(|(id, r)| [id.as_str(), r.op.submitted.as_str()]).collect();
         if vault.prune(&live).is_err() {
             crate::log::warn("library", "Cannot prune old inbox files.");
         }
-        Ok(())
     }
 
     fn expire(&mut self, at: u64) -> bool {
@@ -384,14 +414,7 @@ impl Queue {
             }
             let ours = current.items.get(row.op.original());
             let loaded = !window || page.is_some() || rows.is_empty();
-            let mut item = match &row.op.from {
-                Some(from) => format!("{} → {}", escaped(from), escaped(&row.op.key)),
-                None => escaped(&row.op.key),
-            };
-            if !loaded && item.len() > 512 {
-                item.truncate(item.floor_char_boundary(512));
-                item.push('…');
-            }
+            let item = row.item_label(loaded);
             let mut shown = json!({
                 "id":id,"target":row.name,"item":item,
                 "conflict":(!row.first_source && current.source!=row.op.source) || digest(ours)!=row.op.base || row.op.from.is_some() && current.items.contains_key(&row.op.key),
@@ -596,7 +619,19 @@ fn update<T>(work: impl FnOnce(&Dirs, &Vault, &mut Queue) -> Result<T>) -> Resul
         updated(&queue);
     }
     let before = hash(&queue);
-    let result = work(&dirs, &vault, &mut queue)?;
+    let result = match work(&dirs, &vault, &mut queue) {
+        Ok(result) => result,
+        Err(error) => {
+            if before != hash(&queue) {
+                if let Ok(saved) = Queue::load(&vault) {
+                    if queue.pending.keys().ne(saved.pending.keys()) {
+                        saved.prune_staging(&vault);
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     if before != hash(&queue) {
         queue.commit(&vault)?;
         updated(&queue);
