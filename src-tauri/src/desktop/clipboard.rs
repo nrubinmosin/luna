@@ -477,8 +477,8 @@ mod win {
         .map_err(|_| picture::UNREADABLE)?;
         let mut rgba = picture::decode(decoder)?;
         // Windows screen captures can leave the entire alpha channel zero.
-        if rgba.chunks_exact(4).all(|pixel| pixel[3] == 0) {
-            for pixel in rgba.chunks_exact_mut(4) {
+        if rgba.pixels().all(|pixel| pixel[3] == 0) {
+            for pixel in rgba.pixels_mut() {
                 pixel[3] = 255;
             }
         }
