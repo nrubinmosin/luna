@@ -464,6 +464,21 @@ fn attachment_cannot_follow_a_replacement_container() {
 }
 
 #[test]
+fn terminal_checks_the_running_receipt_and_respects_the_maintenance_gate() {
+    let f = Fixture::new(Fault::None);
+    let id = &f.request.id;
+    let refuse = |_: &str| -> Result<(), String> { panic!("terminal launch must be refused") };
+    assert!(f.driver.with_terminal_target(id, NEW, refuse).unwrap_err().contains("changed"));
+    let gate = Store::relay_gate(&f.driver.root, id, false).unwrap();
+    assert!(f.driver.with_terminal_target(id, OLD, refuse).is_err());
+    drop(gate);
+    assert_eq!(f.driver.with_terminal_target(id, OLD, |id| Ok(id.to_owned())).unwrap(), OLD);
+    f.runtime.lock().unwrap().old = Some(false);
+    assert!(f.driver.with_terminal_target(id, OLD, refuse).unwrap_err().contains("stopped"));
+    assert!(f.actions().is_empty());
+}
+
+#[test]
 fn new_start_cannot_race_update() {
     let f = Fixture::new(Fault::None);
     f.driver
@@ -1101,6 +1116,34 @@ fn lifecycle_old_guest_and_stale_fingerprint_are_rejected_before_docker() {
         assert!(f.lifecycle(action, &stale).unwrap_err().contains("confirmation changed"));
     }
     assert!(f.actions().is_empty());
+}
+
+#[test]
+fn attach_prepares_while_a_status_read_is_in_docker() {
+    let f = Fixture::new(Fault::None);
+    let id = &f.request.id;
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (finish, held) = std::sync::mpsc::channel();
+    let held = Mutex::new(held);
+    let probe = (
+        Driver {
+            root: f.driver.root.clone(),
+            docker: Docker::scripted(move |_| {
+                entered.send(()).unwrap();
+                held.lock().unwrap().recv_timeout(Duration::from_secs(8)).unwrap();
+                Err("status reader timed out".into())
+            }),
+        },
+        "fixture".into(),
+    );
+    std::thread::scope(|scope| {
+        let status = scope.spawn(|| Driver::update_rows(Some(&probe), true, Some(id)));
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let attached = f.driver.prepare(id, OLD, || Ok(()));
+        finish.send(()).unwrap();
+        assert!(attached.is_ok(), "{attached:?}");
+        assert_eq!(status.join().unwrap().unwrap()[0].status, "Engine unavailable");
+    });
 }
 
 #[test]

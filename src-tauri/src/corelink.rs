@@ -287,12 +287,16 @@ pub(crate) fn coordinate(op: crate::environments::coordinator::Operation) -> Res
     if !conn.same_release {
         return Err("Docker environments need this version of the native core. Finish your sessions, quit Luna and reopen it.".into());
     }
-    let cancel = matches!(op, Operation::Cancel { .. });
+    let within = match &op {
+        Operation::Cancel { .. } => Some(Duration::from_secs(2)),
+        Operation::List { status: true, .. } => Some(Duration::from_secs(45)),
+        _ => None,
+    };
     let args = serde_json::to_value(op).map_err(|e| e.to_string())?;
     // Cancel names a single-use target reservation. A late reply is
     // forgotten without disconnecting the other users of this link.
     let asked = submit_native(&conn, COMMAND.into(), args)?;
-    answer_to(&conn, asked, cancel.then_some(Duration::from_secs(2)))
+    answer_to(&conn, asked, within)
 }
 
 fn same_release(core: &Welcome) -> bool {

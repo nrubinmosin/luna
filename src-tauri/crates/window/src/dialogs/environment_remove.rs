@@ -8,7 +8,9 @@ use std::rc::Rc;
 type Submit = Box<dyn FnOnce(bool, &mut App)>;
 
 pub(crate) enum Action {
+    Stop,
     Remove,
+    Update { refresh: bool },
     Forget { resources: Vec<String>, engine: ForgetEngine },
 }
 
@@ -64,9 +66,20 @@ impl Render for View {
             let _ = layer.update(cx, |l, cx| l.close(window, cx));
         });
         let view = cx.weak_entity();
+        let (action, title) = match &self.action {
+            Action::Stop => ("Stop", "Stop environment"),
+            Action::Remove => ("Remove", "Remove environment"),
+            Action::Update { refresh: true } => ("Refresh", "Refresh environment"),
+            Action::Update { refresh: false } => ("Update", "Update environment"),
+            Action::Forget { .. } => ("Forget", "Forget environment"),
+        };
+        let removal = matches!(self.action, Action::Remove);
         let forget = matches!(self.action, Action::Forget { .. });
-        let action = if forget { "Forget" } else { "Remove" };
         let explanation = match &self.action {
+            Action::Stop => "Luna will stop this environment if it is idle. You can start it again from Settings or the sidebar.",
+            Action::Update { .. } => {
+                "Luna will replace the environment container if it is idle. Its accounts and projects stay in their volumes."
+            }
             Action::Forget { .. } => "Luna will delete only the registration and chat list on this PC.",
             Action::Remove if self.discard => {
                 "Luna will skip the final Library export. Removing the volumes permanently discards unsaved edits, accounts, projects and Luna data. Luna also deletes the containers and local chat list."
@@ -82,7 +95,8 @@ impl Render for View {
             .p(u(12.))
             .child(format!("{action} {}?", self.name))
             .child(explanation)
-            .child(div().font_weight(gpui::FontWeight::BOLD).child("This cannot be undone."));
+            .children((!forget).then_some("Open terminals in this environment, and anything started in them, will be closed."))
+            .children((forget || removal).then(|| div().font_weight(gpui::FontWeight::BOLD).child("This cannot be undone.")));
         if let Action::Forget { resources, engine } = &self.action {
             let note = match engine {
                 ForgetEngine::Current => {
@@ -96,7 +110,7 @@ impl Render for View {
                 }
             };
             body = body.child(note).child("Docker resource names").children(resources.iter().cloned());
-        } else {
+        } else if removal {
             let weak = view.clone();
             body = body.child(format!("Docker data volume {}", self.volume)).child(ui::check(
                 "environment-discard",
@@ -120,8 +134,9 @@ impl Render for View {
             .p(u(8.))
             .child(ui::button("environment-cancel", &p, "Cancel", true, close.clone()))
             .children(self.submit.as_ref().map(|_| {
-                ui::Button::new("environment-confirm", if self.discard { "Discard and remove" } else { action })
-                    .danger()
+                let button = ui::Button::new("environment-confirm", if self.discard { "Discard and remove" } else { action });
+                let button = if removal || forget { button.danger() } else { button.gel() };
+                button
                     .on_click(move |window, cx| {
                         let _ = view.update(cx, |v, cx| v.submit(window, cx));
                     })
@@ -131,7 +146,7 @@ impl Render for View {
         ui::frame(
             &p,
             "environment-remove",
-            if forget { "Forget environment" } else { "Remove environment" },
+            title,
             u(490.),
             close,
             div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(buttons),

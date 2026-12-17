@@ -41,6 +41,25 @@ guest's work and choose **Refresh** when offered. Attach never upgrades
 a core. Settings can list saved environments even with Docker Desktop down.
 Control errors and recovery steps appear under the affected environment.
 
+After you confirm **Stop** or **Remove**, Settings shows **Stopping...**
+or **Removing...**. You can close Settings or use another environment
+while Luna works. A failure stays on the affected row after reopening
+Settings or restarting Luna and sends a notice. A successful check clears
+the failure once the environment is stopped or gone, as requested.
+A new Remove attempt clears the previous Remove failure for that
+environment. Rows receive their status independently. If a check takes
+too long or fails, Luna shows the reason and retries that row.
+
+On Windows x64, **Open in Terminal** opens a login shell as `agent` in
+`~/projects` in the running environment. Luna verifies the recorded
+container again when you click. It uses Windows Terminal when available
+and opens a console window otherwise. **Stop**, **Remove**, **Update**,
+and **Refresh** close open environment terminals and the work launched
+from them. Terminate any unrelated process named in a refusal before
+trying the action again. Outside processes can block these maintenance
+actions. Luna's idle status, power checks, and **Quit** follow Luna's
+sessions, helpers, removals, and pending starts.
+
 When Luna starts, it checks running containers and starts missing guest
 cores so helpers can resume. A guest that exits normally stays down until
 needed or until the next time the native Luna core starts. After tray
@@ -120,12 +139,22 @@ controls. The guest's own Claude Code and Codex updates remain separate.
 | --- | --- |
 | General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), Frosted title bar (Windows 11), notification sound, and prompts to turn off G-SYNC (Windows with an NVIDIA driver). See [The window and panes](window.md). |
 | Chats | Git worktree (offered by the new-chat dialog only in a folder in git) and Luna tools, as the new-chat dialog starts them; copy on select, for Claude Code and Codex chats (Off, On, As the account has it) |
-| Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders. |
+| Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders for This PC and each environment. |
 | Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback. See [Updates](updates.md). |
 
 Window scale and the Git worktree and Luna tools defaults apply to This PC
 and all environments. Zoom shortcuts change the whole window from any board.
 
+- **Trusted folders** in **Agents** has a list for each target. Choose
+  **Add folder...** in that target's group. The environment picker shows
+  guest paths and can make a new folder under `~/projects`. An unavailable
+  environment's group shows why and becomes editable when its core connects. A new
+  environment starts with `~/projects` trusted for Codex. Removing it
+  keeps it removed through updates and refreshes. Codex loads the
+  project settings and automatically approves eligible project hooks
+  under these roots when automatic hook trust is on. Each target has its
+  own **Trust hooks in trusted Codex folders** switch. Claude Code uses
+  its own per-account folder trust, including the trust choice in New chat.
 - **New chats start with** sets the defaults for a folder with no choices
   of its own. A change in the dialog applies to that chat alone.
 - **Editor** sets the command for **Open in editor** in the file viewer.

@@ -296,7 +296,7 @@ fn private_copy(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 impl Guest {
     fn install(&mut self, snapshot: &Snapshot, connection: u64, dir: &std::path::Path) -> Result<Revision, Failure> {
         self.applied.apply(snapshot, connection, |shared| {
-            settings::apply_snapshot(&dir.join("settings.json"), |s| shared.merge(s), private_copy).map_err(|e| {
+            settings::apply_guest_snapshot(&dir.join("settings.json"), |s| shared.merge(s), private_copy).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::WouldBlock {
                     Failure::Busy
                 } else {
@@ -581,7 +581,7 @@ mod tests {
             ..Settings::default()
         };
         write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
-        settings::apply_snapshot(&path, |s| doc.validate().unwrap().merge(s), write_private_synced).unwrap();
+        settings::apply_guest_snapshot(&path, |s| doc.validate().unwrap().merge(s), write_private_synced).unwrap();
         let saved = settings::snapshot(&path).unwrap();
         assert_eq!(saved.accounts_root, local.accounts_root);
         assert_eq!(saved.codex_trusted_roots, local.codex_trusted_roots);
@@ -590,17 +590,37 @@ mod tests {
     }
 
     #[test]
+    fn new_guest_trusts_projects_and_an_explicit_empty_list_survives_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let host = Settings { codex_trusted_roots: vec!["/host/repo".into()], ..Settings::default() };
+        let (doc, _) = Snapshot::from_settings(host, &mut None).unwrap();
+        let apply = || settings::apply_guest_snapshot(&path, |s| doc.validate().unwrap().merge(s), write_private_synced).unwrap();
+        apply();
+        let mut local = settings::snapshot(&path).unwrap();
+        assert_eq!(local.codex_trusted_roots, [crate::environments::PROJECTS]);
+        assert!(Settings::default().codex_trusted_roots.is_empty());
+        local.codex_trusted_roots.clear();
+        write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
+        apply();
+        assert!(settings::snapshot(&path).unwrap().codex_trusted_roots.is_empty());
+    }
+
+    #[test]
     fn busy_partial_or_failed_writes_never_verify() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.json");
         let lock = open_private(&path.with_extension("json.lock")).unwrap();
         lock.lock().unwrap();
-        assert_eq!(settings::apply_snapshot(&path, |_| panic!(), write_private_synced).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            settings::apply_guest_snapshot(&path, |_| panic!(), write_private_synced).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
         drop(lock);
-        assert!(settings::apply_snapshot(&path, |_| {}, |_, _| Err(std::io::Error::other("full"))).is_err());
-        assert!(settings::apply_snapshot(&path, |_| {}, |p, bytes| write_private_synced(p, &bytes[..bytes.len() / 2])).is_err());
+        assert!(settings::apply_guest_snapshot(&path, |_| {}, |_, _| Err(std::io::Error::other("full"))).is_err());
+        assert!(settings::apply_guest_snapshot(&path, |_| {}, |p, bytes| write_private_synced(p, &bytes[..bytes.len() / 2])).is_err());
         assert!(settings::snapshot(&path).is_err());
-        assert!(settings::apply_snapshot(&path, |_| panic!(), write_private_synced).is_err());
+        assert!(settings::apply_guest_snapshot(&path, |_| panic!(), write_private_synced).is_err());
     }
 
     #[test]

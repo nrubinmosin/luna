@@ -193,7 +193,7 @@ pub fn answer_all(host: &FakeHost) {
         updated
     });
     host.answer(cmd::CODEX_TRUSTED_ROOTS, json!(["E:\\Projects"]));
-    host.answer(cmd::SET_CODEX_TRUSTED_ROOTS, json!(["E:\\Projects", "D:\\work"]));
+    host.answer(cmd::EDIT_CODEX_TRUSTED_ROOT, json!(["E:\\Projects", "D:\\work"]));
     host.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
     host.respond(cmd::SET_TRUST_CODEX_HOOKS, |args| args["on"].clone());
     host.answer(cmd::COPY_ON_SELECT, json!("off"));
@@ -309,12 +309,16 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-environments-legacy", vec!["panel settings"]),
         ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
+        ("settings-environments-stop", vec!["panel settings", "environment stop work"]),
+        ("settings-environments-update", vec!["panel settings", "environment update work"]),
+        ("settings-environments-stopping", vec!["panel settings", "environment stop work", "environment-confirm yes"]),
         ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
         ("settings-environments-trouble", vec!["panel settings"]),
         ("settings-editor", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),
+        ("settings-agents-browser", vec!["panel settings", "page agents", "environment trust-folder work"]),
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),

@@ -569,7 +569,11 @@ impl Render for DialogLayer {
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        crate::motion::fade_in(open.name(), layer)
+        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::DockerGuard(_)) {
+            layer.into_any_element()
+        } else {
+            crate::motion::fade_in(open.name(), layer)
+        }
     }
 }
 

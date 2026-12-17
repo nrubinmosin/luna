@@ -47,6 +47,21 @@ failed UI handshake retries after 2, 4, 8, 16 and then 30 seconds. A stable
 connection of 30 seconds resets the delay. Maintenance cancels the wait for that target.
 Preparation failure or build mismatch requires user action.
 
+Settings publishes a registry-only list while the coordinator inspects
+Docker. A status read has a 45-second response deadline and retries
+transient failures while Settings is open, starting at three seconds and
+backing off to thirty. Retries ask only about unresolved rows. The core
+holds the per-registration inspection lock across Docker calls, including
+after a window deadline. Image offers are merged into
+matching rows separately, so a slow offer cannot replace inspected status.
+The Agents page uses the same registry to show every target. It reads and
+writes Codex roots and the automatic hook grant switch through the selected
+core's attachment and uses that target's folder picker. Root additions and
+removals each apply under the core's settings lock. A disconnected guest's previous attachment
+cannot complete a pending edit. The first guest settings write supplies
+`/home/agent/projects` as a default under the settings lock. Later seed
+and live delivery preserve an existing roots list, including an empty one.
+
 ## Guest control
 
 The native core starts `environments/monitor.rs` before publishing its
@@ -76,17 +91,22 @@ receipt revalidation and spawn.
 
 After OS peer verification, a dedicated opening frame selects the
 `guest-control` role. `environments/control.rs` checks the guest identity
-and negotiates versions 1 to 2 independently of the app release. Version
-1 retains status and maintenance across builds. Version 2 adds live
-settings and negotiates power and Library support independently.
+and negotiates versions 1 through 4 independently of the app release.
+Version 1 retains status and maintenance across builds. Version 2
+negotiates power and Library support independently. Version 3 adds live
+settings. Version 4 adds `SealForStop` and lets it and `Stop` name a
+process outside Luna's sessions. A version 3 connection still uses
+`Seal` followed by `Stop` and receives the generic Busy reply.
 Opening messages ignore extra fields. Requests after admission are
 strict. The reply
 echoes the native incarnation and names the guest incarnation. A scoped
 pipe carries one numbered request at a time, with distinct request and
 reply frame kinds and a 4 KiB limit. It never registers a window or
 enters ordinary command dispatch. Status reports the guest incarnation,
-idle state, pending launches and seal. The idle-only `WindDown` still
-requires a fresh maintenance seal. Its requests expire after twelve
+idle state, pending launches and seal. Status, idle admission, power and Quit consider
+registered Luna activity, including sessions, helpers, removals and
+pending starts. The idle-only `WindDown` holds the guest shutdown gates
+while admitting the exit. Its requests expire after twelve
 seconds. V2 peers advertising power accept `Activity` with an epoch and
 closing flag, a lease-bound `PowerCommit` after OS consent, and a
 distinct `Quit` that can end busy sessions. Explicit
@@ -502,6 +522,41 @@ or seed version before starting the container. It verifies the executable
 hash and uses `relay-seeded` to establish a matching core. Stop
 accepts a verified stopped container or requires the same idle maintenance
 as Update, including sealed inspection when the guest core has exited.
+
+After confirmation, the window model tracks Stop and Remove by target.
+Closing Settings releases its view while the command and its workspace
+save continue. The native window suppresses guest disconnection during
+an expected shutdown and publishes Stopped after a successful Stop. A
+failure publishes the current link state, sends a notice, and stays on
+the Settings row. The native command records Stop and Remove failures
+independently in the registry metadata, including a refusal before guest
+maintenance. Stop success or a verified stopped receipt clears a Stop
+failure. A new Remove attempt or deletion clears a Remove failure.
+Per-target native busy entries and the coordinator's
+target lock exclude competing maintenance. Quit still uses the coordinator's
+existing shutdown admission and recovery journals.
+
+Settings loads the registry first and requests each Docker status
+independently. The native core shares an overlapping request for the same
+ID until its read finishes. Reading status does not take the guest's
+inspection lock. Settings applies its timeout and retry backoff per row.
+Attach gets its name and position from the registry and verifies its
+own container during preparation.
+
+`environment_open_terminal` is a Windows x64 native window command.
+It accepts a registration and the displayed full container ID at the
+current coordinator revision. The driver rechecks the ID, engine,
+container and volume receipts, and running state. It admits the launch
+through the same gate as the attach-only relay and checks the committed
+receipt again at the gate. The driver's Docker executable, private config
+and explicit local engine endpoint carry into Windows Terminal or a new
+console. The fixed argv selects user `agent` and an interactive Bash login
+shell in `/home/agent/projects`. Terminal processes and their descendants
+carry `LUNA_TERMINAL=1`. The maintenance process scan exempts those
+processes, including survivors of a closed Docker client, so they end with
+the container. Maintenance admission checks processes and Stop checks again before
+signaling the entrypoint. Other hosts omit the button.
+See [Windows Terminal command-line arguments](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments).
 
 Remove normally refuses pending updates. The lost-candidate recovery path
 checks a ready original for pending Library edits before cleanup, just as

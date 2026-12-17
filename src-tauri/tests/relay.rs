@@ -347,6 +347,54 @@ fn relay_seeded_contenders_attach_to_the_singleton_winner() {
 }
 
 #[test]
+fn an_outside_process_leaves_guest_idle_power_and_quit_available() {
+    if !Path::new("/.dockerenv").is_file() || unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let base = Path::new("/var/lib/docker/volumes");
+    fs::create_dir_all(base).unwrap();
+    let guest = Guest::at(base, true);
+    let mut guest_relay = guest.connection(false);
+    guest_relay.hello();
+    assert!(guest_relay.response(1)["refused"].is_null());
+
+    let mut outside_cmd = guest.command(Path::new("/usr/bin/sleep"));
+    outside_cmd.arg("60");
+    let mut outside = Relay::new(outside_cmd);
+    let mut control_cmd = guest.command(&guest.dir.join("luna"));
+    control_cmd.arg("relay-control").env("LUNA_ENVIRONMENT_VOLUME", guest.volume.as_ref().unwrap());
+    let mut control = Relay::new(control_cmd);
+    control.frame(
+        6,
+        json!({
+            "role":"guest-control","min":3,"max":4,"coordinator":"a".repeat(32),
+            "guest":{"revision":1,"environmentId":"0123456789abcdef0123456789abcdef","flavor":"test","platform":"linux/amd64"}
+        }),
+    );
+    let welcome = control.find(|kind, body| (kind == 2).then_some(body));
+    assert_eq!(welcome["Accepted"]["version"], 4, "{welcome}");
+    let mut ask = |seq: u64, action: Value| {
+        control.frame(7, json!({"seq":seq,"action":action}));
+        control.find(|kind, body| (kind == 8 && body["seq"] == seq).then(|| body["result"].clone()))
+    };
+    let status = ask(1, json!("Status"));
+    assert_eq!(status["State"]["idle"], true, "{status}");
+    let idle_seal = ask(2, json!("Seal"));
+    assert_eq!(idle_seal["State"]["sealed"], true, "{idle_seal}");
+    let unsealed = ask(3, json!("Unseal"));
+    assert_eq!(unsealed["State"]["sealed"], false, "{unsealed}");
+    let pulse = ask(4, json!({"Activity":{"epoch":1,"closing":true}}));
+    for field in ["active", "admitted", "pending"] {
+        assert_eq!(pulse["Activity"][field], 0, "{pulse}");
+    }
+    assert_eq!(ask(5, json!({"Quit":{"epoch":1,"persist":false}})), "Stopping");
+    guest_relay.wait();
+    assert!(guest.discovery().is_none());
+    assert!(outside.process.try_wait().unwrap().is_none());
+}
+
+#[test]
 fn relay_concurrent_starts_share_one_core_and_reattach_to_its_live_session() {
     let _test = PROCESS_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
     let guest = Guest::new();
