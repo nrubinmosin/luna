@@ -120,8 +120,13 @@ impl Output {
         if end.saturating_sub(write.began) > RETURN_RACE_US {
             return None;
         }
-        let timing = written_output(write, end.min(at), at);
-        self.clear(&mut input);
+        let mut timing = written_output(write, end.min(at), at);
+        if let Some(newest) = timing.newest.as_mut() {
+            newest.raced_write = end > at;
+        }
+        if end <= at {
+            self.clear(&mut input);
+        }
         Some(timing)
     }
 }
@@ -140,6 +145,7 @@ fn output(key: Key, write_us: u64, read_us: u64) -> Option<CoreOutput> {
         receive_to_write_us: write_us.checked_sub(key.received_us)?,
         write_to_read_us: read_us.checked_sub(write_us)?,
         read_to_emit_us: 0,
+        raced_write: false,
     }
     .bounded()
 }
@@ -202,6 +208,10 @@ mod tests {
         let tagged = output.resolve(echo).unwrap().newest.unwrap();
         assert_eq!(tagged.receive_to_write_us, 200);
         assert_eq!(tagged.write_to_read_us, 0);
+        assert!(tagged.raced_write);
+        let following = output.resolve(output.read_at(450).unwrap()).unwrap().newest.unwrap();
+        assert_eq!(following.id, tagged.id);
+        assert!(!following.raced_write);
     }
 
     #[test]

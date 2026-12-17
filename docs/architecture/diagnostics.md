@@ -7,36 +7,41 @@ an activity, and a measurement. The value is milliseconds for delays, bytes
 for terminal output, KiB for input pressure, and a local connection number
 for a link ending or reattaching. Other records count occurrences.
 
-The window watchdog checks one outstanding probe every 250 ms. A window
-that has not come round for 500 ms starts a freeze record while it is
-stalled. A recovery keeps the stalled activity. For an instrumented block
-that ends between checks, the watchdog uses the window's longest completed
-activity since its last check. Breadcrumbs can still be generic inside an
-uninstrumented call. Native move, size and menu loops, file pickers, system
-resume and idle hidden windows suppress probes.
+The window watchdog checks one outstanding probe every 250 ms. A record
+starts when either the loop has failed to come round for 500 ms or the
+probe has gone unanswered that long. If short tasks keep completing ahead
+of the probe, `busy:<activity>` gives the most time-consuming activity and
+the task count. Busy durations start at the probe's posting time and end
+at its acknowledgment. A recovery keeps the stalled activity. For an
+instrumented block that ends between checks, the watchdog uses the window's
+longest completed activity since its last check. A block that crosses
+500 ms between two polls may have only an end line. Breadcrumbs can still
+be generic inside an uninstrumented call. Native move, size and menu loops,
+file pickers, system resume and idle hidden windows suppress probes.
 
-Key timing follows the newest key of the focused terminal through the
-shared Claude Code and Codex PTY path. The sampled send uses a nonzero ID
-in the existing one-way request. The core includes that ID and bounded
-timing alongside subsequent output. The pane finishes the sample when a
-frame paints the parsed output, before presentation. Output is a byte
-stream and the association can include a concurrent CLI redraw. A read
-during a blocked write cannot claim the sample. If a call starts and
-returns within two milliseconds, a read racing its return can use its
-read timestamp as the bound on time spent writing. Focus loss and hiding
-cancel the sample. It expires silently at 60 seconds because a missing
-output frame cannot establish whether the core or PTY received the key.
-A blocked write that returns has its own duration record.
+Key timing follows short terminal input through the shared Claude Code and
+Codex PTY path. Pastes retain the usual zero request ID. The sampled send
+uses a nonzero ID in the existing one-way request. The core includes that
+ID and bounded timing alongside subsequent output. The pane finishes the
+sample when a frame paints the parsed output, before presentation. The
+`window_queue_ms` stage is the time between input and dispatch to the host
+for This PC and guests. The PTY output is a byte stream. One silent key
+followed by unrelated output may read as a slow CLI. If a call starts and
+returns within two milliseconds, a read racing its return can use its read
+timestamp for the newest-key timing only. Focus loss and hiding cancel the
+sample. Samples expire at 60 seconds. A blocked write that returns has its
+own duration record.
 
-While typing continues without output, the window also keeps the first key
-and a count. A gap of two seconds starts a new run. Three or more keys with
-500 ms of silence produce one `typing-stalled-started` record on the watchdog
-check. When output paints, `typing-stalled-ended` records the duration and
-first-key stages available then. The onset has no downstream confirmation.
-The core keeps the first write alongside the newest, and the optional timing
-object carries both. Output remains valid with either timing absent or invalid.
-The start and end records have their own rate limits, independent of
-`key-to-paint`.
+While typing continues without a paint, the window also keeps the first
+key and a count. The run survives up to five seconds between keys. Three
+or more unanswered keys at least 500 ms old produce one
+`typing-stalled-started` record on the watchdog check. Output can finish
+the run only when its timing follows the first key's finished write and
+the pane paints it. The onset identifies whether the run is waiting for
+output or paint. Ordinary redraws cannot finish a run without the first
+key's timing. If a run with an onset is overtaken, detached, or expires,
+its end line names the stage as `abandoned`. Start and end records have
+rate limits independent of `key-to-paint`.
 
 For This PC, both processes use the same host monotonic clock. For a guest,
 the core reports durations measured inside the guest, including output

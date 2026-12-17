@@ -604,7 +604,7 @@ impl Parser {
     }
 
     /// Calls `f` on the parser thread once everything sent before is parsed.
-    #[cfg(any(test, feature = "shots"))]
+    #[cfg(any(test, feature = "shots", luna_test))]
     pub fn mark(&self, f: impl FnOnce() + Send + 'static) {
         let _ = self.jobs.send(Job::Mark(Box::new(f)));
     }

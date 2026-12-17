@@ -25,6 +25,13 @@ use std::time::{Duration, Instant};
 
 /// How often a size goes at most while the pane's size is held.
 pub const HELD_GAP: Duration = Duration::from_millis(80);
+// A key's UTF-8 or escape sequence is small. A paste keeps the original
+// zero request ID even if its encoded frame uses the entire wire budget.
+const TRACE_KEY_MAX: usize = 16;
+
+fn trace_route(data: &str, trace: Option<(u64, bool)>) -> Option<(u64, bool)> {
+    trace.filter(|_| !data.is_empty() && data.len() <= TRACE_KEY_MAX)
+}
 
 /// A PTY's size: cells, and the grid in device pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -108,7 +115,11 @@ impl Io {
 
     /// Input for the session: dropped while it takes none.
     pub fn write(&self, data: &str) -> bool {
-        self.takes_input() && self.write_as(data, false)
+        self.write_timed(data, None)
+    }
+
+    pub fn write_timed(&self, data: &str, trace: Option<(u64, bool)>) -> bool {
+        self.takes_input() && self.write_as(data, false, trace)
     }
 
     /// A reply to the program's query (a size, a color, the device's
@@ -117,20 +128,23 @@ impl Io {
     /// runs, input or not.
     pub fn reply(&self, relay: Option<u64>, data: &str) {
         if self.relay() == relay {
-            self.write_as(data, true);
+            self.write_as(data, true, None);
         }
     }
 
-    fn write_as(&self, data: &str, reply: bool) -> bool {
+    fn write_as(&self, data: &str, reply: bool, trace: Option<(u64, bool)>) -> bool {
         if !self.live.get() || data.is_empty() {
             return false;
         }
         let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
-        if let Err(e) = self.host.borrow().send(cmd::WRITE_SESSION, args) {
-            log::warn!("write_session: {e}");
-            return false;
-        }
-        true
+        let trace = trace_route(data, trace).map_or(0, |(route, remote)| crate::diagnostics::keys::begin(route, remote));
+        crate::diagnostics::keys::sending(trace, || match self.host.borrow().send(cmd::WRITE_SESSION, args) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("write_session: {e}");
+                false
+            }
+        })
     }
 
     /// The pane laid out at `size` at `now` (the executor's clock): sent when
@@ -221,6 +235,28 @@ impl Io {
 mod tests {
     use super::*;
     use crate::demo::FakeHost;
+
+    #[test]
+    fn diagnostics_only_trace_short_keys_and_reuse_the_write_admission_checks() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _test = crate::diagnostics::TEST_LOCK.lock().unwrap();
+        let host = FakeHost::new();
+        let h: std::sync::Arc<dyn crate::host::Host> = host.clone();
+        let (retry, _asked) = futures::channel::mpsc::unbounded();
+        let io = Io::new(Attachment::capture(&h), "c".into(), retry);
+        io.set_live(true);
+        io.set_typing(true);
+        assert_eq!(trace_route("x", Some((1, true))), Some((1, true)));
+        assert_eq!(trace_route("x", None), None, "clipboard input has no route to trace");
+        let paste = "a".repeat(8 * 1024 * 1024 - 100);
+        assert_eq!(trace_route(&paste, Some((1, true))), None);
+        let before = host.attachment_checks.load(Relaxed);
+        assert!(io.write("x"));
+        let plain = host.attachment_checks.load(Relaxed) - before;
+        let before = host.attachment_checks.load(Relaxed);
+        assert!(io.write_timed("x", Some((1, true))));
+        assert_eq!(host.attachment_checks.load(Relaxed) - before, plain);
+    }
 
     #[test]
     fn refused_reattach_goes_once_with_the_next_accepted_size_in_the_same_attachment() {

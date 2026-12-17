@@ -28,6 +28,7 @@ struct Incident {
     detail: &'static str,
     value: u64,
     timing: Option<luna_window::diagnostics::keys::Latency>,
+    tasks: Option<u64>,
 }
 
 pub(crate) fn start(window: bool) {
@@ -51,7 +52,13 @@ pub(crate) fn start(window: bool) {
 
 fn offer(kind: &'static str, detail: &'static str, value: u64, timing: Option<luna_window::diagnostics::keys::Latency>) {
     if let Some(tx) = WRITER.get() {
-        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing });
+        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing, tasks: None });
+    }
+}
+
+pub(crate) fn freeze_record(kind: &'static str, detail: &'static str, value: u64, tasks: Option<u64>) {
+    if let Some(tx) = WRITER.get() {
+        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing: None, tasks });
     }
 }
 
@@ -185,20 +192,24 @@ fn run(rx: Receiver<Incident>, mut write: impl FnMut(Timestamp, String)) {
             bucket.suppressed += 1;
         } else {
             bucket.written += 1;
-            let mut line = format!("kind={} activity={} value={}", incident.kind, incident.detail, incident.value);
+            let mut line = if let Some(tasks) = incident.tasks {
+                format!("kind={} activity=busy:{} value={} tasks={tasks}", incident.kind, incident.detail, incident.value)
+            } else {
+                format!("kind={} activity={} value={}", incident.kind, incident.detail, incident.value)
+            };
             if let Some(timing) = incident.timing {
                 use std::fmt::Write as _;
                 if let (Some(keys), Some(stage)) = (timing.keys, timing.stage) {
                     let _ = write!(line, " keys={keys} stage={stage}");
                 }
             }
-            if let Some([up, write, output, down, paint]) = incident.timing.and_then(|timing| timing.stages) {
+            if let Some([queue, up, write, output, down, paint]) = incident.timing.and_then(|timing| timing.stages) {
                 use std::fmt::Write as _;
-                let [up, write, output, down, paint] =
-                    [up, write, output, down, paint].map(|n| n.map_or_else(|| "unknown".into(), |us| format!("{:.3}", us as f64 / 1000.0)));
+                let [queue, up, write, output, down, paint] = [queue, up, write, output, down, paint]
+                    .map(|n| n.map_or_else(|| "unknown".into(), |us| format!("{:.3}", us as f64 / 1000.0)));
                 let (up_label, down_label) =
                     if incident.detail == "this-pc" { ("window_to_core", "output_to_window") } else { ("combined_links", "output_batch") };
-                let _ = write!(line, " {up_label}_ms={up} core_to_pty_ms={write} pty_to_output_ms={output} {down_label}_ms={down} window_to_paint_ms={paint}");
+                let _ = write!(line, " window_queue_ms={queue} {up_label}_ms={up} core_to_pty_ms={write} pty_to_output_ms={output} {down_label}_ms={down} window_to_paint_ms={paint}");
             }
             write(incident.at, line);
         }
@@ -213,7 +224,7 @@ mod tests {
     fn a_storm_keeps_only_the_first_few_lines() {
         let (tx, rx) = mpsc::sync_channel(10);
         for value in 0..10 {
-            tx.try_send(Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None }).unwrap();
+            tx.try_send(Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None, tasks: None }).unwrap();
         }
         drop(tx);
         let mut lines = Vec::new();
@@ -246,7 +257,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let lost = AtomicU64::new(0);
         for value in 0..3 {
-            enqueue(&tx, &lost, Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None });
+            enqueue(&tx, &lost, Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None, tasks: None });
         }
         assert_eq!(rx.try_recv().unwrap().value, 0);
         assert!(rx.try_recv().is_err());
@@ -267,7 +278,14 @@ mod tests {
         enqueue(
             &tx,
             &AtomicU64::new(0),
-            Incident { at: Timestamp::now(), kind: "native-link-ended", detail: io_kind(error.kind()), value: 1, timing: None },
+            Incident {
+                at: Timestamp::now(),
+                kind: "native-link-ended",
+                detail: io_kind(error.kind()),
+                value: 1,
+                timing: None,
+                tasks: None,
+            },
         );
         drop(tx);
         let mut lines = Vec::new();

@@ -227,8 +227,8 @@ impl EventEmitter<Exited> for TermPane {}
 enum Queued {
     /// A paste: its clipboard once read, None if it could not be.
     Paste(u64, Option<Option<Clip>>),
-    /// Typed: the IME, a drop.
-    Input(String),
+    /// Input from the IME or a drop, with whether to trace it as typing.
+    Input(String, bool),
     /// A key, encoded as it goes, by the modes the program has then.
     Key(HeldKey),
 }
@@ -1074,11 +1074,11 @@ impl TermPane {
     /// Input for the session, from the IME or a drop: typed now, or, while a
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
-    fn send_input(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    fn send_input(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
         if !self.accepts_input(cx) {
             return false;
         }
-        if self.queue.is_empty() { self.type_in(text, cx) } else { self.enqueue(Queued::Input(text.to_owned()), cx) }
+        if self.queue.is_empty() { self.type_in(text, key, cx) } else { self.enqueue(Queued::Input(text.to_owned(), key), cx) }
     }
 
     /// `q` behind the pastes still reading the clipboard, up to `QUEUE_MAX`:
@@ -1110,14 +1110,14 @@ impl TermPane {
         }
     }
 
+    #[cfg(luna_test)]
+    pub(crate) fn hold_parser_for_test(&self) {
+        self.parser.mark(|| std::thread::sleep(Duration::from_secs(6)));
+    }
+
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
-    fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        let trace = if self.shown && self.io.takes_input() && !text.is_empty() {
-            crate::diagnostics::keys::begin(self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc))
-        } else {
-            0
-        };
+    fn type_in(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
         let changed = {
             let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::TerminalLock);
             let mut term = self.parser.term.lock();
@@ -1127,7 +1127,8 @@ impl TermPane {
             }
             term.selection.take().is_some() || scrolled
         };
-        let sent = crate::diagnostics::keys::sending(trace, || self.io.write(text));
+        let trace = (key && self.shown).then(|| (self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc)));
+        let sent = self.io.write_timed(text, trace);
         if changed {
             cx.notify();
         }
@@ -1175,7 +1176,7 @@ impl TermPane {
         if !self.take_key(ev, cx)
             && let Some(text) = ev.keystroke.key_char.as_deref().filter(|_| !ev.keystroke.modifiers.control)
         {
-            self.send_input(text, cx);
+            self.send_input(text, true, cx);
         }
     }
 
@@ -1215,7 +1216,7 @@ impl TermPane {
         if !self.queue.is_empty() {
             self.enqueue(Queued::Key(HeldKey::of(&key)), cx);
         } else if let Some(bytes) = keys::encode(&key, self.key_modes()) {
-            self.type_in(&String::from_utf8_lossy(&bytes), cx);
+            self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
         }
         true
     }
@@ -1303,15 +1304,15 @@ impl TermPane {
             match self.queue.pop_front() {
                 Some(Queued::Paste(_, Some(Some(clip)))) => {
                     if let Some(text) = self.clip_text(clip) {
-                        self.type_in(&text, cx);
+                        self.type_in(&text, false, cx);
                     }
                 }
-                Some(Queued::Input(text)) => {
-                    self.type_in(&text, cx);
+                Some(Queued::Input(text, key)) => {
+                    self.type_in(&text, key, cx);
                 }
                 Some(Queued::Key(key)) => {
                     if let Some(bytes) = keys::encode(&key.key(), self.key_modes()) {
-                        self.type_in(&String::from_utf8_lossy(&bytes), cx);
+                        self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
                     }
                 }
                 _ => {}
@@ -1348,7 +1349,7 @@ impl TermPane {
             && let Some(text) = paste::paths_text(paths, Quoting::for_target(target))
         {
             let framed = self.paste_framed(&text);
-            self.send_input(&framed, cx);
+            self.send_input(&framed, false, cx);
         }
     }
 
@@ -1880,7 +1881,7 @@ impl EntityInputHandler for TermPane {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(m) = self.marked.take() {
             if !m.text.is_empty() {
-                self.send_input(&m.text, cx);
+                self.send_input(&m.text, true, cx);
             }
             cx.notify();
         }
@@ -1890,7 +1891,7 @@ impl EntityInputHandler for TermPane {
         let _input = crate::diagnostics::keys::input_time(0);
         let changed = self.marked.take().is_some();
         if !text.is_empty() {
-            self.send_input(text, cx);
+            self.send_input(text, true, cx);
         }
         if changed {
             cx.notify();

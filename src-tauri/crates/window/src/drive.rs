@@ -119,6 +119,11 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                 let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::TestFreeze);
                 std::thread::sleep(Duration::from_millis(1400));
             }
+            "diagnostics-hold-parser" if background_fixture() => {
+                if let Some(pane) = view.read(cx).board.read(cx).terminal_in(0, cx) {
+                    pane.read(cx).hold_parser_for_test();
+                }
+            }
             "diagnostics-drop-link" if background_fixture() => {
                 view.read(cx).models().host.test_drop_link();
             }

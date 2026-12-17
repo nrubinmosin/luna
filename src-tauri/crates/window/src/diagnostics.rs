@@ -35,6 +35,7 @@ pub enum Activity {
     RenderDialog,
     CoreStateEvent,
     StatusEvent,
+    TestBusy,
 }
 
 impl Activity {
@@ -64,8 +65,36 @@ impl Activity {
             Self::RenderDialog,
             Self::CoreStateEvent,
             Self::StatusEvent,
+            Self::TestBusy,
         ][index]
     }
+}
+
+const ACTIVITIES: usize = Activity::TestBusy as usize + 1;
+static PROBING: AtomicBool = AtomicBool::new(false);
+static TASKS: AtomicU64 = AtomicU64::new(0);
+static WORK_MS: [AtomicU64; ACTIVITIES] = [const { AtomicU64::new(0) }; ACTIVITIES];
+
+#[derive(Clone, Copy, Default)]
+pub struct WorkTotals {
+    tasks: u64,
+    ms: [u64; ACTIVITIES],
+}
+
+impl WorkTotals {
+    pub fn since(self, before: Self) -> (Activity, u64) {
+        let kind = (0..ACTIVITIES).max_by_key(|&i| self.ms[i].saturating_sub(before.ms[i])).unwrap_or(0);
+        let kind = if self.ms[kind] == before.ms[kind] { Activity::Dispatch } else { Activity::from_index(kind) };
+        (kind, self.tasks.saturating_sub(before.tasks))
+    }
+}
+
+pub fn probe_active(active: bool) {
+    PROBING.store(active, Relaxed);
+}
+
+pub fn work_totals() -> WorkTotals {
+    WorkTotals { tasks: TASKS.load(Relaxed), ms: std::array::from_fn(|i| WORK_MS[i].load(Relaxed)) }
 }
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -147,6 +176,10 @@ impl Drop for Breadcrumb {
         let Some(work) = self.0.take() else { return };
         let now = if work.previous == Activity::Dispatch as usize { came_round() } else { elapsed_ms() };
         let duration = now.saturating_sub(work.since);
+        if work.previous == Activity::Dispatch as usize && PROBING.load(Relaxed) {
+            WORK_MS[work.activity as usize].fetch_add(duration, Relaxed);
+            TASKS.fetch_add(1, Relaxed);
+        }
         if duration >= 500 && work.epoch == suppression_epoch() && MODAL.load(Relaxed) == 0 {
             let packed = (duration << ACTIVITY_BITS) | (work.activity as u64);
             let _ = LONGEST.try_update(Relaxed, Relaxed, |old| (packed >> ACTIVITY_BITS > old >> ACTIVITY_BITS).then_some(packed));
@@ -238,14 +271,15 @@ pub fn report(kind: &'static str, detail: &'static str, value: u64) {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    pub(super) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn windows_modal_loops_file_dialogs_resume_and_hidden_idle_invalidate_probes() {
-        let _test = SERIAL.lock().unwrap();
+        let _test = TEST_LOCK.lock().unwrap();
         start_ui();
         assert!(!suppressed());
         let before_menu = suppression_epoch();

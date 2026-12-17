@@ -1022,7 +1022,7 @@ fn take_newer_timing(timing: &mut Option<crate::diagnostics::keys::Read>, next: 
     use crate::diagnostics::keys::Read;
     match (timing.as_mut(), next) {
         (Some(Read::AfterWrite(prior)), Some(Read::AfterWrite(next))) => {
-            prior.first = prior.first.or(prior.newest).or(next.first);
+            prior.first = prior.first.or(prior.newest.filter(|key| !key.raced_write)).or(next.first);
             prior.newest = next.newest.or(prior.newest);
         }
         (_, Some(next @ Read::AfterWrite(_))) | (None, Some(next)) => *timing = Some(next),
@@ -1348,6 +1348,7 @@ mod tests {
                     receive_to_write_us: 10,
                     write_to_read_us: 10,
                     read_to_emit_us: 0,
+                    raced_write: false,
                 }),
                 first: None,
             },

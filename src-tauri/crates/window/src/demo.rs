@@ -21,6 +21,8 @@ type Responder = Arc<dyn Fn(&Value) -> Value + Send + Sync>;
 #[derive(Default)]
 pub struct FakeHost {
     #[cfg(test)]
+    pub(crate) attachment_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     pub(crate) coordinator: Mutex<Option<(String, u64)>>,
     pub(crate) target: Mutex<Target>,
     session_paths: Mutex<crate::SessionPaths>,
@@ -142,6 +144,12 @@ impl FakeHost {
 }
 
 impl Host for FakeHost {
+    #[cfg(test)]
+    fn attachment_current(&self) -> bool {
+        self.attachment_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     fn binding(&self) -> crate::identity::Binding {
         crate::identity::Binding {
             #[cfg(test)]

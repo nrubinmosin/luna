@@ -120,6 +120,21 @@ pub fn exit_with_session() {
 
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
         use luna_window::diagnostics as ui;
+        #[cfg(luna_test)]
+        if msg == 0x805d
+            && matches!(wparam.0, 2 | 60)
+            && lparam.0 == 0x51b5
+            && std::env::var_os("LUNA_TEST_WINDOW").as_deref() == Some(std::ffi::OsStr::new("background"))
+            && std::env::var_os("LUNA_TEST_DIAGNOSTICS").is_some()
+        {
+            // Give each small task its own top-level breadcrumb, as when
+            // dispatch keeps completing work without servicing a probe.
+            for _ in 0..wparam.0 {
+                let _activity = ui::doing(ui::Activity::TestBusy);
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return LRESULT(0);
+        }
         let input = matches!(msg, WM_CHAR | WM_KEYDOWN | WM_SYSKEYDOWN | WM_IME_COMPOSITION);
         let _activity = ui::doing(if input { ui::Activity::KeyDispatch } else { ui::Activity::NativeMessage });
         let _input_time = input.then(|| {
