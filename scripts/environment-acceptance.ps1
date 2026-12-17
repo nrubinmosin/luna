@@ -748,7 +748,9 @@ function Invoke-AcceptanceChats {
         Remove-Item -LiteralPath $node -ErrorAction SilentlyContinue
         Guest @('/usr/bin/rm', '-f', '--', $guestNode) | Out-Null
     }
-    Record-Acceptance 'agentShellToolchain'
+    $versions = Guest @('/bin/bash', '--login', '-ec',
+        'test "$(id -un)" = agent; for tool in node pnpm python uv go cargo gh mise; do case "$tool" in go) go version;; *) "$tool" --version;; esac; done') 60
+    Record-Acceptance 'agentShellToolchain' ($versions -split "`n")
     # Keep both panes on the board through reattachment so each is laid out
     # and can receive its own repaint resize when the target comes back.
     Drive @('put 1 1', 'put 2 2')
@@ -774,7 +776,7 @@ function Invoke-AcceptanceChats {
         # This wait runs outside a real caller turn. Run it before the
         # first prompt so a late Codex activity sample cannot publish
         # the previous turn's end during the wait and signal a dropped call.
-        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
+        Observe @{ op = 'helper'; id = $chat.id } 60 | Out-Null
         Record-Acceptance "$($chat.provider)HelperTurn"
         if ($chat.provider -ceq 'codex') {
             Type-Chat $row 'acceptance-project-hook'

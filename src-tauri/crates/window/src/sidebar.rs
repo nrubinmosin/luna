@@ -18,7 +18,7 @@ use crate::theme::{Palette, gb};
 use crate::workspace::{Live, Workspace};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HoverListenerMode, InteractiveElement, IntoElement,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, FontWeight, HoverListenerMode, InteractiveElement, IntoElement,
     KeyDownEvent, Modifiers, MouseButton, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px, rgb,
 };
