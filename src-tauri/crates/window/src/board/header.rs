@@ -15,7 +15,7 @@ use crate::theme::Palette;
 use crate::workspace::Live;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    AnyElement, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px,
 };
 use gpui_component::input::Input;
@@ -331,10 +331,15 @@ impl Board {
 
         let folder = FolderKey::for_chat(&ws.state, id);
         let paths = owner.host.session_paths();
+        let guest_path = folder.as_ref().filter(|_| paths.is_guest()).map(|key| live.cwd.as_deref().unwrap_or(&key.saved));
+        let guest_label = guest_path.map(|path| paths.display(path));
         let folder_label = folder.as_ref().map(|key| {
             if paths.is_guest() {
-                let path = key.reported.as_deref().unwrap_or(&key.saved);
-                return (paths.leaf(path), Some(path), key.reported.is_some());
+                return (
+                    guest_label.as_deref().unwrap_or_default(),
+                    guest_path,
+                    key.reported.is_some() && key.reported.as_deref() == guest_path,
+                );
             }
             match self.repositories.get(key).and_then(|lookup| lookup.answer.as_ref()) {
                 Some(Some(repo)) => (repo.name.as_str(), Some(repo.path.as_str()), repo.worktree),
@@ -397,14 +402,14 @@ impl Board {
                     .gap(u(4.))
                     .items_center()
                     .child(icon)
-                    .child(text(label))
+                    .child(text(label).when(paths.is_guest(), |d| d.text_ellipsis_start()))
                     .children(worktree.then(|| div().flex_none().text_size(u(13.)).child("⎇")));
                 let key = folder_key.clone();
                 let shown = path.map(str::to_owned);
                 // A new target retires the old tooltip without resetting the button's focus.
                 let tip_id = SharedString::from(format!("folder-tip:{label}\n{}", path.unwrap_or_default()));
-                let tip =
-                    div().id(tip_id).absolute().inset_0().tip(self.tips, p, std::iter::once(label).chain(path).map(Into::into).collect());
+                let tips = std::iter::once(label.into()).chain(path.map(|path| paths.full_display(path).into_owned().into())).collect();
+                let tip = div().id(tip_id).absolute().inset_0().tip(self.tips, p, tips);
                 pane_pill(p, neutral, true, content)
                     .flex_shrink(1.)
                     .min_w(u(if worktree { 46. } else { 32. }))
@@ -526,7 +531,7 @@ impl Board {
             lines.push(Line::Item(MenuItem::information(format!("menu-{}", d.key), title).truncate(self.tips, tips)));
         }
         if let Some(((label, path, worktree), key)) = folder_label.zip(folder.as_ref()).filter(|_| !look.shows("folder", renaming)) {
-            let tips = std::iter::once(label).chain(path).map(Into::into).collect();
+            let tips = std::iter::once(label.into()).chain(path.map(|path| paths.full_display(path).into_owned().into())).collect();
             let icon = if worktree { " ⎇" } else { "" };
             if paths.is_guest() {
                 lines.push(Line::Item(MenuItem::information("menu-folder", format!("Folder  {label}{icon}")).truncate(self.tips, tips)));
@@ -547,6 +552,19 @@ impl Board {
         }
         if !lines.is_empty() {
             lines.push(Line::Rule);
+        }
+        if let Some(path) = guest_path.filter(|path| !path.chars().any(char::is_control)).map(str::to_owned) {
+            let host = owner.host.clone();
+            let tip = paths.full_display(&path).into_owned().into();
+            lines.push(self.action("copy-folder", "Copy folder path".into(), vec![tip], cx, move |_, _, cx| {
+                let written = host.write_clipboard_text(path.clone());
+                cx.background_spawn(async move {
+                    if let Err(e) = written.await {
+                        log::warn!("copy the folder path: {e}");
+                    }
+                })
+                .detach();
+            }));
         }
         for id in [ChatId::Luna, ChatId::Session] {
             let (key, label) = id.item();

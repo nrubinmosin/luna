@@ -129,6 +129,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("claude_folder_trusted", Lane::Call),
     ("list_accounts", Lane::Call),
     ("folder_children", Lane::Call),
+    ("project_folder_create", Lane::Call),
     ("saved_title", Lane::Call),
     ("sync_settings_now", Lane::Call),
     ("save_account_config", Lane::Call),
@@ -518,6 +519,8 @@ pub fn dispatch_as(
             Ok(Value::Array(listed))
         }
         "folder_children" => folders::children(args),
+        "project_folder_create" if guest_ui.is_some() => folders::create(args),
+        "project_folder_create" => Err("Creating project folders requires an environment window connection".into()),
         "saved_title" => saved_title(args),
         "sync_settings_now" => call!(res args, account_settings::sync_settings_now, provider: Provider),
         "save_account_config" => call!(
@@ -814,7 +817,8 @@ mod tests {
         // Arguments of the wrong shape must be refused. An attachment has
         // a connection-specific dispatcher and refuses this entry point.
         for (cmd, _) in COMMANDS {
-            let err = dispatch(cmd, json!("not an object")).unwrap_err();
+            let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
+            let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
             if *cmd == luna_window::guest_attachment::COMMAND {
                 assert_eq!(err, ATTACHMENT_NEEDS_GUEST_UI);
             } else {

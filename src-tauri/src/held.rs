@@ -213,6 +213,12 @@ impl Dir {
         self.walk_child(name, true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_directory(&self, name: &str) -> io::Result<()> {
+        one_name(name)?;
+        sys::create_directory(&self.file, name)
+    }
+
     /// Enumerate the admitted Linux directory, not its former pathname.
     /// Cap the scan even when no entry makes it into the folder picker.
     #[cfg(target_os = "linux")]
@@ -1083,6 +1089,13 @@ mod sys {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: the held folder's descriptor and a NUL-terminated name.
         own(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn create_directory(parent: &File, name: &str) -> io::Result<()> {
+        let name = c(name)?;
+        // SAFETY: the held directory's descriptor and a NUL-terminated component.
+        last(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) }, ())
     }
 
     pub fn child_dir(parent: &File, name: &str, make: bool, _delete: bool) -> io::Result<File> {

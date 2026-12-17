@@ -99,6 +99,17 @@ goes back to following Settings. Picking another folder starts the boxes the
 way that one does, and a chat made with Ctrl+Shift+N takes that start. The folder list is the folders you launched chats in, adopted orphans
 into or browsed to; the **x** beside a folder takes it off the list.
 
+In an environment, New chat starts in `~/projects`. The sidebar's **+**
+opens the dialog in that group's folder. **Browse...** accepts absolute
+Linux paths, `~`, and paths starting with `~/`. To make a project
+folder, open its parent under `~/projects`, choose **New folder**, enter
+its name, and choose **Create**. Luna selects the new folder.
+
+The window uses `~` for `/home/agent`. Hover over a shortened path to
+see the full path. The pane menu's **Copy folder path** copies the full
+working directory Claude Code or Codex reports. Docker approval always
+shows the full working directory.
+
 The account decides which CLI runs, and the rest of the dialog follows. An
 account the status bar knows to be signed out is marked "signed out" in the
 list: a chat on it opens on the CLI's own sign-in. Renaming the account the

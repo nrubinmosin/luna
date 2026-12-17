@@ -1359,11 +1359,10 @@ impl SettingsPanel {
                             .px(u(10.))
                             .py(u(2.))
                             .child(
-                                ui::path_text(p, root.clone()).flex_1().id(SharedString::from(format!("settings-trusted-path-{i}"))).tip(
-                                    tips,
-                                    p,
-                                    vec![root.clone().into()],
-                                ),
+                                ui::target_path(p, self.models.host.session_paths(), root)
+                                    .flex_1()
+                                    .id(SharedString::from(format!("settings-trusted-path-{i}")))
+                                    .tip(tips, p, vec![self.models.host.session_paths().full_display(root).into_owned().into()]),
                             )
                             .child(ui::button(
                                 &format!("settings-trusted-remove-{i}"),

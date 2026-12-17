@@ -189,6 +189,17 @@ B1 is not reused.
 
 ### B2. Window process to core process (the core's endpoint, `endpoint/`, `ipc.rs`), and the window's own commands (`native.rs`)
 
+`project_folder_create` uses the Call lane and requires the matching
+guest UI handshake. It has no MCP entry. A bounded absolute parent
+path and directory identity come from the folder browser. The core
+admits creation only in the projects mount and walks each component
+through held directories without following links. It checks the
+parent identity and creates one new component with `mkdirat`, which
+refuses an occupied name. Renaming a held parent within the mount does
+not redirect the write. A post-create identity check catches a moved
+parent before the window uses the returned success. The admitted
+same-user peer limit in R3 also applies to the guest UI role.
+
 The Windows test build's opt-in background ProviderProbe exposes one
 operator sign-in prompt at a time in a private local directory. Only the
 test driver can request it, for the focused, identity-bound login of a
