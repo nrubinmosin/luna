@@ -396,10 +396,8 @@ impl Outputs {
             sink.dropped(data.len(), offset, origin.revision);
             return;
         };
-        let timing = luna_window::diagnostics::keys::CoreOutput::from_payload(payload).and_then(|core| {
-            luna_window::diagnostics::keys::awaiting(core.id)
-                .then(|| luna_window::diagnostics::keys::Arrival { core, at: luna_window::diagnostics::keys::now_us() })
-        });
+        use luna_window::diagnostics::keys;
+        let timing = keys::tracking().then(|| keys::Arrival { timing: keys::Timing::from_payload(payload), at: keys::now_us() });
         if !sink.metered_timed(data.as_bytes(), offset, origin.revision, Some(charge), timing) {
             let mut sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
             if sinks.get(&key).is_some_and(|s| Arc::ptr_eq(s, &sink)) {

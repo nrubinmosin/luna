@@ -86,13 +86,17 @@ struct PtyOutput<'a> {
     data: &'a str,
     offset: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    key_timing: Option<luna_window::diagnostics::keys::CoreOutput>,
+    key_timing: Option<luna_window::diagnostics::keys::Timing>,
 }
 
 impl PtyOutput<'_> {
-    fn stamp(&mut self, timing: luna_window::diagnostics::keys::CoreOutput, emitted_us: u64) {
-        let timing = luna_window::diagnostics::keys::CoreOutput { read_to_emit_us: emitted_us.saturating_sub(timing.read_us), ..timing };
-        self.key_timing = timing.bounded();
+    fn stamp(&mut self, timing: luna_window::diagnostics::keys::Timing, emitted_us: u64) {
+        use luna_window::diagnostics::keys::Timing;
+        let bounded = |key: luna_window::diagnostics::keys::CoreOutput| {
+            luna_window::diagnostics::keys::CoreOutput { read_to_emit_us: emitted_us.saturating_sub(key.read_us), ..key }.bounded()
+        };
+        let timing = Timing { newest: timing.newest.and_then(bounded), first: timing.first.and_then(bounded) };
+        self.key_timing = (timing.newest.is_some() || timing.first.is_some()).then_some(timing);
     }
 }
 
@@ -669,14 +673,14 @@ pub(super) async fn spawn(
                         };
                         // Key events only where ConPTY reads them (see `as_key_events`).
                         let chunk = if cfg!(windows) && provider == Provider::Codex { as_key_events(&chunk) } else { chunk };
-                        if let Some(key) = key {
-                            key_output.begin(key, crate::diagnostics::keys::monotonic_us());
-                            #[cfg(luna_test)]
+                        let traced = key.is_some_and(|key| key_output.begin(key, crate::diagnostics::keys::monotonic_us()));
+                        #[cfg(luna_test)]
+                        if traced {
                             slow_test_write();
                         }
                         let wrote = write_input(&mut writer, &chunk);
-                        if let Some(key) = key {
-                            key_output.written(key, wrote.is_ok().then(crate::diagnostics::keys::monotonic_us));
+                        if traced {
+                            key_output.written(wrote.is_ok().then(crate::diagnostics::keys::monotonic_us));
                         }
                         if let Err(e) = wrote {
                             crate::log::warn("pty", &format!("write to {id} failed: {e}"));
@@ -1016,8 +1020,13 @@ fn hand_on<T>(tx: &std::sync::mpsc::SyncSender<T>, piece: T, behind: &mut bool, 
 
 fn take_newer_timing(timing: &mut Option<crate::diagnostics::keys::Read>, next: Option<crate::diagnostics::keys::Read>) {
     use crate::diagnostics::keys::Read;
-    if matches!(next, Some(Read::AfterWrite(_))) || (timing.is_none() && next.is_some()) {
-        *timing = next;
+    match (timing.as_mut(), next) {
+        (Some(Read::AfterWrite(prior)), Some(Read::AfterWrite(next))) => {
+            prior.first = prior.first.or(prior.newest).or(next.first);
+            prior.newest = next.newest.or(prior.newest);
+        }
+        (_, Some(next @ Read::AfterWrite(_))) | (None, Some(next)) => *timing = Some(next),
+        _ => {}
     }
 }
 
@@ -1331,13 +1340,16 @@ mod tests {
     fn diagnostics_overlong_timing_leaves_the_output_piece_intact() {
         let mut piece = PtyOutput { id: "chat", data: "echo", offset: 123, key_timing: None };
         piece.stamp(
-            luna_window::diagnostics::keys::CoreOutput {
-                id: 1,
-                received_us: 10,
-                read_us: 30,
-                receive_to_write_us: 10,
-                write_to_read_us: 10,
-                read_to_emit_us: 0,
+            luna_window::diagnostics::keys::Timing {
+                newest: Some(luna_window::diagnostics::keys::CoreOutput {
+                    id: 1,
+                    received_us: 10,
+                    read_us: 30,
+                    receive_to_write_us: 10,
+                    write_to_read_us: 10,
+                    read_to_emit_us: 0,
+                }),
+                first: None,
             },
             62_000_000,
         );

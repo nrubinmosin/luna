@@ -388,10 +388,7 @@ impl OutputSink for Sink {
                 }
             },
         };
-        let trace = timing.map_or(0, |timing| {
-            crate::diagnostics::keys::arrived(self.route, timing);
-            timing.core.id
-        });
+        let trace = timing.map_or(0, |timing| crate::diagnostics::keys::arrived(self.route, timing));
         jobs.send(Job::Live(data[from..].to_vec(), relay, charge, trace)).is_ok()
     }
 }

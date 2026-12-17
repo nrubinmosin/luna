@@ -27,7 +27,7 @@ struct Incident {
     kind: &'static str,
     detail: &'static str,
     value: u64,
-    stages: Option<[Option<u64>; 5]>,
+    timing: Option<luna_window::diagnostics::keys::Latency>,
 }
 
 pub(crate) fn start(window: bool) {
@@ -49,9 +49,9 @@ pub(crate) fn start(window: bool) {
     }
 }
 
-fn offer(kind: &'static str, detail: &'static str, value: u64, stages: Option<[Option<u64>; 5]>) {
+fn offer(kind: &'static str, detail: &'static str, value: u64, timing: Option<luna_window::diagnostics::keys::Latency>) {
     if let Some(tx) = WRITER.get() {
-        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, stages });
+        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing });
     }
 }
 
@@ -79,8 +79,8 @@ pub(crate) fn io_kind(kind: std::io::ErrorKind) -> &'static str {
     }
 }
 
-fn latency(detail: &'static str, total_us: u64, stages: [Option<u64>; 5]) {
-    offer("key-to-paint", detail, total_us / 1000, Some(stages));
+fn latency(line: luna_window::diagnostics::keys::Latency) {
+    offer(line.kind, line.detail, line.total_us / 1000, Some(line));
 }
 
 pub(crate) struct Timing {
@@ -186,7 +186,13 @@ fn run(rx: Receiver<Incident>, mut write: impl FnMut(Timestamp, String)) {
         } else {
             bucket.written += 1;
             let mut line = format!("kind={} activity={} value={}", incident.kind, incident.detail, incident.value);
-            if let Some([up, write, output, down, paint]) = incident.stages {
+            if let Some(timing) = incident.timing {
+                use std::fmt::Write as _;
+                if let (Some(keys), Some(stage)) = (timing.keys, timing.stage) {
+                    let _ = write!(line, " keys={keys} stage={stage}");
+                }
+            }
+            if let Some([up, write, output, down, paint]) = incident.timing.and_then(|timing| timing.stages) {
                 use std::fmt::Write as _;
                 let [up, write, output, down, paint] =
                     [up, write, output, down, paint].map(|n| n.map_or_else(|| "unknown".into(), |us| format!("{:.3}", us as f64 / 1000.0)));
@@ -207,7 +213,7 @@ mod tests {
     fn a_storm_keeps_only_the_first_few_lines() {
         let (tx, rx) = mpsc::sync_channel(10);
         for value in 0..10 {
-            tx.try_send(Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, stages: None }).unwrap();
+            tx.try_send(Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None }).unwrap();
         }
         drop(tx);
         let mut lines = Vec::new();
@@ -240,7 +246,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let lost = AtomicU64::new(0);
         for value in 0..3 {
-            enqueue(&tx, &lost, Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, stages: None });
+            enqueue(&tx, &lost, Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None });
         }
         assert_eq!(rx.try_recv().unwrap().value, 0);
         assert!(rx.try_recv().is_err());
@@ -261,7 +267,7 @@ mod tests {
         enqueue(
             &tx,
             &AtomicU64::new(0),
-            Incident { at: Timestamp::now(), kind: "native-link-ended", detail: io_kind(error.kind()), value: 1, stages: None },
+            Incident { at: Timestamp::now(), kind: "native-link-ended", detail: io_kind(error.kind()), value: 1, timing: None },
         );
         drop(tx);
         let mut lines = Vec::new();

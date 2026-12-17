@@ -2,4 +2,5 @@
 
 - Luna records window freezes, slow terminal input and core work, and link
   interruptions in `luna.log`, with timing and machine context. New incident
-  lines omit typed text and terminal output.
+  lines omit typed text and terminal output. Continued typing during a stall
+  keeps the first unanswered key's timing.

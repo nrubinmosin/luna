@@ -202,6 +202,13 @@ mod tests {
         output["key_timing"] = serde_json::json!([vec!["LEAK_MARKER"; 2100]]);
         assert!(valid_event(event::PTY_OUTPUT, &output, 64));
         assert!(CoreOutput::from_payload(&output).is_none());
+        let good = serde_json::json!({"id":13,"received_us":1000,"read_us":4000,"receive_to_write_us":2000,
+            "write_to_read_us":1000,"read_to_emit_us":1500});
+        output["key_timing"] = serde_json::json!({"newest":good,"first":{"id":"bad","secret":"LEAK_MARKER"}});
+        assert!(valid_event(event::PTY_OUTPUT, &output, 64));
+        let timings = crate::diagnostics::keys::Timing::from_payload(&output);
+        assert_eq!(timings.newest.unwrap().id, 13);
+        assert!(timings.first.is_none());
         output["other"] = 1.into();
         assert!(!valid_event(event::PTY_OUTPUT, &output, 64));
         assert!(!valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":u64::MAX}), 64));

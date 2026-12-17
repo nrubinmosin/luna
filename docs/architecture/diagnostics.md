@@ -28,6 +28,16 @@ cancel the sample. It expires silently at 60 seconds because a missing
 output frame cannot establish whether the core or PTY received the key.
 A blocked write that returns has its own duration record.
 
+While typing continues without output, the window also keeps the first key
+and a count. A gap of two seconds starts a new run. Three or more keys with
+500 ms of silence produce one `typing-stalled-started` record on the watchdog
+check. When output paints, `typing-stalled-ended` records the duration and
+first-key stages available then. The onset has no downstream confirmation.
+The core keeps the first write alongside the newest, and the optional timing
+object carries both. Output remains valid with either timing absent or invalid.
+The start and end records have their own rate limits, independent of
+`key-to-paint`.
+
 For This PC, both processes use the same host monotonic clock. For a guest,
 the core reports durations measured inside the guest, including output
 batching. The window subtracts those durations and its paint delay from the
