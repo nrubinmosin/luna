@@ -152,6 +152,9 @@ fn run_locked(data: &Path, mode: Option<super::update::Stop<'_>>) -> io::Result<
         result => result?,
     };
     let Some(mode) = mode else {
+        if singleton.is_some() && !dir.join("quit").try_exists()? {
+            super::update::guest_idle().map_err(io::Error::other)?;
+        }
         println!(
             "{}",
             if singleton.is_none() {

@@ -625,7 +625,9 @@ impl Link {
     pub fn status(&mut self) -> Result<Status, String> {
         match self.ask(Action::Status)? {
             Outcome::State(status) => Ok(status),
-            Outcome::OutsideProcess(detail) => Err(outside_process(detail)),
+            Outcome::OutsideProcess(_) => {
+                Ok(Status { incarnation: self.incarnation.clone(), idle: false, pending_starts: 0, sealed: false })
+            }
             _ => Err(INVALID.into()),
         }
     }
@@ -635,8 +637,11 @@ impl Link {
     }
 
     pub fn seal(mut self) -> Result<Sealed, String> {
-        if !self.status()?.free() {
-            return Err(refused());
+        match self.ask(Action::Status)? {
+            Outcome::State(status) if status.free() => {}
+            Outcome::OutsideProcess(detail) => return Err(outside_process(detail)),
+            Outcome::State(_) => return Err(refused()),
+            _ => return Err(INVALID.into()),
         }
         let sent = std::time::Instant::now();
         match self.ask(Action::Seal)? {
