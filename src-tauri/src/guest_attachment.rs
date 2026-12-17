@@ -16,6 +16,7 @@ const QUOTA: u64 = 1 << 30;
 const MAX_BATCHES: usize = 1024;
 const MAX_ACTIVE: usize = 4;
 const QUEUE: usize = 16;
+const PREPARATION_EXPIRED: &str = "The attachment preparation expired.";
 const IDLE: Duration = Duration::from_secs(30);
 const MAX_AGE: Duration = Duration::from_secs(300);
 const STAGE: &str = ".pending-";
@@ -158,7 +159,7 @@ impl Connection {
             Some("begin") => {
                 let left = args["expires_ms"].as_u64().unwrap_or_default().saturating_sub(wire::clock_ms());
                 if left == 0 || !self.0.register(&ticket) {
-                    return Err("The attachment preparation expired.".into());
+                    return Err(PREPARATION_EXPIRED.into());
                 }
                 Some(Instant::now() + Duration::from_millis(left).min(wire::BEGIN_WAIT))
             }
@@ -236,7 +237,7 @@ fn call(
             let canceled = || deadline.is_none_or(|deadline| Instant::now() >= deadline) || !client.owns(&ticket);
             let begin = || {
                 if canceled() {
-                    return Err("The attachment preparation expired.".into());
+                    return Err(PREPARATION_EXPIRED.into());
                 }
                 if active.values().filter(|entry| !entry.transfer.keep).count() >= MAX_ACTIVE {
                     return Err("Another attachment transfer is in progress.".into());
@@ -337,14 +338,28 @@ impl Transfer {
         #[cfg(luna_test)]
         pause_store("begin");
         if canceled() {
-            return Err("The attachment preparation expired.".into());
+            return Err(PREPARATION_EXPIRED.into());
         }
         let root = disk(root(true))?.ok_or("Missing attachments folder.")?;
-        Self::stage(&root, chat, generation, files, size, ticket)
+        Self::stage(&root, chat, generation, files, size, ticket, canceled)
     }
 
-    fn stage(root: &Dir, chat: String, generation: u64, files: Vec<Item>, size: u64, ticket: String) -> Result<Self, String> {
+    fn stage(
+        root: &Dir,
+        chat: String,
+        generation: u64,
+        files: Vec<Item>,
+        size: u64,
+        ticket: String,
+        canceled: &impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        if canceled() {
+            return Err(PREPARATION_EXPIRED.into());
+        }
         let chat_dir = disk(root.private_child(&chat, true))?.ok_or("Missing chat attachments folder.")?;
+        if canceled() {
+            return Err(PREPARATION_EXPIRED.into());
+        }
         let stage = format!("{STAGE}{ticket}");
         disk(chat_dir.create_private_directory(&stage))?;
         let dir = disk(chat_dir.private_child(&stage, false))?.ok_or("Missing attachment staging folder.")?;
@@ -365,6 +380,9 @@ impl Transfer {
             heard: now,
         };
         for (index, item) in transfer.files.iter().enumerate() {
+            if canceled() {
+                return Err(PREPARATION_EXPIRED.into());
+            }
             let file = disk(dir.create_new(&wire::file_name(index, &item.name), true))?;
             transfer.receiving.push(Receiving { file, left: item.size });
         }
@@ -561,7 +579,20 @@ mod tests {
     use super::*;
 
     fn stage(root: &Dir, chat: &str, size: u64) -> Transfer {
-        Transfer::stage(root, chat.into(), 7, vec![Item { name: "photo.png".into(), size }], size, crate::secret::random_hex(16)).unwrap()
+        Transfer::stage(root, chat.into(), 7, vec![Item { name: "photo.png".into(), size }], size, crate::secret::random_hex(16), &|| false)
+            .unwrap()
+    }
+
+    #[test]
+    fn guest_attachment_requester_gone_during_staging_removes_the_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = Dir::open_itself(temp.path()).unwrap();
+        let ticket = crate::secret::random_hex(16);
+        let first = temp.path().join("chat").join(format!("{STAGE}{ticket}")).join("1-first");
+        let files = ["first", "second"].map(|name| Item { name: name.into(), size: 0 }).into();
+        let result = Transfer::stage(&root, "chat".into(), 7, files, 0, ticket, &|| first.exists());
+        assert!(matches!(result, Err(error) if error == PREPARATION_EXPIRED));
+        assert!(!first.parent().unwrap().exists());
     }
 
     #[test]
