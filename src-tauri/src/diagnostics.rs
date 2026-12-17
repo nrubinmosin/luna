@@ -4,6 +4,7 @@ mod context;
 pub(crate) mod keys;
 mod watchdog;
 
+pub(crate) use context::cpu_tick;
 pub(crate) use watchdog::watch_window;
 
 use jiff::Timestamp;
@@ -31,6 +32,7 @@ struct Incident {
 
 pub(crate) fn start(window: bool) {
     WRITER.get_or_init(|| {
+        cpu_tick();
         let started = Instant::now();
         let (tx, rx) = mpsc::sync_channel(CAPACITY);
         let _ = std::thread::Builder::new().name("luna-diagnostics".into()).spawn(move || {
@@ -49,9 +51,13 @@ pub(crate) fn start(window: bool) {
 
 fn offer(kind: &'static str, detail: &'static str, value: u64, stages: Option<[Option<u64>; 5]>) {
     if let Some(tx) = WRITER.get() {
-        if tx.try_send(Incident { at: Timestamp::now(), kind, detail, value, stages }).is_err() {
-            LOST.fetch_add(1, Relaxed);
-        }
+        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, stages });
+    }
+}
+
+fn enqueue(tx: &SyncSender<Incident>, lost: &AtomicU64, incident: Incident) {
+    if tx.try_send(incident).is_err() {
+        lost.fetch_add(1, Relaxed);
     }
 }
 
@@ -100,34 +106,62 @@ struct Bucket {
     start: Instant,
     written: u8,
     suppressed: u64,
-    worst: u64,
+    worst: Option<(u64, &'static str)>,
+}
+
+impl Bucket {
+    fn new(start: Instant) -> Self {
+        Self { start, written: 0, suppressed: 0, worst: None }
+    }
+
+    fn observe(&mut self, value: u64, activity: &'static str) {
+        if self.worst.is_none_or(|(worst, _)| value > worst) {
+            self.worst = Some((value, activity));
+        }
+    }
+
+    fn summary(&self, kind: &str) -> Option<String> {
+        (self.suppressed != 0).then(|| {
+            let mut line = format!("kind={kind} suppressed={}", self.suppressed);
+            if let Some((worst, activity)) = self.worst {
+                use std::fmt::Write as _;
+                let _ = write!(line, " worst={worst} worst_activity={activity}");
+            }
+            line
+        })
+    }
+}
+
+fn remember_loss(buckets: &mut BTreeMap<&str, Bucket>, lost: &AtomicU64, now: Instant) {
+    let lost = lost.swap(0, Relaxed);
+    if lost != 0 {
+        buckets.entry("incident-queue-overflow").or_insert_with(|| Bucket::new(now)).suppressed += lost;
+    }
+}
+
+fn flush_expired(buckets: &mut BTreeMap<&str, Bucket>, now: Instant, mut write: impl FnMut(String)) -> Option<Duration> {
+    let mut next = None;
+    buckets.retain(|kind, bucket| {
+        let remaining = MINUTE.saturating_sub(now.saturating_duration_since(bucket.start));
+        if remaining.is_zero() {
+            if let Some(summary) = bucket.summary(kind) {
+                write(summary);
+            }
+            false
+        } else {
+            next = Some(next.map_or(remaining, |old: Duration| old.min(remaining)));
+            true
+        }
+    });
+    next
 }
 
 fn run(rx: Receiver<Incident>, mut write: impl FnMut(Timestamp, String)) {
     let mut buckets: BTreeMap<&str, Bucket> = BTreeMap::new();
     loop {
         let now = Instant::now();
-        let mut next = None;
-        buckets.retain(|kind, bucket| {
-            let remaining = MINUTE.saturating_sub(now.saturating_duration_since(bucket.start));
-            if remaining.is_zero() {
-                if bucket.suppressed != 0 {
-                    write(Timestamp::now(), format!("kind={kind} suppressed={} worst={}", bucket.suppressed, bucket.worst));
-                }
-                false
-            } else {
-                if bucket.suppressed != 0 {
-                    next = Some(next.map_or(remaining, |old: Duration| old.min(remaining)));
-                }
-                true
-            }
-        });
-        let lost = LOST.swap(0, Relaxed);
-        if lost != 0 {
-            buckets.entry("incident-queue-overflow").or_insert(Bucket { start: now, written: 0, suppressed: 0, worst: 0 }).suppressed +=
-                lost;
-            next = Some(next.map_or(MINUTE, |old| old.min(MINUTE)));
-        }
+        remember_loss(&mut buckets, &LOST, now);
+        let next = flush_expired(&mut buckets, now, |line| write(Timestamp::now(), line));
         let incident = match next {
             Some(wait) => rx.recv_timeout(wait),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -135,12 +169,20 @@ fn run(rx: Receiver<Incident>, mut write: impl FnMut(Timestamp, String)) {
         let incident = match incident {
             Ok(incident) => incident,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                remember_loss(&mut buckets, &LOST, Instant::now());
+                for (kind, bucket) in buckets {
+                    if let Some(summary) = bucket.summary(kind) {
+                        write(Timestamp::now(), summary);
+                    }
+                }
+                break;
+            }
         };
-        let bucket = buckets.entry(incident.kind).or_insert(Bucket { start: Instant::now(), written: 0, suppressed: 0, worst: 0 });
+        let bucket = buckets.entry(incident.kind).or_insert_with(|| Bucket::new(Instant::now()));
+        bucket.observe(incident.value, incident.detail);
         if bucket.written == BURST {
             bucket.suppressed += 1;
-            bucket.worst = bucket.worst.max(incident.value);
         } else {
             bucket.written += 1;
             let mut line = format!("kind={} activity={} value={}", incident.kind, incident.detail, incident.value);
@@ -170,7 +212,61 @@ mod tests {
         drop(tx);
         let mut lines = Vec::new();
         run(rx, |_, line| lines.push(line));
-        assert_eq!(lines.len(), BURST as usize);
+        assert_eq!(lines.len(), BURST as usize + 1);
         assert_eq!(lines[0], "kind=pty-write activity=writer value=0");
+        assert_eq!(lines[3], "kind=pty-write suppressed=7 worst=9 worst_activity=writer");
+    }
+
+    #[test]
+    fn a_minute_summary_names_the_activity_of_the_worst_measurement() {
+        let start = Instant::now();
+        let mut bucket = Bucket::new(start);
+        bucket.observe(990, "settings");
+        bucket.observe(501, "chat-state");
+        bucket.suppressed = 6;
+        let mut buckets = BTreeMap::from([("file-save", bucket)]);
+        let mut lines = Vec::new();
+        let delay = flush_expired(&mut buckets, start + Duration::from_secs(59), |line| lines.push(line));
+        assert_eq!(delay, Some(Duration::from_secs(1)));
+        assert!(lines.is_empty());
+        let delay = flush_expired(&mut buckets, start + MINUTE, |line| lines.push(line));
+        assert_eq!(delay, None);
+        assert!(buckets.is_empty());
+        assert_eq!(lines, ["kind=file-save suppressed=6 worst=990 worst_activity=settings"]);
+    }
+
+    #[test]
+    fn a_full_queue_counts_loss_without_waiting() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let lost = AtomicU64::new(0);
+        for value in 0..3 {
+            enqueue(&tx, &lost, Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, stages: None });
+        }
+        assert_eq!(rx.try_recv().unwrap().value, 0);
+        assert!(rx.try_recv().is_err());
+        let mut buckets = BTreeMap::new();
+        remember_loss(&mut buckets, &lost, Instant::now());
+        assert_eq!(
+            buckets["incident-queue-overflow"].summary("incident-queue-overflow").unwrap(),
+            "kind=incident-queue-overflow suppressed=2"
+        );
+        assert_eq!(lost.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn release_incident_writer_keeps_an_io_kind_without_error_text() {
+        const MARKER: &str = "PRIVATE_DIAGNOSTICS_TEST_ERROR";
+        let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, MARKER);
+        let (tx, rx) = mpsc::sync_channel(1);
+        enqueue(
+            &tx,
+            &AtomicU64::new(0),
+            Incident { at: Timestamp::now(), kind: "native-link-ended", detail: io_kind(error.kind()), value: 1, stages: None },
+        );
+        drop(tx);
+        let mut lines = Vec::new();
+        run(rx, |_, line| lines.push(line));
+        assert_eq!(lines, ["kind=native-link-ended activity=broken-pipe value=1"]);
+        assert!(!lines[0].contains(MARKER));
     }
 }

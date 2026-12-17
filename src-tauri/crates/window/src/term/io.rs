@@ -126,8 +126,8 @@ impl Io {
             return false;
         }
         let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
-        if self.host.borrow().send(cmd::WRITE_SESSION, args).is_err() {
-            log::warn!(target: "luna.terminal.input-error", "write_session failed");
+        if let Err(e) = self.host.borrow().send(cmd::WRITE_SESSION, args) {
+            log::warn!("write_session: {e}");
             return false;
         }
         true

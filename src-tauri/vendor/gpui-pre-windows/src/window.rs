@@ -1084,16 +1084,16 @@ impl PlatformWindow for WindowsWindow {
     // vsync thread last looked) wakes that thread to look again: it recovers
     // the devices, and asleep it would not before some unrelated request.
     fn draw(&self, scene: &Scene) {
+        // luna patch (7): identify a stall inside Draw.
         let _diagnostic = crate::diagnostics::Draw::enter(false);
         let drawn = self
             .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get());
-        if drawn.is_ok() {
+        if drawn.log_err().is_some() {
             PRESENTS.with(|n| n.set(n.get() + 1));
         } else {
-            log::error!(target: "luna.gpu.draw-failed", "DirectX draw failed");
             frame_demand_event().set();
         }
     }

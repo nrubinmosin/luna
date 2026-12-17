@@ -821,8 +821,10 @@ WARN). Successful launch handovers, announced exits, ordinary build-to-build
 core replacements, and event-loop recovery are INFO. A stalled event loop, a
 lost core connection, and an unannounced exit are WARN.
 
-A helper turn's line names the provider and process ID. Sessions are named
-by Luna ID. Every line names the version. Each launch opens with a
+A helper turn's line gives the CLI's arguments with the chat's hook
+URL, which carries its secret, as `<hook-url>`, and the
+helper's identity line as its length (`background/run.rs` `args_for_log`).
+Sessions are named by id and chat name (`agents::label`). Every line names the version; each launch opens with a
 `START` line. gpui's and the window crate's own warnings and errors come in
 through the `log` facade (native.rs `ToLunaLog`).
 

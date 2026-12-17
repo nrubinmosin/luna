@@ -1,4 +1,5 @@
 ### Added
 
-- Luna records window freezes, slow terminal input, and connection failures
-  in its log so an intermittent stall can be investigated after it ends.
+- Luna records window freezes, slow terminal input and core work, and link
+  interruptions in `luna.log`, with timing and machine context. New incident
+  lines omit typed text and terminal output.

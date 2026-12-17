@@ -139,7 +139,8 @@ impl InputTx {
         if let Err(refused) = self.waiting.reserve_in_order(len, INPUT_MAX) {
             let waiting_kb = refused.waiting / 1024;
             if refused.first {
-                crate::diagnostics::record("pty-input-full", "pty-writer", waiting_kb);
+                let id = &self.id;
+                crate::log::warn("pty", &format!("{id}'s CLI is not taking input: {waiting_kb} KB waiting to be written; refusing more"));
                 crate::emit::to_ui("pty://input-refused", InputRefused { id: &self.id, waiting_kb });
             }
             return Err(format!("the session is not taking input: {waiting_kb} KB waiting to be written"));

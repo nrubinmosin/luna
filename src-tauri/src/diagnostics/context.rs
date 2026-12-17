@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 /// Cumulative CPU units, with process CPU always expressed in microseconds.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Cpu {
     process_us: Option<u64>,
     host: Option<(u64, u64)>,
@@ -21,21 +21,44 @@ fn known(value: Option<u64>) -> String {
     value.map_or_else(|| "unknown".into(), |value| value.to_string())
 }
 
+#[derive(Clone, Copy)]
+struct Snapshot {
+    at: Instant,
+    cpu: Cpu,
+}
+
+static CPU: std::sync::Mutex<[Option<Snapshot>; 2]> = std::sync::Mutex::new([None, None]);
+const CPU_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(crate) fn cpu_tick() {
+    let mut history = CPU.lock().unwrap_or_else(|e| e.into_inner());
+    if history[0].as_ref().is_some_and(|sample| sample.at.elapsed() < CPU_INTERVAL) {
+        return;
+    }
+    history[1] = history[0].take();
+    history[0] = Some(Snapshot { at: Instant::now(), cpu: cpu() });
+}
+
 pub(super) fn sample(window: bool, started: Instant) -> String {
-    let before = cpu();
-    let start = Instant::now();
-    // Sample only for a line that will be written, away from either input path.
-    std::thread::sleep(Duration::from_millis(20));
-    let after = cpu();
-    let process = before
-        .process_us
-        .zip(after.process_us)
-        .map_or_else(|| "unknown".into(), |(a, b)| percent(b.saturating_sub(a), start.elapsed().as_micros() as u64));
-    let host = before.host.zip(after.host).map_or_else(
-        || "unknown".into(),
-        |((a_total, a_idle), (b_total, b_idle))| {
-            let total = b_total.saturating_sub(a_total);
-            percent(total.saturating_sub(b_idle.saturating_sub(a_idle)), total)
+    let history = *CPU.lock().unwrap_or_else(|e| e.into_inner());
+    let sample = history.into_iter().flatten().find(|sample| sample.at.elapsed() >= CPU_INTERVAL);
+    let (process, host) = sample.map_or_else(
+        || ("unknown".into(), "unknown".into()),
+        |before| {
+            let after = cpu();
+            let process = before
+                .cpu
+                .process_us
+                .zip(after.process_us)
+                .map_or_else(|| "unknown".into(), |(a, b)| percent(b.saturating_sub(a), before.at.elapsed().as_micros() as u64));
+            let host = before.cpu.host.zip(after.host).map_or_else(
+                || "unknown".into(),
+                |((a_total, a_idle), (b_total, b_idle))| {
+                    let total = b_total.saturating_sub(a_total);
+                    percent(total.saturating_sub(b_idle.saturating_sub(a_idle)), total)
+                },
+            );
+            (process, host)
         },
     );
     let (rss, free) = memory();

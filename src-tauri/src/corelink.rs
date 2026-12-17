@@ -173,7 +173,7 @@ impl Conn {
         if let Err(refused) = self.backlog.reserve_in_order(len, self.max as u64) {
             let kb = refused.waiting / 1024;
             if refused.first {
-                crate::diagnostics::record("link-input-full", "connection-writer", kb);
+                crate::log::warn("core", &format!("the core is not taking input: {kb} KB waiting to be written; refusing more"));
             }
             return Err(format!("the core is not taking input: {kb} KB waiting to be written"));
         }
@@ -233,6 +233,7 @@ fn writer(mut stream: impl Write, frames: std::sync::mpsc::Receiver<Vec<u8>>, co
     for frame in frames {
         let _time = crate::diagnostics::time("link-write", "connection-writer");
         if let Err(e) = stream.write_all(&frame).and_then(|_| stream.flush()) {
+            crate::log::warn("core", &format!("writing to the core failed: {e}"));
             if let Some(conn) = conn.upgrade() {
                 conn.note_end(crate::diagnostics::io_kind(e.kind()));
                 conn.fail_pending(&format!("the core is not reachable: {e}"));
@@ -399,9 +400,6 @@ fn connect() {
                     link = rejoin(generation);
                     continue;
                 };
-                if rejoined {
-                    crate::diagnostics::record("link-reattached", "this-pc", conn.serial);
-                }
                 let reader = crate::native::native_reader(conn.serial);
                 hold(stream, conn, up, reader);
                 {
@@ -417,6 +415,7 @@ fn connect() {
             // Not over a restart that began while the way back was tried.
             let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
             if GENERATION.load(Ordering::SeqCst) == generation && !RESTARTING.load(Ordering::SeqCst) {
+                crate::log::warn("core", "the core went away");
                 set(LinkState { state: "down", core: None, error: None, ..Default::default() });
             }
         }
@@ -467,7 +466,10 @@ fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
     }
     let Found::Current(found) = discover().filter(Found::running)? else { return None };
     match hello(&found, "ui") {
-        Ok((stream, core)) if core.fingerprint == env!("LUNA_CORE_FP") => Some((stream, core)),
+        Ok((stream, core)) if core.fingerprint == env!("LUNA_CORE_FP") => {
+            crate::log::warn("core", "the core let this window go and is still running; going back to it");
+            Some((stream, core))
+        }
         _ => None,
     }
 }

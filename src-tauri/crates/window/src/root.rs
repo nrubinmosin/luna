@@ -88,6 +88,8 @@ impl LunaWindow {
             if active {
                 scale::read_system();
                 this.rescale(window, cx);
+            } else {
+                crate::diagnostics::keys::unfocused();
             }
         }));
         let mut this = LunaWindow {

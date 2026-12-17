@@ -513,15 +513,26 @@ fn take_turn_stderr(
 
 const STDERR_KEPT: usize = 4096;
 
+/// How much of the end of a failed turn's stderr goes into Luna's log.
+const STDERR_LOGGED: usize = 1000;
+
+/// How many characters of what a failed turn's stream said go into Luna's log:
+/// an error is short, and a `result` that carries the model's words is cut.
+const ERROR_LOGGED: usize = 200;
+
 /// A turn whose process went with anything but success, or whose stream said
-/// it failed. The app log keeps the exit and failure kind. The CLI's words
-/// stay in the helper's own record.
-fn log_failed_end(id: &str, provider: Provider, code: Option<i32>) {
+/// it failed, in Luna's log with its cause: what its stream said
+/// (`Entry::error`: a `result`'s error, Codex's `turn.failed`, or Luna's own
+/// stop), at most `ERROR_LOGGED` characters, and the last `STDERR_LOGGED`
+/// bytes of its stderr, on one line and each `redacted`, so that a caller's
+/// "failed" has a cause on record. Luna's own stop is not a failure of the
+/// CLI's.
+fn log_failed_end(id: &str, provider: Provider, code: Option<i32>, stderr: &str) {
     let Some((error, stopped)) = lock()
         .entries
         .get(id)
-        .map(|e| (e.error.is_some(), e.run.as_ref().is_some_and(|run| run.luna_stopped)))
-        .filter(|(error, _)| code != Some(0) || *error)
+        .map(|e| (e.error.clone(), e.run.as_ref().is_some_and(|run| run.luna_stopped)))
+        .filter(|(error, _)| code != Some(0) || error.is_some())
     else {
         return;
     };
@@ -529,19 +540,26 @@ fn log_failed_end(id: &str, provider: Provider, code: Option<i32>) {
         Some(c) => format!("exited with code {c}"),
         None => "was killed".to_string(),
     };
-    let kind = if stopped {
-        "stopped by Luna"
-    } else if error {
-        "CLI reported failure"
-    } else {
-        "process ended"
-    };
-    let line = format!("{}: its turn's {} {how} ({kind})", crate::agents::label(id), provider.as_str());
+    let said = error.map_or_else(|| "its stream said nothing of it".to_string(), |e| first_chars(&one_line(&redacted(&e)), ERROR_LOGGED));
+    let line = format!(
+        "{}: its turn's {} {how}: {said}; stderr: {}",
+        crate::agents::label(id),
+        provider.as_str(),
+        stderr_tail(&redacted(stderr), STDERR_LOGGED)
+    );
     if stopped {
         crate::log::info("background", &line);
     } else {
         crate::log::warn("background", &line);
     }
+}
+
+/// `text`'s first `n` characters, marked where cut.
+fn first_chars(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text.to_string();
+    }
+    format!("{}…", text.chars().take(n).collect::<String>())
 }
 
 /// Keys whose value `redacted` takes out wherever they stand: `"token":"…"`,
@@ -642,6 +660,18 @@ fn redact_lines(text: &str, next_is_secret: &mut bool) -> String {
         lines.push(out.join(" "));
     }
     lines.join("\n")
+}
+
+/// The last `at_most` bytes of `stderr`, from a character's start, its lines
+/// on one line; "(none)" for nothing.
+fn stderr_tail(stderr: &str, at_most: usize) -> String {
+    let start = (stderr.len().saturating_sub(at_most)..=stderr.len()).find(|&i| stderr.is_char_boundary(i)).unwrap_or(stderr.len());
+    let tail = stderr[start..].lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+    if tail.is_empty() {
+        "(none)".into()
+    } else {
+        tail
+    }
 }
 
 /// A line off a turn's stderr, into its helper's log, under the same flag as
@@ -897,7 +927,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 err_reader.await_last_words(&err_out, DRAINED_AFTER, DRAIN_AT_MOST);
                 reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
                 err_reader.over.store(true, std::sync::atomic::Ordering::SeqCst);
-                log_failed_end(&id, provider, code);
+                log_failed_end(&id, provider, code, &said.lock().unwrap_or_else(|e| e.into_inner()).text(None));
                 // For the canary over a new CLI version's first sessions: the
                 // end of its stderr, and what its own stream said the turn
                 // failed on (a `result`, a Codex server's `error`), where a usage
@@ -1049,7 +1079,10 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     if let (Provider::Codex, Some(pid)) = (provider, pid) {
         watch(id, pid);
     }
-    crate::log::info("background", &format!("{} turn started, pid {pid:?}: {}", crate::agents::label(id), provider.as_str()));
+    crate::log::info(
+        "background",
+        &format!("{} turn started, pid {pid:?}: {} {}", crate::agents::label(id), provider.as_str(), args_for_log(id, &args)),
+    );
     // The reader waits on the other end; should it be gone, the turn still
     // ends here rather than with nobody to say so.
     if let Err(std::sync::mpsc::SendError((child, _, _, _, _))) = hand.send((child, stdout, stderr, (on_account, on_version), guard)) {
@@ -1083,6 +1116,14 @@ fn put_in_job(e: &mut Entry, id: &str, pid: u32) -> bool {
         e.left_seen_out = false;
     }
     e.job.is_some()
+}
+
+/// A turn's arguments as the log keeps them. The chat's hook URL carries its
+/// secret (an argument that held it would be a `-c` override) and goes in as
+/// what it is.
+fn args_for_log(id: &str, args: &[String]) -> String {
+    let urls: Vec<(String, &str)> = crate::hub::hook_url(id).map(|url| (url, "<hook-url>")).into_iter().collect();
+    args.iter().map(|a| urls.iter().fold(a.clone(), |s, (url, to)| s.replace(url.as_str(), to))).collect::<Vec<_>>().join(" ")
 }
 
 /// The turn has taken in its opening batch. Returns whether it held any text.
@@ -1245,6 +1286,15 @@ mod tests {
         assert!(read(b"last words after thread open"));
         assert!(kept.lock().unwrap().text(None).ends_with("last words after thread open\n"));
         lock().entries.remove(id);
+    }
+
+    #[test]
+    fn the_log_gets_no_hub_secret() {
+        crate::hub::start();
+        let hook = crate::hub::hook_url("log-1").expect("the hub is listening");
+        let args: Vec<String> = ["-c".into(), format!("hooks.Stop=[{{command='curl {hook}'}}]"), "--model".into(), "opus".into()].into();
+        let shown = args_for_log("log-1", &args);
+        assert!(shown == "-c hooks.Stop=[{command='curl <hook-url>'}] --model opus", "only the hook URL is redacted");
     }
 
     #[test]
@@ -1438,10 +1488,10 @@ mod tests {
         assert!(!take_event(id, Provider::Codex, &reader, &failed), "the helper is gone: no more to read for");
     }
 
-    /// What the helper's error record keeps takes out what may be a secret:
+    /// What a failed turn's log line keeps takes out what may be a secret:
     /// a bearer token, a URL's path, a long run that looks like a key.
     #[test]
-    fn a_helper_error_record_holds_no_secret_shaped_words() {
+    fn a_failed_turns_log_line_holds_no_secret_shaped_words() {
         assert_eq!(redacted("API Error: 401 authentication_error"), "API Error: 401 authentication_error");
         assert_eq!(redacted("https://api.anthropic.com"), "https://api.anthropic.com");
         for (case, raw, want) in [
@@ -1463,6 +1513,30 @@ mod tests {
         }
         assert_eq!(redacted("tokens: 5 used"), "tokens: 5 used", "a word that only begins like a key");
         assert_eq!(redacted("a_long_identifier_without_digits_at_all"), "a_long_identifier_without_digits_at_all");
+        assert_eq!(first_chars("abcdef", 3), "abc…");
+        assert_eq!(first_chars("abc", 3), "abc");
+    }
+
+    /// Redacted before it is cut: a cut never keeps a value without what
+    /// named it.
+    #[test]
+    fn a_failed_turns_stderr_is_redacted_before_it_is_cut() {
+        // `Bearer` at one line's end, its value on the next, past the cut.
+        let stderr = format!("{}\nAuthorization: Bearer\nshort-secret-value tail", "x".repeat(60));
+        let cut = stderr_tail(&redacted(&stderr), 20);
+        assert!(!cut.contains("short-secret-value") && cut.ends_with("<redacted> tail"), "multiline bearer is redacted before truncation");
+    }
+
+    /// What a failed turn's log line keeps of its stderr: the end, from a
+    /// character's start, its lines on one.
+    #[test]
+    fn a_failed_turns_stderr_is_logged_by_its_end_on_one_line() {
+        assert_eq!(stderr_tail("", 10), "(none)");
+        assert_eq!(stderr_tail("\n  \n", 10), "(none)");
+        assert_eq!(stderr_tail("first\n\n  second  \n", 100), "first | second");
+        assert_eq!(stderr_tail("dropped\nkept end\n", 9), "kept end");
+        // "é" is two bytes: a cut inside it starts after it.
+        assert_eq!(stderr_tail("aéb", 2), "b");
     }
 
     /// Nobody reading stdin holds the writer and nothing else; what got in stays

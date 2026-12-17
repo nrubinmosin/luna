@@ -784,6 +784,9 @@ impl TermPane {
 
     /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
+        if !on {
+            crate::diagnostics::keys::detach(self.parser.route());
+        }
         self.shown = on;
         if on {
             if self.phase == Phase::Waiting {
@@ -1110,7 +1113,11 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
-        let trace = crate::diagnostics::keys::begin(self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc));
+        let trace = if self.shown && self.io.takes_input() && !text.is_empty() {
+            crate::diagnostics::keys::begin(self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc))
+        } else {
+            0
+        };
         let changed = {
             let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::TerminalLock);
             let mut term = self.parser.term.lock();
@@ -1131,6 +1138,9 @@ impl TermPane {
     /// as a write of its own: the core tells such a write from a person's
     /// keys (docs/cli-compatibility.md, 2.1.325).
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if !focused {
+            crate::diagnostics::keys::detach(self.parser.route());
+        }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.io.write(if focused { "\x1b[I" } else { "\x1b[O" });
         }

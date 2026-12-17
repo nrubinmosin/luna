@@ -89,6 +89,13 @@ struct PtyOutput<'a> {
     key_timing: Option<luna_window::diagnostics::keys::CoreOutput>,
 }
 
+impl PtyOutput<'_> {
+    fn stamp(&mut self, timing: luna_window::diagnostics::keys::CoreOutput, emitted_us: u64) {
+        let timing = luna_window::diagnostics::keys::CoreOutput { read_to_emit_us: emitted_us.saturating_sub(timing.read_us), ..timing };
+        self.key_timing = timing.bounded();
+    }
+}
+
 fn emit_pieces<'a>(id: &'a str, mut text: &'a str, mut offset: u64, mut emit: impl FnMut(PtyOutput<'a>)) {
     while !text.is_empty() {
         let end = text.floor_char_boundary(text.len().min(luna_window::guest_wire::PTY_PIECE_MAX));
@@ -663,16 +670,16 @@ pub(super) async fn spawn(
                         // Key events only where ConPTY reads them (see `as_key_events`).
                         let chunk = if cfg!(windows) && provider == Provider::Codex { as_key_events(&chunk) } else { chunk };
                         if let Some(key) = key {
-                            key_output.arm(key);
+                            key_output.begin(key, crate::diagnostics::keys::monotonic_us());
                             #[cfg(luna_test)]
                             slow_test_write();
                         }
                         let wrote = write_input(&mut writer, &chunk);
                         if let Some(key) = key {
-                            key_output.written(key, wrote.is_ok());
+                            key_output.written(key, wrote.is_ok().then(crate::diagnostics::keys::monotonic_us));
                         }
                         if let Err(e) = wrote {
-                            crate::diagnostics::record("pty-write-failed", crate::diagnostics::io_kind(e.kind()), 1);
+                            crate::log::warn("pty", &format!("write to {id} failed: {e}"));
                             writable = false;
                         }
                     }
@@ -720,18 +727,17 @@ pub(super) async fn spawn(
         // arrives inside a frame into one event. What waits for it is bounded
         // (`OUTPUT_PIECES`): past that the reader waits, and the CLI's writes
         // with it, rather than drop or reorder output.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Option<luna_window::diagnostics::keys::CoreOutput>)>(OUTPUT_PIECES);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Option<crate::diagnostics::keys::Read>)>(OUTPUT_PIECES);
         let reading = id.clone();
         let transcript_session = id.clone();
+        let output_timing = key_output.clone();
         let sent = Arc::clone(&sent);
         let emitter = std::thread::spawn(move || {
             // Carry bytes of a UTF-8 sequence split across reads.
             let mut carry: Vec<u8> = Vec::new();
             let mut timing = None;
             while let Ok((first, key)) = rx.recv() {
-                if key.is_some() {
-                    timing = key;
-                }
+                take_newer_timing(&mut timing, key);
                 carry.extend_from_slice(&first);
                 // Keep collecting for one frame, so a burst becomes one event.
                 let deadline = std::time::Instant::now() + FRAME;
@@ -742,9 +748,7 @@ pub(super) async fn spawn(
                     }
                     match rx.recv_timeout(left) {
                         Ok((more, key)) => {
-                            if key.is_some() {
-                                timing = key;
-                            }
+                            take_newer_timing(&mut timing, key);
                             carry.extend_from_slice(&more);
                         }
                         Err(_) => break,
@@ -759,10 +763,9 @@ pub(super) async fn spawn(
                 // has it, and the pane drops the event by its offset.
                 let offset = sent.lock().unwrap_or_else(|e| e.into_inner()).took(&carry[..used], text.len());
                 emit_pieces(&id, &text, offset, |mut piece| {
-                    piece.key_timing = timing.take().map(|mut key| {
-                        key.read_to_emit_us = crate::diagnostics::keys::monotonic_us().saturating_sub(key.read_us);
-                        key
-                    });
+                    if let Some(key) = timing.take().and_then(|read| output_timing.resolve(read)) {
+                        piece.stamp(key, crate::diagnostics::keys::monotonic_us());
+                    }
                     crate::emit::to_ui("pty://output", piece);
                 });
                 carry.drain(..used);
@@ -781,6 +784,7 @@ pub(super) async fn spawn(
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let mut timing = key_output.read_stamp();
                         let thread_changed = {
                             let mut modes = modes.lock().unwrap_or_else(|e| e.into_inner());
                             let before = (provider == Provider::Codex).then(|| modes.thread().map(str::to_owned)).flatten();
@@ -818,8 +822,8 @@ pub(super) async fn spawn(
                                 sb.bytes.extend(piece.iter().copied());
                                 sb.written += piece.len() as u64;
                                 drop(sb);
-                                let timing = key_output.read();
-                                if !hand_on(&tx, (piece, timing), &mut behind, &reading) {
+                                let trace = timing.take().and_then(|at| key_output.read_at(at));
+                                if !hand_on(&tx, (piece, trace), &mut behind, &reading) {
                                     break 'read;
                                 }
                             }
@@ -1007,6 +1011,13 @@ fn hand_on<T>(tx: &std::sync::mpsc::SyncSender<T>, piece: T, behind: &mut bool, 
             tx.send(piece).is_ok()
         }
         sent => sent.is_ok(),
+    }
+}
+
+fn take_newer_timing(timing: &mut Option<crate::diagnostics::keys::Read>, next: Option<crate::diagnostics::keys::Read>) {
+    use crate::diagnostics::keys::Read;
+    if matches!(next, Some(Read::AfterWrite(_))) || (timing.is_none() && next.is_some()) {
+        *timing = next;
     }
 }
 
@@ -1315,6 +1326,23 @@ fn split_dsr(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn diagnostics_overlong_timing_leaves_the_output_piece_intact() {
+        let mut piece = PtyOutput { id: "chat", data: "echo", offset: 123, key_timing: None };
+        piece.stamp(
+            luna_window::diagnostics::keys::CoreOutput {
+                id: 1,
+                received_us: 10,
+                read_us: 30,
+                receive_to_write_us: 10,
+                write_to_read_us: 10,
+                read_to_emit_us: 0,
+            },
+            62_000_000,
+        );
+        assert_eq!(serde_json::to_value(piece).unwrap(), serde_json::json!({"id":"chat","data":"echo","offset":123}));
+    }
     use super::*;
 
     #[test]

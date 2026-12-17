@@ -1,6 +1,7 @@
 #![cfg(target_os = "windows")]
 
 mod clipboard;
+// luna patch (7): expose an optional draw observer.
 mod diagnostics;
 mod destination_list;
 mod dialog;

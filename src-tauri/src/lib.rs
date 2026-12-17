@@ -145,7 +145,7 @@ pub fn run() {
         Err(panic) if !native::opened() => panic_text(panic.as_ref()),
         Err(panic) => std::panic::resume_unwind(panic),
     };
-    log::error("window", "the window cannot open");
+    log::error("window", &format!("the window cannot open: {why}"));
     // Let go of the single instance before anything waits on the person: a
     // launch while the box is up, once the GPU is back, would otherwise hand
     // itself over to this process, which has no window to bring up.

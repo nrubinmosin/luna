@@ -344,7 +344,7 @@ impl OutputSink for Sink {
         if let Some(at) = offset {
             if let Some(next) = s.next.filter(|n| *n != at) {
                 let what = if at > next { "missing" } else { "twice" };
-                crate::diagnostics::report("output-offset", what, at.abs_diff(next));
+                log::warn!("terminal output: a chunk at {at} where {next} was next, some of it {what}");
             }
             s.next = Some(at + data.len() as u64);
         }
@@ -530,9 +530,7 @@ impl Parser {
         }
         Budget::release(&self.budget.output, dropped);
         Budget::release(&self.budget.pieces, pieces - kept.len());
-        if let Some(replay) = &before {
-            crate::diagnostics::report("output-replayed", "terminal-attach", (replay.backlog.len() + live.len()) as u64);
-        }
+        log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
         if let Some(replay) = before {
             let _ = self.jobs.send(Job::Replay(replay));

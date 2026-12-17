@@ -1,3 +1,4 @@
+// luna patch (7): report synchronous Draw and Present to Luna.
 //! Luna's optional breadcrumbs around synchronous DirectX calls.
 
 use std::sync::OnceLock;

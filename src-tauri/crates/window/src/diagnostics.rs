@@ -69,6 +69,9 @@ impl Activity {
 }
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
+static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+const ACTIVITY_BITS: u32 = 8;
 static MODAL: AtomicU32 = AtomicU32::new(0);
 static SUPPRESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 static RESUMED: AtomicU64 = AtomicU64::new(0);
@@ -107,23 +110,55 @@ pub fn activity() -> Activity {
     Activity::from_index(CURRENT.load(Relaxed))
 }
 
-pub struct Breadcrumb(Option<usize>);
+pub fn came_round() -> u64 {
+    let now = elapsed_ms().max(1);
+    LAST_ROUND.store(now, Relaxed);
+    now
+}
+
+pub fn last_round() -> u64 {
+    LAST_ROUND.load(Relaxed)
+}
+
+pub fn longest_since_tick() -> Option<(Activity, u64)> {
+    let packed = LONGEST.swap(0, Relaxed);
+    (packed != 0).then(|| (Activity::from_index((packed & 255) as usize), packed >> ACTIVITY_BITS))
+}
+
+pub struct Breadcrumb(Option<Work>);
+
+struct Work {
+    activity: Activity,
+    previous: usize,
+    since: u64,
+    epoch: u64,
+}
 
 pub fn doing(activity: Activity) -> Breadcrumb {
-    Breadcrumb(UI.get().then(|| CURRENT.swap(activity as usize, Relaxed)))
+    Breadcrumb(UI.get().then(|| {
+        let previous = CURRENT.swap(activity as usize, Relaxed);
+        let since = if previous == Activity::Dispatch as usize { came_round() } else { elapsed_ms() };
+        Work { activity, previous, since, epoch: suppression_epoch() }
+    }))
 }
 
 impl Drop for Breadcrumb {
     fn drop(&mut self) {
-        if let Some(previous) = self.0 {
-            CURRENT.store(previous, Relaxed);
+        let Some(work) = self.0.take() else { return };
+        let now = if work.previous == Activity::Dispatch as usize { came_round() } else { elapsed_ms() };
+        let duration = now.saturating_sub(work.since);
+        if duration >= 500 && work.epoch == suppression_epoch() && MODAL.load(Relaxed) == 0 {
+            let packed = (duration << ACTIVITY_BITS) | (work.activity as u64);
+            let _ = LONGEST.try_update(Relaxed, Relaxed, |old| (packed >> ACTIVITY_BITS > old >> ACTIVITY_BITS).then_some(packed));
         }
+        CURRENT.store(work.previous, Relaxed);
     }
 }
 
 pub fn visible(visible: bool) {
     VISIBLE.store(visible, Relaxed);
     if !visible {
+        keys::unfocused();
         SUPPRESSION_EPOCH.fetch_add(1, Relaxed);
     }
 }
@@ -206,8 +241,11 @@ pub fn report(kind: &'static str, detail: &'static str, value: u64) {
 mod tests {
     use super::*;
 
+    pub(super) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn windows_modal_loops_file_dialogs_resume_and_hidden_idle_invalidate_probes() {
+        let _test = SERIAL.lock().unwrap();
         start_ui();
         assert!(!suppressed());
         let before_menu = suppression_epoch();

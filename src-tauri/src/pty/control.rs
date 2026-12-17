@@ -3195,4 +3195,20 @@ pub(super) mod tests {
         quit.store(true, Ordering::SeqCst);
         manager().sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
     }
+
+    #[test]
+    fn diagnostics_keys_held_during_start_reach_the_writer_untraced() {
+        let id = "dl-diagnostics-held";
+        let (mut session, quit) = fake_session_built(id, ".", true, None, Box::new(|_, _, _| {}));
+        let (writer, reader, _) = InputTx::new(id);
+        session.input_tx = Arc::new(writer);
+        manager().sessions.lock().unwrap().insert(id.into(), session);
+        let hold = manager().hold_keys(id).unwrap();
+        crate::diagnostics::keys::dispatch(123, || write_session(id.into(), "k".into(), None).unwrap());
+        assert!(reader.try_recv().is_err());
+        drop(hold);
+        assert!(matches!(reader.try_recv().unwrap(), Input::Bytes(bytes) if bytes == b"k"));
+        quit.store(true, Ordering::SeqCst);
+        manager().sessions.lock().unwrap().remove(id);
+    }
 }

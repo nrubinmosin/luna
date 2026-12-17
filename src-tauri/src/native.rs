@@ -396,8 +396,7 @@ impl Outputs {
             sink.dropped(data.len(), offset, origin.revision);
             return;
         };
-        let timing = payload.get("key_timing").and_then(|timing| {
-            let core = <luna_window::diagnostics::keys::CoreOutput as Deserialize>::deserialize(timing).ok()?;
+        let timing = luna_window::diagnostics::keys::CoreOutput::from_payload(payload).and_then(|core| {
             luna_window::diagnostics::keys::awaiting(core.id)
                 .then(|| luna_window::diagnostics::keys::Arrival { core, at: luna_window::diagnostics::keys::now_us() })
         });
@@ -948,36 +947,17 @@ impl log_facade::Log for ToLunaLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        match record.target() {
-            "luna.gpu.device-lost" => return crate::diagnostics::record("gpu-device-lost", "directx", 1),
-            "luna.gpu.draw-failed" => return crate::diagnostics::record("gpu-draw-failed", "directx", 1),
-            _ => {}
-        }
-        if record.target() == "luna.terminal.input-error" {
-            return crate::diagnostics::record("terminal-input-failed", "write-session", 1);
-        }
-        if QUITTING.load(Ordering::Acquire) && is_teardown_noise(&record.args().to_string()) {
+        if is_teardown_noise(&record.args().to_string()) {
             return;
         }
-        if cfg!(luna_test) {
-            let message = format!("{}: {}", record.target(), record.args());
-            if record.level() == log_facade::Level::Error {
-                crate::log::error("window", &message);
-            } else {
-                crate::log::warn("window", &message);
-            }
-            return;
-        }
-        let area = match record.module_path().and_then(|path| path.split("::").nth(1)) {
-            Some("term") => "terminal",
-            Some("dialogs") => "dialog",
-            Some("desktop") => "desktop",
-            Some("workspace") => "workspace",
-            Some("settings" | "panels") => "settings",
-            _ => "window",
+        let message = match record.target() {
+            "" => record.args().to_string(),
+            target => format!("{target}: {}", record.args()),
         };
-        let kind = if record.level() == log_facade::Level::Error { "window-error" } else { "window-warning" };
-        crate::diagnostics::record(kind, area, u64::from(record.line().unwrap_or_default()));
+        match record.level() {
+            log_facade::Level::Error => crate::log::error("window", &message),
+            _ => crate::log::warn("window", &message),
+        }
     }
 
     fn flush(&self) {}

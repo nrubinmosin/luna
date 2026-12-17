@@ -123,7 +123,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                 view.read(cx).models().host.test_drop_link();
             }
             "diagnostics-error" if background_fixture() => {
-                log::warn!(target: "luna.terminal.input-error", "{rest}");
+                log::warn!("drive: diagnostic fixture error: {rest}");
             }
             "probe-login" => {
                 let state = probe_login(rest, window, cx).unwrap_or("waiting");

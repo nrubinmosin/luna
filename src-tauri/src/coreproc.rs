@@ -326,11 +326,10 @@ fn run(probe: bool) {
         };
         // Past the cap the connection is closed at once, with nothing said.
         let Some(slot) = strangers.take() else { continue };
-        std::thread::spawn(move || match serve_mode(stream, slot, started, probe) {
-            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => {
-                crate::diagnostics::record("core-reader-ended", crate::diagnostics::io_kind(e.kind()), 1);
+        std::thread::spawn(move || {
+            if let Err(e) = serve_mode(stream, slot, started, probe) {
+                crate::log::info("core", &format!("connection ended: {e}"));
             }
-            _ => {}
         });
     }
 }
@@ -564,7 +563,7 @@ fn broadcast(event: &str, payload: serde_json::Value) {
     windows.retain(|w| match w.tx.try_send(frame.clone()) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
-            crate::diagnostics::record("broadcast-full", "window-disconnected", 1);
+            crate::log::warn("core", "a window fell behind on the sessions' output; letting it go");
             w.stream.shutdown();
             false
         }

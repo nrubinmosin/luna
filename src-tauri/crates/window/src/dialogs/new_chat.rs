@@ -656,7 +656,7 @@ impl NewChat {
                 });
             }
             Ok(None) => {}
-            Err(_) => crate::diagnostics::report("dialog-action-failed", "new-chat-folder-picker", 1),
+            Err(e) => log::warn!("folder picker: {e}"),
         })
         .detach();
     }

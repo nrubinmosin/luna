@@ -1,6 +1,6 @@
 use super::{record, SLOW};
 use luna_window::{diagnostics as ui, Mailbox};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread::{self, Thread};
 use std::time::Duration;
@@ -23,41 +23,46 @@ impl Drop for Watch {
     }
 }
 
-struct Probe {
-    posted: u64,
+#[derive(Default)]
+struct WatchState {
+    freeze: Option<(u64, ui::Activity)>,
     epoch: u64,
-    acknowledged: Arc<AtomicU64>,
-    omitted: bool,
-    began: Option<ui::Activity>,
+    resumed_at: u64,
 }
 
-impl Probe {
+impl WatchState {
     fn inspect(
         &mut self,
         now: u64,
-        acknowledged: u64,
-        suppressed: bool,
+        last_round: u64,
+        waiting: bool,
+        (epoch, suppressed): (u64, bool),
         activity: ui::Activity,
+        longest: Option<(ui::Activity, u64)>,
     ) -> Option<(&'static str, ui::Activity, u64)> {
-        if suppressed {
-            self.omitted = true;
+        let changed = self.epoch != epoch;
+        self.epoch = epoch;
+        if changed || suppressed {
+            self.freeze = None;
+            self.resumed_at = now;
+            return None;
         }
-        let waited = now.saturating_sub(self.posted);
-        if let Some(began) = self.began {
-            if acknowledged != 0 || self.omitted {
-                self.began = None;
-                let end = if acknowledged == 0 { now } else { acknowledged };
-                return Some(("window-freeze-ended", began, end.saturating_sub(self.posted)));
+        let last_round = last_round.max(self.resumed_at);
+        if let Some((start, stalled)) = self.freeze {
+            if last_round > start {
+                self.freeze = None;
+                let duration = longest.filter(|(activity, _)| *activity == stalled).map_or(last_round - start, |(_, took)| took);
+                return Some(("window-freeze-ended", stalled, duration));
             }
-        } else if !self.omitted && waited >= SLOW.as_millis() as u64 {
-            if acknowledged == 0 {
-                self.began = Some(activity);
-                return Some(("window-freeze-started", activity, waited));
-            }
-            let duration = acknowledged.saturating_sub(self.posted);
-            if duration >= SLOW.as_millis() as u64 {
-                return Some(("window-freeze-ended", activity, duration));
-            }
+            return None;
+        }
+        if let Some((finished, took)) = longest {
+            return Some(("window-freeze-ended", finished, took));
+        }
+        let waited = now.saturating_sub(last_round);
+        if last_round != 0 && waiting && waited >= SLOW.as_millis() as u64 {
+            self.freeze = Some((last_round, activity));
+            return Some(("window-freeze-started", activity, waited));
         }
         None
     }
@@ -67,33 +72,37 @@ pub(crate) fn watch_window(mailbox: Mailbox) -> Watch {
     let stopped = Arc::new(AtomicBool::new(false));
     let stop = stopped.clone();
     let thread = thread::Builder::new().name("luna-window-watchdog".into()).spawn(move || {
-        let mut probe: Option<Probe> = None;
+        let waiting = Arc::new(AtomicBool::new(false));
+        let mut state = WatchState::default();
         let mut boot_gap = super::context::sleep_gap_ms();
         while !stop.load(Relaxed) {
             ui::keys::expire();
+            super::context::cpu_tick();
             let now = ui::elapsed_ms();
             let gap = super::context::sleep_gap_ms();
             if gap.saturating_sub(boot_gap) >= 100 {
                 ui::resumed();
             }
             boot_gap = gap;
-            if let Some(p) = &mut probe {
-                let acknowledged = p.acknowledged.load(Relaxed);
-                let suppressed = ui::suppressed() || ui::suppression_epoch() != p.epoch;
-                if let Some((kind, activity, duration)) = p.inspect(now, acknowledged, suppressed, ui::activity()) {
-                    record(kind, label(activity), duration);
-                }
-                if acknowledged != 0 {
-                    probe = None;
-                }
+            let suppressed = ui::suppressed();
+            if let Some((kind, activity, duration)) = state.inspect(
+                now,
+                ui::last_round(),
+                waiting.load(Relaxed),
+                (ui::suppression_epoch(), suppressed),
+                ui::activity(),
+                ui::longest_since_tick(),
+            ) {
+                record(kind, label(activity), duration);
             }
-            if probe.is_none() && !ui::suppressed() {
-                let acknowledged = Arc::new(AtomicU64::new(0));
-                let ack = acknowledged.clone();
-                if !mailbox.run_on_ui(move || ack.store(ui::elapsed_ms().max(1), Relaxed)) {
+            if !suppressed && !waiting.swap(true, Relaxed) {
+                let waiting = waiting.clone();
+                if !mailbox.run_on_ui(move || {
+                    ui::came_round();
+                    waiting.store(false, Relaxed);
+                }) {
                     break;
                 }
-                probe = Some(Probe { posted: now, epoch: ui::suppression_epoch(), acknowledged, omitted: false, began: None });
             }
             thread::park_timeout(TICK);
         }
@@ -134,24 +143,33 @@ fn label(activity: ui::Activity) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ui::Activity::{Clipboard, Dispatch};
 
-    fn probe() -> Probe {
-        Probe { posted: 100, epoch: 0, acknowledged: Arc::new(AtomicU64::new(0)), omitted: false, began: None }
+    #[test]
+    fn starts_at_last_round_and_keeps_stalled_activity_on_recovery() {
+        let mut state = WatchState::default();
+        assert_eq!(state.inspect(599, 100, true, (0, false), Clipboard, None), None);
+        assert_eq!(state.inspect(600, 100, true, (0, false), Clipboard, None), Some(("window-freeze-started", Clipboard, 500)));
+        assert_eq!(state.inspect(850, 100, true, (0, false), Clipboard, None), None);
+        assert_eq!(
+            state.inspect(1100, 900, false, (0, false), Dispatch, Some((Clipboard, 800))),
+            Some(("window-freeze-ended", Clipboard, 800))
+        );
     }
 
     #[test]
-    fn starts_before_recovery_and_uses_the_stalled_activity_on_recovery() {
-        let mut probe = probe();
-        assert_eq!(probe.inspect(599, 0, false, ui::Activity::Clipboard), None);
-        assert_eq!(probe.inspect(600, 0, false, ui::Activity::Clipboard), Some(("window-freeze-started", ui::Activity::Clipboard, 500)));
-        assert_eq!(probe.inspect(850, 0, false, ui::Activity::Clipboard), None);
-        assert_eq!(probe.inspect(1100, 900, false, ui::Activity::Dispatch), Some(("window-freeze-ended", ui::Activity::Clipboard, 800)));
+    fn a_completed_block_uses_the_window_activity_not_the_current_one() {
+        let mut state = WatchState::default();
+        assert_eq!(
+            state.inspect(750, 740, false, (0, false), Dispatch, Some((Clipboard, 505))),
+            Some(("window-freeze-ended", Clipboard, 505))
+        );
     }
 
     #[test]
-    fn a_suppressed_probe_stays_suppressed_through_its_acknowledgment() {
-        let mut probe = probe();
-        assert_eq!(probe.inspect(600, 0, true, ui::Activity::Dispatch), None);
-        assert_eq!(probe.inspect(1200, 1000, false, ui::Activity::Dispatch), None);
+    fn suppression_discards_a_probe_crossing_the_modal_or_resume_boundary() {
+        let mut state = WatchState::default();
+        assert_eq!(state.inspect(600, 100, true, (1, true), Dispatch, None), None);
+        assert_eq!(state.inspect(1200, 1000, false, (2, false), Dispatch, Some((Clipboard, 900))), None);
     }
 }

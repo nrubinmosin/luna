@@ -15,7 +15,8 @@ struct Output<'a> {
     data: &'a str,
     offset: u64,
     #[serde(default)]
-    key_timing: Option<crate::diagnostics::keys::CoreOutput>,
+    #[serde(rename = "key_timing")]
+    _key_timing: Option<serde::de::IgnoredAny>,
 }
 
 fn id(s: &str) -> bool {
@@ -39,22 +40,15 @@ fn within(value: &Value, nodes: &mut usize) -> bool {
 }
 
 pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
+    if name == event::PTY_OUTPUT {
+        return Output::deserialize(value).is_ok_and(|o| {
+            id(o.id) && !o.data.is_empty() && o.data.len() <= max_output && o.offset.checked_add(o.data.len() as u64).is_some()
+        });
+    }
     if !within(value, &mut 2048) {
         return false;
     }
     match name {
-        event::PTY_OUTPUT => Output::deserialize(value).is_ok_and(|o| {
-            id(o.id)
-                && !o.data.is_empty()
-                && o.data.len() <= max_output
-                && o.offset.checked_add(o.data.len() as u64).is_some()
-                && o.key_timing.is_none_or(|key| {
-                    key.id != 0
-                        && key.receive_to_write_us <= 60_000_000
-                        && key.write_to_read_us <= 60_000_000
-                        && key.read_to_emit_us <= 60_000_000
-                })
-        }),
         event::PTY_EXIT => crate::models::PtyExit::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::PTY_INPUT_REFUSED => crate::models::InputRefused::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::HELPERS => typed::<Vec<crate::dialogs::rows::Helper>>(value),
@@ -197,7 +191,18 @@ mod tests {
         });
         let mut output = serde_json::json!({"id":"same","data":"test","offset":0,"key_timing":timing});
         assert!(valid_event(event::PTY_OUTPUT, &output, 64));
+        use crate::diagnostics::keys::CoreOutput;
+        assert!(CoreOutput::from_payload(&output).is_some());
+        output["key_timing"]["receive_to_write_us"] = 61_000_000.into();
+        assert!(valid_event(event::PTY_OUTPUT, &output, 64));
+        assert!(CoreOutput::from_payload(&output).is_none());
         output["key_timing"]["secret"] = "LEAK_MARKER".into();
+        assert!(valid_event(event::PTY_OUTPUT, &output, 64));
+        assert!(CoreOutput::from_payload(&output).is_none());
+        output["key_timing"] = serde_json::json!([vec!["LEAK_MARKER"; 2100]]);
+        assert!(valid_event(event::PTY_OUTPUT, &output, 64));
+        assert!(CoreOutput::from_payload(&output).is_none());
+        output["other"] = 1.into();
         assert!(!valid_event(event::PTY_OUTPUT, &output, 64));
         assert!(!valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":u64::MAX}), 64));
     }
