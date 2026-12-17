@@ -96,16 +96,52 @@ fn retire(data: &Path, exe: &Path, running: &File) -> io::Result<()> {
 pub(crate) fn run(data: &Path) -> io::Result<()> {
     use super::update::Stop;
     let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+    let legacy = args.len() == 1 && args[0] == "--stop-legacy-temporary";
     let mode = match args.as_slice() {
         [] => None,
         [flag] if flag == "--stop" => Some(Stop::Coreless),
-        [flag] if flag == "--stop-temporary" => Some(Stop::TemporaryInspector(data)),
+        [flag] if flag == "--stop-temporary" || legacy => Some(Stop::TemporaryInspector(data)),
         _ => return Err(io::Error::other("invalid inspection mode")),
     };
+    if legacy {
+        return retire_on_failure(legacy_layout(data).and_then(|()| run_locked(data, mode)), || retire_inspector(data));
+    }
     crate::core_volume::init(data).map_err(io::Error::other)?;
     if crate::ipc::GuestIdentity::of_this_process().is_none() {
         return Err(io::Error::other("Missing Docker guest identity"));
     }
+    run_locked(data, mode)
+}
+
+fn retire_on_failure(result: io::Result<()>, retire: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    if result.is_err() {
+        retire()?;
+    }
+    result
+}
+
+fn legacy_layout(data: &Path) -> io::Result<()> {
+    use super::{EnvironmentId, GUEST_ENV, GUEST_VOLUME, VOLUME_PARENT};
+    use crate::held::Dir;
+    let invalid = || io::Error::other("Invalid legacy environment inspection path");
+    EnvironmentId::try_from(std::env::var(GUEST_ENV).map_err(|_| invalid())?).map_err(|_| invalid())?;
+    let volume = data.parent().filter(|_| data.file_name().is_some_and(|name| name == "luna")).ok_or_else(invalid)?;
+    let named = volume.parent().filter(|_| volume.file_name().is_some_and(|name| name == "_data")).ok_or_else(invalid)?;
+    if named.parent() != Some(Path::new(VOLUME_PARENT))
+        || std::env::var_os(GUEST_VOLUME).as_deref() != Some(volume.as_os_str())
+        || volume.canonicalize()?.as_path() != volume
+    {
+        return Err(invalid());
+    }
+    let parent = Dir::viewer_root(named)?;
+    let root = parent.browser_child("_data")?;
+    if parent.same_mount(&root)? || !root.same_mount(&root.browser_child("luna")?)? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn run_locked(data: &Path, mode: Option<super::update::Stop<'_>>) -> io::Result<()> {
     let dir = crate::ipc::core_dir();
     let _seal = start_gate(&dir, false)?;
     let singleton = match inspect(data, &dir, mode.is_some()) {
@@ -151,6 +187,16 @@ pub(crate) fn clear_probe(pid: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_legacy_layout_still_retires_the_inspector() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join(format!("luna-{}", "c".repeat(64)));
+        let running = File::create(&staged).unwrap();
+        let error = retire_on_failure(legacy_layout(root.path()), || retire(root.path(), &staged, &running)).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid legacy environment inspection path");
+        assert!(!staged.exists());
+    }
 
     #[test]
     fn temporary_inspector_can_only_unlink_its_own_hash_named_file() {

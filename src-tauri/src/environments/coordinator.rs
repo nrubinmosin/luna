@@ -7,7 +7,7 @@ use super::{
         Driver,
     },
     image,
-    store::Target,
+    store::{Store, Target},
     update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -25,20 +25,68 @@ const CHANGED: &str = "The environment attachment changed.";
 #[serde(tag = "op", deny_unknown_fields)]
 pub(crate) enum Operation {
     LibraryInbox,
-    LibraryPage { id: String, view: String, index: usize },
-    LibraryReview { id: String, view: String, accept: bool },
-    List { status: bool, updates: bool, refresh: Option<EnvironmentId> },
-    Create { name: EnvironmentName },
-    Attach { id: EnvironmentId },
-    Prepare { id: EnvironmentId, generation: u64, incarnation: String },
-    Cancel { id: EnvironmentId, generation: u64, incarnation: String },
-    Lifecycle { action: Action, request: lifecycle::Request },
-    Update { request: maintenance::Request },
-    Recover { request: maintenance::Recover },
-    WindDown { id: EnvironmentId },
-    HeldAnswer { answer: super::approvals::Answer },
-    SettingsDelivery { id: EnvironmentId },
-    Progress { id: EnvironmentId, revision: u64 },
+    LibraryPage {
+        id: String,
+        view: String,
+        index: usize,
+    },
+    LibraryReview {
+        id: String,
+        view: String,
+        accept: bool,
+    },
+    List {
+        status: bool,
+        updates: bool,
+        refresh: Option<EnvironmentId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<EnvironmentId>,
+    },
+    Create {
+        name: EnvironmentName,
+    },
+    Attach {
+        id: EnvironmentId,
+    },
+    Prepare {
+        id: EnvironmentId,
+        generation: u64,
+        incarnation: String,
+    },
+    Cancel {
+        id: EnvironmentId,
+        generation: u64,
+        incarnation: String,
+    },
+    Lifecycle {
+        action: Action,
+        request: lifecycle::Request,
+    },
+    Update {
+        request: maintenance::Request,
+    },
+    Recover {
+        request: maintenance::Recover,
+    },
+    WindDown {
+        id: EnvironmentId,
+    },
+    HeldAnswer {
+        answer: super::approvals::Answer,
+    },
+    SettingsDelivery {
+        id: EnvironmentId,
+    },
+    Progress {
+        id: EnvironmentId,
+        revision: u64,
+    },
+}
+
+impl Operation {
+    fn allowed_on(&self, guest: bool, environments: bool) -> bool {
+        !guest && (environments || matches!(self, Self::LibraryInbox | Self::LibraryPage { .. } | Self::LibraryReview { .. }))
+    }
 }
 
 #[derive(Default)]
@@ -311,8 +359,8 @@ impl Connection {
     }
 
     pub(crate) fn dispatch(&self, args: Value) -> Result<Value, String> {
-        let op = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
-        if crate::core_volume::root().is_some() || !image::environments_enabled() {
+        let op: Operation = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
+        if !op.allowed_on(crate::core_volume::root().is_some(), image::environments_enabled()) {
             return Err("Docker environments require a This PC window connection.".into());
         }
         self.run(op)
@@ -323,7 +371,14 @@ impl Connection {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
             Operation::LibraryInbox => crate::library::exchange::incoming(true),
             Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
-            Operation::List { status, updates, refresh } => list(status, updates, refresh.as_ref()),
+            Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => STATUS_READS.read(&id, || {
+                let _time = crate::diagnostics::time("background-command", "environment-status");
+                list(true, false, None, Some(&id))
+            }),
+            Operation::List { status: true, updates: true, .. } | Operation::List { status: true, refresh: Some(_), .. } => {
+                Err("Check environment status and image offers separately.".into())
+            }
+            Operation::List { status, updates, refresh, only } => list(status, updates, refresh.as_ref(), only.as_ref()),
             Operation::HeldAnswer { answer } => {
                 if self.closed.load(Ordering::Acquire) {
                     return Err(CHANGED.into());
@@ -382,7 +437,7 @@ impl Connection {
                     }
                     lifecycle::run(target, action, &request, progress)
                 })?;
-                if matches!(action, Action::Remove | Action::Forget | Action::Recreate) {
+                if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
@@ -403,6 +458,28 @@ impl Connection {
     }
 }
 
+pub(crate) fn record_lifecycle<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    action: Action,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let removal = action == Action::Remove;
+    let save = |failure| {
+        if let Err(why) = Store::note_lifecycle(root, id, removal, failure) {
+            crate::log::warn("environment", &format!("Could not save the lifecycle outcome: {why}"));
+        }
+    };
+    if removal {
+        save(None);
+    }
+    let result = run();
+    if matches!(action, Action::Stop | Action::Remove) {
+        save(result.as_ref().err().map(String::as_str));
+    }
+    result
+}
+
 fn registered(id: &EnvironmentId) -> Result<super::EnvironmentRecord, String> {
     Driver::registered()?.into_iter().find(|r| r.id == *id).ok_or_else(|| "This Docker environment is not registered on This PC".into())
 }
@@ -417,7 +494,7 @@ fn maintain<T>(
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
     let target = Target::open(root, id)?;
-    let _gate = super::store::Store::relay_gate(root, id, false)?;
+    let _gate = Store::relay_gate(root, id, false)?;
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     let state = targets.entry(id.clone()).or_default();
     if state.busy {
@@ -450,22 +527,119 @@ fn pending_maintenance() -> Vec<EnvironmentId> {
     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, s)| s.busy).map(|(id, _)| id.clone()).collect()
 }
 
-fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>) -> Result<Value, String> {
+type StatusResult = Result<Value, String>;
+type StatusWaiters = Vec<std::sync::mpsc::Sender<StatusResult>>;
+
+#[derive(Default)]
+struct StatusReads(Mutex<HashMap<EnvironmentId, StatusWaiters>>);
+
+// The core owns each read through completion, including after a window
+// stops waiting for its reply. The control observer uses its own lane.
+static STATUS_READS: LazyLock<StatusReads> = LazyLock::new(Default::default);
+
+impl StatusReads {
+    fn read(&self, id: &EnvironmentId, inspect: impl FnOnce() -> StatusResult) -> StatusResult {
+        let joined = {
+            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            match active.entry(id.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (send, receive) = std::sync::mpsc::channel();
+                    entry.get_mut().push(send);
+                    Some(receive)
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(Vec::new());
+                    None
+                }
+            }
+        };
+        if let Some(joined) = joined {
+            return joined.recv().map_err(|_| "The environment status check closed.")?;
+        }
+        let result = inspect();
+        let waiters = self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or_default();
+        for waiter in waiters {
+            let _ = waiter.send(result.clone());
+        }
+        result
+    }
+}
+
+#[test]
+fn overlapping_status_calls_share_the_in_flight_answer() {
+    let active = StatusReads::default();
+    let id = EnvironmentId::try_from("5".repeat(32)).unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (entered, running) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            active.read(&id, move || {
+                entered.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(4)).map_err(|why| why.to_string())?;
+                Ok(json!("Running"))
+            })
+        });
+        running.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+        let second = scope.spawn(|| active.read(&id, || Err("Duplicate inspection".into())));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while active.0.lock().unwrap()[&id].is_empty() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        release.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap(), "Running");
+        assert_eq!(second.join().unwrap().unwrap(), "Running");
+    });
+}
+
+fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Option<&EnvironmentId>) -> Result<Value, String> {
     // A snapshot, an engine check and the image channel have separate
     // deadlines. The window publishes each local result before asking for the offer.
+    let admission =
+        |id: &EnvironmentId| TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get(id).map(|state| (state.generation, state.busy));
+    let sampled = only.filter(|_| checking).map(|id| (id, admission(id)));
+    let root = crate::paths::data_dir();
+    let before = sampled.and_then(|_| Store::lifecycle_failures(&root).ok());
     let probe = checking.then(Driver::probe).and_then(Result::ok);
     let available = probe.is_some() || (!checking && cfg!(luna_test));
     // Sample before the registry. A removal may finish between reading
     // the row and replying to the reconnected window.
     let pending = pending_maintenance();
-    let mut rows = Driver::update_rows(probe.as_ref(), checking);
+    let mut rows = Driver::update_rows(probe.as_ref(), checking, only);
     let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.supported && row.provisioning.is_none())))
         .then(image::update_offer);
     if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
         // An accepted offer may have raised the floor for an interrupted creation.
-        rows = Driver::update_rows(None, false);
+        rows = Driver::update_rows(None, false, only);
+    }
+    if let (Some((id, admitted)), Ok(rows)) = (sampled, &mut rows) {
+        if let Some(row) = rows.first_mut() {
+            let current = Store::snapshot(&root).ok().and_then(|entries| entries.into_iter().find(|entry| &entry.record.id == id));
+            if admitted != admission(id)
+                || admitted.is_some_and(|(_, busy)| busy)
+                || !current.is_some_and(|entry| lifecycle::fingerprint(&entry) == row.fingerprint)
+            {
+                row.status = "Inspection in progress";
+                row.removable = false;
+                row.forget_resources = None;
+            } else if row.status == "Stopped" {
+                if let Some(message) = before.as_ref().and_then(|all| all.get(id.as_str())).and_then(|row| row.stop.as_deref()) {
+                    let _ = Store::clear_stopped_failure(&root, id, message);
+                }
+            }
+        }
     }
     let mut result = list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str));
+    if let (Ok(failures), Some(rows)) = (Store::lifecycle_failures(&root), result["environments"].as_array_mut()) {
+        for row in rows {
+            if let Some(failure) = row["id"].as_str().and_then(|id| failures.get(id)) {
+                row["lifecycleFailure"] = json!(match (&failure.stop, &failure.remove) {
+                    (Some(stop), Some(remove)) => Some(format!("Stop failed. {stop}\nRemoval failed. {remove}")),
+                    (stop, remove) => stop.clone().or_else(|| remove.clone()),
+                });
+            }
+        }
+    }
     result["pendingMaintenance"] = json!(pending);
     Ok(result)
 }
@@ -489,10 +663,12 @@ fn list_with_offer(
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             let (delivery, control_error) = super::monitor::row_status(&rec.id);
             json!({
-                "id":rec.id,"name":if row.archived{format!("{} (archive)",rec.name.as_str())}else{rec.name.as_str().to_owned()},"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
+                "id":rec.id,"name":rec.name.as_str(),"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
                 "settingsDelivery":delivery,
                 "controlError":control_error,"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
-                "archiveReady":row.archive_ready,"blockers":row.blockers,"recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
+                "statusRetry":lifecycle::retry_status(row.status, row.forget_resources.is_some()),
+                "forgetResources":row.forget_resources,
+                "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
     })
@@ -531,9 +707,6 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
     {
         let rows = vec![maintenance::Row {
-            archived: false,
-            archive_ready: false,
-            blockers: None,
             record: record.clone(),
             supported: installed,
             needs_seed_refresh: false,
@@ -543,6 +716,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
             removing: false,
             status: "Checking",
             removable: false,
+            forget_resources: None,
         }];
         let value = list_with_offer(None, true, Ok(rows), Ok(Some(offer)));
         let row = &value["environments"][0];
@@ -550,9 +724,6 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         assert_eq!(row["offeredDigest"].as_str().is_some(), available);
     }
     let rows = vec![maintenance::Row {
-        archived: false,
-        archive_ready: false,
-        blockers: None,
         record,
         supported: true,
         needs_seed_refresh: true,
@@ -562,6 +733,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         removing: false,
         status: "Checking",
         removable: false,
+        forget_resources: None,
     }];
     let mut same = ImageDescriptor::update_test_offer(1);
     same.image_version = rows[0].record.image_version;
@@ -583,7 +755,7 @@ fn fixture_image() -> Result<ImageDescriptor, String> {
         match std::env::var("LUNA_TEST_SIGNED_CREATION") {
             Ok(port) => crate::environments::provision_test::creation_fixture(
                 port.parse().map_err(|_| "Invalid fixture registry port")?,
-                if image::layout_enabled() { image::PROXY_IMAGE } else { 1 },
+                image::PROXY_IMAGE,
             ),
             Err(_) => local_image(),
         }
@@ -647,6 +819,22 @@ fn create(name: EnvironmentName) -> Result<super::EnvironmentRecord, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_review_is_native_only_and_works_without_docker() {
+        for operation in [
+            Operation::LibraryInbox,
+            Operation::LibraryPage { id: "edit".into(), view: "view".into(), index: 0 },
+            Operation::LibraryReview { id: "edit".into(), view: "view".into(), accept: true },
+        ] {
+            assert!(operation.allowed_on(false, false));
+            assert!(!operation.allowed_on(true, true));
+        }
+        let docker = Operation::List { status: false, updates: false, refresh: None, only: None };
+        assert!(docker.allowed_on(false, true));
+        assert!(!docker.allowed_on(false, false));
+        assert!(!docker.allowed_on(true, true));
+    }
 
     #[test]
     fn explicit_quit_does_not_wait_for_unknown_guests() {

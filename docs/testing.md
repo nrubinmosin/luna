@@ -151,47 +151,54 @@ using Linux containers, run:
 ./scripts/environment-tests.ps1 -Case EndToEnd -Build
 ```
 
-Stage `alpine:3` locally. The default run exercises layout 2. A Compose
-bind writes into a missing work directory. Attached Compose must print the
-probe's marker and return its exit code 23 with `--exit-code-from`.
-A directory-to-link swap checks
-isolation from Luna data. BuildKit builds a scratch image, and Ryuk
-0.12.0 removes a disposable target through the filtered socket. Ryuk is
-pulled by digest when absent and removed afterward. Use `-Legacy` for the
-original layout. Add `-Recreate` instead to begin with a legacy fixture,
-check startup refusal, interrupt after archival, discard the replacement and recreate it through Settings. Compare SHA-256
-of disposable work, home and fake account files, verify the old chat list
-and volume remain and remove the archive explicitly.
+Stage `alpine:3` locally. The run exercises layout 3. Compose uses a
+relative and an absolute projects bind in one workload. The proxy also
+creates a missing projects subdirectory for a bind. Attached Compose must
+print the probe's marker and return exit code 23 with the requested
+service's exit code. The run checks private home paths and link handling.
+BuildKit builds a scratch image, and Ryuk 0.12.0 removes a disposable target
+through the filtered socket. Ryuk is pulled by digest when absent and removed
+afterward. The registry and lifecycle unit tests cover legacy removal and
+refused startup.
 The default run interrupts Update after installer and proxy creation,
 verifies rollback and checks the CLI, raw socket, a hidden foreign
-container and an
-outside-work bind answered through `held-answer no`, `held-answer yes`
+container and a bind outside projects answered through `held-answer no`, `held-answer yes`
 and a real ten-minute timeout. Docker CLI stays connected across one
-minute before approval. The fresh and migration cases exercise timeout
-messages from Docker CLI and Compose respectively. It checks confinement, replacement,
-restart and resource removal.
+minute before approval. It checks confinement, replacement, restart and resource removal.
+Use `-SkipApprovalTiming` for layout checks that still confirm approval
+and denial without waiting for the two timing assertions. Add
+`-ProxyAnswers` to use the verified fixture proxy's control connection
+for the two `/tmp` requests. That combination exercises the proxy's
+decision path without driving the window's approval dialog.
+Both Update cases also replace the executable on the same signed image,
+check that projects and private data survive, and confirm Remove.
 
-The command works the same on Docker VMM and WSL 2. Run it again after
-switching backends for separate evidence. It does not change the backend or
-migrate resources between engines. Omit `-Build` to reuse a matching pair
+Run on the Docker Desktop backend already in use. The evidence records
+whether it was Docker VMM or WSL 2. Omit `-Build` to reuse a matching pair
 staged under `test-build/` and use `-LinuxCore` for an alternate staged
 Linux artifact. The script refuses mismatched fingerprints.
 
-It uses a unique background test window, signed test fixtures on a local
-loopback registry, and new guest-local fake accounts. No host account is
-cloned or signed in. The driver opens Accounts, switches to the environment,
-renames the fake Claude account, verifies the guest directory and the
-unchanged This PC list, then restores the name. Each fake chat runs one helper before the first
-scripted prompt. This keeps a delayed Codex turn completion from making
-the synthetic wait look abandoned. The test stops the new environment,
-starts it from New chat and verifies the first guest Claude session before
-adding Codex. The checks cover Settings creation and mounts, distinct
-guest PIDs and conversation IDs from Luna's readers, recognized composers,
-unique input and observed PTY sizes, actual authenticated hook and MCP
-receipts and provider-specific shell decisions. The filtered path checks
-for an explanation without a retry prompt on Codex and a CLI question on
-interactive Claude. The legacy path checks the command refusal and a
-Compose service that copies a nonce through a relative bind. The test
+The run uses a unique background test window, signed test fixtures on a
+local loopback registry and disposable fake accounts on both targets. The
+signed-image builds share a run-owned four-CPU Buildx builder. The driver
+renames and restores a guest account, then applies **Paste from** each way
+using different settings and checks the files on both targets.
+The test starts the stopped environment from New chat and verifies the
+default `/home/agent/projects` with Claude Code. It makes a subfolder with
+**Browse → New folder** and opens Codex there. The fake Codex checks its
+individual project-hook grant in both the chat and its helper.
+The providers exercise regular and login shells for the image toolchain.
+The driver pastes a PNG and a file through `LUNA_TEST_CLIPBOARD`. The fake
+opens each path it receives and checks the content. A guest chat uses MCP
+to propose a Library edit. The driver checks the original item in a second
+environment, accepts the edit in Review, verifies delivery to the second
+environment and removes it.
+
+The checks cover Settings creation and mounts, distinct guest PIDs and
+conversation IDs from Luna's readers, recognized composers, unique input,
+observed PTY sizes, and authenticated hook and MCP receipts. Helpers run
+before the first scripted prompt so prior turn completion cannot interrupt
+the fixture's wait. The test
 drops the guest UI relay, checks both CLI screens after reconnecting and
 opens a third pane on This PC beside both guest chats. After the native
 fake exits the guests must keep their identities, accept further input
@@ -213,9 +220,12 @@ that the visible Codex pane resumes, exits it, stops the guest again and
 starts it once more. With fake
 sessions on both targets, tray Quit must leave the container running
 and both sessions gone. A fresh coordinator must honor the guest's
-orderly Quit before Settings stops and removes the environment. The test checks Docker
-state at each step and verifies that the registry entry, host chat list,
-management container and volume are gone.
+orderly Quit. The same-image Refresh checks both named volumes, the project
+commit, both fake account sentinels, trusted folders, and the hashes of both
+attachments. The final Stop checks a running login shell process marked as
+an environment terminal. The test closes Settings after confirming Stop
+and Remove and checks Docker state, including removal of the registry
+entry, host chat list, management container and volumes.
 
 The bounded `test-build/provision-*/acceptance.json` records results as they
 are checked, with the daemon identity, Docker kernel/backend and fixture

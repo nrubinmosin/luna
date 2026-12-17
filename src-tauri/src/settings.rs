@@ -574,7 +574,7 @@ pub(crate) fn snapshot(path: &std::path::Path) -> std::io::Result<Settings> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-pub(crate) fn apply_snapshot(
+pub(crate) fn apply_guest_snapshot(
     path: &std::path::Path,
     change: impl FnOnce(&mut Settings),
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
@@ -585,7 +585,12 @@ pub(crate) fn apply_snapshot(
         std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
         std::fs::TryLockError::Error(e) => e,
     })?;
-    let mut local = snapshot(path)?;
+    let mut local = match crate::secret::read_private(path, 2 << 20)? {
+        Some(raw) => serde_json::from_slice(&raw).map_err(|_| Error::other("invalid settings"))?,
+        // The first settings write initializes the target-local list. An
+        // existing settings document, including an empty list, owns its value.
+        None => Settings { codex_trusted_roots: vec![crate::environments::PROJECTS.into()], ..Settings::default() },
+    };
     change(&mut local);
     let bytes = serde_json::to_vec_pretty(&local)?;
     let invalid = || Error::other("settings verification failed");

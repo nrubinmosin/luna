@@ -1017,11 +1017,11 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
 
     s.update(f.cx, |v, cx| {
         v.set_max_helpers(9, cx);
-        v.set_trusted(vec!["E:\\Projects".into(), "D:\\work".into()], cx);
+        v.edit_trusted("D:\\work".into(), true, cx);
     });
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::SET_MAX_HELPERS), vec![json!({ "n": 9 })]);
-    assert_eq!(f.calls(cmd::SET_CODEX_TRUSTED_ROOTS), vec![json!({ "roots": ["E:\\Projects", "D:\\work"] })]);
+    assert_eq!(f.calls(cmd::EDIT_CODEX_TRUSTED_ROOT), vec![json!({ "root": "D:\\work", "add": true })]);
     assert_eq!(s.read_with(f.cx, |v, _| v.trusted.clone()), Some(vec!["E:\\Projects".into(), "D:\\work".into()]));
 
     assert_eq!(s.read_with(f.cx, |v, _| v.trust_codex_hooks), Some(true));
@@ -2357,4 +2357,21 @@ fn library_review_decides_only_the_shown_edit_after_a_window_action(cx: &mut Tes
     });
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":"a","view":"the-shown-version","accept":true})]);
+}
+
+#[gpui::test]
+fn library_review_click_after_a_swap_never_sends_a_decision(cx: &mut TestAppContext) {
+    let first = json!({"id":"first","target":"work","item":"skills/one","view":"shown","diff":"+ first"});
+    let mut f = open_as(cx, |host| host.answer(cmd::LIBRARY_INBOX, json!([first])));
+    let lib = f.library();
+    f.cx.run_until_parked();
+    lib.update(f.cx, |v, cx| v.show_incoming(cx));
+    f.host.answer(
+        cmd::LIBRARY_INBOX,
+        json!([{"id":"replacement","target":"work","item":"skills/one","view":"different","diff":"+ replacement"}]),
+    );
+    assert!(f.mailbox.event(crate::event::LIBRARY_INCOMING, json!({})));
+    f.cx.run_until_parked();
+    lib.update(f.cx, |v, cx| assert!(!v.drive_accept("skills/one", cx)));
+    assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
 }

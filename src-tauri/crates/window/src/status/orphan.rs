@@ -10,7 +10,7 @@
 
 use super::dto::Orphan;
 use super::vitals::Vitals;
-use crate::kit::face;
+use crate::kit::{Tipped, face};
 use crate::models::Models;
 use crate::scale::u;
 use crate::selector::Selector;
@@ -169,8 +169,8 @@ fn tail2(path: &str) -> String {
 }
 
 /// A row's second line: where it runs, its CLI, what it does, its process.
-fn detail(o: &Orphan) -> String {
-    let mut d = tail2(&o.cwd);
+fn detail(o: &Orphan, paths: crate::SessionPaths) -> String {
+    let mut d = if paths.is_guest() { paths.display(&o.cwd).into_owned() } else { tail2(&o.cwd) };
     if let Some(p) = o.provider {
         d += &format!(" · {}", provider_label(p));
     }
@@ -192,7 +192,7 @@ pub(crate) fn title(o: &Orphan) -> String {
 }
 
 impl Render for OrphanLine {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let v = self.vitals.read(cx);
         let n = v.orphans().len();
         self.drawn = all_buttons(v, cx).into_iter().map(|b| b.name).collect();
@@ -200,6 +200,8 @@ impl Render for OrphanLine {
             return div().into_any_element();
         }
         let p = self.models.shell.read(cx).palette();
+        let paths = self.models.host.session_paths();
+        let tips = crate::kit::tips_on(window);
         let (asked, open, plural) = (v.kill_asked(), v.orphans_open(), if n == 1 { "" } else { "s" });
         let act = |b: Button| -> AnyElement {
             let Button { id, name, label, act } = b;
@@ -243,11 +245,11 @@ impl Render for OrphanLine {
                     let (first, second) = if asking {
                         (format!("Kill {}?", title(o)), "It may be part-way through something; its transcript stays on disk.".to_owned())
                     } else if v.adoptable(o, cx) {
-                        (title(o), detail(o))
+                        (title(o), detail(o, paths))
                     } else {
                         // Adopted, it could not reach the session: a chat
                         // on another account cannot start it.
-                        (title(o), format!("{} · not on an account Luna lists", detail(o)))
+                        (title(o), format!("{} · not on an account Luna lists", detail(o, paths)))
                     };
                     let buttons: Vec<AnyElement> = row_buttons(v, i, o, asking, cx).into_iter().map(&act).collect();
                     let text = |s: String| div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(s);
@@ -259,15 +261,13 @@ impl Render for OrphanLine {
                         .py(u(3.))
                         .rounded(u(crate::kit::R_WELL))
                         .hover(move |s| s.bg(raise))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w_0()
-                                .child(text(first).font_weight(FontWeight::BOLD))
-                                .child(text(second).text_color(p.text_dim)),
-                        )
+                        .child(div().flex().flex_col().flex_1().min_w_0().child(text(first).font_weight(FontWeight::BOLD)).child(
+                            text(second).text_color(p.text_dim).id(gpui::SharedString::from(format!("orphan-cwd-{i}"))).tip(
+                                tips && paths.is_guest() && !asking,
+                                &p,
+                                vec![paths.full_display(&o.cwd).into_owned().into()],
+                            ),
+                        ))
                         .children(buttons)
                 })
                 .collect::<Vec<_>>()

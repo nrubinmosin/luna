@@ -7,7 +7,7 @@ User-facing behavior: [user guide](../user-guide/library.md).
 The window opens the Library on This PC from every board. Each core
 owns its own Library source, ledger and copies. An
 environment starts with Luna's built-in system texts and its own editable
-`<volume>/luna/library`. It does not import the desktop's Library, accounts,
+`/home/agent/library`. It does not import the desktop's Library, accounts,
 credentials or sync settings. A guest has the same editing and layout
 commands but cannot choose a different source folder or ask the desktop to
 open a path. Overview, editing, sync, and session launch use the same
@@ -712,17 +712,26 @@ random ID and binds the source, item, base hash and submitted hash.
 `incoming.json` indexes host submissions by target ID and operation ID.
 A decision stays queued for its target until a matching receipt comes
 back from that target. Only then can it enter the 512-entry replay
-history. Each target has room for 1,024 pending items and up to 2,048
-pending and unconfirmed items combined. When full, the host defers new
-submissions and keeps existing decisions. A newer save needs a new review.
+history. Superseded guest returns use acknowledgments without taking
+space in that history. Each target can stage up to 1,024 pending items and
+2,048 pending and unconfirmed items combined, within its encoded byte share
+of a 5 MiB guest budget. This PC has a separate 768 KiB share. The host
+enforces each session's pending limit too. When full, the host defers new
+submissions and keeps existing decisions.
 The host binds a view token to the row, requester, source, old and
 new names, current hashes and exclusions. The window pages the file
 inventory and both versions of every changed text. Accept requires the
-last page and per-file binary confirmation.
+last page and per-file binary confirmation. Unopened rows omit proposal
+reasons. Refresh keeps the order of surviving rows and clears the
+selection when the selected operation or view changes.
 The native core rechecks the view under the Library lock. Only the
-matching window's coordinator operation can accept or reject. A tool
-request expires after 120 seconds without deciding the edit. Listing
+matching window's coordinator operation can accept or reject for MCP
+callers and environments. An unconfined same-user process can claim
+the window role at the native endpoint, as described in the threat model.
+A tool request expires after 120 seconds without deciding the edit. Listing
 opens existing data read-only and inspects just the requested items.
+This PC's coordinator serves Library Review even when Docker
+environments are unavailable.
 An excluded item gets its own diagnostic and cannot be accepted.
 Other items stay reviewable.
 
@@ -752,6 +761,53 @@ and new names by spelling or content hash and travels as one edit.
 The guest uses the journaled pair to recognize an accepted move even
 if the content changed after the first scan. Clean removals run
 before additions. Receipts, decisions and final exports drain in pages
-of up to 128 edits. Each target can stage a full snapshot of additions
-and a full snapshot of deletions. The final read-only export includes
+of up to 128 edits. The final read-only export includes
 all pages under a 14 MiB cap. A slow volume can still delay a start.
+
+### MCP reads and proposals
+
+The MCP dispatcher admits only chats and leads with Luna tools. It has no
+argument for the target, source directory, submitting session or review
+decision. List and get use the calling core's held exchange reader. The
+version is the existing item digest. For an excluded item, the reader
+reports the diagnostic and can enumerate safe file sizes without reading
+content. Each textual response returns at most 60,000 file bytes.
+
+Proposals apply the patch in memory against that item's current digest,
+then validate the whole result with the exchange's portable path, content
+and snapshot checks. The native core stages a return under its own inbox
+source, **This PC**, without installing or creating a Library entry.
+Competing sessions' proposals remain individually reviewable. A new
+proposal for the same item from the same native session archives and
+supersedes its previous version. Native resolutions consume no guest
+replay history. Returning the item to its base withdraws the pending row.
+
+The guest core uses the Library lock, rechecks the base, and publishes
+each changed file through a temporary sibling and a held rename. Proposals,
+deliveries, and reconciliation after Reject use the same in-place patch.
+Once the operator accepts a proposal, the coordinator delivers the approved
+version to other running environments and includes it in the seed for new
+environments.
+It preserves file modes and local metadata. It prunes only directories made
+empty by the patch, deepest first. It refuses a spelling change that would
+leave the old spelling on disk, and refuses file-and-folder swaps up front.
+Deletion removes the known files
+and records any remaining skill directory as absent from exchange while it
+contains only local files or empty folders. A system text override is
+absent when its `TEXT.md` is missing, so its directory can keep local
+metadata too. A failed patch reports failure and the next scan reads the
+resulting files. Proposed keys are excluded from rename pairing.
+
+The guest journals contributors in `guest.json` before writing. Each
+pending item can carry eight session labels and reasons, further session
+IDs for quota accounting, and an indicator for direct file edits. The
+return is still one operation per destination. The authenticated
+connection determines the environment. The host treats the attribution as
+untrusted metadata, binds it to the review token, and escapes invisible
+characters before displaying it. The window names the environment as the
+source of its labels and counts hidden contributors. The limit is eight
+pending items per session and target, with an independent 16 MiB limit on
+the encoded staged files per target. Decisions and withdrawals can release
+space in a full inbox. A removed environment keeps its reviewable edits
+and releases its acknowledgments and target share. The request mark can
+appear or expire while the content and its view token stay the same.

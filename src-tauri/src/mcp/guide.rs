@@ -13,7 +13,7 @@ pub(super) const GUIDE: &str = include_str!("../luna_guide.md");
 
 /// Each topic `luna_guide_get` takes, and the title of the section of the guide
 /// that answers it.
-pub(super) const TOPICS: [(&str, &str); 22] = [
+pub(super) const TOPICS: [(&str, &str); 25] = [
     ("luna_session_list", "Sessions"),
     ("luna_session_get", "Sessions"),
     ("luna_session_stop", "Sessions"),
@@ -35,6 +35,9 @@ pub(super) const TOPICS: [(&str, &str); 22] = [
     ("luna_library_incoming_decide", "Working with helpers"),
     ("luna_power_set", "Working with helpers"),
     ("luna_guide_get", "Working with helpers"),
+    ("luna_library_list", "The Library"),
+    ("luna_library_get", "The Library"),
+    ("luna_library_propose", "The Library"),
     ("moving", "Moving to another account"),
 ];
 
@@ -61,10 +64,14 @@ pub(super) fn guide_text(topic: Option<&str>) -> Result<String, String> {
 /// The topic's section, or the offered topics by section with none. Leads only see
 /// topics and guidance for tools they may call.
 pub(super) fn guide_text_as(topic: Option<&str>, persons: bool) -> Result<String, String> {
+    guide_for_target(topic, persons, crate::core_volume::root().is_some())
+}
+
+pub(super) fn guide_for_target(topic: Option<&str>, persons: bool, guest: bool) -> Result<String, String> {
     let offered: Vec<&str> = TOPICS
         .iter()
         .map(|(topic, _)| *topic)
-        .filter(|t| super::tools::available(t, crate::core_volume::root().is_some()) && (persons || !PERSONS_ONLY.contains(t)))
+        .filter(|t| super::tools::available(t, guest) && (persons || !PERSONS_ONLY.contains(t)))
         .collect();
     let sections = sections();
     let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) else {

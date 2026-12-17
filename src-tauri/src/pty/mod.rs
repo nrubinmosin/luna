@@ -34,7 +34,7 @@ mod start;
 
 pub(crate) use control::{
     delete_session, kill_orphan, kill_session, kill_tree, orphan_live, orphan_sessions, resize_session, stop_all_sessions,
-    update_called_off, write_session, KeyHold, GRACE, REMOVAL_WAIT,
+    update_called_off, write_for, KeyHold, GRACE, REMOVAL_WAIT,
 };
 pub(crate) use folder::folder_refusal;
 pub(crate) use probe::{
@@ -590,6 +590,15 @@ impl PtyManager {
     pub fn alive(&self, id: &str) -> bool {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions.get(id).map(|s| s.alive.load(Ordering::SeqCst)).unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attachment_session(&self, id: &str, generation: u64) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .is_some_and(|s| s.generation == generation && s.login_owner.is_none() && s.alive.load(Ordering::SeqCst))
     }
 }
 

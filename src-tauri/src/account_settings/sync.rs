@@ -85,7 +85,7 @@ pub(super) fn codex_copy(parent: &str, child: &DocumentMut) -> Result<String, St
         ("", _) => kept,
         (text, _) => format!("{text}\n\n{}", kept.trim_start()),
     };
-    text.parse::<DocumentMut>().map_err(|e| format!("the copy would not be valid TOML, so nothing is written: {e}"))?;
+    check_config(Provider::Codex, &text)?;
     Ok(text)
 }
 
@@ -187,14 +187,12 @@ fn report_sync(provider: Provider, parent: &str, report: &SyncReport) {
     }
 }
 
-// Exercise snapshot invalidation between enumeration and admission with
-// a local source and destination. Production guests have no parent.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest(volume: &Path, provider: Provider, parent_name: &str) -> Result<SyncReport, String> {
     sync_guest_seeing(volume, provider, parent_name, |_| ())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest_seeing(
     volume: &Path,
     provider: Provider,
@@ -204,7 +202,7 @@ fn sync_guest_seeing(
     sync_guest_identifying(volume, provider, parent_name, before_copy, crate::accounts::guest_sync::identity)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest_identifying(
     volume: &Path,
     provider: Provider,
@@ -215,7 +213,7 @@ fn sync_guest_identifying(
     sync_guest_watching(volume, provider, parent_name, before_copy, identify, crate::accounts::guest_sync::Watch::new)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest_watching(
     volume: &Path,
     provider: Provider,
@@ -255,6 +253,9 @@ fn sync_guest_watching(
         let a = &account.info;
         before_copy(a);
         let mut copy = || -> Result<(), String> {
+            if crate::background::blocks_guest_account(&a.path) {
+                return Err("A previous helper exit is unconfirmed".into());
+            }
             let _held = sync_gate(provider, &a.path)?;
             let _editing = editing()?;
             // Only trust the usage hold after confirming that both names still
@@ -293,16 +294,26 @@ fn sync_guest_watching(
     Ok(report)
 }
 
-fn local_parents() -> Result<(), String> {
-    if crate::core_volume::root().is_some() {
-        return Err("Manage account settings templates on This PC.".into());
+pub fn sync_settings_now(provider: Provider) -> Result<SyncReport, String> {
+    require_two(provider)?;
+    #[cfg(target_os = "linux")]
+    if let Some(volume) = crate::core_volume::root() {
+        let state = settings_sync_state();
+        let name = match provider {
+            Provider::Claude => state.claude,
+            Provider::Codex => state.codex,
+        }
+        .ok_or("No parent account chosen")?;
+        return sync_guest(volume, provider, &name);
     }
-    Ok(())
+    sync(provider)
 }
 
-pub fn sync_settings_now(provider: Provider) -> Result<SyncReport, String> {
-    local_parents()?;
-    sync(provider)
+fn require_two(provider: Provider) -> Result<(), String> {
+    if crate::accounts::list_accounts()?.iter().filter(|a| a.provider == provider).count() < 2 {
+        return Err("Add a second account of this provider first".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -319,9 +330,12 @@ pub fn settings_sync_state() -> SyncState {
 }
 
 pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result<SyncState, String> {
-    local_parents()?;
     if let Some(name) = &parent {
         crate::accounts::validate_name(name)?;
+        require_two(provider)?;
+        if !crate::accounts::list_accounts()?.iter().any(|a| a.provider == provider && a.name == *name) {
+            return Err("The parent account is gone".into());
+        }
     }
     crate::settings::update(|s| match provider {
         Provider::Claude => s.settings_parents.claude = parent,
@@ -331,7 +345,6 @@ pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result
 }
 
 pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
-    local_parents()?;
     crate::settings::update(|s| s.settings_sync_on_start = on)?;
     Ok(settings_sync_state())
 }
@@ -339,10 +352,11 @@ pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
 /// Once per core, off the startup path: a parent's settings onto the rest,
 /// for each provider that has a parent. The core knows which accounts are in use.
 pub fn sync_on_start() {
-    if local_parents().is_err() || !crate::settings::get().settings_sync_on_start {
+    if !crate::settings::get().settings_sync_on_start {
         return;
     }
     std::thread::spawn(|| {
+        let Ok(_admission) = crate::environments::update::guest_command() else { return };
         let s = crate::settings::get();
         for (provider, parent) in [(Provider::Claude, &s.settings_parents.claude), (Provider::Codex, &s.settings_parents.codex)] {
             if parent.is_some() {
@@ -365,7 +379,7 @@ mod tests {
         use std::{cell::Cell, fs};
         for birth_changes in [true, false] {
             let volume = dir("guest-sync-reused-inode");
-            let tree = volume.join("luna/accounts/openai");
+            let tree = volume.join(".luna/accounts/openai");
             let child = tree.join("child");
             let sibling = tree.join("sibling");
             let parent = tree.join("parent");
@@ -418,7 +432,7 @@ mod tests {
         use crate::accounts::guest_sync::simulated_identity;
         use std::fs;
         let volume = guest_sync_fixture("guest-sync-incoming-rename", &["child", "sibling"]);
-        let root = volume.join("luna/accounts");
+        let root = volume.join(".luna/accounts");
         let child = root.join("anthropic/child");
         let incoming = root.join("import/staged");
         let sentinel = r#"{"model":"replacement"}"#;
@@ -453,7 +467,7 @@ mod tests {
         use crate::accounts::guest_sync::simulated_identity;
         use std::{cell::Cell, fs};
         let volume = guest_sync_fixture("guest-sync-birth-alone", &["child", "sibling"]);
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         let child = tree.join("child");
         let child_id = crate::held::Dir::open_itself(&child).unwrap().id().unwrap();
         let changed = Cell::new(false);
@@ -480,7 +494,7 @@ mod tests {
         use crate::accounts::guest_sync::{create, delete_for_test, simulated_identity};
         use std::fs;
         let volume = dir("guest-sync-epoch");
-        let root = volume.join("luna/accounts");
+        let root = volume.join(".luna/accounts");
         let tree = root.join("anthropic");
         let child = tree.join("child");
         fs::create_dir_all(tree.join("parent")).unwrap();
@@ -511,7 +525,7 @@ mod tests {
     fn guest_sync_fixture(tag: &str, children: &[&str]) -> PathBuf {
         use std::fs;
         let volume = dir(tag);
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         fs::create_dir_all(tree.join("parent")).unwrap();
         fs::write(tree.join("parent/settings.json"), "{}").unwrap();
         for name in children {
@@ -527,7 +541,7 @@ mod tests {
         use std::fs;
         for operation in ["create", "delete", "rename"] {
             let volume = guest_sync_fixture("guest-sync-single-mutation", &["child"]);
-            let root = volume.join("luna/accounts");
+            let root = volume.join(".luna/accounts");
             let other = root.join("openai");
             fs::create_dir(&other).unwrap();
             let old = if operation == "create" { None } else { Some(create(&root, Provider::Codex, "other".into()).unwrap()) };
@@ -558,7 +572,7 @@ mod tests {
         use std::fs;
         for mask in [libc::IN_DELETE, libc::IN_MOVED_FROM] {
             let volume = guest_sync_fixture("guest-sync-casefold", &["child", "sibling"]);
-            let tree = volume.join("luna/accounts/anthropic");
+            let tree = volume.join(".luna/accounts/anthropic");
             let child = tree.join("child");
             let mut replace = true;
             let report = sync_guest_watching(
@@ -595,7 +609,7 @@ mod tests {
         use std::{fs, io};
         for overflow in [false, true] {
             let volume = guest_sync_fixture("guest-sync-watch-failure", &["child", "sibling"]);
-            let tree = volume.join("luna/accounts/anthropic");
+            let tree = volume.join(".luna/accounts/anthropic");
             let report = sync_guest_watching(
                 &volume,
                 Provider::Claude,
@@ -628,7 +642,7 @@ mod tests {
     fn guest_sync_skips_if_the_snapshot_edit_lock_cannot_open() {
         use std::fs;
         let volume = guest_sync_fixture("guest-sync-lock-failure", &["child", "sibling"]);
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         LOCK_AT.with(|lock| *lock.borrow_mut() = Some(volume.join("missing/edit.lock")));
         let report = sync_guest_seeing(&volume, Provider::Claude, "parent", |_| {
             // Even if admission can now lock, the snapshot was not protected.
@@ -652,7 +666,7 @@ mod tests {
         use crate::accounts::guest_sync::identity;
         use std::fs;
         let volume = dir("guest-sync-missing-birth");
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         for name in ["parent", "unknown", "sibling"] {
             fs::create_dir_all(tree.join(name)).unwrap();
         }
@@ -690,7 +704,7 @@ mod tests {
     fn guest_sync_refuses_an_account_renamed_during_enumeration() {
         use std::fs;
         let volume = dir("guest-sync-rename");
-        let tree = volume.join("luna/accounts/openai");
+        let tree = volume.join(".luna/accounts/openai");
         let old = tree.join("child");
         let renamed = tree.join("renamed");
         fs::create_dir_all(tree.join("parent")).unwrap();
@@ -721,7 +735,7 @@ mod tests {
     fn guest_sync_does_not_keep_destination_descriptors_between_copies() {
         use std::fs;
         let volume = dir("guest-sync-descriptors");
-        let tree = volume.join("luna/accounts/anthropic");
+        let tree = volume.join(".luna/accounts/anthropic");
         let parent = tree.join("parent");
         fs::create_dir_all(&parent).unwrap();
         fs::write(parent.join("settings.json"), "{}").unwrap();
@@ -754,7 +768,7 @@ mod tests {
         ] {
             let volume = dir("guest-sync-volume");
             let outside = dir("guest-sync-outside");
-            let accounts = volume.join("luna/accounts");
+            let accounts = volume.join(".luna/accounts");
             let tree = accounts.join(provider.accounts_dir());
             fs::create_dir_all(&accounts).unwrap();
             fs::create_dir_all(outside.join("parent")).unwrap();

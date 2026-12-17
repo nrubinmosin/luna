@@ -19,6 +19,8 @@ use std::collections::HashMap;
 
 mod folders;
 
+pub(crate) const ATTACHMENT_NEEDS_GUEST_UI: &str = "Attachments require a guest UI connection.";
+
 /// How a command of the window's reaches the core.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane {
@@ -43,6 +45,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("resize_session", Lane::Send),
     ("kill_session", Lane::Call),
     ("delete_session", Lane::Call),
+    (luna_window::guest_attachment::COMMAND, Lane::Call),
     ("stop_all_sessions", Lane::Call),
     ("update_called_off", Lane::Call),
     ("orphan_sessions", Lane::Call),
@@ -93,7 +96,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("agent_blocked_accounts", Lane::Call),
     ("set_agent_account", Lane::Call),
     ("codex_trusted_roots", Lane::Call),
-    ("set_codex_trusted_roots", Lane::Call),
+    ("edit_codex_trusted_root", Lane::Call),
     ("trust_codex_hooks", Lane::Call),
     ("set_trust_codex_hooks", Lane::Call),
     ("copy_on_select", Lane::Call),
@@ -109,6 +112,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("move_account_selectors", Lane::Call),
     ("rename_account", Lane::Call),
     ("read_account_config", Lane::Call),
+    ("account_settings_paste", Lane::Call),
     ("check_account_config", Lane::Call),
     ("format_account_config", Lane::Call),
     ("delete_account_checked", Lane::Call),
@@ -125,6 +129,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("claude_folder_trusted", Lane::Call),
     ("list_accounts", Lane::Call),
     ("folder_children", Lane::Call),
+    ("project_folder_create", Lane::Call),
     ("saved_title", Lane::Call),
     ("sync_settings_now", Lane::Call),
     ("save_account_config", Lane::Call),
@@ -141,16 +146,13 @@ pub(crate) fn diagnostic_name(cmd: &str) -> &'static str {
     COMMANDS.iter().find(|(name, _)| *name == cmd).map_or("other-command", |&(name, _)| name)
 }
 
-/// Shared account policy and parent templates have a single writer.
+/// Shared account policy has a single writer.
 pub(crate) fn shared_account_command(cmd: &str) -> bool {
     matches!(
         cmd,
         "account_selectors"
             | "move_account_selectors"
             | "set_agent_account"
-            | "set_settings_parent"
-            | "set_settings_sync_on_start"
-            | "sync_settings_now"
             | "library_set_audience"
             | "library_set_instructions"
             | "library_set_accounts"
@@ -272,6 +274,9 @@ pub fn dispatch_as(
     // A command with no arguments may come with none at all.
     let args = if args.is_null() { Value::Object(Default::default()) } else { args };
     match cmd {
+        // coreproc owns the lifetime of the staging batch on the guest UI
+        // connection. Generic dispatch cannot act for that connection.
+        luna_window::guest_attachment::COMMAND => Err(ATTACHMENT_NEEDS_GUEST_UI.into()),
         #[cfg(all(luna_test, target_os = "linux"))]
         "environment_acceptance" => crate::environments::provision_test::observe(args),
         "ensure_claude_session" => call!(wait res args, pty::ensure_claude_session; guest_ui,
@@ -284,7 +289,7 @@ pub fn dispatch_as(
             approval: String, sandbox: String, worktree: Option<bool>, resume: Option<String>, login: bool,
             tools: Option<bool>, account_id: Option<String>, attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>,
             trust_folder: Option<luna_window::dto::ProjectTrust>),
-        "write_session" => call!(res args, pty::write_session, id: String, data: String, reply: Option<bool>),
+        "write_session" => call!(res args, pty::write_for, id: String, data: String, reply: Option<bool>, generation: Option<u64>),
         "resize_session" => {
             call!(res args, pty::resize_session, id: String, cols: u16, rows: u16, pixel_width: Option<u16>, pixel_height: Option<u16>,
                 reattach: Option<[u64; 2]>)
@@ -384,14 +389,16 @@ pub fn dispatch_as(
         "set_agent_account" => {
             call!(res args, agents::spawn::account::set_agent_account, provider: Provider, name: String, allowed: bool)
         }
-        "codex_trusted_roots" => call!(ok args, crate::codex::trust::codex_trusted_roots),
-        "set_codex_trusted_roots" => {
+        "codex_trusted_roots" => call!(res args, crate::codex::trust::codex_trusted_roots),
+        "edit_codex_trusted_root" => {
             #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
             struct A {
-                roots: Vec<AbsPath>,
+                root: AbsPath,
+                add: bool,
             }
-            let A { roots } = parse(args)?;
-            answer(crate::codex::trust::set_codex_trusted_roots(roots.into_iter().map(String::from).collect())?)
+            let A { root, add } = parse(args)?;
+            answer(crate::codex::trust::edit_codex_trusted_root(root.into(), add)?)
         }
         "trust_codex_hooks" => call!(res args, crate::settings::trust_codex_hooks),
         "set_trust_codex_hooks" => call!(res args, crate::settings::set_trust_codex_hooks, on: bool),
@@ -421,6 +428,11 @@ pub fn dispatch_as(
                 }
                 Err(why) => Err(why),
             }
+        }
+        "account_settings_paste" => {
+            let _time = crate::diagnostics::time("background-command", "account_settings_paste");
+            let request = serde_json::from_value(args).map_err(|_| "bad arguments: invalid settings paste request")?;
+            account_settings::paste::command(request)
         }
         "read_account_config" => {
             let a = call!(@args args, provider: Provider, name: String, account_id: String);
@@ -514,6 +526,8 @@ pub fn dispatch_as(
             Ok(Value::Array(listed))
         }
         "folder_children" => folders::children(args),
+        "project_folder_create" if guest_ui.is_some() => folders::create(args),
+        "project_folder_create" => Err("Creating project folders requires an environment window connection".into()),
         "saved_title" => saved_title(args),
         "sync_settings_now" => call!(res args, account_settings::sync_settings_now, provider: Provider),
         "save_account_config" => call!(
@@ -595,17 +609,17 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("luna-guest-accounts-{}", std::process::id()));
         fs::create_dir(&tmp).unwrap();
         let tmp = fs::canonicalize(tmp).unwrap();
-        let ours = tmp.join("luna/accounts/anthropic/work");
+        let ours = tmp.join(".luna/accounts/anthropic/work");
         let other = tmp.join("other/anthropic/work");
         fs::create_dir_all(&ours).unwrap();
         fs::create_dir_all(&other).unwrap();
         let root = crate::accounts::accounts_root_for(Some(other.to_str().unwrap()), Some(&tmp), || panic!("host default")).unwrap();
-        assert_eq!(root, tmp.join("luna/accounts"));
+        assert_eq!(root, tmp.join(".luna/accounts"));
         assert!(crate::boundary::account_in(ours.to_str().unwrap(), &root).is_ok());
         assert!(crate::boundary::account_in(other.to_str().unwrap(), &root).is_err());
         for name in ["accounts", "library"] {
-            assert!(crate::core_volume::reject_override(Some(&tmp), "/outside", &tmp.join("luna"), name).is_err());
-            assert!(crate::core_volume::reject_override(Some(&tmp), "", &tmp.join("luna"), name).is_ok());
+            assert!(crate::core_volume::reject_override(Some(&tmp), "/outside", &tmp.join(".luna"), name).is_err());
+            assert!(crate::core_volume::reject_override(Some(&tmp), "", &tmp.join(".luna"), name).is_ok());
             assert!(crate::core_volume::reject_override(None, "/outside", Path::new("/data"), name).is_ok());
         }
         fs::rename(&root, tmp.join("moved")).unwrap();
@@ -619,7 +633,7 @@ mod tests {
     fn folder_children_is_bounded() {
         use std::fs;
         let root = std::env::temp_dir().join(format!("luna-guest-folders-{}", std::process::id()));
-        let work = root.join("work");
+        let work = root.join("projects");
         fs::create_dir_all(&work).unwrap();
         for i in 0..(folders::MAX_ENTRIES * 2) {
             fs::create_dir(work.join(format!("{i:04}{}", "\"".repeat(240)))).unwrap();
@@ -660,7 +674,7 @@ mod tests {
     #[test]
     fn a_listed_linux_folder_with_a_backslash_can_be_entered() {
         let root = std::env::temp_dir().join(format!("luna-folder-backslash-{}", crate::secret::random_hex(8)));
-        let folder = root.join(r"work/a\b");
+        let folder = root.join(r"projects/a\b");
         std::fs::create_dir_all(folder.join("nested")).unwrap();
         assert_eq!(folders::page(&root, "", None).unwrap()["entries"], json!([r"a\b"]));
         assert_eq!(folders::page(&root, folder.to_str().unwrap(), None).unwrap()["entries"], json!(["nested"]));
@@ -807,11 +821,16 @@ mod tests {
 
     #[test]
     fn every_listed_command_is_answered_and_nothing_else_is() {
-        // Arguments of the wrong shape: each listed command gets as far as
-        // reading them, and none runs.
+        // Arguments of the wrong shape must be refused. An attachment has
+        // a connection-specific dispatcher and refuses this entry point.
         for (cmd, _) in COMMANDS {
-            let err = dispatch(cmd, json!("not an object")).unwrap_err();
-            assert!(err.contains("bad arguments"), "{cmd}: {err}");
+            let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
+            let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
+            if *cmd == luna_window::guest_attachment::COMMAND {
+                assert_eq!(err, ATTACHMENT_NEEDS_GUEST_UI);
+            } else {
+                assert!(err.contains("bad arguments"), "{cmd}: {err}");
+            }
         }
         // The call dispatcher refuses protocol commands and retired calls.
         for cmd in ["hello", "info", "shutdown", "background_move", "background_move_targets", "codex_trust_folder", ""] {
@@ -849,7 +868,7 @@ mod tests {
             ("claude_trust_folder", json!({ "accountPath": elsewhere, "folder": elsewhere })),
             ("chat_folder_check", json!({ "folder": up, "worktree": true })),
             ("set_accounts_root", json!({ "path": up })),
-            ("set_codex_trusted_roots", json!({ "roots": [elsewhere, up] })),
+            ("edit_codex_trusted_root", json!({ "root": up, "add": true })),
             ("rename_account", json!({ "provider": "claude", "name": "a", "to": "b", "id": "id", "path": up })),
             ("delete_account_checked", json!({ "provider": "codex", "name": "a", "id": "id", "path": up })),
             ("library_set_source", json!({ "path": up })),

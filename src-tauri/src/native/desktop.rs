@@ -391,6 +391,18 @@ impl luna_window::Desktop for NativeHost {
         })
     }
 
+    fn read_attachment_clipboard(&self, allow_attachment: bool) -> Pending<Clip> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
+        #[cfg(luna_test)]
+        if let Some(file) = test_clipboard() {
+            return off_thread("read the test clipboard", move || test_clip::read_attachment(&file, allow_attachment));
+        }
+        off_thread("read an attachment from the clipboard", move || {
+            let _time = crate::diagnostics::time("clipboard", "attachment-read");
+            clipboard::read_attachment(allow_attachment).map(clip)
+        })
+    }
+
     fn write_clipboard_text(&self, text: String) -> Pending<()> {
         let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
         #[cfg(luna_test)]
@@ -512,6 +524,28 @@ mod test_clip {
         std::fs::write(path, json).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    pub(super) fn read_attachment(path: &Path, allow_attachment: bool) -> Result<Clip, String> {
+        use base64::Engine;
+        let Ok(bytes) = std::fs::read(path) else { return Ok(Clip::Empty) };
+        let file: File = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if allow_attachment && !file.files.is_empty() {
+            return Ok(Clip::Files(file.files));
+        }
+        if let Some(text) = file.text.filter(|t| !t.is_empty()) {
+            return Ok(Clip::Text(text));
+        }
+        if !allow_attachment && (file.image || !file.files.is_empty()) {
+            return Ok(Clip::Image);
+        }
+        if file.image {
+            let png = base64::engine::general_purpose::STANDARD
+                .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+                .map_err(|e| e.to_string())?;
+            return Ok(Clip::Png(png));
+        }
+        Ok(Clip::Empty)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -548,6 +582,7 @@ fn clip(c: clipboard::Clip) -> Clip {
         clipboard::Clip::Text(t) => Clip::Text(t),
         clipboard::Clip::Files(f) => Clip::Files(f),
         clipboard::Clip::Image => Clip::Image,
+        clipboard::Clip::Png(png) => Clip::Png(png),
     }
 }
 

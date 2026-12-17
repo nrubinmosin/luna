@@ -193,7 +193,7 @@ pub fn answer_all(host: &FakeHost) {
         updated
     });
     host.answer(cmd::CODEX_TRUSTED_ROOTS, json!(["E:\\Projects"]));
-    host.answer(cmd::SET_CODEX_TRUSTED_ROOTS, json!(["E:\\Projects", "D:\\work"]));
+    host.answer(cmd::EDIT_CODEX_TRUSTED_ROOT, json!(["E:\\Projects", "D:\\work"]));
     host.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
     host.respond(cmd::SET_TRUST_CODEX_HOOKS, |args| args["on"].clone());
     host.answer(cmd::COPY_ON_SELECT, json!("off"));
@@ -307,14 +307,18 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings", vec!["panel settings"]),
         ("settings-environments", vec!["panel settings"]),
         ("settings-environments-legacy", vec!["panel settings"]),
-        ("settings-environments-recreate", vec!["panel settings", "environment recreate work"]),
+        ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
+        ("settings-environments-stop", vec!["panel settings", "environment stop work"]),
+        ("settings-environments-update", vec!["panel settings", "environment update work"]),
+        ("settings-environments-stopping", vec!["panel settings", "environment stop work", "environment-confirm yes"]),
         ("settings-environments-forget", vec!["panel settings", "environment forget archive"]),
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
         ("settings-environments-trouble", vec!["panel settings"]),
         ("settings-editor", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),
+        ("settings-agents-browser", vec!["panel settings", "page agents", "environment trust-folder work"]),
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),
@@ -322,12 +326,25 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-guest", vec!["panel accounts", "accounts-target work"]),
         ("accounts-device", vec!["panel accounts", "accounts-target work", "signin 1"]),
         ("accounts-rules", vec!["panel accounts", "accounts-target This PC", "rename 0", "rename-to office"]),
+        ("accounts-paste-sources", vec!["panel accounts", "paste-settings 0"]),
+        ("accounts-paste-review", vec!["panel accounts", "accounts-target This PC", "paste-settings 0", "paste-settings source work"]),
         ("accounts-add", vec!["panel accounts", "adding"]),
         ("accounts-parent", vec!["panel accounts", "menu accounts-parent-claude"]),
         ("accounts-shared-single", vec!["panel accounts", "menu accounts-parent-codex"]),
         ("accounts-rename", vec!["panel accounts", "rename 0"]),
         ("accounts-delete", vec!["panel accounts", "delete 0"]),
         ("accounts-signin", vec!["panel accounts", "signin 2"]),
+        (
+            "accounts-paste-confirmation",
+            vec![
+                "panel accounts",
+                "accounts-target This PC",
+                "paste-settings 0",
+                "paste-settings source work",
+                "paste-settings check 2",
+                "paste-settings apply",
+            ],
+        ),
         ("accounts-editor-json", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-toml", vec!["panel accounts", "edit-account 2"]),
         ("accounts-editor-invalid", vec!["panel accounts", "edit-account 0", "config text {", "config save"]),
@@ -336,6 +353,24 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-editor-recovery", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-kept-draft", vec!["panel accounts", "edit-account 0", "config text {}", "config review-kept"]),
     ]
+}
+
+pub fn account_paste(host: &FakeHost, source: bool) {
+    host.respond(cmd::ACCOUNT_SETTINGS_PASTE, move |args| match args["action"].as_str() {
+        Some("select") => json!(json!({"statusLine":{"command":"ech\u{43e} ready"}}).to_string()),
+        Some("current") => json!({"revision":"a".repeat(64),"rows":[]}),
+        _ => json!({"revision":"a".repeat(64),"rows": if source { json!([
+            {"key":["model"],"value":{"data":"sonnet"},"empty_table":false},
+            {"key":["env","ANTHROPIC_API_KEY"],"value":null,"empty_table":false},
+            {"key":["statusLine","command"],"value":{"data":"ech\u{43e} ready"},"empty_table":false},
+            {"key":["alwaysThinkingEnabled"],"value":{"data":true},"empty_table":false},
+            {"key":["logFile"],"value":{"data":"/home/agent/logs"},"empty_table":false}
+        ]) } else { json!([{"key":["model"],"value":{"data":"opus"},"empty_table":false}]) }}),
+    });
+    host.respond(
+        cmd::EDIT_ACCOUNT_IDENTITY,
+        |args| json!({ "path": accounts()[0]["path"], "id": if args["name"] == "home" { "f00d:02" } else { "f00d:01" } }),
+    );
 }
 
 /// Settings editor fixtures are scoped to these scenes, leaving the shared

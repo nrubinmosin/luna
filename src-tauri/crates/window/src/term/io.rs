@@ -119,7 +119,11 @@ impl Io {
     }
 
     pub fn write_timed(&self, data: &str, trace: Option<(u64, bool)>) -> bool {
-        self.takes_input() && self.write_as(data, false, trace)
+        self.takes_input() && self.write_as(data, false, None, trace)
+    }
+
+    pub fn write_generation(&self, data: &str, generation: u64) -> bool {
+        self.takes_input() && self.write_as(data, false, Some(generation), None)
     }
 
     /// A reply to the program's query (a size, a color, the device's
@@ -128,15 +132,21 @@ impl Io {
     /// runs, input or not.
     pub fn reply(&self, relay: Option<u64>, data: &str) {
         if self.relay() == relay {
-            self.write_as(data, true, None);
+            self.write_as(data, true, None, None);
         }
     }
 
-    fn write_as(&self, data: &str, reply: bool, trace: Option<(u64, bool)>) -> bool {
+    fn write_as(&self, data: &str, reply: bool, generation: Option<u64>, trace: Option<(u64, bool)>) -> bool {
         if !self.live.get() || data.is_empty() {
             return false;
         }
-        let args = if reply { json!({ "id": self.id, "data": data, "reply": true }) } else { json!({ "id": self.id, "data": data }) };
+        let args = if reply {
+            json!({ "id": self.id, "data": data, "reply": true })
+        } else if let Some(generation) = generation {
+            json!({ "id": self.id, "data": data, "generation": generation })
+        } else {
+            json!({ "id": self.id, "data": data })
+        };
         let trace = trace_route(data, trace).map_or(0, |(route, remote)| crate::diagnostics::keys::begin(route, remote));
         crate::diagnostics::keys::sending(trace, || match self.host.borrow().send(cmd::WRITE_SESSION, args) {
             Ok(()) => true,

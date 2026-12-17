@@ -113,7 +113,7 @@ pub(super) fn sample() -> Ask {
         environment: "b".repeat(32),
         launch: "c".repeat(32),
         session: "c-parser".into(),
-        cwd: "/var/lib/docker/volumes/test-luna/_data/work".into(),
+        cwd: "/home/agent/projects/site".into(),
         command: "docker stop shared-db".into(),
         reason: "A Docker target does not belong to this environment.".into(),
         relay_revision: None,

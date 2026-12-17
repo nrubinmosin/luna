@@ -327,7 +327,12 @@ impl Board {
         let warm: Vec<&Place> = self.recent.iter().rev().filter(|id| !shown.contains(id)).take(WARM).collect();
         let keep: HashSet<Place> = shown.iter().cloned().chain(warm.into_iter().cloned()).collect();
         let gone: Vec<Place> = self.terms.keys().filter(|id| !keep.contains(*id)).cloned().collect();
-        dropped.extend(gone.iter().filter_map(|id| self.terms.remove(id)));
+        for id in gone {
+            if let Some(term) = self.terms.remove(&id) {
+                term.update(cx, |term, cx| term.set_shown(false, cx));
+                dropped.push(term);
+            }
+        }
         for (id, term) in &self.terms {
             let on = shown.contains(id);
             if term.read(cx).shown != on {
@@ -347,18 +352,6 @@ impl Board {
         let (ws, home) = (owner.workspace, self.models.home.clone());
         self.renaming = Some(Renaming::start(id, &name, ws, home, |b: &mut Board| &mut b.renaming, window, cx));
         cx.notify();
-    }
-
-    fn copy_id(&self, id: &Place, cx: &mut Context<Self>) {
-        let Some(owner) = self.owner(id, cx) else { return };
-        let Some(session) = owner.workspace.read(cx).state.find(id.id()).and_then(|c| c.session_id.clone()) else { return };
-        let written = owner.host.write_clipboard_text(session);
-        cx.background_spawn(async move {
-            if let Err(e) = written.await {
-                log::warn!("copy the session id: {e}");
-            }
-        })
-        .detach();
     }
 
     /// The delete dialog's question for chat `id`, the one gate a Delete

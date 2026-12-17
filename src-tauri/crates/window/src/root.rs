@@ -241,7 +241,7 @@ impl LunaWindow {
 }
 
 impl Render for LunaWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderWindow);
         let p = self.models.shell.read(cx).palette();
         let ws = self.models.workspace.read(cx);
@@ -266,7 +266,7 @@ impl Render for LunaWindow {
                     reported.push((index, n.key));
                 }
                 n.text = crate::target_text(&models.host.binding().target, n.text, cx);
-                notices.push(notice(&p, models, n));
+                notices.push(notice(&p, models, n, crate::kit::tips_on(window)));
             }
         }
         self.reported_notices = reported;
@@ -402,7 +402,10 @@ impl Render for LunaWindow {
 
 /// One notice's line: its words, and Retry, OK, Quit anyway and its own
 /// choices where it offers them.
-fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::Stateful<gpui::Div> {
+fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice, tips: bool) -> gpui::Stateful<gpui::Div> {
+    use crate::kit::Tipped;
+    let paths = models.host.session_paths();
+    let shown = paths.display_message(&n.text).into_owned();
     let key = n.key;
     let id = match models.host.binding().target {
         Target::ThisPc => format!("{key}-notice"),
@@ -438,7 +441,8 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice) -> gpui::S
         .py(u(3.))
         .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
-        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(n.text))
+        .tip(tips && shown != n.text, p, vec![paths.full_display(&n.text).into_owned().into()])
+        .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(shown))
         .children(n.retry.then(|| action("retry", "Retry")))
         .children(n.ok.then(|| action("ok", "OK")))
         .children(n.quit_anyway.then(|| action("quit", "Quit anyway")))

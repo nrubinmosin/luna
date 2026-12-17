@@ -75,6 +75,32 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
             #[cfg(target_os = "linux")]
             "acceptance-compose" | "acceptance-refuse" => config.guard_fixture(provider, false, cwd, line)?,
             #[cfg(target_os = "linux")]
+            "acceptance-tools-path" => {
+                environment_tools(cwd)?;
+                "LUNA-FAKE-TOOLS-PATH".into()
+            }
+            #[cfg(target_os = "linux")]
+            "acceptance-project-hook" => project_hook(provider, args, cwd)?.into(),
+            #[cfg(target_os = "linux")]
+            "acceptance-library-proposal" => {
+                let url = config.mcp.as_deref().ok_or("missing Luna MCP config")?;
+                let token = std::env::var("LUNA_MCP_TOKEN")?;
+                mcp_for_chat(url, &token, &chat)?;
+                let key = "skills/acceptance-review";
+                let item = mcp_call(url, &token, "luna_library_get", json!({"key":key}))?;
+                let version = item["version"].as_str().ok_or("missing fixture Library version")?;
+                mcp_call(
+                    url,
+                    &token,
+                    "luna_library_propose",
+                    json!({"key":key,"action":"write","base":version,"why":"Environment acceptance fixture",
+                        "files":[{"path":"edited.txt","text":"guest MCP proposal"}]}),
+                )?;
+                "LUNA-FAKE-LIBRARY-PROPOSED".into()
+            }
+            #[cfg(target_os = "linux")]
+            _ if line.trim_matches('\'').starts_with("/home/agent/.luna/attachments/") => read_attachment(line, &chat)?,
+            #[cfg(target_os = "linux")]
             "acceptance-power" => {
                 // Leave the registry busy until the fixture has sampled
                 // the native power report. A second line ends the turn.
@@ -130,6 +156,60 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
         }
         write!(out, "\r\n\x1b[K{result}\r\n{}", composer(provider, ""))?;
         out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_attachment(input: &str, chat: &str) -> Result<String> {
+    let path = Path::new(input.trim_matches('\''));
+    // The fake CLI is a child process with its own executable's data directory.
+    let relative = path.strip_prefix(crate::paths::data_dir().join("attachments").join(chat))?;
+    let parts: Vec<_> = relative.components().map(|p| p.as_os_str().to_str().unwrap_or_default()).collect();
+    let [ticket, name] = parts.as_slice() else { return Err("invalid acceptance attachment path".into()) };
+    if !luna_window::guest_attachment::valid_ticket(ticket) {
+        return Err("invalid acceptance attachment ticket".into());
+    }
+    let bytes = read_plain(path, 1024)?;
+    match *name {
+        "1-image.png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok("LUNA-FAKE-ATTACHMENT-PNG".into()),
+        "1-acceptance-file.txt" if bytes == b"environment acceptance attachment" => Ok("LUNA-FAKE-ATTACHMENT-FILE".into()),
+        _ => Err("unexpected acceptance attachment contents".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn project_hook(provider: Provider, args: &[String], cwd: &Path) -> Result<&'static str> {
+    if provider != Provider::Codex || !cwd.ends_with("projects/acceptance-folder") {
+        return Err("wrong caller for the Codex project-hook fixture".into());
+    }
+    let key = format!("{}:user_prompt_submit:0:0", cwd.join(".codex/hooks.json").display());
+    let granted = args.windows(2).filter(|pair| pair[0] == "-c").filter_map(|pair| pair[1].strip_prefix("hooks.state=")).any(|state| {
+        let Ok(doc) = format!("v={state}").parse::<DocumentMut>() else { return false };
+        doc["v"].as_inline_table().is_some_and(|table| {
+            table.iter().filter(|(key, _)| key.contains("/.codex/")).count() == 1
+                && table
+                    .get(&key)
+                    .and_then(|item| item.as_inline_table())
+                    .and_then(|entry| entry.get("trusted_hash"))
+                    .and_then(|hash| hash.as_str())
+                    == Some("sha256:b43d70a55aec58d5e169c10036d032973c3da92ea5ef5360b8e3a8139984b5e7")
+        })
+    });
+    if !granted {
+        return Err("fake Codex did not receive the individual project hook grant".into());
+    }
+    Ok("LUNA-FAKE-PROJECT-HOOK")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn environment_tools(cwd: &Path) -> Result<()> {
+    let fixture = include_str!("../../../scripts/env-image-tools.test.sh");
+    for mode in ["-c", "-lc"] {
+        let output = Command::new("/bin/bash").current_dir(cwd).args([mode, fixture, "tools-test", "path"]).arg(cwd).output()?;
+        if !output.status.success() {
+            return Err(format!("environment tool PATH failed (bash {mode}): {}", String::from_utf8_lossy(&output.stderr)).into());
+        }
     }
     Ok(())
 }
@@ -339,7 +419,11 @@ fn loopback(url: &str, path: impl FnOnce(&str) -> bool) -> bool {
 }
 
 pub(super) fn mcp_list(url: &str, bearer: &str, chat: &str) -> Result<Value> {
-    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"luna_session_list","arguments":{"ids":[chat]}}});
+    mcp_call(url, bearer, "luna_session_list", json!({"ids":[chat]}))
+}
+
+fn mcp_call(url: &str, bearer: &str, tool: &str, arguments: Value) -> Result<Value> {
+    let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":arguments}});
     if !loopback(url, |p| p == "mcp") {
         return Err("fake MCP requires the loopback hub".into());
     }
@@ -351,10 +435,10 @@ pub(super) fn mcp_list(url: &str, bearer: &str, chat: &str) -> Result<Value> {
         Err(_) => return Err("cannot reach Luna MCP".into()),
     };
     if result["id"] != 1 || result["result"]["isError"] == true {
-        return Err("Luna MCP refused session_list".into());
+        return Err(format!("Luna MCP refused {tool}").into());
     }
     let body = result["result"]["content"][0]["text"].as_str().ok_or("missing Luna MCP result")?;
-    serde_json::from_str(body).map_err(|_| "invalid Luna MCP session list".into())
+    serde_json::from_str(body).map_err(|_| "invalid Luna MCP tool result".into())
 }
 
 pub(super) const MCP_WRONG_CALLER: &str = "Luna MCP authenticated a different session";

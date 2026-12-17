@@ -10,7 +10,7 @@
 use super::rows::{self, AtStake, Choices, Helper, Line};
 use super::{DialogLayer, cmd};
 use crate::host::Attachment;
-use crate::kit::{self as ui, OnClick, Tone};
+use crate::kit::{self as ui, OnClick, Tipped, Tone};
 use crate::models::Models;
 use crate::panels::ask;
 use crate::scale::u;
@@ -170,7 +170,7 @@ fn list(names: impl Iterator<Item = String>) -> String {
 }
 
 impl Render for DeleteChat {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.models.shell.read(cx).palette();
         let close = self.act(cx, |v, window, cx| {
             let _ = v.layer.update(cx, |l, cx| l.close(window, cx));
@@ -196,7 +196,12 @@ impl Render for DeleteChat {
         }
         let mut body = div().flex().flex_col().gap(u(8.)).p(u(10.)).child(div().child(text));
         if let (true, Some(path)) = (self.chat.worktree, &self.chat.worktree_path) {
-            body = body.child(ui::path_text(&p, path.clone()).px(u(4.)).py(u(2.)).bg(p.well));
+            let paths = self.scope.session_paths();
+            body = body.child(ui::target_path(&p, paths, path).px(u(4.)).py(u(2.)).bg(p.well).id("delete-worktree-path").tip(
+                paths.is_guest() && ui::tips_on(window),
+                &p,
+                vec![paths.full_display(path).into_owned().into()],
+            ));
         }
         if !lines.is_empty() {
             let mut stakes = div().id("delete-helpers").flex().flex_col().gap(u(2.));

@@ -120,6 +120,10 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             Driver::new()?.test_stop_idle(&EnvironmentId::try_from(id.clone())?)?;
             Ok(serde_json::json!({"stopped": true}))
         }
+        [op, id] if op == "refresh-signed" => {
+            let record = Driver::new()?.test_refresh(&EnvironmentId::try_from(id.clone())?)?;
+            serde_json::to_value(record).map_err(|e| e.to_string())
+        }
         [op, digest, version] if op == "signed-update-fixture" => {
             let version = super::image_claims::parse_tag(version)?;
             if !super::digest(digest) {
@@ -133,11 +137,20 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
             let envelope: serde_json::Value = serde_json::from_slice(&envelope).map_err(|e| e.to_string())?;
             Ok(serde_json::json!({ "envelope": envelope, "key": key }))
         }
-        [op, name, version, port] if op == "create-signed" => {
-            let image = creation_fixture(
-                port.parse().map_err(|_| "invalid loopback registry port")?,
-                version.parse().map_err(|_| "invalid fixture version")?,
-            )?;
+        [op, name, source @ ..] if op == "create-signed" => {
+            let image = match source {
+                [version, port] => creation_fixture(
+                    port.parse().map_err(|_| "invalid loopback registry port")?,
+                    version.parse().map_err(|_| "invalid fixture version")?,
+                )?,
+                [offered] if offered == "offered" => {
+                    if std::env::var_os("LUNA_TEST_UPDATE_REGISTRY").is_none() {
+                        return Err("missing signed test update registry".into());
+                    }
+                    super::image::update_offer()?
+                }
+                _ => return Err("expected create-signed <name> <version> <port> or create-signed <name> offered".into()),
+            };
             let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
             let record = Driver::new()?.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
             serde_json::to_value(record).map_err(|e| e.to_string())
@@ -233,22 +246,17 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
     let data = crate::paths::exe_dir().ok_or("guest executable must have a directory")?;
     core_volume::init(&data)?;
     crate::paths::set_data_dir(data.clone());
-    let volume = core_volume::root().ok_or("not a Docker environment")?;
+    core_volume::root().ok_or("not a Docker environment")?;
     if let [op, request] = args.as_slice() {
         if op == "guest-acceptance" {
             return super::acceptance_test::request(ctl()?.ok_or("guest core is not running")?, request);
         }
     }
-    let guard_image = match args.as_slice() {
-        [op] if op == "guest-accounts" => None,
-        [op, image] if op == "guest-guard" => Some(image),
-        _ => return Err("expected guest-accounts or guest-guard".into()),
-    };
-    if let Some(image) = guard_image {
-        return super::guard::provision_bind_check(image);
+    if !matches!(args.as_slice(), [op] if op == "guest-accounts") {
+        return Err("expected guest-accounts".into());
     }
     let root = accounts::accounts_root()?;
-    if root != volume.join("luna/accounts") {
+    if root != data.join("accounts") {
         return Err("the core did not use the provisioned volume's accounts root".into());
     }
     let refused = data.parent().unwrap().join("outside-accounts");
@@ -260,7 +268,7 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
         if !PathBuf::from(&account.account.path).starts_with(&root) {
             return Err("account created outside the environment's accounts root".into());
         }
-        let outside = data.parent().unwrap().join("work");
+        let outside = data.parent().unwrap().join("projects");
         if crate::boundary::account(&outside.to_string_lossy()).is_ok() {
             return Err("a non-account path was accepted".into());
         }

@@ -1,4 +1,6 @@
-use super::{consent, launch, startup, Decision, EnvironmentPolicy};
+#[cfg(all(luna_test, target_os = "linux"))]
+use super::startup;
+use super::{consent, launch, Decision, EnvironmentPolicy};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -63,17 +65,13 @@ impl State {
 }
 
 pub(crate) fn configure() -> Result<(), &'static str> {
-    // All chat, helper and login paths require a policy before adding
-    // either provider's guard hook. Layout 2 has one enforcement point.
-    if std::env::var(crate::environments::PROXY_MARKER).as_deref() == Ok("2")
-        && crate::core_volume::root().is_some()
-        && std::env::var_os(crate::environments::GUEST_ENV).is_some()
-    {
+    let proxy = std::env::var(crate::environments::PROXY_MARKER).as_deref() == Ok("2");
+    let guest = crate::core_volume::root().is_some();
+    let id = std::env::var_os(crate::environments::GUEST_ENV).is_some();
+    if matches!((proxy, guest, id), (true, true, true) | (false, false, false)) {
         return Ok(());
     }
-    let policy = startup::configured()?;
-    let _ = POLICY.set(policy);
-    Ok(())
+    Err("Docker environment startup needs its identity, volumes, and proxy")
 }
 
 #[cfg(all(luna_test, target_os = "linux"))]
@@ -93,31 +91,6 @@ pub(crate) fn configure_fake_volume(stage: &Path) -> Result<Option<std::path::Pa
     let work = policy.work.clone();
     POLICY.set(Some(policy)).map_err(|_| "Docker guard is already configured")?;
     Ok(Some(work))
-}
-
-#[cfg(all(luna_test, target_os = "linux"))]
-pub(crate) fn provision_bind_check(image: &str) -> Result<Value, String> {
-    crate::environments::ImageDescriptor::local_test_image(image)?;
-    configure()?;
-    let policy = POLICY.get().and_then(Option::as_ref).ok_or("not a provisioned Docker environment")?;
-    let bind = |source| {
-        let command = format!(
-            "docker create --label {}={} --pull=never --mount type=bind,source={source},target=/fixture {image}",
-            super::OWNER_LABEL,
-            policy.id
-        );
-        inspect(
-            policy,
-            &super::ShellAction { command: &command, cwd: &policy.work, shell: super::shell::Dialect::Bash, plain: true, profiles: "" },
-        )
-    };
-    // Only the guard's read-only policy runs, never either example command.
-    let own = bind("./");
-    let outside = bind("/etc");
-    if own != Decision::Pass || outside != super::BIND {
-        return Err(format!("unexpected provisioned bind decisions: own work {own:?}, outside {outside:?}"));
-    }
-    Ok(json!({"environment": policy.id, "work": policy.work, "ownWork": "pass", "outside": "ask"}))
 }
 
 pub(crate) struct Launch {

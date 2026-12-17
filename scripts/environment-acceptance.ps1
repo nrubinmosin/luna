@@ -1,10 +1,4 @@
 # Dot-sourced by environment-tests.ps1 within its isolated window run.
-function Start-Chat([string]$Path, [int]$Account) {
-    Drive @("dialog new-chat $Path", "newchat account $Account", 'newchat worktree', 'newchat tools')
-    Expect-Drive 'dialogs' 'new-chat up.*worktree false, tools true, can create true'
-    Drive @('newchat create')
-}
-
 function Assert-AcceptanceAccounts {
     $pc = 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
     $guestList = 'target ' + $name + ' accounts \[claude/claude-fake,codex/codex-fake\]'
@@ -17,7 +11,7 @@ function Assert-AcceptanceAccounts {
     Drive @('rename-to guest-renamed')
     $renamed = $guestList.Replace('claude-fake', 'guest-renamed')
     Expect-Drive 'panels' $renamed
-    Guest @('/bin/sh', '-ec', 'test -d "$1/guest-renamed" && test ! -e "$1/claude-fake"', 'sh', "$root/luna/accounts/anthropic") | Out-Null
+    Guest @('/bin/sh', '-ec', 'test -d "$1/guest-renamed" && test ! -e "$1/claude-fake"', 'sh', "$root/.luna/accounts/anthropic") | Out-Null
     Drive @('accounts-target This PC')
     Expect-Drive 'panels' $pc
     # Return the original name before starting both fake chats.
@@ -35,7 +29,7 @@ function Assert-AcceptanceAccounts {
 # the first provider while the focused board still belongs to This PC.
 function Start-ChatOnStoppedEnvironment {
     Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
-    Drive @("environment stop $name")
+    Drive @("environment stop $name", 'environment-confirm yes')
     Expect-Drive 'environment state' 'status: "Stopped".*\) Up error None' 120
     Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
     Drive @('panel close', 'dialog new-chat')
@@ -43,12 +37,161 @@ function Start-ChatOnStoppedEnvironment {
     Drive @("newchat target $name")
     Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
-    Drive @("newchat folder $root/work", 'newchat account 1', 'newchat worktree', 'newchat tools')
-    Expect-Drive 'dialogs' "new-chat up.*worktree false, tools true, can create true.*target $name Ready"
+    Drive @('newchat account 1', 'newchat worktree off', 'newchat tools on')
+    Expect-Drive 'dialogs' "new-chat up, folder `"$root/projects`".*worktree false, tools true, can create true.*target $name Ready"
     Drive @('newchat create')
     Expect-Drive 'links' "This PC Up, $name Up board Docker"
     Until 'first guest chat after Start' { (@(Guest-Fakes $id) -join ',') -match '^claude:[0-9]+$' }
     Record-Acceptance 'newChatOnStoppedEnvironment'
+}
+
+function Assert-AcceptancePasteSettings {
+    $pc = Join-Path $stage 'accounts/anthropic/native-fake/settings.json'
+    $guest = "$($fixtureAccounts.claude)/settings.json"
+    [IO.File]::WriteAllText($pc, '{"model":"acceptance-native-model"}')
+    Guest @('/bin/sh', '-ec', 'umask 077; printf %s "$1" > "$2"', 'sh', '{"spinnerTipsEnabled":false}', $guest) | Out-Null
+    Drive @('panel accounts', "accounts-target $name")
+    Expect-Drive 'panels' "target $name accounts \[claude/claude-fake,codex/codex-fake\]"
+    Drive @('paste-settings 0')
+    Expect-Drive 'paste-settings state' 'paste sources .*"This PC"'
+    Drive @('paste-settings source This PC')
+    Expect-Drive 'paste-settings state' 'reviewing true, confirming false, saving false'
+    Drive @('paste-settings apply')
+    Expect-Drive 'paste-settings state' 'confirming true, saving false'
+    Drive @('paste-settings apply')
+    Until 'selected This PC setting in the guest account' {
+        $settings = Guest @('/usr/bin/cat', $guest) | ConvertFrom-Json -AsHashtable
+        $settings['model'] -ceq 'acceptance-native-model' -and $settings['spinnerTipsEnabled'] -ceq $false
+    }
+    if ([IO.File]::ReadAllText($pc) -cne '{"model":"acceptance-native-model"}') { throw 'Paste changed its This PC source' }
+    Record-Acceptance 'pasteSettingsToGuest'
+    $before = Guest @('/usr/bin/cat', $guest)
+    Expect-Drive 'paste-settings state' 'reviewing false, confirming false, saving false'
+    Drive @('panel close', 'panel accounts', 'accounts-target This PC')
+    Expect-Drive 'panels' 'target This PC accounts \[claude/native-fake,claude/template,codex/template\]'
+    Drive @('paste-settings 0')
+    Expect-Drive 'paste-settings state' "paste sources .*`"$name`""
+    Drive @("paste-settings source $name")
+    Expect-Drive 'paste-settings state' 'reviewing true, confirming false, saving false'
+    Drive @('paste-settings check-safe', 'paste-settings apply')
+    Expect-Drive 'paste-settings state' 'confirming true, saving false'
+    Drive @('paste-settings apply')
+    Until 'selected guest setting in the This PC account' {
+        $settings = Get-Content -LiteralPath $pc -Raw | ConvertFrom-Json -AsHashtable
+        $settings['model'] -ceq 'acceptance-native-model' -and $settings['spinnerTipsEnabled'] -ceq $false
+    }
+    if ((Guest @('/usr/bin/cat', $guest)) -cne $before) { throw 'Paste changed its guest source' }
+    Expect-Drive 'paste-settings state' 'reviewing false, confirming false, saving false'
+    Drive @('panel close')
+    Record-Acceptance 'pasteSettingsBothDirections'
+}
+
+function Start-ChatInNewFolder {
+    $project = "$root/projects/acceptance-folder"
+    Drive @('dialog new-chat', 'newchat browse')
+    Until 'project folder from the window browser' {
+        Drive @('newchat new-folder', 'newchat create-folder acceptance-folder')
+        (Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/test', '-d', $project) -AllowFailure).Code -eq 0
+    }
+    Expect-Drive 'dialogs' "new-chat up, folder `"$project`""
+    $hook = '{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo s4-hook"}]}]}}'
+    Guest @('/bin/sh', '-ec', 'umask 077; mkdir "$1/.codex"; printf %s "$2" > "$1/.codex/hooks.json"', 'sh', $project, $hook) | Out-Null
+    Drive @('newchat account 2', 'newchat worktree off', 'newchat tools on')
+    Expect-Drive 'dialogs' 'account Some\("codex-fake"\), worktree false, tools true, can create true'
+    Drive @('newchat create')
+}
+
+function Assert-AcceptanceAttachments($Chat) {
+    $file = Join-Path $stage 'acceptance-file.txt'
+    [IO.File]::WriteAllText($file, 'environment acceptance attachment')
+    foreach ($clip in @(@{ image = $true }, @{ files = @($file) })) {
+        $kind = if ($clip['image']) { 'PNG' } else { 'FILE' }
+        $published = if ($clip['image']) { '1-image.png' } else { '1-acceptance-file.txt' }
+        [IO.File]::WriteAllText($clipboard, ($clip | ConvertTo-Json -Compress))
+        Drive @('focus 1', 'keys ctrl-v')
+        # Upload leaves the composer usable. Once the guest has published
+        # the file, the window already has an input slot for its path.
+        Until "$kind to be published in the guest" {
+            $check = 'for file in "$1"/*/"$2"; do if test -f "$file"; then exit 0; fi; done; exit 1'
+            (Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $check, 'sh',
+                "$root/.luna/attachments/$($Chat.id)", $published) -AllowFailure).Code -eq 0
+        } 40
+        Drive @('keys enter')
+        Until "fake CLI read the transferred $kind" {
+            $receipt = Observe @{ op = 'inspect'; id = $Chat.id; marker = "LUNA-FAKE-ATTACHMENT-$kind" }
+            if (!$receipt.alive -and !$receipt.screen) { throw "The fake CLI exited while reading the transferred $kind" }
+            $receipt.screen
+        }
+        Record-Acceptance "attachmentRead$kind"
+    }
+    [IO.File]::WriteAllText($clipboard, '{}')
+}
+
+function Assert-LibraryPropagation {
+    $mirrorName = "library-$nonce"
+    $item = 'skills/acceptance-review'
+    $edit = Join-Path $fixtureSkill 'edited.txt'
+    $laidOut = Join-Path $stage "accounts/anthropic/native-fake/$item/edited.txt"
+    $guestEdit = "$root/library/$item/edited.txt"
+    Drive @('panel settings')
+    Expect-Drive 'environment state' 'available: true, can_create: true'
+    try {
+        # Checking the primary environment has already accepted the higher
+        # image version. Seed the mirror from that same signed update offer.
+        $createdMirror = Driver @('create-signed', $mirrorName, 'offered')
+        Expect-Drive 'links' "$mirrorName Up" 180
+        $mirror = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+            Where-Object { $_.record.name -ceq $mirrorName }
+        if (!$mirror.ready -or $mirror.record.id -cne $createdMirror.id -or $mirror.record.engineId -cne $engine) {
+            throw 'Missing second environment receipt'
+        }
+        $mirrorId = $mirror.record.containerId
+        $null = Assert-Container $mirrorId $mirror.record.id 'container' $updateImageId
+        Until 'original Library item in the second environment' {
+            (Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/usr/bin/test', '-f', "$root/library/$item/SKILL.md") -AllowFailure).Code -eq 0
+        } 75
+        Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/bin/sh', '-ec',
+            'test ! -e "$1"', 'sh', $guestEdit) | Out-Null
+        Drive @('panel library', 'library-incoming')
+        Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
+        if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged proposal changed This PC before a click' }
+        Drive @("library-accept $item")
+        Until 'Library return accepted and laid out' {
+            (Test-Path -LiteralPath $laidOut) -and [IO.File]::ReadAllText($edit) -ceq 'guest MCP proposal' -and
+                [IO.File]::ReadAllText($laidOut) -ceq 'guest MCP proposal'
+        } 40
+        Record-Acceptance 'libraryStagedUntilWindowAcceptance'
+        Until 'accepted Library edit in the second environment' {
+            (Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/bin/sh', '-ec',
+                'if test -f "$1"; then cat "$1"; fi', 'sh', $guestEdit)) -ceq 'guest MCP proposal'
+        } 75
+        Record-Acceptance 'libraryProposalReachedSecondEnvironment' $mirror.record.id
+    } catch {
+        Write-Warning "Library propagation check failed: $_"
+        throw
+    } finally {
+        $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
+            Where-Object { $_.record.name -ceq $mirrorName }
+        if ($pending) {
+            Drive @('panel close', 'panel settings')
+            Expect-Drive 'environment state' "name: `"$mirrorName`"[^}]*status: `"(Running|Stopped)`"[^}]*removable: true" 90
+            Drive @("environment remove $mirrorName")
+            Expect-Drive 'dialogs' 'environment-remove up'
+            Drive @('environment-confirm yes', 'panel close')
+            Until 'second environment removal' {
+                !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName })
+            } 120
+            Assert-Engine
+            foreach ($kind in 'volume', 'network', 'container') {
+                $opts = if ($kind -eq 'container') { @('-a') } else { @() }
+                if (Docker-Checked (@($kind, 'ls', '-q', '--filter', "label=$owner=$($pending.record.id)") + $opts)) {
+                    throw "Second environment removal left resources ($kind)"
+                }
+            }
+        } else {
+            Drive @('panel close')
+        }
+    }
 }
 
 function Guest([string[]]$Arguments, [int]$Seconds = 20) {
@@ -57,7 +200,7 @@ function Guest([string[]]$Arguments, [int]$Seconds = 20) {
 
 function Observe([hashtable]$Request, [int]$Seconds = 15) {
     $argsJson = $Request | ConvertTo-Json -Compress
-    $packet = "$root/luna/acceptance-packet.json"
+    $packet = "$root/.luna/acceptance-packet.json"
     Guest @('/usr/bin/rm', '-f', '--', $packet) | Out-Null
     $status = Docker-Checked @('exec', '-u', 'agent', $id, $guestExe, '--environment-provision-test', $packet, 'guest-acceptance', $argsJson) $Seconds -AllowFailure
     $answer = Guest @('/usr/bin/cat', $packet) | ConvertFrom-Json
@@ -77,7 +220,7 @@ function Assert-AcceptanceMount($Entry) {
         $work = Docker-Checked @('volume', 'inspect', '--format', '{{json .}}', $workVolume) | ConvertFrom-Json
         if ($work.Labels.$owner -cne $Entry.record.id -or $work.Labels.$roleLabel -cne 'work' -or
             !(Test-VolumeStamp $work $Entry.sidecar.work_created) -or
-            !($c.Mounts | Where-Object { $_.Name -ceq $workVolume -and $_.Source -ceq $work.Mountpoint -and $_.Destination -ceq "$root/work" })) {
+            !($c.Mounts | Where-Object { $_.Name -ceq $workVolume -and $_.Source -ceq $work.Mountpoint -and $_.Destination -ceq "$root/projects" })) {
             throw 'The guest is missing the separate work volume'
         }
         Assert-Sidecar $Entry $id $imageId
@@ -86,7 +229,7 @@ function Assert-AcceptanceMount($Entry) {
         $socketMount = @($c.Mounts | Where-Object { $_.Type -ceq 'bind' -and $_.Destination -ceq '/var/run/docker.sock' })
     }
     if ($v.Labels.$owner -cne $Entry.record.id -or $v.Labels.$flavor -cne 'test' -or $v.Labels.$roleLabel -cne 'volume' -or
-        !(Test-VolumeStamp $v $Entry.volume_created) -or $v.Mountpoint -cne $mountpoint -or $c.Config.WorkingDir -cne "$root/work" -or
+        !(Test-VolumeStamp $v $Entry.volume_created) -or $v.Mountpoint -cne $mountpoint -or $c.Config.WorkingDir -cne "$root/projects" -or
         $c.Mounts.Count -ne $expected -or $dataMount.Count -ne 1 -or $socketMount.Count -ne 1) { throw 'Fixture did not get its owned volume and socket mounts' }
     Record-Acceptance 'settingsCreatedOwnedMounts' @{ environment = $Entry.record.id; container = $id; created = $v.CreatedAt; mount = $root; image = $imageId }
 }
@@ -95,7 +238,7 @@ function Assert-Sidecar($Receipt, [string]$Container, [string]$Image) {
     $guest = Assert-Container $Container $Receipt.record.id 'container' $Image
     $p = $Receipt.sidecar.process
     $proxy = Assert-Container $p.id $Receipt.record.id 'proxy' $Image
-    if ($Receipt.sidecar.version -ne 2 -or $p.installer -or !$proxy.State.Running -or
+    if ($Receipt.sidecar.version -ne 3 -or $p.installer -or !$proxy.State.Running -or
         $proxy.HostConfig.NetworkMode -cne 'none' -or !$proxy.HostConfig.ReadonlyRootfs -or
         $proxy.Config.User -cne '1001:0' -or ($proxy.HostConfig.GroupAdd -join ',') -cne '1000' -or
         $proxy.HostConfig.CapDrop -notcontains 'ALL' -or $proxy.HostConfig.SecurityOpt -notcontains 'no-new-privileges=true' -or
@@ -117,8 +260,7 @@ function Invoke-SidecarRequests {
         "http://docker/v1.45/containers/$id/json")
     if ($code -cne '404') { throw 'The guest could see its management container' }
     Record-Acceptance 'filteredSocket'
-    # Exercise both real clients. Alternate the ten-minute timeout between
-    # the fresh and migration runs. Only Luna's own window answers a hold.
+    # Exercise both real clients. Only Luna's own window answers a hold.
     $request = @'
 status=0
 if test "$4" = compose; then
@@ -140,7 +282,7 @@ fi
 printf '%s\n' "$status" > "$3.done"
 '@
     function Invoke-BindProbe([string]$Tool, [string]$Decision, [string]$Path) {
-        $file = "/tmp/$nonce-$Tool-$Decision"
+        $file = "/tmp/$nonce-$Tool-$Decision-$([guid]::NewGuid().ToString('n'))"
         Docker-Checked @('exec', '-d', '-u', 'agent', $id, '/bin/sh', '-c', (ConvertTo-BashScript $request), 'sh', $client, $nonce, $file, $Tool, $Path) | Out-Null
         $file
     }
@@ -156,23 +298,69 @@ printf '%s\n' "$status" > "$3.done"
             if ($rc -ceq '0' -or $result -notmatch "Luna:.*$Pattern") { throw "Expected $Pattern in Docker output: $result" }
         } elseif ($rc -cne '0') { throw "Approved request failed: $result" }
     }
-    $tool = if ($Recreate) { 'compose' } else { 'cli' }
+    $tool = 'cli'
     foreach ($which in 'cli', 'compose') {
         Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'engine and runtime paths are private'
+        foreach ($source in "$root/.luna", "$root/library", "$root/projects-other", $root, '/home') {
+            Confirm-BindOutcome (Invoke-BindProbe $which 'private-home' $source) 'environment home is private'
+        }
     }
-    foreach ($decision in 'no', 'yes', 'timeout') {
-        $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no' -and !$Recreate) { 'compose' } elseif ($decision -ceq 'no') { 'cli' } else { $tool }
+    Record-Acceptance 'privateHomeMountsRefusedByDockerAndCompose'
+    $answer = @'
+import json, subprocess, sys, time
+
+environment, decision = sys.argv[1:]
+with subprocess.Popen(['/binvol/luna', '--docker-proxy-control'],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as control:
+    def exchange(command):
+        print(json.dumps({'version': 1, 'command': command}), file=control.stdin, flush=True)
+        reply = json.loads(control.stdout.readline())
+        if reply['version'] != 1 or not reply['accepted']:
+            raise RuntimeError('Fixture proxy refused control request')
+        return reply['held']
+
+    until = time.monotonic() + 25
+    while True:
+        held = exchange({'op': 'list'})
+        if held is not None:
+            if held['environment'] != environment or len(held['fields']) != 1 or not held['fields'][0].startswith('Docker VM path /tmp mounted at /fixture (read-only).'):
+                raise RuntimeError('Unexpected fixture approval scope')
+            exchange({'op': decision, 'id': held['id']})
+            break
+        if time.monotonic() >= until:
+            raise RuntimeError('The fixture did not produce the /tmp hold')
+        time.sleep(0.25)
+    control.stdin.close()
+'@
+    $decisions = if ($SkipApprovalTiming) { @('no', 'yes') } else { @('no', 'yes', 'timeout') }
+    foreach ($decision in $decisions) {
+        $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no') { 'compose' } else { $tool }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $file = Invoke-BindProbe $which $decision '/tmp'
-        Expect-Drive 'dialogs' 'docker-held up' 25
-        if ($decision -ceq 'yes') {
+        if ($ProxyAnswers) {
+            $receipt = Checkpoint
+            Assert-Sidecar $receipt $id $imageId
+            $proxy = $receipt.sidecar.process.id
+            $operation = if ($decision -ceq 'yes') { 'approve' } else { 'deny' }
+            try {
+                Docker-Checked @('exec', '-u', '1001:0', $proxy, 'python3', '-c', (ConvertTo-BashScript $answer), $entry.record.id, $operation) 40 | Out-Null
+            } catch {
+                $reply = Guest @('/bin/sh', '-c', 'if test -f "$1.out"; then cat "$1.out"; fi', 'sh', $file)
+                throw "Fixture approval failed: $_`n$reply"
+            }
+        } else {
+            Expect-Drive 'dialogs' 'docker-held up' 25
+        }
+        if (!$ProxyAnswers -and $decision -ceq 'yes') {
             foreach ($other in 'cli', 'compose') {
                 Confirm-BindOutcome (Invoke-BindProbe $other 'busy' '/tmp') 'Another question is open'
             }
-            Start-Sleep -Seconds 62
-            Expect-Drive 'dialogs' 'docker-held up'
+            if (!$SkipApprovalTiming) {
+                Start-Sleep -Seconds 62
+                Expect-Drive 'dialogs' 'docker-held up'
+            }
         }
-        if ($decision -cne 'timeout') { Drive @("held-answer $decision") }
+        if (!$ProxyAnswers -and $decision -cne 'timeout') { Drive @("held-answer $decision") }
         $pattern = switch ($decision) {
             'yes' { '' }
             'no' { 'approval denied' }
@@ -202,7 +390,7 @@ RUN=w13b2-$1
 RYUK=$2
 ROOT=$3
 labels=(--label luna.test=w13b2 --label luna.test.run="$1")
-test "$PWD" = "$ROOT/work"
+test "$PWD" = "$ROOT/projects"
 docker buildx version
 docker compose version
 if ! test -d nested; then mkdir -m 0755 nested; fi
@@ -248,12 +436,12 @@ cat attached.log
 test "$status" = 23
 grep -Fq "attached-$1" attached.log
 docker compose -p "$RUN" down --timeout 1
-touch "$ROOT/luna/private-marker"
+touch "$ROOT/.luna/private-marker"
 mkdir swap
 for i in 1 2; do
     docker create --name "$RUN-swap" "${labels[@]}" --pull=never -v "$PWD/swap:/mnt:ro" alpine:3 /bin/sh -c 'test ! -e /mnt/private-marker'
     mv swap real
-    ln -s ../luna swap
+    ln -s ../.luna swap
     if docker start "$RUN-swap"; then
         timeout 15 docker wait "$RUN-swap" | grep -Fx 0
     fi
@@ -366,9 +554,11 @@ function Require-AcceptanceComposeApproval($Chat) {
 }
 
 function Invoke-AcceptanceBind {
-    # The management image is already loaded by the signed descriptor. The
-    # workload uses that exact local image ID and does not pull or tag it.
-    $reference = $imageId
+    # The shared management image has reserved labels. Use an ordinary
+    # workload image already present in the engine, with pulls disabled.
+    $reference = 'alpine:3'
+    $evidence.composeImage = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $reference)
+    if ($evidence.composeImage -cnotmatch '^sha256:[0-9a-f]{64}$') { throw 'No Alpine workload image ID' }
     $composeProject = "acceptance-$nonce"
     $manifest = @"
 name: $composeProject
@@ -381,18 +571,21 @@ services:
     cap_drop: [ALL]
     user: '1000:1000'
     labels:
-      ${workloadOwner}: $($entry.record.id)
-      ${testLabel}: $nonce
+      ${composeLabel}: $nonce
     entrypoint: [/bin/sh, -ec]
-    command: ['cat /fixture/source > /fixture/result']
+    command: ['cat /fixture/source /absolute/source > /fixture/result']
     volumes:
       - type: bind
         source: ./acceptance-bind
         target: /fixture
         bind:
           create_host_path: false
+      - type: bind
+        source: $root/projects/acceptance-absolute
+        target: /absolute
+        read_only: true
 "@
-    Guest @('/bin/sh', '-ec', 'umask 077; mkdir acceptance-bind; printf %s "$1" > acceptance-bind/source; printf "%s\n" "$2" > acceptance.yml', 'sh', $nonce, $manifest) | Out-Null
+    Guest @('/bin/sh', '-ec', 'umask 077; mkdir acceptance-bind acceptance-absolute; printf %s "$1" > acceptance-bind/source; printf %s "$1" > acceptance-absolute/source; printf "%s\n" "$2" > acceptance.yml', 'sh', $nonce, $manifest) | Out-Null
     # Record the normalized fixture model without touching the daemon. If
     # the guard refuses it, the renderer and engine checks can be told apart.
     $rendered = Guest @('/usr/bin/env', '-i', 'HOME=/nonexistent', 'PATH=/usr/bin:/bin',
@@ -402,10 +595,6 @@ services:
         '--file', 'acceptance.yml', 'config', '--no-interpolate', '--format', 'json')
     if ($rendered.Length -gt 16KB) { throw 'Normalized Compose fixture is unexpectedly large' }
     [IO.File]::WriteAllText((Join-Path $stage 'compose-config.json'), $rendered)
-    if (!$Sidecar) {
-        Type-Chat 1 'acceptance-compose'
-        Require-AcceptanceComposeApproval $chats[0]
-    }
     # Record the daemon's create event, never infer an ID from a container
     # name. The project creates no network, image or volume of its own.
     $evidence.composeSince = [DateTimeOffset]::UtcNow.AddSeconds(-5).ToUnixTimeSeconds()
@@ -413,8 +602,9 @@ services:
     Assert-Engine
     Guest @('/usr/bin/docker', 'compose', '-f', 'acceptance.yml', 'up', '--no-build', '--pull', 'never') 60 | Out-Null
     Save-AcceptanceWorkloadReceipt -Required
-    if ((Guest @('/usr/bin/cat', "$root/work/acceptance-bind/result")) -cne $nonce) { throw 'Compose child did not copy the bind nonce' }
-    Record-Acceptance 'composeReadWriteBind'
+    if ((Guest @('/usr/bin/cat', "$root/projects/acceptance-bind/result")) -cne "$nonce$nonce") { throw 'Compose child did not read both project binds' }
+    Record-Acceptance 'composeRelativeAndAbsoluteProjectsBinds'
+    Remove-AcceptanceWorkload -KeepReceipt
 }
 
 function Get-GuestControlProcess {
@@ -436,7 +626,7 @@ function Assert-CorelessReplacement($Updated) {
         $delivery = (Driver @('SettingsDelivery', $Updated.record.id)).result
         $delivery.state.status -ceq 'applied' -and (Docker-Checked $inspectArgs) -ceq 'live'
     } 90
-    $guestSettings = Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json
+    $guestSettings = Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json
     if ($guestSettings.maxHelpers -ne 9) { throw 'Replacement started with stale settings' }
     Record-Acceptance 'seededDiscovery'
     $null = Driver @('WindDown', $Updated.record.id)
@@ -462,15 +652,34 @@ function Assert-CorelessReplacement($Updated) {
     }
 }
 
-function Invoke-AcceptanceLifecycle([string[]]$Actions) {
+function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) {
     foreach ($action in $Actions) {
         $success = "drive: environment_$action succeeded"
+        $busy = "environment_${action}: another Docker environment operation is in progress"
         $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
-        Drive @("environment $action $name")
+        $observed = @{ busy = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count }
+        $steps = @("environment $action $name")
+        if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
+        Drive $steps
+        if ($CloseSettings) {
+            Drive @('panel close')
+            Expect-Drive 'panels' 'no panel up'
+        }
         Until "$action to complete successfully" {
-            @(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before
+            if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
+            $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
+            if ($now -gt $observed.busy -and !$CloseSettings) {
+                # The guest monitor can briefly own the operation lock after
+                # replacement. Let the test window read the latest row again.
+                $observed.busy = $now
+                Drive @('panel close', 'panel settings')
+                Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
+                Drive $steps
+            }
+            $false
         } 120
         $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
+        if ($CloseSettings) { Drive @('panel settings') }
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
         $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
         Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
@@ -485,16 +694,16 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions) {
     }
 }
 
-function Assert-GuestTemplates([string]$Effort) {
+function Assert-GuestSettingsIsolated {
+    Until 'shared Luna settings to settle' {
+        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
+        $delivery.state.status -ceq 'applied' -and $delivery.desired.hash -ceq $delivery.applied.hash
+    } 60
     $claudeFile = "$($fixtureAccounts.claude)/settings.json"
     $codexFile = "$($fixtureAccounts.codex)/config.toml"
-    Until "both fake accounts to receive $Effort effort" {
-        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
-        if ($delivery.state.status -cne 'applied' -or $delivery.desired.hash -cne $delivery.applied.hash) { return $false }
-        $check = 'test -f "$1" && test -f "$2" && grep -q "$3" "$1" && grep -q "$3" "$2" && echo ready || echo waiting'
-        (Guest @('/bin/sh', '-c', $check, 'sh', $claudeFile, $codexFile, $Effort)) -ceq 'ready'
-    } 60
-    Record-Acceptance "providerTemplates-$Effort"
+    $check = 'for file; do if test -f "$file" && grep -q "native-parent-fixture" "$file"; then exit 1; fi; done'
+    Guest @('/bin/sh', '-ec', $check, 'sh', $claudeFile, $codexFile) | Out-Null
+    Record-Acceptance 'providerSettingsIsolated'
 }
 
 # Only the disposable test build registers this caller. Require a dry
@@ -534,8 +743,8 @@ function Assert-GuestPower {
 function Invoke-AcceptanceChats {
     Until 'one persistent guest control relay' { @(Get-GuestControlProcess).Count -eq 1 } 60
     $controlProcess = Get-GuestControlProcess
-    $guestSettings = Guest @('/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json
-    $guestLog = Guest @('/usr/bin/cat', "$root/luna/luna.log")
+    $guestSettings = Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json
+    $guestLog = Guest @('/usr/bin/cat', "$root/.luna/luna.log")
     $verified = $guestLog.IndexOf('verified guest settings before restore, max helpers 7', [StringComparison]::Ordinal)
     if ($guestSettings.maxHelpers -ne 7 -or $verified -lt 0 -or
         $guestLog.IndexOf('starting luna core', [StringComparison]::Ordinal) -le $verified) {
@@ -546,12 +755,26 @@ function Invoke-AcceptanceChats {
     Until 'guest applied the live settings revision' {
         $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
         $delivery.state.status -ceq 'applied' -and $delivery.desired.hash -ceq $delivery.applied.hash -and
-            (Guest @('/usr/bin/cat', "$root/luna/settings.json") | ConvertFrom-Json).maxHelpers -eq 9
+            (Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json).maxHelpers -eq 9
     } 60
     Record-Acceptance 'liveSettings'
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
+    $node = Join-Path $stage 'tools-node.tar.xz'
+    $guestNode = "$root/projects/tools-node.tar.xz"
+    try {
+        Save-EnvImageTestNode $node | Out-Null
+        Docker-Checked @('cp', $node, "${id}:$guestNode") 60 | Out-Null
+        $toolsTest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'env-image-tools.test.sh') -Raw
+        Guest @('/bin/sh', '-c', $toolsTest, 'tools-test', 'setup-path', $guestNode) 60 | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $node -ErrorAction SilentlyContinue
+        Guest @('/usr/bin/rm', '-f', '--', $guestNode) | Out-Null
+    }
+    $versions = Guest @('/bin/bash', '--login', '-ec',
+        'test "$(id -un)" = agent; for tool in node pnpm python uv go cargo gh mise; do case "$tool" in go) go version;; *) "$tool" --version;; esac; done') 60
+    Record-Acceptance 'agentShellToolchain' ($versions -split "`n")
     # Keep both panes on the board through reattachment so each is laid out
     # and can receive its own repaint resize when the target comes back.
     Drive @('put 1 1', 'put 2 2')
@@ -563,7 +786,9 @@ function Invoke-AcceptanceChats {
     for ($i = 0; $i -lt 2; $i++) {
         $chat = $chats[$i]
         $row = $i + 1
-        if ($chat.account -cne $fixtureAccounts[$chat.provider] -or $chat.cwd -cne "$root/work") { throw 'Chat used an unexpected account or work path' }
+        $folder = if ($chat.provider -ceq 'claude') { "$root/projects" } else { "$root/projects/acceptance-folder" }
+        if ($chat.account -cne $fixtureAccounts[$chat.provider] -or $chat.cwd -cne $folder) { throw 'Chat used an unexpected account or project folder' }
+        Record-Acceptance "$($chat.provider)ChatFolder" $chat.cwd
         Guest @('/bin/sh', '-ec', 'umask 077; kill -0 "$1"; printf %s "$2" > "$3/acceptance-sentinel"', 'sh', "$($chat.pid)", $nonce, $chat.account) | Out-Null
         Observe @{ op = 'arm'; id = $chat.id } | Out-Null
         Until 'Luna composer and conversation reader' {
@@ -575,8 +800,17 @@ function Invoke-AcceptanceChats {
         # This wait runs outside a real caller turn. Run it before the
         # first prompt so a late Codex activity sample cannot publish
         # the previous turn's end during the wait and signal a dropped call.
-        Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
+        Observe @{ op = 'helper'; id = $chat.id } 60 | Out-Null
         Record-Acceptance "$($chat.provider)HelperTurn"
+        if ($chat.provider -ceq 'codex') {
+            Type-Chat $row 'acceptance-project-hook'
+            Until 'Codex fake checked the project hook grant' {
+                (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-PROJECT-HOOK' }).screen
+            }
+            Record-Acceptance 'individualCodexProjectHookInChatAndHelper'
+        }
+        Type-Chat $row 'acceptance-tools-path'
+        Until 'guest chat tool PATH' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-TOOLS-PATH' }).screen }
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
         $markers += "LUNA-FAKE-SCROLL $($chat.id)"
@@ -612,22 +846,16 @@ function Invoke-AcceptanceChats {
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
-    $edit = Join-Path $fixtureSkill 'edited.txt'
-    $laidOut = Join-Path $stage 'accounts/anthropic/native-fake/skills/acceptance-review/edited.txt'
-    if ((Guest @('/usr/bin/cat', "$root/library/skills/acceptance-review/edited.txt")) -cne 'guest helper edit') {
-        throw 'A guest helper did not edit the seeded skill'
+    Assert-AcceptanceAttachments $chats[0]
+    Type-Chat 1 'acceptance-library-proposal'
+    Until 'guest MCP proposal receipt' {
+        (Observe @{ op = 'inspect'; id = $chats[0].id; marker = 'LUNA-FAKE-LIBRARY-PROPOSED' }).screen
     }
-    Drive @('panel library', 'library-incoming')
-    Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 90
-    if ((Test-Path -LiteralPath $edit) -or (Test-Path -LiteralPath $laidOut)) { throw 'A staged return changed This PC before a click' }
-    Drive @('library-accept skills/acceptance-review')
-    Until 'Library return accepted and laid out' {
-        (Test-Path -LiteralPath $laidOut) -and [IO.File]::ReadAllText($edit) -ceq 'guest helper edit' -and
-            [IO.File]::ReadAllText($laidOut) -ceq 'guest helper edit'
-    } 40
-    Record-Acceptance 'libraryStagedUntilWindowAcceptance'
-    Drive @('panel close')
-    if (!$Sidecar) { Invoke-AcceptanceBind }
+    if ((Guest @('/usr/bin/cat', "$root/library/skills/acceptance-review/edited.txt")) -cne 'guest MCP proposal') {
+        throw 'The guest MCP proposal did not edit the seeded skill'
+    }
+    Assert-LibraryPropagation
+    Invoke-AcceptanceBind
     Assert-GuestPower
 
     # Scroll each marker off screen before asking the CLI to repaint on resize.
@@ -699,7 +927,7 @@ function Invoke-AcceptanceChats {
     Drive @('unseat 3', "board-target $name")
     Record-Acceptance 'mixedBoardNativeAndGuestPanes'
     Expect-Drive 'links' "This PC Up, $name Up"
-    Expect-Drive 'dump' "$seats.*chats 2 folders 1"
+    Expect-Drive 'dump' "$seats.*chats 2 folders 2"
     $again = (Driver @('status', $entry.record.id)).welcome
     if ($again.pid -ne $guestBefore.pid -or $again.started -ne $guestBefore.started -or $again.sessions -ne 2) { throw 'Guest core was replaced' }
     $reattached = @(Observe @{ op = 'list' } | Sort-Object provider)
@@ -714,16 +942,14 @@ function Invoke-AcceptanceChats {
     }
     Record-Acceptance 'scrollbackAfterNativePane' $markers
     if ((@(Get-GuestControlProcess) -join ',') -cne $controlProcess) { throw 'The UI reconnect replaced guest control' }
-    # Change only provider files. Both running CLIs keep their original
-    # copies until exit. A revision must identify both waiting accounts.
-    [IO.File]::WriteAllText($claudeTemplate, '{"effortLevel":"high"}')
-    [IO.File]::WriteAllText($codexTemplate, 'model_reasoning_effort = "high"')
-    Until 'both active accounts to defer the template edit' {
-        $delivery = (Driver @('SettingsDelivery', $entry.record.id)).result
-        $delivery.state.status -ceq 'pending' -and $delivery.accounts.pending -ccontains 'claude/claude-fake' -and
-            $delivery.accounts.pending -ccontains 'codex/codex-fake'
-    } 60
-    Record-Acceptance 'providerTemplatesBusy'
+    # Provider-only edits do not create a shared settings revision.
+    $revision = (Driver @('SettingsDelivery', $entry.record.id)).result.desired.hash
+    [IO.File]::WriteAllText($claudeParentFile, '{"model":"native-parent-fixture","effortLevel":"high"}')
+    [IO.File]::WriteAllText($codexParentFile, "model = 'native-parent-fixture'")
+    if ((Driver @('SettingsDelivery', $entry.record.id)).result.desired.hash -cne $revision) {
+        throw 'A native account edit changed shared settings delivery'
+    }
+    Assert-GuestSettingsIsolated
     Record-Acceptance 'persistentControlRelay' $controlProcess
     Record-Acceptance 'mixedBoardAndRepaintedLiveSessions' @{ pid = $again.pid; started = $again.started }
     $chats
@@ -744,7 +970,7 @@ function Assert-AcceptanceExit {
         Guest @('/bin/sh', '-ec', $check, 'sh', $chat.account, "$($chat.pid)", $expected) | Out-Null
     }
     Until 'zero remaining guest session work' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
-    Assert-GuestTemplates 'high'
+    Assert-GuestSettingsIsolated
     Record-Acceptance 'exitsAndTranscriptFiles'
 }
 
@@ -761,12 +987,12 @@ function Invoke-ProviderProbe {
     }
     Assert-Engine
     $null = Assert-Container $id $entry.record.id 'container'
-    $codexAccount = "$root/luna/accounts/openai/acceptance-codex"
+    $codexAccount = "$root/.luna/accounts/openai/acceptance-codex"
     Guest @('/bin/sh', '-ec', 'test -d "$1" && test ! -L "$1" && test ! -e "$1/auth.json"', 'sh', $codexAccount) | Out-Null
     # Keep process arguments in the guest. Only the result goes into the evidence.
-    $codexState = Guest @('/usr/bin/cat', "$root/luna/codex-cli/state.json") | ConvertFrom-Json
+    $codexState = Guest @('/usr/bin/cat', "$root/.luna/codex-cli/state.json") | ConvertFrom-Json
     if ($codexState.current.dir -cnotmatch '^[0-9][0-9a-z.~_-]{0,80}$') { throw 'Could not identify the managed guest Codex executable' }
-    $codexExe = "$root/luna/codex-cli/versions/$($codexState.current.dir)/bin/codex"
+    $codexExe = "$root/.luna/codex-cli/versions/$($codexState.current.dir)/bin/codex"
     $checkLogin = 'ps -ww -eo args= | grep -Fxq -- "$1 login --device-auth" || { echo "Expected guest codex login --device-auth" >&2; exit 1; }'
     Guest @('/bin/sh', '-ec', $checkLogin, 'sh', $codexExe) | Out-Null
     Record-Acceptance 'codexDeviceLogin'
@@ -774,14 +1000,14 @@ function Invoke-ProviderProbe {
         Start-ProbeChats
     } else {
         Write-Host 'Open the link from the Codex pane in your browser and enter its one-time code there within 15 minutes. Do not share the code.'
-        Write-Host "After authorizing Codex, start one chat per throwaway account in $root/work. Enable Luna tools in both chats."
+        Write-Host "After authorizing Codex, start one chat per throwaway account in $root/projects. Enable Luna tools in both chats."
         if ((Read-Host 'Type ready after both signed-in guest chats show their prompts, or stop to abort') -cne 'ready') { throw 'Provider probe canceled' }
     }
     $live = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($live.Count -ne 2 -or $live[0].provider -cne 'claude' -or $live[1].provider -cne 'codex') { throw 'Expected one active chat per provider' }
     foreach ($chat in $live) {
-        $account = if ($chat.provider -ceq 'codex') { $codexAccount } else { "$root/luna/accounts/anthropic/acceptance-claude" }
-        if ($chat.cwd -cne "$root/work" -or $chat.account -cne $account) { throw 'Probe did not use guest-local work and the named throwaway accounts' }
+        $account = if ($chat.provider -ceq 'codex') { $codexAccount } else { "$root/.luna/accounts/anthropic/acceptance-claude" }
+        if ($chat.cwd -cne "$root/projects" -or $chat.account -cne $account) { throw 'Probe did not use guest-local work and the named throwaway accounts' }
         Observe @{ op = 'arm'; id = $chat.id } | Out-Null
         if ($BackgroundProbe) {
             Invoke-ProbeTurn $chat

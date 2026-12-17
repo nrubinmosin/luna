@@ -340,6 +340,7 @@ impl GuestLink {
         passes(&cmd, Lane::Call)?;
         let within = within.unwrap_or(LINK_WAIT);
         let started = Instant::now();
+        let paste_action = (cmd == "account_settings_paste").then(|| args["action"].as_str().unwrap_or("").to_owned());
         let (conn, requested) = {
             let slot = self.lock();
             if cmd == "docker_guard_answer" {
@@ -357,7 +358,11 @@ impl GuestLink {
         if !self.lock().conn.as_ref().is_some_and(|active| Arc::ptr_eq(active, &conn)) || conn.ended() {
             return Err("the core attachment changed".into());
         }
-        if !luna_window::guest_wire::valid_reply(&cmd, &value) {
+        let valid = match paste_action {
+            Some(action) => luna_window::guest_wire::valid_paste_reply(&action, &value),
+            None => luna_window::guest_wire::valid_reply(&cmd, &value),
+        };
+        if !valid {
             return Err(format!("invalid reply to {cmd} from the environment core"));
         }
         Ok(value)
@@ -495,6 +500,61 @@ mod tests {
 
     fn guest_connection(link: &GuestLink) -> Arc<Conn> {
         Conn::on_target(std::io::sink(), super::super::OUT_MAX, None, Target::Docker(link.id.clone()), Some("a".repeat(32)), false)
+    }
+
+    #[test]
+    fn paste_crosses_the_real_guest_request_and_reply_validator_in_both_directions() {
+        use serde_json::json;
+        struct Wire(std::sync::mpsc::Sender<Vec<u8>>);
+        impl std::io::Write for Wire {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.send(data.to_vec()).unwrap();
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let link = link();
+        let deliver = |_, _: &str, _, _| true;
+        let (bytes, wire) = std::sync::mpsc::channel();
+        let conn = Conn::on_target(Wire(bytes), super::super::OUT_MAX, None, Target::Docker(link.id.clone()), Some("a".repeat(32)), false);
+        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&conn), &deliver));
+        let ask = |cmd: &str, args: Value, respond: &dyn Fn(Value) -> Value| {
+            std::thread::scope(|scope| {
+                let request = scope.spawn(|| link.request(&link.binding(1), cmd.into(), args, Some(Duration::from_secs(3))));
+                let frame = wire.recv_timeout(Duration::from_secs(3)).unwrap();
+                let (kind, req) = ipc::read_frame(&mut frame.as_slice()).unwrap();
+                assert_eq!(kind, ipc::REQ);
+                let req: Req = serde_json::from_slice(&req).unwrap();
+                assert_eq!(req.cmd, cmd);
+                let response = ipc::encode(ipc::RES, &ipc::Res { id: req.id, ok: Some(respond(req.args)), err: None }).unwrap();
+                read(&mut response.as_slice(), &conn, &link.id, 1, &deliver);
+                request.join().unwrap()
+            })
+        };
+        for source_guest in [false, true] {
+            crate::account_settings::paste::transfer_between_accounts(source_guest, |args, respond| {
+                ask("account_settings_paste", args, respond).unwrap()
+            });
+        }
+        let ask = |cmd, args, reply: Value| ask(cmd, args, &|_| reply.clone());
+        assert!(ask("account_settings_paste", json!({"action":"select"}), json!(true)).is_err());
+        assert!(ask(
+            "account_settings_paste",
+            json!({"action":"preview"}),
+            json!({"revision":"a".repeat(64),"rows":[
+                {"key":["hooks"],"value":null,"empty_table":false,"hidden":false,"review":false,"reason":null}
+            ]})
+        )
+        .is_err());
+        for cmd in ["set_settings_parent", "set_settings_sync_on_start"] {
+            assert!(ask(cmd, json!({}), json!({"claude":null,"codex":"main","onStart":true})).is_ok());
+            assert!(ask(cmd, json!({}), json!({"claude":null,"codex":"main","onStart":"yes"})).is_err());
+        }
+        assert!(ask("sync_settings_now", json!({}), json!({"synced":["main"],"failed":[]})).is_ok());
+        assert!(ask("sync_settings_now", json!({}), json!({"synced":["main"],"failed":null})).is_err());
+        link.close();
     }
 
     #[test]

@@ -32,6 +32,21 @@ fn owns_desktop(cmd: &str) -> bool {
             | "open_pane_folder"
             | "pane_repository"
             | "library_open"
+            | "library_overview"
+            | "library_sync"
+            | "library_set_source"
+            | "library_set_folder"
+            | "library_system_reset"
+            | "library_new_skill"
+            | "library_delete_skill"
+            | "library_new_instructions"
+            | "library_rename_instructions"
+            | "library_delete_instructions"
+            | "library_read"
+            | "library_write_checked"
+            | "library_check_system"
+            | "library_system_compare"
+            | "library_rename_skill"
             | "update_check"
             | "update_download"
             | "update_install"
@@ -77,7 +92,7 @@ impl Guest {
                 let timeout = match cmd {
                     luna_window::cmd::SESSIONS_META => Some(luna_window::workspace::POLL_TIMEOUT),
                     luna_window::status::cmd::ORPHAN_SESSIONS => Some(luna_window::status::SCAN_TIMEOUT),
-                    luna_window::cmd::FOLDER_CHILDREN => Some(std::time::Duration::from_secs(5)),
+                    luna_window::cmd::FOLDER_CHILDREN | luna_window::cmd::PROJECT_FOLDER_CREATE => Some(std::time::Duration::from_secs(5)),
                     _ => None,
                 };
                 let call = |args| (self.request)(origin, cmd.to_owned(), args, timeout);

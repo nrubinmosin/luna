@@ -9,20 +9,25 @@ own role and note texts.
 ## Edits from Docker environments
 
 This PC owns the Library. Every environment gets an editable copy in
-`library` beside `work` in its volume. A helper can work in a skill's
-folder there. An edit takes effect in that environment, even offline.
+`/home/agent/library`, beside the separately mounted `~/projects`.
+A helper can work in a skill's folder there. An edit or
+[MCP proposal](#proposals-from-sessions) takes effect in its originating
+environment, even offline.
 Luna checks for edits when turns and sessions end, on connection, before
 layout and about once a minute. Changes on This PC reach clean items in
 connected environments automatically. Refresh older guest builds first.
 
 Open **Library → Review** on This PC to see incoming edits. Check the
-environment, the item and the diff. Guest text may include instructions
+target, the item and the diff. Guest text may include instructions
 you did not write. The unit of review is the whole skill folder, one
 instructions file or one system text. Luna lists every changed path, size and
 SHA-256 before the text. Select **More** to see the rest. Accept stays
 disabled until you reach the last page and check each binary file.
 Luna shows both versions of changed text, including UTF-16 with a byte
 order mark. It escapes invisible formatting characters.
+If the edit is replaced while you are reading it, open the new version
+and read through its last page before deciding. New requests are marked in
+the list without moving the open edit.
 
 - **Accept** replaces that item on This PC, lays it out here and sends it
   to other environments. A conflict means This PC changed since the guest
@@ -53,6 +58,37 @@ This PC. If Luna cannot read or save them, it keeps the volume. Repair
 the problem and retry. Choosing **Discard unsaved Library edits** skips
 this protection and deletes the volume. Deleting a volume in Docker
 Desktop also bypasses this protection.
+
+## Proposals from sessions
+
+A chat with **Luna tools** or a lead can list its target's Library with
+`luna_library_list`, including roles, the current versions and any pending
+edits. Excluded items show a reason. `luna_library_get` gives the file names
+and sizes and reads one file at a time. It starts with `SKILL.md`, the named
+instructions file, or the system override's `TEXT.md`. The output gives
+only the name and size for binary files or files larger than 60,000 bytes.
+An excluded item has no version. System texts bundled in Luna have no
+Library file until you add an override.
+
+With `luna_library_propose`, a session sends the version it read and only
+the files it wants to change. A new item has no base version. An edit that
+has fallen behind must be made again against the current version. A
+session can have up to eight proposals awaiting review per target.
+
+On This PC, a proposal goes straight to **Library → Review**. In an
+environment, it changes that environment's working copy at once and goes
+through the same exchange as a direct file edit. An environment proposal
+writes only its changed files. Deleting an item there removes its Library
+files and preserves local metadata such as `.git`. Deliveries and Reject
+also preserve that metadata in the environment. The inbox holds up to
+16 MiB of staged file content per target.
+Review shows the target and up to eight contributing sessions with their
+reasons as untrusted text. It labels names reported by an environment,
+counts further authors, and marks direct file edits. Returning an item to
+its base withdraws the pending row.
+Proposals survive the session and a Luna restart. Accept or reject them using the same Review
+controls as edits from an environment. Only **Accept** applies a proposal
+to This PC and lets it reach other environments.
 
 ## Where things go
 

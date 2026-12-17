@@ -46,9 +46,6 @@ pub(crate) struct RecoveryOffer {
 }
 
 pub(crate) struct Row {
-    pub archived: bool,
-    pub archive_ready: bool,
-    pub blockers: Option<String>,
     pub record: EnvironmentRecord,
     pub supported: bool,
     pub needs_seed_refresh: bool,
@@ -56,6 +53,7 @@ pub(crate) struct Row {
     pub removing: bool,
     pub status: &'static str,
     pub removable: bool,
+    pub forget_resources: Option<Vec<String>>,
     pub recovery: Option<RecoveryOffer>,
     pub provisioning: Option<Provisioning>,
 }
@@ -63,8 +61,7 @@ pub(crate) struct Row {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Provisioning {
-    IncompleteLegacy,
-    IncompleteCopy,
+    LegacyLayout,
     RetryCreation,
     MissingReceipt,
     WrongVolume,
@@ -77,7 +74,7 @@ pub(crate) enum Provisioning {
 pub(crate) const MAINTENANCE_VERSION: u32 = 1;
 pub(super) const INSTALLER_LABEL: &str = "io.github.nrubinmosin.luna.installer-contract";
 pub(super) const INSTALLER_VERSION: &str = "1";
-pub(super) const RECREATE: &str = "This environment must be recreated to support image updates.";
+pub(super) const RECREATE: &str = "Remove this environment and create it again to enable updates.";
 
 pub(super) fn guest_supports(id: &EnvironmentId, welcome: &crate::ipc::Welcome) -> bool {
     welcome.maintenance == MAINTENANCE_VERSION && welcome.guest.as_ref() == Some(&crate::ipc::GuestIdentity::expected(id.clone().into()))
@@ -230,11 +227,24 @@ impl Maintenance {
         Ok(Self { _seal: seal, _commands: commands, _closing: closing, _starting: starting, _leaving: leaving })
     }
 
-    pub fn stop(self) -> Result<(), String> {
+    pub fn for_stop(dir: &std::path::Path) -> Result<Self, String> {
+        let held = Self::take(dir)?;
+        if crate::core_volume::root().is_some() {
+            Self::prepare_process_scan()?;
+            guest_anchor()?;
+        }
+        Ok(held)
+    }
+
+    fn prepare_process_scan() -> Result<(), String> {
         if !crate::keeper::retire_idle_keeper(std::time::Duration::from_secs(2)) {
             return Err(BUSY.into());
         }
-        super::inspect::no_ties(&crate::paths::data_dir()).map_err(|_| BUSY)?;
+        super::inspect::no_ties(&crate::paths::data_dir()).map_err(|_| BUSY.into())
+    }
+
+    pub fn stop(self) -> Result<(), String> {
+        Self::prepare_process_scan()?;
         crate::agents::save_chats();
         crate::background::save();
         stop_container(Stop::Live)?;
@@ -317,6 +327,7 @@ impl Drop for IdleSeal {
 }
 
 pub(super) const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
+pub(super) const OUTSIDE_WORK: &str = "A process outside Luna's sessions is still running: ";
 
 #[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
@@ -358,6 +369,28 @@ fn unverified_process(e: std::io::Error) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn guest_ancestors(path: &std::path::Path) -> impl Iterator<Item = u32> {
+    fn parent(path: &std::path::Path) -> Option<u32> {
+        let stat = std::fs::read_to_string(path.join("stat")).ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok().filter(|pid| *pid > 1)
+    }
+    std::iter::successors(parent(path), |pid| parent(std::path::Path::new(&format!("/proc/{pid}")))).take(32)
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_process(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut env = Vec::new();
+    // Read the exec environment, including for a surviving child reparented to init.
+    std::fs::File::open(path.join("environ")).and_then(|f| f.take(128 * 1024).read_to_end(&mut env)).is_ok() && has_terminal_mark(&env)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn has_terminal_mark(env: &[u8]) -> bool {
+    env.split_inclusive(|&byte| byte == 0).any(|entry| entry.strip_suffix(&[0]) == Some(super::process::TERMINAL_MARK.as_bytes()))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn inspect_guest_process(
     pid: u32,
     path: &std::path::Path,
@@ -388,8 +421,15 @@ pub(crate) fn inspect_guest_process(
     {
         *anchor = Some(fd);
         Ok(())
+    } else if verify_guest_relay(core, &exe, &argv).is_ok()
+        || terminal_process(path)
+        || guest_ancestors(path).any(|parent| terminal_process(Path::new(&format!("/proc/{parent}"))))
+    {
+        Ok(())
     } else {
-        verify_guest_relay(core, &exe, &argv)
+        let program = exe.file_name().unwrap_or(exe.as_os_str()).to_string_lossy();
+        let name: String = program.chars().take(24).flat_map(char::escape_default).collect();
+        Err(format!("{OUTSIDE_WORK}{name}. Close it and retry."))
     }
 }
 
@@ -405,6 +445,58 @@ fn verify_guest_relay(core: &std::path::Path, exe: &std::path::Path, argv: &[u8]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminal_mark_admits_the_shell_its_child_and_a_reparented_survivor() {
+        use std::{
+            io::BufRead,
+            path::PathBuf,
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let mut shell = Command::new("/bin/sh")
+            .args(["-c", "/usr/bin/sleep 8 & marked=$!; env -u LUNA_TERMINAL /usr/bin/sleep 8 & echo \"$marked $!\"; read -r line"])
+            .env("LUNA_TERMINAL", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = shell.stdin.take();
+        let parent = shell.id();
+        let pids = std::io::BufReader::new(shell.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+        let children: Vec<u32> = pids.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+        let proc = |pid| PathBuf::from(format!("/proc/{pid}"));
+        let check = |pid| inspect_guest_process(pid, &proc(pid), &std::env::current_exe().unwrap(), "", &mut None);
+        let until = Instant::now() + Duration::from_secs(3);
+        for &pid in &children {
+            while !std::fs::read_link(proc(pid).join("exe")).is_ok_and(|exe| exe == std::path::Path::new("/usr/bin/sleep")) {
+                assert!(Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(terminal_process(&proc(parent)));
+        assert!(!terminal_process(&proc(children[1])));
+        for pid in [parent, children[0], children[1]] {
+            assert!(check(pid).is_ok());
+        }
+        drop(input);
+        shell.wait().unwrap();
+        assert!(!guest_ancestors(&proc(children[0])).any(|pid| pid == parent));
+        assert!(terminal_process(&proc(children[0])));
+        assert!(check(children[0]).is_ok());
+        assert!(check(children[1]).unwrap_err().starts_with(OUTSIDE_WORK));
+        // The two short-lived sleeps are reaped by the test container's init.
+    }
+
+    #[test]
+    fn terminal_mark_requires_a_complete_environment_entry() {
+        assert!(has_terminal_mark(b"HOME=/home/agent\0LUNA_TERMINAL=1\0"));
+        for env in [&b"LUNA_TERMINAL=1"[..], b"OTHER=LUNA_TERMINAL=1\0", b"LUNA_TERMINAL=10\0", b"LUNA_TERMINAL=0\0"] {
+            assert!(!has_terminal_mark(env));
+        }
+    }
 
     #[test]
     fn guest_maintenance_refuses_late_requests_and_reopens_on_abort() {

@@ -18,14 +18,29 @@
 //! `renameat` (`renameat2(RENAME_NOREPLACE)` on Linux, `renameatx_np`'s
 //! `RENAME_EXCL` on macOS, `linkat` elsewhere, where nothing may be
 //! replaced) and `unlinkat` on the descriptors; a removal never crosses into
-//! another device (`st_dev`), a mount inside the tree. A mount is found by its
-//! device alone: a bind mount of another tree on the same device is not seen,
-//! and a removal descends into it. Luna ships no Linux build and bind mounts
-//! are rare on macOS, so no mount table is read for it (threat model, B5).
+//! another device (`st_dev`). On Linux it also checks mount IDs on open
+//! directories, including bind mounts on the same device.
 
 use std::fs::File;
 use std::io;
 use std::path::Path;
+
+#[cfg(target_os = "linux")]
+fn mount(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut stat = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    // SAFETY: the live descriptor identifies the directory and stat
+    // points to writable memory for the result.
+    if unsafe { libc::statx(file.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH, libc::STATX_MNT_ID, stat.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statx succeeded and initialized the output.
+    let stat = unsafe { stat.assume_init() };
+    if stat.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::other("mount identity unavailable"));
+    }
+    Ok(stat.stx_mnt_id)
+}
 
 fn settings_temp(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix)
@@ -198,6 +213,12 @@ impl Dir {
         self.walk_child(name, true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_directory(&self, name: &str) -> io::Result<()> {
+        one_name(name)?;
+        sys::create_directory(&self.file, name)
+    }
+
     /// Enumerate the admitted Linux directory, not its former pathname.
     /// Cap the scan even when no entry makes it into the folder picker.
     #[cfg(target_os = "linux")]
@@ -288,6 +309,16 @@ impl Dir {
         Ok(sys::device(&self.file)? == sys::device(&other.file)?)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_mount(&self, other: &Self) -> io::Result<bool> {
+        Ok(mount(&self.file)? == mount(&other.file)?)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn same_mount(&self, other: &Self) -> io::Result<bool> {
+        self.same_device(other)
+    }
+
     /// The folder `name` in this one, opened as itself (a link or any other
     /// reparse point there refused), made where `make` and it is not there;
     /// None where it is not there and not made.
@@ -314,6 +345,22 @@ impl Dir {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn private_child(&self, name: &str, make: bool) -> io::Result<Option<Dir>> {
+        one_name(name)?;
+        let Some(file) = sys::private_child(&self.file, name, make)? else { return Ok(None) };
+        let child = Dir { file };
+        if !self.same_mount(&child)? {
+            return Err(not_plain(name));
+        }
+        Ok(Some(child))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn modified(&self) -> io::Result<std::time::SystemTime> {
+        self.file.metadata()?.modified()
+    }
+
     pub(crate) fn entries(&self) -> io::Result<Vec<(String, EntryKind)>> {
         sys::entries(&self.file)
     }
@@ -323,6 +370,43 @@ impl Dir {
     #[cfg(target_os = "linux")]
     pub(crate) fn named_directories(&self, accepts: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
         sys::named_directories(&self.file, accepts)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn child_names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        sys::child_names(&self.file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attachment_bytes(&self) -> io::Result<u64> {
+        sys::attachment_bytes(&self.file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attachment_child(&self, name: &str) -> io::Result<Option<Dir>> {
+        one_name(name)?;
+        let Some(file) = sys::attachment_child(&self.file, name)? else { return Ok(None) };
+        let dir = Dir { file };
+        if !self.same_mount(&dir)? {
+            return Err(not_plain(name));
+        }
+        Ok(Some(dir))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_attachment_tree(&self, name: &str, id: &str) -> io::Result<bool> {
+        let Some(dir) = self.attachment_child(name)? else { return Ok(false) };
+        if dir.id()? != id {
+            return Err(not_plain(name));
+        }
+        sys::restore_attachment_access(&dir.file)?;
+        self.remove_tree(name, Some(id))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn create_private_directory(&self, name: &str) -> io::Result<()> {
+        one_name(name)?;
+        sys::create_directory_mode(&self.file, name, 0o700)
     }
 
     /// The file `name` in this folder, opened as itself for reading and
@@ -401,6 +485,22 @@ impl Dir {
         if one_name(name).is_ok() {
             sys::remove_file(&self.file, file, name);
         }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn remove_empty_child(&self, name: &str, id: &str) -> io::Result<()> {
+        one_name(name)?;
+        let opened = sys::child_dir(&self.file, name, false, true)?;
+        sys::plain_dir(&opened)?;
+        if sys::id(&opened)? != id || sys::device(&self.file)? != sys::device(&opened)? {
+            return Err(not_plain(name));
+        }
+        sys::remove_empty_dir(&self.file, &opened, name)
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub(crate) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self { file: self.file.try_clone()? })
     }
 
     /// The folder `name` in this one and everything in it, removed as it is
@@ -885,6 +985,11 @@ mod sys {
         delete(&dir)
     }
 
+    #[cfg(test)]
+    pub fn remove_empty_dir(_parent: &File, dir: &File, _name: &str) -> io::Result<()> {
+        delete(dir)
+    }
+
     fn empty(dir: &File, top: u64) -> io::Result<()> {
         for (name, attrs) in list(dir)? {
             let shown = String::from_utf16_lossy(&name);
@@ -1044,6 +1149,17 @@ mod sys {
         own(unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn create_directory(parent: &File, name: &str) -> io::Result<()> {
+        create_directory_mode(parent, name, 0o777)
+    }
+
+    pub(super) fn create_directory_mode(parent: &File, name: &str, mode: libc::mode_t) -> io::Result<()> {
+        let name = c(name)?;
+        // SAFETY: the held directory's descriptor and a NUL-terminated component.
+        last(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) }, ())
+    }
+
     pub fn child_dir(parent: &File, name: &str, make: bool, _delete: bool) -> io::Result<File> {
         let name = c(name)?;
         if make {
@@ -1060,6 +1176,29 @@ mod sys {
 
     pub fn read_child(parent: &File, name: &str) -> io::Result<File> {
         open_dir_at(parent, &c(name)?)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_child(parent: &File, name: &str, make: bool) -> io::Result<Option<File>> {
+        let name = c(name)?;
+        // SAFETY: the live directory descriptor and a checked single name.
+        if make && unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        let dir = match open_dir_at(parent, &name) {
+            Ok(dir) => dir,
+            Err(error) if !make && error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let m = dir.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || crate::secret::has_unix_acl(&dir)? {
+            return Err(io::Error::other("The attachment directory is not private"));
+        }
+        Ok(Some(dir))
     }
 
     pub fn open_file(parent: &File, name: &str, access: super::FileAccess) -> io::Result<File> {
@@ -1316,10 +1455,79 @@ mod sys {
         Ok(out)
     }
 
-    /// Walks the tree `dir` is open on, each folder opened as itself and on
-    /// `top`'s device; removes what it walks where `remove`. Only a mount on
-    /// another device is refused: a bind mount on the same device looks like
-    /// any folder here (see the module's note).
+    #[cfg(target_os = "linux")]
+    pub(super) fn child_names(dir: &File) -> io::Result<Vec<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = File::open(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        Ok(list(&dir)?.into_iter().map(|name| std::ffi::OsString::from_vec(name.into_bytes())).collect())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn attachment_bytes(dir: &File) -> io::Result<u64> {
+        let dir = File::open(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+        attachment_bytes_here(&dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attachment_bytes_here(dir: &File) -> io::Result<u64> {
+        let mut bytes = 0u64;
+        for name in list(dir)? {
+            let st = lstat_at(dir, &name)?;
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => bytes = bytes.saturating_add(st.st_size.max(0) as u64),
+                libc::S_IFDIR => {
+                    let child = open_dir_at(dir, &name)?;
+                    check_mount(dir, &child, "")?;
+                    bytes = bytes.saturating_add(attachment_bytes_here(&child)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn attachment_child(dir: &File, name: &str) -> io::Result<Option<File>> {
+        let name = c(name)?;
+        match attachment_dir_at(dir, &name) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn attachment_dir_at(dir: &File, name: &CStr) -> io::Result<File> {
+        // SAFETY: the live directory and NUL-terminated name. O_PATH can
+        // hold a directory whose mode the agent made unreadable.
+        own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn restore_attachment_access(dir: &File) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let proc = format!("/proc/self/fd/{}", dir.as_raw_fd());
+        let mode = dir.metadata()?.mode();
+        if mode & 0o700 != 0o700 {
+            std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(mode | 0o700))?;
+        }
+        let read = File::open(proc)?;
+        for name in list(&read)? {
+            if lstat_at(&read, &name)?.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                let child = attachment_dir_at(&read, &name)?;
+                check_mount(&read, &child, "")?;
+                restore_attachment_access(&child)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_mount(parent: &File, child: &File, name: &str) -> io::Result<()> {
+        same_device(super::mount(parent)?, super::mount(child)?, name)
+    }
+
+    /// Walks the tree `dir` is open on and removes each entry where `remove`.
     // `dev_t` and `ino_t` are u64 on Linux, narrower elsewhere.
     #[allow(clippy::unnecessary_cast)]
     fn walk(dir: &File, top: u64, remove: bool) -> io::Result<()> {
@@ -1328,6 +1536,8 @@ mod sys {
             if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
                 same_device(top, st.st_dev as u64, &shown(&name))?;
                 let child = open_dir_at(dir, &name)?;
+                #[cfg(target_os = "linux")]
+                check_mount(dir, &child, &shown(&name))?;
                 // What was opened is what was looked at.
                 let m = child.metadata()?;
                 if m.dev() != st.st_dev as u64 || m.ino() != st.st_ino as u64 {
@@ -1357,6 +1567,8 @@ mod sys {
     /// the one emptied stays, empty.
     #[allow(clippy::unnecessary_cast)]
     pub fn remove_tree(parent: &File, dir: File, name: &str, top: u64) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        check_mount(parent, &dir, name)?;
         walk(&dir, top, false)?;
         walk(&dir, top, true)?;
         let held = dir.metadata()?;
@@ -1367,6 +1579,16 @@ mod sys {
             return Err(io::Error::other(format!("{} was replaced while it was removed; its contents went", shown(&name))));
         }
         // SAFETY: the held folder's descriptor and a NUL-terminated name.
+        last(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }, ())
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    pub fn remove_empty_dir(parent: &File, dir: &File, name: &str) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        check_mount(parent, dir, name)?;
+        check_dir_entry(parent, dir, name)?;
+        let name = c(name)?;
+        // SAFETY: parent is held and name is NUL-terminated. AT_REMOVEDIR cannot remove files or a nonempty directory.
         last(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) }, ())
     }
 }
@@ -1667,5 +1889,20 @@ mod tests {
     fn another_device_is_not_removed_into() {
         assert!(same_device(7, 7, "x").is_ok());
         assert!(same_device(7, 8, "mnt").unwrap_err().to_string().contains("mounted"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deletion_refuses_a_same_device_proc_bind_mount() {
+        let parent = File::open("/proc").unwrap();
+        let child = File::open("/proc/sys").unwrap();
+        assert_eq!(sys::device(&parent).unwrap(), sys::device(&child).unwrap());
+        // Docker mounts /proc/sys separately. Some native Linux
+        // installations expose it on the parent mount instead.
+        if mount(&parent).unwrap() != mount(&child).unwrap() {
+            assert!(sys::check_mount(&parent, &child, "sys").unwrap_err().to_string().contains("mounted"));
+        } else {
+            assert!(sys::check_mount(&File::open("/").unwrap(), &parent, "proc").is_err());
+        }
     }
 }

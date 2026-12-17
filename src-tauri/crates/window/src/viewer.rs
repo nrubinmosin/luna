@@ -321,6 +321,11 @@ impl Viewer {
 
     fn copy_path(&mut self, cx: &mut Context<Self>) {
         let Some(view) = &mut self.view else { return };
+        if view.scope.session_paths().is_guest() && view.path.chars().any(char::is_control) {
+            view.notice = Some("A path with control characters cannot be copied.".into());
+            cx.notify();
+            return;
+        }
         let copy = view.scope.write_clipboard_text(view.path.clone());
         let path = view.path.clone();
         cx.spawn(async move |viewer, cx| {
@@ -344,6 +349,7 @@ impl Render for Viewer {
         let Some(view) = &mut self.view else { return div() };
         let p = self.shell.read(cx).palette();
         let tips = kit::tips_on(window);
+        let paths = view.scope.session_paths();
         let show_editor = !self.workspace.read(cx).prefs().editor.trim().is_empty();
         let mut header = div()
             .flex()
@@ -358,7 +364,7 @@ impl Render for Viewer {
             .bg(kit::head(&p))
             .shadow(kit::under_bar(&p));
         let name = Path::new(&view.path).file_name().and_then(|name| name.to_str()).unwrap_or(&view.path);
-        let path = display_path(&view.path);
+        let path = if paths.is_guest() { paths.display(&view.path).into_owned() } else { kit::text::visible(&view.path) };
         header = header.child(
             div()
                 .flex()
@@ -366,11 +372,11 @@ impl Render for Viewer {
                 .min_w(u(if show_editor { 98. } else { 130. }))
                 .items_center()
                 .gap(u(8.))
-                .child(label("viewer-name", display_path(name), tips, &p).max_w(u(175.)).font_weight(FontWeight::BOLD))
-                .child(kit::path_text(&p, path.clone()).flex_1().min_w(u(if show_editor { 20. } else { 34. })).id("viewer-path").tip(
+                .child(label("viewer-name", kit::text::visible(name).into(), tips, &p).max_w(u(175.)).font_weight(FontWeight::BOLD))
+                .child(kit::path_text(&p, path).flex_1().min_w(u(if show_editor { 20. } else { 34. })).id("viewer-path").tip(
                     tips,
                     &p,
-                    vec![path],
+                    vec![kit::text::visible(&view.path).into()],
                 )),
         );
         if view.markdown && matches!(view.read, Some(Ok(_))) {
@@ -400,7 +406,7 @@ impl Render for Viewer {
         );
         let (body, footer, color): (_, SharedString, _) = match &mut view.read {
             None => (center("Reading file…", kit::Tone::Working, &p), "Reading".into(), p.info),
-            Some(Err(error)) => read_error(error, show_editor, &p, cx),
+            Some(Err(error)) => read_error(error, paths, tips, show_editor, &p, cx),
             Some(Ok(doc)) => {
                 let body = if view.source {
                     if let Some(start) = doc.jump.take() {
@@ -577,7 +583,14 @@ fn editor_button(id: &'static str, p: &Palette, cx: &Context<Viewer>) -> gpui::S
         .render(p)
 }
 
-fn read_error(error: &str, show_editor: bool, p: &Palette, cx: &Context<Viewer>) -> (AnyElement, SharedString, gpui::Hsla) {
+fn read_error(
+    error: &str,
+    paths: crate::SessionPaths,
+    tips: bool,
+    show_editor: bool,
+    p: &Palette,
+    cx: &Context<Viewer>,
+) -> (AnyElement, SharedString, gpui::Hsla) {
     let (heading, detail, footer, tone, color) = match error {
         "not a text file" => ("Not a text file", Some("The viewer shows text and Markdown."), "Not shown", kit::Tone::Working, p.info),
         "file does not exist" => {
@@ -585,6 +598,7 @@ fn read_error(error: &str, show_editor: bool, p: &Palette, cx: &Context<Viewer>)
         }
         _ => (error, None, "File unavailable", kit::Tone::Trouble, p.error),
     };
+    let shown = paths.display_message(heading);
     let body = div()
         .size_full()
         .flex()
@@ -593,7 +607,11 @@ fn read_error(error: &str, show_editor: bool, p: &Palette, cx: &Context<Viewer>)
         .justify_center()
         .gap(u(8.))
         .p(u(14.))
-        .child(kit::alert(p, tone, heading.to_owned()))
+        .child(kit::alert(p, tone, shown.as_ref().to_owned()).id("viewer-read-error").tip(
+            tips && shown != heading,
+            p,
+            vec![paths.full_display(error).into_owned().into()],
+        ))
         .children(detail.map(|detail| div().text_center().child(detail)))
         .child(
             div()
@@ -606,20 +624,6 @@ fn read_error(error: &str, show_editor: bool, p: &Palette, cx: &Context<Viewer>)
                 .child(folder_button("viewer-error-folder", p, cx)),
         );
     (body.into_any_element(), footer.into(), color)
-}
-
-fn display_path(path: &str) -> SharedString {
-    // Keep a filename's Unicode letters, but expose bidi overrides and
-    // invisible formatting characters in the label that names the file.
-    let mut shown = String::new();
-    for ch in path.chars() {
-        if matches!(ch, '\\' | '\'' | '"') {
-            shown.push(ch);
-        } else {
-            shown.extend(ch.escape_debug());
-        }
-    }
-    shown.into()
 }
 
 fn label(id: &'static str, text: SharedString, tips: bool, p: &Palette) -> gpui::Stateful<Div> {
@@ -684,7 +688,7 @@ fn rendered(path: &str, text: &SharedString, p: &Palette, cx: &mut Context<Viewe
         })
         .link_tooltip(move |destination, window, cx| {
             let label = match markdown_target(destination, &current) {
-                Ok(path) => display_path(&path),
+                Ok(path) => kit::text::visible(&path).into(),
                 Err(reason) => reason.into(),
             };
             kit::tip::tip(&palette, vec![label])(window, cx)
