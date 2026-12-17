@@ -227,11 +227,24 @@ impl Maintenance {
         Ok(Self { _seal: seal, _commands: commands, _closing: closing, _starting: starting, _leaving: leaving })
     }
 
-    pub fn stop(self) -> Result<(), String> {
+    pub fn for_stop(dir: &std::path::Path) -> Result<Self, String> {
+        let held = Self::take(dir)?;
+        if crate::core_volume::root().is_some() {
+            Self::prepare_process_scan()?;
+            guest_anchor()?;
+        }
+        Ok(held)
+    }
+
+    fn prepare_process_scan() -> Result<(), String> {
         if !crate::keeper::retire_idle_keeper(std::time::Duration::from_secs(2)) {
             return Err(BUSY.into());
         }
-        super::inspect::no_ties(&crate::paths::data_dir()).map_err(|_| BUSY)?;
+        super::inspect::no_ties(&crate::paths::data_dir()).map_err(|_| BUSY.into())
+    }
+
+    pub fn stop(self) -> Result<(), String> {
+        Self::prepare_process_scan()?;
         crate::agents::save_chats();
         crate::background::save();
         stop_container(Stop::Live)?;
@@ -250,7 +263,7 @@ pub(super) enum Stop<'a> {
 #[cfg(target_os = "linux")]
 pub(super) fn stop_container(mode: Stop<'_>) -> Result<(), String> {
     use std::os::fd::AsRawFd;
-    let anchor = guest_anchor(false)?;
+    let anchor = guest_anchor()?;
     // The verified entrypoint exiting takes this PID namespace with it.
     // Keep both locks through exit. Leave no stale discovery on next boot.
     let discovery = crate::ipc::discovery_file();
@@ -316,11 +329,6 @@ impl Drop for IdleSeal {
 pub(super) const BUSY: &str = "This environment still has work running. Let its sessions, sign-ins, helpers, and removals finish first.";
 pub(super) const OUTSIDE_WORK: &str = "A process outside Luna's sessions is still running: ";
 
-#[cfg(target_os = "linux")]
-pub(crate) fn guest_idle() -> Result<(), String> {
-    guest_anchor(true).map(drop)
-}
-
 #[cfg(any(test, target_os = "linux", all(windows, luna_test)))]
 fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
     if (panes, removals, helpers) == (0, 0, 0) {
@@ -331,7 +339,7 @@ fn idle(panes: usize, removals: usize, helpers: usize) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn guest_anchor(allow_core_children: bool) -> Result<std::os::fd::OwnedFd, String> {
+fn guest_anchor() -> Result<std::os::fd::OwnedFd, String> {
     use std::path::Path;
 
     if std::fs::read_link("/proc/1/exe").map_err(unverified_process)? != Path::new("/usr/bin/tini") {
@@ -350,9 +358,7 @@ fn guest_anchor(allow_core_children: bool) -> Result<std::os::fd::OwnedFd, Strin
         if pid == 1 || pid == std::process::id() {
             continue;
         }
-        if !allow_core_children || !guest_ancestors(&path).any(|p| p == std::process::id()) {
-            inspect_guest_process(pid, &path, &exe, &children, &mut anchor)?;
-        }
+        inspect_guest_process(pid, &path, &exe, &children, &mut anchor)?;
     }
     anchor.ok_or_else(|| "Cannot verify the environment's idle entrypoint".into())
 }

@@ -17,11 +17,13 @@ pub(crate) const OPEN: u8 = 6;
 const ASK: u8 = 7;
 const REPLY: u8 = 8;
 const LIMIT: usize = 4096;
-const VERSION: u16 = 4;
+const NAMED_REFUSAL: u16 = 4;
+const VERSION: u16 = NAMED_REFUSAL;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Refresh.";
 const INVALID: &str = "Invalid guest control response.";
+const REFUSED: &str = "luna relay: maintenance refused: ";
 
 #[derive(Serialize, Deserialize)]
 enum Role {
@@ -248,25 +250,12 @@ fn status() -> Status {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn process_outcome(version: u16, error: String) -> Outcome {
+#[cfg(any(test, target_os = "linux"))]
+fn process_outcome(version: u16, error: &str) -> Outcome {
     match error.strip_prefix(super::update::OUTSIDE_WORK) {
-        Some(detail) if version >= 4 => Outcome::OutsideProcess(detail.into()),
+        Some(detail) if version >= NAMED_REFUSAL => Outcome::OutsideProcess(detail.into()),
         _ => Outcome::Busy,
     }
-}
-
-#[cfg(target_os = "linux")]
-fn checked_status(version: u16) -> Outcome {
-    let mut state = status();
-    let inspected = (state.idle && crate::core_volume::root().is_some()).then(super::update::guest_idle);
-    if let Some(Err(error)) = inspected {
-        if error.starts_with(super::update::OUTSIDE_WORK) && version >= 4 {
-            return process_outcome(version, error);
-        }
-        state.idle = false;
-    }
-    Outcome::State(state)
 }
 
 #[cfg(target_os = "linux")]
@@ -338,13 +327,13 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                     Err(why) => Outcome::Rejected(why),
                 },
             },
-            Action::Status => checked_status(version),
-            Action::Seal => match Maintenance::take(dir) {
+            Action::Status => Outcome::State(status()),
+            Action::Seal => match Maintenance::for_stop(dir) {
                 Ok(held) => {
                     seal = Some(held);
                     Outcome::State(status())
                 }
-                Err(_) => Outcome::Busy,
+                Err(error) => process_outcome(version, &error),
             },
             Action::Unseal => {
                 drop(seal.take());
@@ -352,7 +341,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
             }
             Action::Stop => match seal.take().ok_or_else(invalid)?.stop() {
                 Ok(()) => Outcome::Stopping,
-                Err(error) => process_outcome(version, error),
+                Err(error) => process_outcome(version, &error),
             },
             Action::WindDown => {
                 // This request is idle-only. It cannot force a busy guest
@@ -553,7 +542,7 @@ impl Link {
             &req,
             REPLY,
             match req.action {
-                Action::Seal => 9,
+                Action::Seal => 11,
                 Action::Quit { .. } => 15,
                 Action::PowerCommit { .. } => 2,
                 _ => 6,
@@ -625,9 +614,6 @@ impl Link {
     pub fn status(&mut self) -> Result<Status, String> {
         match self.ask(Action::Status)? {
             Outcome::State(status) => Ok(status),
-            Outcome::OutsideProcess(_) => {
-                Ok(Status { incarnation: self.incarnation.clone(), idle: false, pending_starts: 0, sealed: false })
-            }
             _ => Err(INVALID.into()),
         }
     }
@@ -637,11 +623,8 @@ impl Link {
     }
 
     pub fn seal(mut self) -> Result<Sealed, String> {
-        match self.ask(Action::Status)? {
-            Outcome::State(status) if status.free() => {}
-            Outcome::OutsideProcess(detail) => return Err(outside_process(detail)),
-            Outcome::State(_) => return Err(refused()),
-            _ => return Err(INVALID.into()),
+        if !self.status()?.free() {
+            return Err(refused());
         }
         let sent = std::time::Instant::now();
         match self.ask(Action::Seal)? {
@@ -682,7 +665,11 @@ fn stopping(outcome: Outcome) -> Result<(), String> {
 }
 
 fn refused() -> String {
-    format!("luna relay: maintenance refused: {}", super::update::BUSY)
+    format!("{REFUSED}{}", super::update::BUSY)
+}
+
+pub(super) fn maintenance_refused(error: &str) -> bool {
+    error.starts_with(super::update::OUTSIDE_WORK) || error.contains(REFUSED)
 }
 
 fn outside_process(detail: String) -> String {
@@ -697,6 +684,19 @@ fn outside_process(detail: String) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn outside_process_refusal_keeps_the_version_three_reply() {
+        let detail = "sleep. Close it and retry.";
+        let error = format!("{}{detail}", super::super::update::OUTSIDE_WORK);
+        assert_eq!(serde_json::to_value(process_outcome(3, &error)).unwrap(), "Busy");
+        let reply = process_outcome(NAMED_REFUSAL, &error);
+        assert_eq!(serde_json::to_value(&reply).unwrap(), json!({ "OutsideProcess": detail }));
+        assert_eq!(stopping(reply).unwrap_err(), error);
+        assert!(maintenance_refused(&error));
+        assert!(maintenance_refused(&refused()));
+        assert!(!maintenance_refused(INVALID));
+    }
 
     fn open() -> Open {
         Open::new(EnvironmentId::try_from("b".repeat(32)).unwrap())
@@ -767,6 +767,7 @@ mod tests {
             incarnation: ipc::incarnation(),
             library: version >= 2,
         };
+        assert_eq!(open().verify(reply(3, ipc::incarnation())).unwrap().1, 3);
         assert!(open().verify(reply(5, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());

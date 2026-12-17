@@ -55,7 +55,9 @@ container again when you click. It uses Windows Terminal when available
 and opens a console window otherwise. **Stop**, **Remove**, **Update**,
 and **Refresh** close open environment terminals and the work launched
 from them. Terminate any unrelated process named in a refusal before
-trying the action again.
+trying the action again. Outside processes can block these maintenance
+actions. Luna's idle status, power checks, and **Quit** follow Luna's
+sessions, helpers, removals, and pending starts.
 
 When Luna starts, it checks running containers and starts missing guest
 cores so helpers can resume. A guest that exits normally stays down until

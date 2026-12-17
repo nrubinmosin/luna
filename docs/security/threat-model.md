@@ -1024,11 +1024,11 @@ receipt checks as the relay, under the per-target launch gate. It runs
 as `agent` in the projects mount. An external engine client's race after
 the receipt check has the same full-ID/name fallback residual described
 below for ordinary exec. The shell runs directly through Docker.
-`LUNA_TERMINAL=1` drops the marked process's own idle protection and the
-protection of its terminal descendants. It grants no permissions and
-cannot make unrelated guest work or registered Luna sessions eligible for
-maintenance or power. A detached child that removes the marker can still
-veto a stop once its original ancestry is gone.
+`LUNA_TERMINAL=1` drops the maintenance protection of the marked process
+and its terminal descendants only. Registered Luna work retains its own
+admission checks. A detached child that removes the marker can still veto
+a stop once its original ancestry is gone. Idle, power and Quit use the
+state of Luna's sessions, helpers, removals and pending starts.
 
 | STRIDE | Threat | Status |
 | --- | --- | --- |

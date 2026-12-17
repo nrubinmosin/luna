@@ -202,11 +202,6 @@ impl Peer {
         pulse.pending = crate::starts::pending() as u32
             + u32::from(crate::agents::places_pending(&board.sessions))
             + crate::pty::manager().removals_pending() as u32;
-        let inspected = (pulse.quiet() && crate::core_volume::root().is_some()).then(crate::environments::update::guest_idle);
-        if let Some(Err(reason)) = inspected {
-            pulse.active += 1;
-            pulse.holders.push(Holder { name: "Environment process".into(), reason: bounded(&reason), ..Default::default() });
-        }
         pulse.admitted = state().lock().unwrap_or_else(|e| e.into_inner()).admitted as u32;
         if board.read_at?.elapsed() >= Duration::from_secs(15) || crate::activity::last_activity() > board.last_activity? {
             return None;
