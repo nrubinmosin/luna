@@ -145,6 +145,14 @@ impl Browser {
         cx.notify();
     }
 
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_create(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = &self.new_name {
+            field.update(cx, |field, cx| field.set_value(name.to_owned(), window, cx));
+            self.create(cx);
+        }
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         if self.waiting || self.creating || self.target.ensure_current().is_err() {
             return;

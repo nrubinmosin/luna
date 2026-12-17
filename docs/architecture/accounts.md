@@ -450,7 +450,8 @@ core. A missing Luna settings file uses defaults. A malformed or
 unreadable file fails the transaction.
 
 Accounts on any connected target can paste from another account of the
-same provider. The window captures both attachments and account folder
+same provider. This PC and an environment can each be the source or
+destination. The window captures both attachments and account folder
 identities. The Call-lane paste command first returns a bounded key inventory
 and an opaque revision. The window classifies the preview locally. The source
 reads only the selected values for transfer and checks its revision again.

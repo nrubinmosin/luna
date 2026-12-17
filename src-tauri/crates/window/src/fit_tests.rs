@@ -737,7 +737,7 @@ fn demo_scenes_do_not_render_docker_engine_paths() {
     let text = Arc::new(CheckedText::default());
     let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), Some("demo paths"), text.clone());
     cx.executor().allow_parking();
-    for scene in demo::scenes().iter().filter(|s| s.theme == ThemePref::Light) {
+    for scene in &demo::scenes() {
         let (_, vcx) = open(&mut cx, scene, SIZES[0]);
         let leaked = text.engine_path.lock().unwrap().take();
         assert!(leaked.is_none(), "{} rendered a Docker engine path: {leaked:?}", scene.name);

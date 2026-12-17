@@ -238,8 +238,9 @@ writes settings.
 ## Paste settings from another account
 
 Open **Accounts**, choose the destination target, then select **Paste from...**
-on the account you want to update. Pick a source of the same CLI. Unavailable
-targets appear disabled. Luna offers this once after the first environment
+on the account you want to update. Pick a source of the same CLI on
+This PC or in a connected environment. Either can be the destination.
+Unavailable targets appear disabled. Luna offers this once after the first environment
 sign-in if the account still has no settings. Select **Dismiss** to skip it.
 
 Choose the new or changed entries you want. **Check all safe** selects

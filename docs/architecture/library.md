@@ -785,6 +785,9 @@ replay history. Returning the item to its base withdraws the pending row.
 The guest core uses the Library lock, rechecks the base, and publishes
 each changed file through a temporary sibling and a held rename. Proposals,
 deliveries, and reconciliation after Reject use the same in-place patch.
+Once the operator accepts a proposal, the coordinator delivers the approved
+version to other running environments and includes it in the seed for new
+environments.
 It preserves file modes and local metadata. It prunes only directories made
 empty by the patch, deepest first. It refuses a spelling change that would
 leave the old spelling on disk, and refuses file-and-folder swaps up front.

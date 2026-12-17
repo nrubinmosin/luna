@@ -118,7 +118,7 @@ pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
 }
 
 fn reply_shape(name: &str, value: &Value) -> Option<bool> {
-    use crate::{accounts, dialogs, dto, library};
+    use crate::{accounts, dialogs, dto};
     use dialogs::{choice, helpers, rows};
     Some(match name {
         crate::guest_attachment::COMMAND => crate::guest_attachment::valid_reply(value),
@@ -137,21 +137,6 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "project_folder_create" => value.is_null(),
         "cli_status" => typed::<Option<settings::CliStatus>>(value),
         "cli_versions" => typed::<Option<settings::CliVersions>>(value),
-        "library_overview"
-        | "library_sync"
-        | "library_set_source"
-        | "library_set_folder"
-        | "library_system_reset"
-        | "library_new_skill"
-        | "library_delete_skill"
-        | "library_new_instructions"
-        | "library_rename_instructions"
-        | "library_delete_instructions" => typed::<library::Overview>(value),
-        "library_read" => typed::<library::LibraryFile>(value),
-        "library_write_checked" => typed::<library::Written>(value),
-        "library_check_system" => typed::<Option<String>>(value),
-        "library_system_compare" => typed::<library::SystemCompare>(value),
-        "library_rename_skill" => typed::<library::Renamed>(value),
         "orphan_sessions" => typed::<Vec<crate::status::dto::Orphan>>(value),
         "account_identity" | "edit_account_identity" => typed::<accounts::Identity>(value),
         "create_account" => typed::<accounts::Account>(value) && value.get("id").and_then(Value::as_str).is_some_and(id),
@@ -270,7 +255,6 @@ mod tests {
         use serde_json::json;
         let command = crate::guest_attachment::COMMAND;
         let begun = json!({"ticket":"a".repeat(32)});
-        assert!(has_reply_shape(command));
         assert!(valid_reply(command, &begun));
         assert!(valid_reply(command, &Value::Null));
         assert!(!valid_paste_reply("preview", &begun));
@@ -288,9 +272,16 @@ mod tests {
         assert!(!valid_reply("power_state", &Value::Null));
         assert!(valid_reply("rename_account", &serde_json::json!({"refused":"account in use"})));
         assert!(!valid_reply("rename_account", &serde_json::json!({"refused":"no","name":"wrong"})));
-        for command in
-            ["set_agent_account", "library_set_accounts", "library_set_audience", "library_set_folder_skill", "library_set_instructions"]
-        {
+        for command in [
+            "set_agent_account",
+            "library_overview",
+            "library_read",
+            "library_sync",
+            "library_set_accounts",
+            "library_set_audience",
+            "library_set_folder_skill",
+            "library_set_instructions",
+        ] {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
             assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
         }

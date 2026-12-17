@@ -5,7 +5,7 @@ export MISE_OFFLINE=true
 check_path() {
     test "$(id -u)" = 1000
     test "$HOME" = /home/agent
-    test "$PWD" = "$HOME/projects"
+    test "$PWD" = "${1:-$HOME/projects}"
     system_path=/usr/local/bin:/usr/bin:/bin
     case "$PATH" in "$system_path":*) ;; *) echo "System commands must be first on PATH" >&2; exit 1 ;; esac
     for tool in node npm npx pnpm python python3 pip pip3 uv uvx go rustc cargo rustfmt cargo-clippy; do
@@ -74,7 +74,7 @@ check_installs() {
 }
 
 case "$1" in
-    path) check_path; check_versions; exit ;;
+    path) check_path "${2:-}"; check_versions; exit ;;
     setup-path) setup_path "$2"; exit ;;
     persisted) check_path; check_versions; check_installs; exit ;;
     install) ;;

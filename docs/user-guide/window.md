@@ -414,7 +414,7 @@ foreground and background keep their colors.
   paste when the window can read no clipboard format.
 - **Files and pictures in Docker chats:** paste a picture or copied files,
   or drop files on the terminal. Luna copies the selected files into the
-  environment and pastes their guest paths. If the CLI recognizes a path
+  environment and pastes their guest paths into the original pane. If the CLI recognizes a path
   as an image, it attaches the picture. You can keep typing while the
   transfer runs, and text pastes still work. You can switch focus or open a
   dialog while it runs. The chat leaving the board, ending or restarting,

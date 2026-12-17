@@ -190,6 +190,7 @@ function Assert-RemovalReceipt([string]$Receipt, [string]$Observed) {
 
 function Invoke-Switch {
     $drive = Join-Path $stage 'drive.txt'
+    $clipboard = Join-Path $stage 'clipboard.json'
     $log = Join-Path $stage 'luna.log'
     $fault = Join-Path $stage 'relay-fault.txt'
     $nativeWork = Join-Path $stage 'native-work'
@@ -205,6 +206,7 @@ function Invoke-Switch {
     if ($BackgroundProbe) { $start.Environment['LUNA_TEST_PROVIDER_PROBE'] = $name }
     if ($BackgroundProbe -or $Case -cne 'ProviderProbe') { $start.Environment['LUNA_TEST_WINDOW'] = 'background' }
     $start.Environment['LUNA_TEST_DRIVE'] = $drive
+    $start.Environment['LUNA_TEST_CLIPBOARD'] = $clipboard
     $null = $start.Environment.Remove('LUNA_FAKE_CLI')
     if ($Case -cne 'ProviderProbe') { $start.Environment['LUNA_FAKE_CLI'] = '1' }
     $start.Environment['LUNA_TEST_LINUX_CORE'] = $core
@@ -261,18 +263,13 @@ function Invoke-Switch {
             } finally { $reader.Dispose() }
         } $Seconds
     }
-    function Start-Chat([string]$Path, [int]$Account, [switch]$Tools) {
+    function Start-Chat([string]$Path, [int]$Account) {
         Drive @("dialog new-chat $Path", "newchat account $Account")
         # Native fixture files live under this checkout's test-build. The
         # normal default offers a worktree there, which the fixture must not
         # ask the provider to create.
-        if ($Path -ceq $nativeWork -or $Case -in 'Update', 'EndToEnd', 'ProviderProbe') { Drive @('newchat worktree') }
-        if ($Tools) {
-            Expect-Drive 'dialogs' 'new-chat up.*tools false'
-            Drive @('newchat tools')
-        }
-        $ready = if ($Tools) { 'new-chat up.*tools true, can create true' } else { 'new-chat up.*can create true' }
-        Expect-Drive 'dialogs' $ready
+        Drive @('newchat worktree off')
+        Expect-Drive 'dialogs' 'new-chat up.*can create true'
         Drive @('newchat create')
     }
     function Native-Fakes {
@@ -339,14 +336,17 @@ function Invoke-Switch {
         if ($Case -ceq 'EndToEnd') {
             Assert-GuestSettingsIsolated
             Assert-AcceptanceAccounts
+            Assert-AcceptancePasteSettings
+            Drive @('panel settings')
             Start-ChatOnStoppedEnvironment
+            Start-ChatInNewFolder
         } else {
             Drive @('panel close', "board-target $name")
             Expect-Drive 'links' "This PC Up, $name Up board Docker"
             Start-Chat "$root/projects" 1
             Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
+            Start-Chat "$root/projects" 2
         }
-        Start-Chat "$root/projects" 2 -Tools:($Case -ceq 'EndToEnd')
         Until 'both guest fakes' {
             $p = @(Guest-Fakes $id)
             $p.Count -eq 2 -and $p[0] -like 'claude:*' -and $p[1] -like 'codex:*'
@@ -478,6 +478,15 @@ function Invoke-Switch {
             Drive @('board-target this-pc')
             Expect-Drive 'links' 'This PC Up.*board ThisPc'
             $beforeRefresh = Checkpoint
+            if ($Case -ceq 'EndToEnd') {
+                $id = $after
+                $attachmentDirectory = "$root/.luna/attachments/$($acceptanceChats[0].id)"
+                $attachmentHashes = Guest @('/bin/sh', '-ec', 'sha256sum "$1"/*/1-* | sort', 'sh', $attachmentDirectory)
+                $trusted = (Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json).codexTrustedRoots
+                if ($trusted -cnotcontains "$root/projects" -or ($attachmentHashes -split "`n").Count -ne 2) {
+                    throw 'Missing trusted projects folder or saved attachments before Refresh'
+                }
+            }
             # Trailing bytes change the staged ELF's digest while retaining
             # the fixture's executable code and matching protocol fingerprint.
             Add-Content -LiteralPath $core -AsByteStream -Value ([byte]1)
@@ -495,6 +504,16 @@ function Invoke-Switch {
             if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead) { throw 'Git HEAD did not survive Refresh' }
             Record-Acceptance 'sameImageRefreshKeptBothVolumes' @{ container = $after; image = $updateImageId }
             if ($Case -ceq 'EndToEnd') {
+                $id = $after
+                $trustedAfter = (Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json).codexTrustedRoots
+                $hashesAfter = Guest @('/bin/sh', '-ec', 'sha256sum "$1"/*/1-* | sort', 'sh', $attachmentDirectory)
+                if (($trusted -join "`n") -cne ($trustedAfter -join "`n") -or $hashesAfter -cne $attachmentHashes) {
+                    throw 'Refresh changed the trusted folders or attachment contents'
+                }
+                foreach ($path in $fixtureAccounts.Values) {
+                    if ((Guest @('/usr/bin/cat', "$path/acceptance-sentinel")) -cne $nonce) { throw 'Refresh lost a fake account' }
+                }
+                Record-Acceptance 'refreshKeptTrustedFoldersAttachmentsAndFakeAccounts'
                 Expect-Drive 'links' "This PC Up, $name Up" 60
                 Until 'visible Codex chat after Refresh' { (@(Guest-Fakes $after) -join ',') -match '^codex:[0-9]+$' }
                 Drive @('panel close', "board-target $name", 'put 1 2')
@@ -562,12 +581,25 @@ function Invoke-Switch {
                 }
                 Drive @('panel settings')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
-                Invoke-AcceptanceLifecycle @('stop')
+                $null = Assert-Container $after $entry.record.id 'container' $updateImageId
+                Docker-Checked @('exec', '-d', '-u', 'agent', '-e', 'LUNA_TERMINAL=1', '-w', "$root/projects",
+                    $after, '/bin/bash', '--login', '-c', 'echo $$ > "$HOME/.luna/acceptance-terminal.pid"; exec sleep 300') | Out-Null
+                Until 'marked agent terminal process' {
+                    $check = 'pid=$(cat "$HOME/.luna/acceptance-terminal.pid") && tr "\000" "\n" < "/proc/$pid/environ" | grep -Fx LUNA_TERMINAL=1'
+                    (Docker-Checked @('exec', '-u', 'agent', $after, '/bin/sh', '-ec', $check) -AllowFailure).Code -eq 0
+                }
+                Invoke-AcceptanceLifecycle @('stop') -CloseSettings
+                Record-Acceptance 'markedTerminalDidNotBlockStopWithSettingsClosed'
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
                 Drive @("environment remove $name")
                 Expect-Drive 'dialogs' 'environment-remove up'
-                Drive @('environment-confirm yes')
+                Drive @('environment-confirm yes', 'panel close')
+                Expect-Drive 'panels' 'no panel up'
+                Until 'removal while Settings is closed' {
+                    (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 0
+                } 120
+                Drive @('panel settings')
                 Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
                 Assert-Engine
                 if ((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -ne 0 -or
@@ -586,6 +618,7 @@ function Invoke-Switch {
                     }
                 }
                 Record-Acceptance 'confirmedRemoval'
+                Record-Acceptance 'removedWithSettingsClosed'
                 Drive @('panel close', 'panel library', 'library-incoming')
                 Expect-Drive 'panels' 'library up, incoming skills/acceptance-review' 60
                 if (Test-Path -LiteralPath (Join-Path $fixtureSkill 'on-remove.txt')) {
@@ -753,6 +786,8 @@ $retainedImages = [Collections.Generic.List[string]]::new()
 $registryContainer = $null
 $registryImage = $null
 $registryName = "registry-$nonce$suffix"
+$builder = "luna-provision-$nonce"
+$builderCreated = $false
 $registryTag = $null
 $fixtureTag = $null
 $updateTag = $null
@@ -803,6 +838,14 @@ function Remove-AcceptanceWorkload([switch]$KeepReceipt) {
 $probeFailed = $false
 try {
     if ($Case -in 'Image', 'Update', 'EndToEnd') {
+        # A run-owned builder keeps the image work under the local CPU cap
+        # without reconfiguring the daemon or the operator's Buildx profile.
+        Assert-Engine
+        Docker-Checked @('buildx', 'create', '--name', $builder, '--driver', 'docker-container',
+            '--driver-opt', 'cpu-period=100000', '--driver-opt', 'cpu-quota=400000') | Out-Null
+        $builderCreated = $true
+        $buildArgs = @('buildx', 'build', '--builder', $builder, '--quiet', '--platform', 'linux/amd64',
+            '--provenance=false', '--sbom=false', '--load', '--label', "$testLabel=$nonce")
         $registryContext = Join-Path $stage 'registry'
         New-Item -ItemType Directory -Path $registryContext | Out-Null
         # A wrapper keeps the pinned base in BuildKit and gives the only
@@ -811,8 +854,7 @@ try {
             'FROM registry:3.1.4@sha256:d7dbad838027a9f30bac9bf39cb9be62e47b2a90173fd103e81235bc63861309')
         $registryTag = "env-image-fixture:$registryName"
         $registryImage = Use-BuildLock {
-            Docker-Checked @('build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
-                '--label', "$testLabel=$nonce", '--tag', $registryTag, $registryContext) 360
+            Docker-Checked ($buildArgs + @('--tag', $registryTag, $registryContext)) 360
         }
         Assert-EnvImageDigest $registryImage
         # Desktop's published loopback port belongs to Windows on some
@@ -851,9 +893,8 @@ http:
         Use-BuildLock {
             # A cold recipe prints more APT progress than the bounded fixture
             # supervisor's stderr can hold. The metadata file carries the digest.
-            Docker-Checked @('buildx', 'build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
-                '--load', '--metadata-file', $metadata, '--label', "$testLabel=$nonce", '--tag', $fixtureTag,
-                (Join-Path $RepoRoot 'docker/env-luna')) 360 | Out-Host
+            Docker-Checked ($buildArgs + @('--metadata-file', $metadata, '--tag', $fixtureTag,
+                (Join-Path $RepoRoot 'docker/env-luna'))) 360 | Out-Host
         }
         $imageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $fixtureTag)
         Assert-EnvImageDigest $imageId
@@ -866,9 +907,8 @@ http:
             $metadata2 = Join-Path $stage 'update-build.json'
             $updateTag = "$address/env-luna:update-$nonce$suffix"
             Use-BuildLock {
-                Docker-Checked @('buildx', 'build', '--quiet', '--platform', 'linux/amd64', '--provenance=false', '--sbom=false',
-                    '--load', '--metadata-file', $metadata2, '--label', "$testLabel=$nonce", '--label', 'io.github.nrubinmosin.luna.fixture-version=2',
-                    '--tag', $updateTag, (Join-Path $RepoRoot 'docker/env-luna')) 360 | Out-Host
+                Docker-Checked ($buildArgs + @('--metadata-file', $metadata2, '--label', 'io.github.nrubinmosin.luna.fixture-version=2',
+                    '--tag', $updateTag, (Join-Path $RepoRoot 'docker/env-luna'))) 360 | Out-Host
             }
             $updateImageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $updateTag)
             Assert-EnvImageDigest $updateImageId
@@ -1043,8 +1083,18 @@ http:
     Write-Host "Provision passed for $name using $id (evidence in $stage)"
 } catch {
     $probeFailed = $BackgroundProbe
+    if ($Case -ceq 'EndToEnd' -and !$evidence.assertions.Contains('failed')) {
+        $failure = $_.Exception.Message
+        Record-Acceptance 'failed' $failure.Substring(0, [Math]::Min($failure.Length, 360))
+    }
     throw
 } finally {
+    if ($builderCreated) {
+        try {
+            Assert-Engine
+            Docker-Checked @('buildx', 'rm', $builder) | Out-Null
+        } catch { $cleanup.Add("Buildx fixture ${builder}: $_") }
+    }
     try { Invoke-FixtureCleanup } catch {
         if (!$probeFailed) { throw }
         Write-Warning "Fixture cleanup also failed: $_"

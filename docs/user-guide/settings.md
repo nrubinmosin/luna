@@ -27,9 +27,11 @@ shows the state of each environment alongside **This PC**. Enter a name
 and choose **Create** to add one. Luna connects to running environments
 automatically. A stopped one stays stopped until you choose **Start** in
 Settings, the sidebar or [New chat](chats.md#creating-a-chat).
-Each environment keeps accounts and projects in separate Docker volumes.
-It does not share Windows account credentials or synchronize the host
-library. Release builds do not offer environments until Luna ships a
+Each environment keeps its own sign-ins and account settings in its home
+volume and its projects in a separate volume. The shared Library has
+an editable copy in every environment. Changes from an environment
+reach This PC after you accept them in [Library Review](library.md#edits-from-docker-environments).
+Release builds do not offer environments until Luna ships a
 verified baseline for the production image channel.
 
 **Running** and **Stopped** describe the container. **Connected**,
@@ -98,7 +100,7 @@ for a one-time copy of Claude Code or Codex settings.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volumes, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
-  stays. Luna stages pending Library edits on This PC for review first,
+  stays. Luna stages pending Library edits on This PC for review first.
   If the export fails, repair it and retry or choose
   **Discard unsaved Library edits**.
   If interrupted, check the volume again and choose **Resume removal**.
@@ -121,8 +123,10 @@ registration after Docker confirms the guest is stopped or absent.
 The replaced volume stays in Docker Desktop.
 
 When Luna verifies a newer image, that row shows **Image update
-available**. Choose **Update** to replace the environment's container
-without changing its accounts, projects, or volume. Let its chats, sign-ins,
+available**. Choose **Update** to replace the environment's container.
+**Refresh** replaces the guest core on the same image. Both actions keep
+the home and projects volumes, including account sign-ins, trusted folders,
+and transferred attachments. Let its chats, sign-ins,
 helpers, and pending removals finish first. An update does not close them
 for you. If an interruption leaves **Update needs recovery** on the row,
 choose **Recover** before attaching again.

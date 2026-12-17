@@ -200,6 +200,11 @@ not redirect the write. A post-create identity check catches a moved
 parent before the window uses the returned success. The admitted
 same-user peer limit in R3 also applies to the guest UI role.
 
+The Library panel binds to This PC. Library editor replies are outside the
+guest UI reply table. Guest sessions use the local MCP tools to read or
+propose a change. The separate control link stages proposals for Review
+under B10, where the native window owns the decision.
+
 The Windows test build's opt-in background ProviderProbe exposes one
 operator sign-in prompt at a time in a private local directory. Only the
 test driver can request it, for the focused, identity-bound login of a

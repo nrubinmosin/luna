@@ -357,7 +357,7 @@ impl Scene {
                         {
                             "id":"receipt","name":"archive","status":"Cleanup blocked by a receipt or resource mismatch",
                             "fingerprint":"lost","volume":"archive-luna","provisioning":"legacyLayout","recreate":true,
-                            "forgetResources":["container archive-luna","volume archive-luna","volume archive-work-v2"],
+                            "forgetResources":["container archive-luna","volume archive-luna","volume archive-projects"],
                         },
                     ],
                 }),

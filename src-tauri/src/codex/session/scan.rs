@@ -808,6 +808,10 @@ mod tests {
     #[test]
     fn subagents_are_kept_through_a_clock_set_back_and_a_listing_that_misses_them() {
         let (root, t0) = rollout_bench("kept-kids");
+        // The simulated setback must stay within the days the scan lists.
+        // Move the entire fixture earlier if the parent and child straddle midnight.
+        let t0 =
+            if local_at((t0 + 1_000) as i64).unwrap().date() == local_at((t0 + 61_000) as i64).unwrap().date() { t0 } else { t0 - 120_000 };
         let acct = root.to_string_lossy().into_owned();
         let chat = format!("chat-kept-kids-{t0}");
         let (own, kid) = (format!("own{t0}"), format!("kid{t0}"));
