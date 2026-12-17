@@ -304,11 +304,11 @@ impl Scene {
                 }),
             );
         }
-        if matches!(self.name, "settings-environments-legacy" | "settings-environments-recreate") {
+        if matches!(self.name, "settings-environments-legacy" | "settings-environments-remove-legacy") {
             host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
                 "revision":0,"available":true,"canCreate":true,"environments":[
-                    {"id":"a".repeat(32),"name":"work","status":"Recreate to continue","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
-                    {"id":"b".repeat(32),"name":"docs (archive)","status":"Archived","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
+                    {"id":"a".repeat(32),"name":"work","status":"Older environment layout","provisioning":"legacyLayout","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
+                    {"id":"b".repeat(32),"name":"docs","status":"Older environment layout","provisioning":"legacyLayout","recreate":true,"volume":"docs-luna","fingerprint":"old","removable":true}
                 ]
             }));
         }
@@ -323,8 +323,16 @@ impl Scene {
                         {"id":"retry","name":"sandbox","status":"Needs recovery","fingerprint":"partial","volume":"sandbox-luna","removable":true,"provisioning":"retryCreation"},
                         {"id":"gone","name":"detached","containerId":"gone","status":"Needs recovery","fingerprint":"gone","volume":"detached-luna","removable":true},
                         {"id":"wrong","name":"replaced","status":"Needs recovery","fingerprint":"wrong","volume":"replaced-luna","provisioning":"replacedVolume"},
-                        {"id":"other","name":"previous","containerId":"recorded","status":"Different Docker engine","fingerprint":"other","volume":"previous-luna"},
-                        {"id":"receipt","name":"archive","status":"Needs recovery","fingerprint":"lost","volume":"archive-luna","provisioning":"missingReceipt"},
+                        {
+                            "id":"other","name":"previous","containerId":"recorded","status":"Different Docker engine",
+                            "fingerprint":"other","volume":"previous-luna",
+                            "forgetResources":["container previous-luna (recorded)","volume previous-luna","volume previous-projects"],
+                        },
+                        {
+                            "id":"receipt","name":"archive","status":"Cleanup blocked by a receipt or resource mismatch",
+                            "fingerprint":"lost","volume":"archive-luna","provisioning":"legacyLayout","recreate":true,
+                            "forgetResources":["container archive-luna","volume archive-luna","volume archive-work-v2"],
+                        },
                     ],
                 }),
             );
@@ -792,6 +800,10 @@ pub fn scenes() -> Vec<Scene> {
         peek.click = Some("c-notes");
         let mut menu = chats("pane-menu", chats_state(2, true));
         menu.menu = Some(crate::board::MenuAt::Pane(0));
+        let mut narrow_left = chats_state(2, false);
+        narrow_left.set_split(0, 2, crate::state::Split::Col, crate::state::SPLIT_MIN);
+        let mut menu_narrow_left = chats("pane-menu-narrow-left", narrow_left);
+        menu_narrow_left.menu = Some(crate::board::MenuAt::Pane(0));
         // A bottom pane's, which opens over its bar where it does not fit
         // under it.
         let mut menu_bottom = chats("pane-menu-bottom", chats_state(4, true));
@@ -845,14 +857,14 @@ pub fn scenes() -> Vec<Scene> {
         let folder = bottom_state.folders.last_mut().unwrap();
         folder.open = true;
         folder.chats.extend((1..=36).map(|n| crate::state::Chat {
-            id: format!("sidebar-chat-{n}"),
+            id: format!("a81a02c7-0000-4000-8000-{n:012}"),
             name: format!("Chat {n}"),
             session_id: None,
             ..example.clone()
         }));
         let mut bottom_menu = chats("sidebar-menu-bottom", bottom_state);
         bottom_menu.window_act = Some(|w, window, cx| {
-            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("sidebar-chat-36", window, cx));
+            w.sidebar.update(cx, |s, cx| s.demo_bottom_menu("a81a02c7-0000-4000-8000-000000000036", window, cx));
         });
         let mut renaming = chats("sidebar-rename", chats_state(2, true));
         renaming.window_act = Some(|w, window, cx| w.sidebar.update(cx, |s, cx| s.rename("c-notes", window, cx)));
@@ -906,6 +918,7 @@ pub fn scenes() -> Vec<Scene> {
             bottom_menu,
             peek,
             menu,
+            menu_narrow_left,
             menu_bottom,
             peek_menu,
             pane_header("pane-header-wide", 1, false),

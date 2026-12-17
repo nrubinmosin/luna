@@ -205,7 +205,7 @@ impl Fleet {
             let connected = target.report().connected;
             if !connected {
                 target.proxy = None;
-            } else if target.proxy.as_ref().is_none_or(|w| w.finished()) {
+            } else if entry.layout3() && target.proxy.as_ref().is_none_or(|w| w.finished()) {
                 target.proxy = super::approvals::watch(&entry);
             }
             target.name = entry.record.name.as_str().into();
@@ -454,6 +454,7 @@ pub(super) struct Delivery {
 #[serde(rename_all = "camelCase", tag = "status", content = "reason")]
 enum DeliveryState {
     Applied,
+    UnsupportedLayout,
     #[default]
     Pending,
     Failed(Failure),
@@ -463,6 +464,7 @@ impl Delivery {
     fn summary(&self) -> String {
         let mut line = match self.state {
             DeliveryState::Applied => "Settings applied".to_owned(),
+            DeliveryState::UnsupportedLayout => return "Settings and Library sync require a current environment".to_owned(),
             DeliveryState::Pending => "Settings pending".to_owned(),
             DeliveryState::Failed(error) => format!("Settings failed. {}", error.message()),
         };
@@ -543,6 +545,9 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
         .and_then(|f| f.targets.get(id))
         .map(|t| t.report().delivery.clone())
         .unwrap_or_default();
+    if delivery.state == DeliveryState::UnsupportedLayout {
+        return delivery;
+    }
     match Snapshot::current() {
         Ok((doc, skipped)) => {
             if delivery.desired.as_ref() != Some(doc.revision()) {
@@ -562,6 +567,9 @@ fn poll(
     delivery: &mut Delivery,
     running: &mut bool,
 ) -> Result<(bool, Option<crate::power::Pulse>), ObserveError> {
+    if !entry.layout3() {
+        delivery.state = DeliveryState::UnsupportedLayout;
+    }
     if link.is_none() {
         delivery.disconnect();
         *link = Driver::observe(entry, true, running)?;
@@ -569,12 +577,12 @@ fn poll(
     match link {
         Some(link) => {
             let status = link.status()?;
-            if !status.sealed {
+            if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
             }
             let pulse = link.activity(crate::power::epoch(), false)?;
-            let quiet = link.build_matches && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
+            let quiet = (!entry.layout3() || link.build_matches) && pulse.as_ref().is_some_and(crate::power::Pulse::quiet);
             Ok((status.free() && delivery.settled() && quiet, pulse))
         }
         None => Ok((true, None)),
@@ -631,6 +639,7 @@ fn dispatch_wind_down(until: Instant, send: impl FnOnce() -> Result<(), String>)
 
 fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Command>) {
     let id = &entry.record.id;
+    let pending_candidate = entry.update.as_ref().is_some_and(|journal| journal.candidate.is_none());
     let mut link: Option<Link> = None;
     let mut retry = Backoff::default();
     let mut inactive = Duration::ZERO;
@@ -648,8 +657,8 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
         }
         let started;
         // Stopped containers park until an attachment, registry change
-        // or final shutdown probe. A running coreless guest still gets
-        // the staggered discovery cadence.
+        // or final shutdown probe. Keep the staggered discovery cadence
+        // for coreless guests and for update candidates without a receipt.
         let command = if report.lock().unwrap_or_else(|e| e.into_inner()).stopped {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         } else {
@@ -691,7 +700,11 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                     (true, Some(mut live)) => {
                         // A local edit can race the last heartbeat. Offer
                         // it before sealing and veto if the writer is busy.
-                        delivery.refresh(&mut live).and_then(|()| delivery.before_seal()).and_then(|()| live.seal().map(Some))
+                        if entry.layout3() {
+                            delivery.refresh(&mut live).and_then(|()| delivery.before_seal()).and_then(|()| live.seal().map(Some))
+                        } else {
+                            live.seal().map(Some)
+                        }
                     }
                     (false, None) => {
                         Driver::observe(&entry, false, &mut false).map_err(|_| UNKNOWN.to_string()).and_then(|found| match found {
@@ -746,13 +759,13 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                     || record.pulse.as_ref().map(|(_, p)| p.stamp) != pulse.as_ref().map(|p| p.stamp);
                 record.pulse = pulse.map(|p| (started, p));
                 record.incompatible = link.as_ref().is_some_and(|l| !l.supports_power());
-                record.mismatch = link.as_ref().is_some_and(|l| !l.build_matches);
+                record.mismatch = entry.layout3() && link.as_ref().is_some_and(|l| !l.build_matches);
                 record.connected = link.is_some();
                 retry.success(record.connected);
                 inactive = if link.is_some() { Duration::ZERO } else { inactive_delay(id, inactive) };
                 wait = inactive.max(BEAT);
                 record.delivery = delivery.clone();
-                record.stopped = !running;
+                record.stopped = !running && !pending_candidate;
                 record.set(id, started, idle.then_some(inactive + FRESH), None);
                 drop(record);
                 if moved {
@@ -950,6 +963,18 @@ mod tests {
             wait = inactive_delay(&id, wait)
         }
         assert_eq!(wait, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn uncertain_docker_guest_observations_keep_the_hold() {
+        let id = super::super::fresh_id();
+        let mut report = Observation::default();
+        for reason in ["Docker inspect timed out", "Docker container is paused", "Running guest could not be verified"] {
+            report.set(&id, Instant::now(), Some(FRESH), None);
+            assert!(report.fresh_idle());
+            report.failed(&id, Instant::now(), &ObserveError::Control(reason.into()));
+            assert!(!report.fresh_idle());
+        }
     }
 
     #[test]

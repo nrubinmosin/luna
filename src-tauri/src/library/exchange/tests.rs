@@ -212,7 +212,7 @@ fn refuse_unsafe_guest_or_host_paths_and_oversize_items() {
 fn removal_exports_even_unscanned_edits_and_retries_the_same_operation() {
     let pc = fixture("remove-pc");
     let mut g = fixture("remove-guest");
-    g.dirs.data = g.base.join("luna");
+    g.dirs.data = g.base.join(".luna");
     fs::create_dir(&g.dirs.data).unwrap();
     pc.instructions("one", "base");
     deliver(&g, snapshot(&pc), vec![]);

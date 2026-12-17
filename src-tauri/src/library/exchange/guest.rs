@@ -326,7 +326,8 @@ pub(crate) fn respond(bytes: &[u8], connection: u64) -> Result<Vec<u8>> {
 #[cfg(target_os = "linux")]
 pub(crate) fn export(data: &std::path::Path) -> Result<Vec<u8>> {
     let volume = Dir::open_itself(data.parent().ok_or(INVALID)?)?;
-    let data = folder(&volume, "luna", false)?.ok_or(INVALID)?;
+    let data_dir = data.file_name().and_then(|name| name.to_str()).filter(|name| matches!(*name, ".luna" | "luna")).ok_or(INVALID)?;
+    let data = folder(&volume, data_dir, false)?.ok_or(INVALID)?;
     let vault = Vault::for_export(&data)?;
     let j: Journal = match vault {
         None => Journal::default(),

@@ -3,17 +3,11 @@ use crate::environments::update::{self as logic, Journal, Phase, Progress, Provi
 use crate::ipc::GuestIdentity;
 
 fn settings_row(e: Entry, image_usable: bool) -> Row {
-    layout_row(e, image_usable, image::layout_enabled())
-}
-
-fn layout_row(e: Entry, image_usable: bool, split: bool) -> Row {
-    let archived = e.archive();
     let fingerprint = lifecycle::fingerprint(&e);
-    let supported = e.maintenance == logic::MAINTENANCE_VERSION && (e.update.is_some() || e.require_layout(split).is_ok());
-    let provisioning = if !e.ready && e.source().is_some() && !e.recovery {
-        Some(Provisioning::IncompleteCopy)
-    } else if !e.ready && !e.recovery && e.require_layout(split).is_err() {
-        Some(Provisioning::IncompleteLegacy)
+    let legacy = e.require_current().is_err();
+    let supported = !legacy && e.maintenance == logic::MAINTENANCE_VERSION;
+    let provisioning = if legacy {
+        Some(Provisioning::LegacyLayout)
     } else if e.recovery {
         Some(match e.recovery_reason {
             _ if e.missing_receipt() => Provisioning::MissingReceipt,
@@ -27,12 +21,9 @@ fn layout_row(e: Entry, image_usable: bool, split: bool) -> Row {
     } else {
         None
     };
-    let recovery = if e.missing_receipt() && !e.lost_candidate() { None } else { e.update }
+    let recovery = if legacy || (e.missing_receipt() && !e.lost_candidate()) { None } else { e.update }
         .map(|j| RecoveryOffer { nonce: j.nonce, candidate_digest: j.digest });
     Row {
-        archived,
-        archive_ready: false,
-        blockers: None,
         record: e.record,
         supported,
         needs_seed_refresh: e.seed_version != crate::environments::seed::VERSION,
@@ -42,6 +33,7 @@ fn layout_row(e: Entry, image_usable: bool, split: bool) -> Row {
         removing: e.removal.is_some(),
         status: "Checking",
         removable: false,
+        forget_resources: None,
     }
 }
 
@@ -50,10 +42,8 @@ fn layout_row(e: Entry, image_usable: bool, split: bool) -> Row {
 fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
     let mut entry = super::tests::entry("work");
     entry.ready = false;
-    assert_eq!(layout_row(entry.clone(), true, true).provisioning, Some(Provisioning::IncompleteLegacy));
-    let message = entry.require_layout(true).unwrap_err();
-    assert!(message.contains("Remove") && !message.contains("Recreate") && !message.contains("Retry"));
-    assert_eq!(layout_row(entry.clone(), true, false).provisioning, Some(Provisioning::RetryCreation));
+    assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::LegacyLayout));
+    entry.sidecar = Some(super::super::store::Sidecar::new());
     assert_eq!(settings_row(entry.clone(), false).provisioning, Some(Provisioning::ImageUnavailable));
     entry.recovery = true;
     assert_eq!(settings_row(entry.clone(), true).provisioning, Some(Provisioning::UnknownRecovery));
@@ -67,31 +57,47 @@ fn settings_rows_distinguish_incomplete_creation_from_a_missing_receipt() {
 }
 
 impl Driver {
+    #[cfg(all(luna_test, windows))]
+    pub(in crate::environments) fn test_refresh(&self, id: &EnvironmentId) -> Result<EnvironmentRecord, String> {
+        let target = Target::open(&self.root, id)?;
+        let record = &target.entry.record;
+        let digest = record.image_digest.clone();
+        let container = record.container_id.clone().ok_or(RECOVERY)?;
+        let offer = image::update_offer()?;
+        if offer.digest != digest || offer.image_version != record.image_version {
+            return Err("The fixture did not offer the installed image.".into());
+        }
+        let request = Request {
+            id: id.clone(),
+            expected_revision: 0,
+            expected_container_id: container,
+            expected_digest: digest.clone(),
+            offered_digest: digest,
+        };
+        self.update(target, &request, |_| {})
+    }
+
     pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool) -> Result<Vec<Row>, String> {
         let root = crate::paths::data_dir();
         let entries = Store::snapshot(&root)?;
         let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
             .then(|| image::ResumeImages::compiled(&root).ok())
             .flatten();
-        let mut engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
-        let active = entries.iter().filter(|e| !e.archive()).map(|e| e.record.name.clone()).collect::<Vec<_>>();
+        let engine = probe.map(|(driver, id)| Engine { docker: &driver.docker, id: id.clone() });
         let pinned = entries.iter().filter_map(|e| e.source().map(|(id, _)| id.clone())).collect::<Vec<_>>();
         Ok(entries
             .into_iter()
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
-                let (status, removable) = lifecycle::status(&mut engine, &e, checking);
-                let archive_ready = status == "Archived"
-                    && image::layout_enabled()
-                    && !active.contains(&e.record.name)
-                    && engine.as_ref().is_some_and(|p| p.owned_volume(&e).is_ok());
-                let removable = removable && !pinned.contains(&e.record.id);
-                let blockers = if archive_ready || matches!(status, "Recreate to continue" | "Resume Recreate") {
-                    engine.as_ref().and_then(|p| lifecycle::exclusive(p, &e.record.volume, e.record.container_id.as_deref()).err())
-                } else {
-                    None
-                };
-                Row { status, removable, archive_ready, blockers, ..settings_row(e, image_usable) }
+                let (status, removable, forgettable) = lifecycle::status(&engine, &e, checking);
+                let pinned = pinned.contains(&e.record.id);
+                let status = if pinned { "Archived source in use" } else { status };
+                Row {
+                    status,
+                    removable: removable && !pinned,
+                    forget_resources: (forgettable && !pinned).then(|| lifecycle::resource_names(&e)),
+                    ..settings_row(e, image_usable)
+                }
             })
             .collect())
     }
@@ -118,6 +124,7 @@ impl Driver {
         progress: impl Fn(Progress),
     ) -> Result<EnvironmentRecord, String> {
         let old = &store.entry;
+        old.require_current()?;
         if old.update.as_ref().is_none_or(|j| j.nonce != request.nonce || j.digest != request.candidate_digest) {
             return Err("The recovery changed. Check Settings again.".into());
         }
@@ -127,7 +134,7 @@ impl Driver {
         let engine = Engine::new(&self.docker)?;
         engine.check_entry(old)?;
         progress(Progress::Restoring);
-        reconcile(&engine, &mut store, image::layout_enabled())
+        reconcile(&engine, &mut store)
     }
 
     fn update_with(
@@ -161,8 +168,8 @@ impl Driver {
         }
         progress(Progress::Downloading);
         let image_id = engine.select_image(image)?;
-        if old.layout2() {
-            engine.layout_image(&image_id)?;
+        if old.layout3() {
+            engine.layout_image(&image_id, image.image_version)?;
         }
         if !engine.installer_supported(&image_id)? {
             return Err("The offered environment image does not declare installer contract 1.".into());
@@ -192,7 +199,7 @@ impl Driver {
             }
             Err(error) => {
                 progress(Progress::Restoring);
-                match reconcile(&engine, &mut store, image::layout_enabled()) {
+                match reconcile(&engine, &mut store) {
                     Ok(_) => Err(error),
                     Err(restore) => Err(format!("{error}. Recovery is required: {restore}")),
                 }
@@ -303,7 +310,7 @@ fn replace(
     readback(engine, &next)?;
     store.entry.update.as_mut().unwrap().phase = Phase::Verified;
     store.save()?;
-    finish(engine, store, false)
+    finish(engine, store)
 }
 
 fn readback(engine: &Engine<'_>, next: &Entry) -> Result<(), String> {
@@ -320,12 +327,12 @@ fn valid_candidate(next: &Entry, welcome: &Welcome) -> bool {
 }
 
 // Return the ID of an unverified candidate that has lost its rollback
-// target. Neither recovery nor Forget may destroy the only container.
+// target. Neither recovery nor removal may destroy the only unverified container.
 pub(super) fn discard_candidate(engine: &Engine<'_>, old: &Entry, journal: &Journal) -> Result<Option<String>, String> {
     let mut next = candidate(old, journal);
     if let Some(id) = &journal.candidate {
         if engine.has_container(id)? {
-            // Forget can follow a verified update past removal and even
+            // Explicit removal can follow a verified update past removal and even
             // rename. Only an exact full-ID lookup can prove absence.
             if engine.has_container(old.record.container_id.as_deref().ok_or(RECOVERY)?)? {
                 stopped(engine, old)?;
@@ -349,15 +356,11 @@ pub(super) fn discard_candidate(engine: &Engine<'_>, old: &Entry, journal: &Jour
     Ok(None)
 }
 
-fn reconcile(engine: &Engine<'_>, store: &mut Target, require_split: bool) -> Result<EnvironmentRecord, String> {
+fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, String> {
     let old = store.entry.clone();
     let journal = old.update.as_ref().ok_or("There is no environment update to recover")?;
-    // A pre-release Update can be pending when the release switch
-    // changes. Roll it back without restarting if we still have the
-    // original. Once removed, only the verified replacement can survive.
-    let legacy = old.require_layout(require_split).is_err();
-    if journal.phase.verified() && (!legacy || !engine.has_container(old.record.container_id.as_deref().ok_or(RECOVERY)?)?) {
-        return finish(engine, store, legacy);
+    if journal.phase.verified() {
+        return finish(engine, store);
     }
     let next = candidate(&old, journal);
     if journal.phase == Phase::Stopping && engine.existing(&old)? != State::Stopped {
@@ -393,7 +396,7 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target, require_split: bool) -> Re
         }
     }
     let original = engine.existing(&old)?;
-    if !legacy && journal.was_running && original == State::Stopped {
+    if journal.was_running && original == State::Stopped {
         // Distinguish an interrupted restart from an unconfirmed stop,
         // even when we had not received a candidate receipt yet.
         store.entry.update.as_mut().unwrap().phase = Phase::RollingBack;
@@ -406,7 +409,7 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target, require_split: bool) -> Re
     // the proxy receipt. Never detach the journal from a candidate image.
     if store.entry.sidecar.as_ref().and_then(|s| s.process.as_ref()).is_some_and(|p| p.image != old.image_id) {
         sidecar::stop(engine, store)?;
-        if !legacy && original == State::Running {
+        if original == State::Running {
             sidecar::start(engine, store, &old)?;
         }
     }
@@ -419,7 +422,7 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target, require_split: bool) -> Re
     Ok(store.entry.record.clone())
 }
 
-fn finish(engine: &Engine<'_>, store: &mut Target, legacy: bool) -> Result<EnvironmentRecord, String> {
+fn finish(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, String> {
     let old = store.entry.clone();
     let journal = old.update.as_ref().ok_or("There is no verified update")?;
     let mut next = candidate(&old, journal);
@@ -438,30 +441,16 @@ fn finish(engine: &Engine<'_>, store: &mut Target, legacy: bool) -> Result<Envir
         stopped(engine, &old)?;
     }
     let state = engine.existing(&next)?;
-    if legacy {
-        // Never start the obsolete guest for readback. Its committed
-        // receipt enables only removal or an idle Recreate.
-        if retained {
-            return Err(RECOVERY.into());
-        }
-        if state == State::Running {
-            probe_processes_only(engine, &next)?;
-            engine.run(&["container", "stop", "--time", "2", &next_id])?;
-            stopped(engine, &next)?;
-        }
-        sidecar::stop(engine, store)?;
-    } else {
-        if state == State::Stopped {
-            sidecar::start(engine, store, &next)?;
-            verify_core_file(engine, &next)?;
-            let welcome = engine.welcome_mode(&next, true)?;
-            if !valid_candidate(&next, &welcome) {
-                return Err("The restarted replacement did not match this environment and Luna build.".into());
-            }
-        }
+    if state == State::Stopped {
+        sidecar::start(engine, store, &next)?;
         verify_core_file(engine, &next)?;
-        readback(engine, &next)?;
+        let welcome = engine.welcome_mode(&next, true)?;
+        if !valid_candidate(&next, &welcome) {
+            return Err("The restarted replacement did not match this environment and Luna build.".into());
+        }
     }
+    verify_core_file(engine, &next)?;
+    readback(engine, &next)?;
     if retained {
         stopped(engine, &old)?;
         engine.run(&["container", "rm", old_id])?;
@@ -550,12 +539,18 @@ fn stop_after(
     } else {
         // The first inspection cannot authorize a stop. The second holds
         // both locks through namespace exit and checks processes again.
-        let (inspector, mode) = if state == Some(GuestState::Lost) && seed_supported(entry).is_err() {
+        let (inspector, mode) = if state == Some(GuestState::Lost) && (!entry.layout3() || seed_supported(entry).is_err()) {
             let staged = recovery_inspector(engine, entry, inspector()?)?;
             // Refresh reuses the staged executable in the replacement.
             // Stop and Remove need it only until the namespace exits.
-            let temporary = entry.update.is_none() && staged != exe;
-            (staged, if temporary { "--stop-temporary" } else { "--stop" })
+            let mode = if !entry.layout3() {
+                "--stop-legacy-temporary"
+            } else if entry.update.is_none() && staged != exe {
+                "--stop-temporary"
+            } else {
+                "--stop"
+            };
+            (staged, mode)
         } else {
             (exe, "--stop")
         };
@@ -585,8 +580,7 @@ fn probe_processes_only(engine: &Engine<'_>, entry: &Entry) -> Result<(), String
         return Err("Cannot inspect the unpublished replacement's processes".into());
     }
     let relay = format!("{exe} relay-check");
-    let probe =
-        format!("{exe} --core --environment-probe --data-dir {}/luna --log {}/luna/luna.log", entry.record.root(), entry.record.root());
+    let probe = format!("{exe} --core --environment-probe --data-dir {data} --log {data}/luna.log", data = entry.data());
     let mut anchor = false;
     for line in lines {
         let (_, command) = line

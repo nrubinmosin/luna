@@ -168,7 +168,7 @@
       </aside>
       <!-- the chat list's context menu: right-click a row -->
       <span class="dd left" id="rowmenu"><div class="menu" style="min-width:176px">
-        <div class="mi" onclick="location.href='properties.html'">Properties…</div><div class="mi">Rename…</div><div class="mi">Copy ID <span class="k">#7f3a9c</span></div><div class="sep"></div><div class="mi" style="color:var(--err)">Delete…</div>
+        <div class="mi" onclick="location.href='properties.html'">Properties…</div><div class="mi">Rename…</div><div class="mi">Copy Luna ID <span class="k">a81a02…</span></div><div class="mi">Copy session ID <span class="k">7f3a9c…</span></div><div class="sep"></div><div class="mi" style="color:var(--err)">Delete…</div>
       </div></span>
     </div>
 
@@ -238,7 +238,7 @@
 <div class="wrap">
 <div class="card"><h3>Pane title bar at three widths <span class="dim" style="font-weight:400">pills shed as the pane narrows; the "…" menu always holds exactly what is not visible</span></h3>
 <div class="demo3" id="demo3">
-  <div class="cp">Wide (920 px): every pill visible; "…" holds Copy ID, Properties, Rename and Delete. The ID is never a pill: it lives in "…" at every width.</div>
+  <div class="cp">Wide (920 px): every pill visible; "…" holds Copy Luna ID, Copy session ID, Properties, Rename and Delete. The ID is never a pill: it lives in "…" at every width.</div>
   <section class="pane" style="--w:920px" data-demo="w"></section>
   <div class="cp">Medium (640 px): helper pills turn into "5" and "!1", then effort and context leave (≤ 700 px).</div>
   <section class="pane" style="--w:640px" data-demo="m"></section>
@@ -250,7 +250,7 @@
 <table class="t">
 <tr><th style="width:230px">Part</th><th>Behavior</th></tr>
 <tr><td><b>Helper pills</b></td><td>"N working": helpers whose turn is running, <i>not</i> counting those waiting on an answer (aqua lozenge, like the WORKING badge). "N waiting for you": helpers waiting on a question or a permission; attention-yellow, and <b>only drawn when there are any</b> (pane B has none). Compact: "5" and "!1". Click: opens the chat's helpers popover (as today).</td></tr>
-<tr><td><b>Pane pills</b></td><td>Folder chip (clickable), model, effort, account (colored by provider, no "Claude Code:" prefix), context %. The ID is not a pill: "…" holds Copy ID at every width. No "·" separators. The chip shows the launch folder, or the repo name; for a worktree the <i>project's</i> name with ⎇ (not "sparkling-popping-fox"). Click opens it in the file manager; hover shows the path.</td></tr>
+<tr><td><b>Pane pills</b></td><td>Folder chip (clickable), model, effort, account (colored by provider, no "Claude Code:" prefix), context %. The ID is not a pill: "…" holds Copy Luna ID, Copy session ID at every width. No "·" separators. The chip shows the launch folder, or the repo name; for a worktree the <i>project's</i> name with ⎇ (not "sparkling-popping-fox"). Click opens it in the file manager; hover shows the path.</td></tr>
 <tr><td><b>Account pill (status bar)</b></td><td>[dot] name [meter] % [time to reset]. Fill = provider (orange gel for Claude Code, gray gel for Codex). One meter per account: windows with the same reset merge (higher % wins); different resets: the most used. Meter green &lt; 70%, yellow 70–89%, red ≥ 90%. Time in one unit: days ≥ 24 h, hours ≥ 1 h, else minutes. Hover: every window. Click: nothing. No Settings button.</td></tr>
 <tr><td><b>Window controls</b></td><td>Three ordinary desktop window buttons at the right edge of the title bar: minimize (−), maximize / restore (□), close (×), in that order, close outermost. Soft rounded buttons with thin glyphs; hover is a plain tonal step, close hovers in the red accent.</td></tr>
 <tr><td><b>Terminal prompt</b></td><td>The CLI's input area is one soft block (bg0 on the terminal's bg0_h, radius 6, 7 × 11 px padding, full width) with ❯ and a block cursor; the hint line sits under it.</td></tr>
@@ -270,7 +270,7 @@
 <div class="notes"><h2>Notes</h2>
 <ul>
 <li><b>Sidebar:</b> one pin button, top-left, in both states, in front of "+ New chat". Pinned (blue) = 232 px of layout. Unpinned = 26 px strip; hovering widens it to 232 px <i>over</i> the board in 150 ms ease-out with a growing shadow; leaving shrinks it. The strip is its own rendering, never a clipped copy of the list: the pin, one status dot per chat (working chats pulse softly; the selected chat's dot sits on a small selection-blue chip) and a short rule between folders; names live in tooltips. In the full list a title truncates with an ellipsis (full text in the tooltip), the account name stays whole at the right, and the folder name truncates before its count; nothing is drawn past the rounded edge. The selected chat is a full-width selection bar (blue gradient #458588 → #076678, light top line, soft inner shadow, bold text; gray when the window is inactive).</li>
-<li><b>Chat-list row actions:</b> hovering a row, or the selected row, shows a Rename (pencil) and a Delete (bin) button at its right end in place of the account name; either works without selecting the chat first. Delete hovers red and still asks in its dialog. Right-click opens the full row menu (Properties…, Rename…, Copy ID, Delete…).</li>
+<li><b>Chat-list row actions:</b> hovering a row, or the selected row, shows a Rename (pencil) and a Delete (bin) button at its right end in place of the account name; either works without selecting the chat first. Delete hovers red and still asks in its dialog. Right-click opens the full row menu (Properties…, Rename…, Copy Luna ID, Copy session ID, Delete…).</li>
 <li><b>Menu</b> holds Accounts, Library, Settings only; Theme and window controls stay beside it. No panel links to another. Narrow windows still move Clear board and Auto-tile into the Menu below 800 px (today's rule). Open question: keep?</li>
 <li><b>Helper pills:</b> "working" excludes helpers that wait for you, so the two numbers never double count; the yellow pill appears only when something waits. Open question: should clicking the yellow pill open the popover on its Waiting tab directly? I assumed yes.</li>
 <li><b>Frosted title bar:</b> the bar is the Gruvbox ground at 74% opacity over an 18 px backdrop blur (saturation 1.5) with a glossy 1 px white top line and a soft shadow below it. The window is transparent behind the bar only; the board area and the status bar are opaque so no text is ever read over the wallpaper. Open question: the gpui window needs Mica / Acrylic (Windows 11) or vibrancy (macOS) for the blur; where the OS has none, the bar falls back to 100% ground with the same gloss.</li>
@@ -304,11 +304,11 @@ function hdr(o){
  +'<span class="dd open"><button class="btn sq" data-dd>…</button><div class="menu" style="min-width:176px">'
  +'<div class="mi in-4">Model <span class="k">'+o.model+'</span></div><div class="mi in-6">Effort <span class="k">'+o.effort+'</span></div><div class="mi in-6">Context <span class="k">'+o.ctx+'%</span></div>'
  +'<div class="mi in-5">Minimize</div><div class="sep in-6"></div>'
- +'<div class="mi">Copy ID <span class="k">'+o.id+'</span></div><div class="mi" onclick="location.href=\'properties.html\'">Properties…</div><div class="mi">Rename…</div><div class="mi" style="color:var(--err)">Delete…</div></div></span>'
+ +'<div class="mi">Copy Luna ID <span class="k">a81a02…</span></div><div class="mi">Copy session ID <span class="k">'+o.id+'</span></div><div class="mi" onclick="location.href=\'properties.html\'">Properties…</div><div class="mi">Rename…</div><div class="mi" style="color:var(--err)">Delete…</div></div></span>'
  +'<button class="btn sq flat h5" title="Minimize">–</button><button class="btn sq flat" title="Close">✕</button></div>';
 }
-var A={state:'WORKING',badge:'info',name:'Mockups for UI polish',work:5,wait:1,chip:'luna',wt:true,tip:'Open E:\\Projects\\Personal\\luna in Explorer (worktree: the project\'s name)',model:'Opus 5.5',effort:'medium',acct:'team-claude',pc:'cc',ctx:37,id:'#7f3a9c'};
-var B={state:'WAITING',badge:'att',name:'Release 0.25.1 notes',work:2,wait:0,chip:'scratch',wt:false,tip:'Open D:\\scratch in Explorer',model:'gpt-5.5',effort:'high',acct:'team-codex',pc:'cx',ctx:12,id:'#c04e11'};
+var A={state:'WORKING',badge:'info',name:'Mockups for UI polish',work:5,wait:1,chip:'luna',wt:true,tip:'Open E:\\Projects\\Personal\\luna in Explorer (worktree: the project\'s name)',model:'Opus 5.5',effort:'medium',acct:'team-claude',pc:'cc',ctx:37,id:'7f3a9c…'};
+var B={state:'WAITING',badge:'att',name:'Release 0.25.1 notes',work:2,wait:0,chip:'scratch',wt:false,tip:'Open D:\\scratch in Explorer',model:'gpt-5.5',effort:'high',acct:'team-codex',pc:'cx',ctx:12,id:'c04e11…'};
 document.getElementById('pa').insertAdjacentHTML('afterbegin',hdr(A));
 document.getElementById('pb').insertAdjacentHTML('afterbegin',hdr(B));
 [].forEach.call(document.querySelectorAll('[data-demo]'),function(s){s.innerHTML=hdr(A)});

@@ -71,67 +71,35 @@ for a one-time copy of Claude Code or Codex settings.
   If Luna reports an unexplained loss of the guest core, choose **Attach**
   to reconnect. Let any remaining work finish and try **Stop** again.
   The same check applies to **Refresh** and **Remove**.
-- **Recreate to continue** means the environment uses an older Docker
-  layout. Finish any work, then choose **Recreate**. Luna stops the idle
-  environment and copies your projects, home folder and accounts, including
-  sign-ins, CLI transcripts and memory. Allow enough space for both copies.
-  Remove any other containers using that volume first, even stopped
-  ones. The dialog lists them. Otherwise two environments could use the
-  same sign-ins. Luna skips sockets and FIFOs, including any created
-  after the scan. Hard links across project,
-  home and account folders become separate files. If Luna finds any of
-  these, it shows a list before retiring the old environment. Review it
-  and choose **Recreate** again to proceed. Changing sockets and FIFOs
-  do not require another confirmation. Luna checks file counts, sizes
-  and folder modification times and compares account contents before
-  releasing the archive.
-  The replacement starts with an empty Luna chat list and no helpers.
-  The guest library and Luna settings stay in the archive. If a copy
-  fails, retry with the same name. If that build is no longer available,
-  remove or forget the replacement and choose **Recreate** on the
-  archive. For an unfinished legacy creation, remove it and create again.
-  The old environment cannot start again. Its volume and chat list on this
-  PC stay under **(archive)** until you remove that entry. You can also
-  remove an old environment without recreating it.
+- **Older environment layout** means the environment was made by an older
+  Luna version. Back up anything you want to keep, remove the old
+  environment in Settings, and create it again. The old entry stays
+  visible with its volume name. You can stop a verified running older
+  environment. Start and Attach require a current environment.
 - **Remove** asks you to confirm the exact Docker volume. It permanently
   deletes the environment's containers, volumes, accounts, projects, Luna
   data and the chat list for this environment on this PC. The shared image
   stays. Luna stages pending Library edits on This PC for review first,
-  including edits left in an archive. If the export fails, repair it and
-  retry or explicitly choose **Discard unsaved Library edits**. Recreate
-  itself leaves the original Library in the archive.
+  If the export fails, repair it and retry or choose
+  **Discard unsaved Library edits**.
   If interrupted, check the volume again and choose **Resume removal**.
   If the container was deleted in Docker Desktop, **Remove** is still
   available when Luna verifies the remaining volume and confirms the
   container is gone.
-- **Forget** deletes the registration and local chat list, freeing the
-  name. It is available in two cases.
-  - Luna recorded a missing receipt, a conflict with the Docker proxy's
-    resources or a missing original during Update. On the original engine, Forget
-    removes verified resources, including the data volume and its accounts
-    and projects. Back up your work first. Once Luna has recorded the
-    data volume, Forget needs Docker Desktop running. Only a missing
-    receipt before that point can be forgotten offline. If another
-    container still uses the volume, Settings names the container and
-    volume left behind. That volume may hold your sign-ins. Inspect it
-    in Docker Desktop before deciding what to keep. Forget also lists
-    networks still in use. If the original disappeared before Update
-    verified its replacement, Luna keeps that replacement and its data
-    volume for inspection.
-  - **Different Docker engine** means Docker Desktop reported a different
-    engine ID, for example after a reset or a switch between Docker VMM
-    and WSL 2. Switch back to use the original environment if it still
-    exists. If you forget it, the container and volume may remain on
-    the other backend. You can remove them in Docker Desktop. An
-    unreachable engine alone never enables **Forget**.
+- **Forget** deletes the registration and local chat list. The dialog
+  names the Docker containers and volumes that stay in Docker Desktop.
+  Luna offers Forget when a lasting receipt or resource mismatch blocks
+  cleanup and the original engine confirms the guest and any replacement
+  are stopped or absent. A running or paused guest keeps its registration.
+  If Settings reports **Different Docker engine**, Forget clears the
+  local registration while the listed resources may remain on the previous
+  engine. Luna cannot check whether anything is running there. If Docker
+  is unavailable, Forget is available only for a missing ownership receipt
+  before the first volume checkpoint.
 
-On the same engine, a guest container name conflict, a wrong volume with a
-recorded creation time, a replaced volume, or an unknown recovery reason
-blocks **Forget**. In Docker Desktop, back up any data you need, then
-stop and remove only containers you recognize as yours. Remove the
-volume only if you are sure it is yours and no longer needed. This
-manual cleanup leaves the Luna registration in place. Choose a different
-name for a new environment.
+If a replaced volume blocks **Resume removal**, Forget can clear the
+registration after Docker confirms the guest is stopped or absent.
+The replaced volume stays in Docker Desktop.
 
 When Luna verifies a newer image, that row shows **Image update
 available**. Choose **Update** to replace the environment's container
@@ -256,6 +224,37 @@ create new provider directories that inherit the protected root ACL.
 Check the dated backups before removing them yourself.
 They keep their original permissions and may remain exposed.
 
+## Developer tools in an environment
+
+A new environment includes Git, GitHub CLI (`gh`), Node.js LTS with npm
+and pnpm, Python with pip, venv and uv, Go, Rust with Cargo, rustfmt and
+Clippy, GCC, G++, make, unzip, xz, OpenSSH and mise. Chats, helpers and
+shells run as `agent` in the environment.
+
+Use the package manager as usual. `npm install -g`, `pnpm add -g`,
+`pip install --user`, `uv tool install`, `cargo install` and `go install`
+put user executables in the home volume. Luna reuses this volume when it
+updates the image. Use `python -m venv .venv` for dependencies specific to a
+Python project. Bundled Python stays on the same minor version within an
+image line. If a later image line changes it, reinstall packages you
+installed with `pip install --user` and tools you installed against the
+bundled Python with `uv tool install`. Recreate virtual environments made
+with the old bundled Python and reinstall their dependencies.
+
+To select another tool version for a project, run `mise use node@22`
+from the project directory. The project records the selection in
+`mise.toml`, and mise keeps the downloaded version in the home volume.
+`node --version` uses that version inside the project. Outside the
+project, the bundled Node.js is the fallback unless you choose another
+version. The image already puts the mise shims on PATH, including in
+noninteractive shells.
+
+When a cloned project's `mise.toml` needs trust, for example because it sets
+environment variables, a noninteractive shell using a mise shim exits with
+an error saying the config is untrusted. Review the file, then run
+`mise trust mise.toml` in the project and retry the command. A file that
+only pins ordinary tool versions can work without a trust step.
+
 ## Docker commands in an environment
 
 New environments get a filtered Docker socket. For a risky operation
@@ -269,14 +268,16 @@ instructions to retry while the question is open. Changing the command
 can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
-Layout 2 uses the proxy for Docker approvals. Luna adds no Docker hook
+The proxy handles Docker approvals. Luna adds no Docker hook
 to Claude Code or Codex. Both CLIs keep their ordinary permissions.
 Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
-Docker and Compose can bind paths under your work folder. Other paths may
-require approval or be refused. A read-only socket still allows requests.
+Docker and Compose can bind paths under /home/agent/projects, the starting
+folder. Compose accepts relative paths within projects and absolute paths
+under that folder. The rest of /home/agent is private. Other host paths
+may require approval or be refused. A read-only socket still allows requests.
 If Docker Desktop exposes TCP port 2375, turn off **Expose daemon on
 tcp://localhost:2375** before starting an environment. This does not change
 how sessions running on This PC use Docker.

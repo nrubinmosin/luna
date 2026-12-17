@@ -97,6 +97,11 @@ impl Docker {
         Self { exe: PathBuf::new(), config: PathBuf::new(), script: Some(Box::new(script)) }
     }
 
+    #[cfg(test)]
+    pub fn is_scripted(&self) -> bool {
+        self.script.is_some()
+    }
+
     pub fn run(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
         self.run_admitted(args, input, within, || Ok(()))
     }

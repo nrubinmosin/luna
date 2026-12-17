@@ -273,8 +273,8 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             continue;
         }
         let status = row["status"].as_str().unwrap_or_default();
-        // An archive is kept only for Recreate. It is not a target.
-        if status == "Archived" {
+        // Legacy receipts remain visible in Settings for removal.
+        if row["provisioning"] == "legacyLayout" {
             if let Some(w) = all.workspaces.remove(&id) {
                 closing.extend(w.link);
                 inbox.removed(Target::Docker(id.clone()));
@@ -377,7 +377,6 @@ pub(super) const COMMANDS: &[(&str, Command)] = &[
     ("environment_attach", attach_for),
     ("environment_start", |g, args| lifecycle_for(g, args, Action::Start)),
     ("environment_stop", |g, args| lifecycle_for(g, args, Action::Stop)),
-    ("environment_recreate", |g, args| lifecycle_for(g, args, Action::Recreate)),
     ("environment_remove", |g, args| lifecycle_for(g, args, Action::Remove)),
     ("environment_forget", |g, args| lifecycle_for(g, args, Action::Forget)),
     ("environment_update", update_for),
@@ -553,7 +552,7 @@ fn refresh_failure_disables_only_the_affected_offer() {
 fn lifecycle_rejects_stale_requests_and_unexpected_arguments() {
     let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
     let generation = 0;
-    for name in ["environment_start", "environment_stop", "environment_remove", "environment_forget", "environment_recreate"] {
+    for name in ["environment_start", "environment_stop", "environment_remove", "environment_forget"] {
         let mut args = json!({"id":id,"expectedRevision":generation,"fingerprint":"0".repeat(64)});
         args["expectedRevision"] = json!(1);
         assert!(dispatch_with(|| true, 0, name, args.clone()).unwrap().unwrap_err().contains("changed"));
@@ -643,13 +642,9 @@ fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
 fn lifecycle_for(generation: u64, args: Value, action: Action) -> Result<Value, String> {
     let request: lifecycle::Request = serde_json::from_value(args).map_err(|why| format!("Invalid environment action: {why}"))?;
     let id = request.id.clone();
-    maintain(
-        generation,
-        request.expected_revision,
-        id.clone(),
-        matches!(action, Action::Remove | Action::Forget | Action::Recreate),
-        || coordinate(Operation::Lifecycle { action, request }),
-    )
+    maintain(generation, request.expected_revision, id.clone(), matches!(action, Action::Remove | Action::Forget), || {
+        coordinate(Operation::Lifecycle { action, request })
+    })
 }
 
 fn maintain(

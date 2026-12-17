@@ -3,6 +3,9 @@
 - **Status:** Proposed, amended by [ADR-0040](0040-one-window-for-all-targets.md)
 - **Date:** 2026-12-10
 
+[ADR-0041](0041-short-environment-paths.md) supersedes this ADR's
+engine-visible guest paths and socket-derived name limit.
+
 ## Context
 
 Luna runs every session on the machine its window runs on. The core does three

@@ -221,10 +221,10 @@ luna_lib is the host (`src/native.rs`):
 | Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A guest cannot invoke this action |
 | Session output and UI events | `Outputs` and the window inbox | Attachment-specific output sinks. The transport must screen guest events |
 
-The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME` to the guest relay
-when it starts the core. The value is the engine-visible named volume path,
-not a client argument. The core expects its data at `<volume>/luna` and
-does not pass the marker to the CLIs. The transport binds the window's
+The Docker driver supplies `LUNA_ENVIRONMENT_VOLUME=/home/agent` to the
+guest relay when it starts the core. The core checks its data at
+`/home/agent/.luna` and the separate mount at `/home/agent/projects`.
+The core strips the marker from CLI launches. The transport binds the window's
 guest request and send functions and output sinks to one attachment.
 Workspace writers survive a reader reconnect.
 
@@ -509,7 +509,9 @@ buttons. F6 moves focus between the sidebar and the board. Within the sidebar, T
 buttons. Enter opens the focused row, F2 renames it, and Delete asks for
 confirmation. Right-click opens the Aqua menu at the pointer. Shift+F10
 and the Menu key open it at the focused row. The menu paints above the
-status bar, and Copy ID shows a short hint and copies the full session ID.
+status bar. Copy Luna ID and Copy session ID copy the full IDs and show
+short hints where space permits. Copy session ID is disabled until the CLI
+ID is known.
 Rename and Delete act on the target row without showing it on the board.
 
 The live list keeps folder-specific **+** controls and the draft and pane
@@ -555,7 +557,8 @@ the draft indicator moves at 300, and folder and account move at 260 to
 keep the remaining controls reachable. The title and pills sit together
 in a gradient capsule above the inset terminal well. The inline rename
 editor borrows the space the metadata uses. The header keeps **Close**.
-**Copy ID**, **Rename**, and **Delete** live in the menu at every width.
+**Copy Luna ID**, **Copy session ID**, **Rename**, and **Delete** live in
+the menu at every width.
 The board deliberately keeps its existing Move and Swap actions after a
 separator below the mockup's menu items. Close and Delete both open the
 confirmation through `seams.delete_chat`, the path used by the sidebar's

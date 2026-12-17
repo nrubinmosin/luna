@@ -13,7 +13,6 @@ pub(crate) enum Action {
     Stop,
     Remove,
     Forget,
-    Recreate,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -25,7 +24,6 @@ pub(crate) struct Request {
     #[serde(default)]
     pub discard_library: bool,
     pub confirmed_volume: Option<String>,
-    pub reviewed: Option<String>,
 }
 
 pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
@@ -33,43 +31,94 @@ pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub(super) fn status(engine: &mut Option<Engine<'_>>, e: &Entry, checking: bool) -> (&'static str, bool) {
-    // Only a successful Desktop probe supplies an ID. A backend switch can
-    // strand even a journaled operation, which belongs to the original engine.
-    if checking && engine.as_ref().is_some_and(|probe| probe.id != e.record.engine_id) {
-        return ("Different Docker engine", false);
+pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> (&'static str, bool, bool) {
+    if !checking {
+        return (if e.layout3() { "Checking" } else { "Older environment layout" }, false, false);
+    }
+    let Some(probe) = engine.as_ref().filter(|probe| probe.check_current().is_ok()) else {
+        return ("Engine unavailable", false, offline_forget(e));
+    };
+    if probe.id != e.record.engine_id {
+        // The current engine has conclusively changed. Forgetting the
+        // registration carries no authority on either engine.
+        return ("Different Docker engine", false, true);
+    }
+    let result = preflight(probe, e);
+    let recoverable_create = e.missing_receipt()
+        && e.volume_created.is_some()
+        && matches!(e.recovery_reason, Some(RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt));
+    if recoverable_create && (result.is_ok() || result.as_ref().is_err_and(PreflightError::is_blocked)) {
+        return if stopped_receipts(probe, e).is_ok() {
+            ("Needs recovery", true, false)
+        } else {
+            ("Docker guest state could not be verified as stopped. Retry.", false, false)
+        };
+    }
+    let candidate_conflict = if e.lost_candidate() {
+        match conflicting_candidate(probe, e) {
+            Ok(true) => true,
+            Ok(false) if e.layout3() => return ("Needs recovery", false, false),
+            Ok(false) => false,
+            Err(_) => return ("Docker resources could not be verified. Retry.", false, false),
+        }
+    } else {
+        false
+    };
+    let blocked = result.as_ref().is_err_and(PreflightError::is_blocked)
+        || (result.is_ok() && (candidate_conflict || e.missing_receipt() && e.volume_created.is_none()))
+        || (matches!(result, Ok(None)) && e.missing_receipt() && e.recovery_reason == Some(RecoveryReason::MissingUpdateOriginal));
+    let projects_mismatch = result.as_ref().is_err_and(|error| error.blockage == Some(Blockage::Projects));
+    if blocked && (!e.layout3() || e.removal.is_some() || e.missing_receipt() || projects_mismatch) {
+        return if stopped_receipts(probe, e).is_ok() {
+            ("Cleanup blocked by a receipt or resource mismatch", false, true)
+        } else {
+            ("Docker guest state could not be verified as stopped. Retry.", false, false)
+        };
+    }
+    if !e.layout3() {
+        return match result {
+            Ok(Some(State::Running)) if e.ready && e.maintenance == logic::MAINTENANCE_VERSION => {
+                ("Running", !e.recovery && e.update.is_none(), false)
+            }
+            Ok(Some(State::Running)) if e.ready => ("Docker guest is running. Check Docker Desktop and retry.", false, false),
+            Ok(_) if !e.recovery || e.update.is_some() || e.source().is_some() || e.missing_receipt() => {
+                ("Older environment layout", true, false)
+            }
+            _ => ("Docker resources could not be verified. Retry.", false, false),
+        };
+    }
+    if e.missing_receipt() && e.update.is_none() {
+        return if result.is_ok() || result.as_ref().is_err_and(PreflightError::is_blocked) {
+            ("Needs recovery", true, false)
+        } else {
+            ("Docker resources could not be verified. Retry.", false, false)
+        };
     }
     if e.recovery || e.update.is_some() {
-        return ("Needs recovery", false);
-    }
-    if !checking {
-        return ("Checking", false);
-    }
-    let Some(probe) = engine else { return ("Engine unavailable", false) };
-    let result = preflight(probe, e);
-    if e.removal.is_none() && result.is_ok() {
-        if e.archive() {
-            return ("Archived", true);
-        }
-        if e.retiring() {
-            return ("Resume Recreate", true);
-        }
-        if e.ready && e.require_current().is_err() {
-            return ("Recreate to continue", true);
-        }
+        return ("Needs recovery", false, false);
     }
     match result {
-        Ok(_) if e.removal.is_some() => ("Needs recovery", true),
-        Ok(Some(State::Running)) if !e.ready => ("Needs recovery", true),
-        Ok(Some(State::Running)) => ("Running", e.ready && e.maintenance == logic::MAINTENANCE_VERSION),
-        Ok(Some(State::Stopped)) => ("Stopped", true),
-        Ok(_) => ("Needs recovery", true),
-        Err(_) if probe.check_current().is_err() => {
-            *engine = None;
-            ("Engine unavailable", false)
-        }
-        Err(_) => ("Needs recovery", e.source().is_some()),
+        Ok(_) if e.removal.is_some() => ("Needs recovery", true, false),
+        Ok(Some(State::Running)) if !e.ready => ("Needs recovery", true, false),
+        Ok(Some(State::Running)) => ("Running", e.maintenance == logic::MAINTENANCE_VERSION, false),
+        Ok(Some(State::Stopped)) => ("Stopped", true, false),
+        Ok(_) => ("Needs recovery", true, false),
+        Err(_) => ("Docker resources could not be verified. Retry.", false, false),
     }
+}
+
+fn offline_forget(e: &Entry) -> bool {
+    e.missing_receipt() && e.volume_created.is_none() && e.record.container_id.is_none() && e.seed_id.is_none() && e.update.is_none()
+}
+
+fn conflicting_candidate(engine: &Engine<'_>, e: &Entry) -> Result<bool, String> {
+    let name = pending_candidate_name(e).ok_or(RECOVERY)?;
+    let Some(id) = engine.container_named(&name)? else { return Ok(false) };
+    let c = engine.inspect("container", &id)?;
+    if c["Id"] != id || c["Name"] != format!("/{name}") {
+        return Err(RECOVERY.into());
+    }
+    Ok(!owned(e, &c["Config"]["Labels"], "container"))
 }
 
 pub(in crate::environments) fn run(
@@ -90,7 +139,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
 ) -> Result<Option<String>, String> {
     let mut retained = Vec::new();
     let e = &store.entry;
-    let destructive = matches!(action, Action::Remove | Action::Forget | Action::Recreate);
+    let destructive = matches!(action, Action::Remove | Action::Forget);
     if request.discard_library && action != Action::Remove
         || request.fingerprint != fingerprint(e)
         || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume)
@@ -98,36 +147,49 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         return Err("The environment or confirmation changed. Check Settings again.".into());
     }
     if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
-        return Err("Finish or remove the replacement before deleting the archive.".into());
+        return Err("Remove the incomplete replacement before removing its source volume.".into());
     }
-    if action == Action::Remove && (e.source().is_some() || e.lost_candidate()) {
+    if action == Action::Start {
+        e.require_current()?;
+    }
+    let legacy = e.require_current().is_err();
+    if action == Action::Stop && legacy && (e.recovery || e.update.is_some()) {
         let docker = docker()?;
         let engine = Engine::new(docker.borrow())?;
+        progress(Progress::CheckingActivity);
+        if preflight(&engine, e).map_err(|error| error.reason)? != Some(State::Running) {
+            return Err("The recorded guest could not be verified as running. Retry.".into());
+        }
+        // The candidate may still use the sidecar. Stop only the verified original.
+        return stop(&engine, e).map(|()| None);
+    }
+    if action == Action::Remove && (e.source().is_some() || e.missing_receipt() || (legacy && e.update.is_some())) {
+        let docker = docker()?;
+        let engine = Engine::new(docker.borrow())?;
+        engine.check_entry(e)?;
         progress(Progress::CheckingActivity);
         // An unpublished copy cannot have admitted work. A lost
         // replacement receipt can still have a ready original.
         if e.ready && !request.discard_library {
-            prepare_removal(&engine, e, false)?;
-        }
-        forget(&engine, &mut store, progress, &mut retained)?;
-    } else if action == Action::Forget {
-        // Only a missing receipt before the first volume checkpoint
-        // allows offline Forget.
-        if !e.missing_receipt() || e.volume_created.is_some() {
-            let docker = docker()?;
-            let engine = Engine::new(docker.borrow())?;
-            if engine.id == e.record.engine_id {
-                if !e.missing_receipt() {
-                    return Err("Forget requires a missing ownership receipt or a different Docker engine.".into());
+            if e.update.is_some() && legacy {
+                if e.record.container_id.as_deref().map(|id| engine.has_container(id)).transpose()?.unwrap_or(false) {
+                    stop(&engine, e)?;
                 }
-                progress(Progress::CheckingActivity);
-                forget(&engine, &mut store, progress, &mut retained)?;
+                preserve_library(&engine, e, || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy())?;
             } else {
-                retained.push(format!("resources on the other Docker engine, including any volume {}", e.record.volume));
+                prepare_removal(&engine, e, false)?;
             }
-        } else {
-            retained.push(format!("any volume named {}", e.record.volume));
         }
+        remove_incomplete(&engine, &mut store, progress, &mut retained)?;
+    } else if action == Action::Forget {
+        let docker = docker();
+        let probe = docker.as_ref().ok().and_then(|docker| Engine::new(docker.borrow()).ok());
+        progress(Progress::CheckingActivity);
+        let (reason, _, can_forget) = status(&probe, e, true);
+        if !can_forget {
+            return Err(format!("Cannot forget this environment. {reason}"));
+        }
+        retained.extend(resource_names(e));
     } else {
         if e.update.is_some() {
             return Err("Use Recover to finish the pending update first.".into());
@@ -136,15 +198,13 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
             return Err(RECOVERY.into());
         }
         if action == Action::Start && e.maintenance != logic::MAINTENANCE_VERSION {
-            return Err("Recreate this environment to support Start and idle shutdown.".into());
+            return Err("Remove this environment and create it again to enable Start and idle shutdown.".into());
         }
         let docker = docker()?;
         let engine = Engine::new(docker.borrow())?;
         engine.check_entry(e)?;
         match action {
-            Action::Recreate => return recreate(&engine, store, request, progress),
             Action::Start => {
-                e.require_current()?;
                 seed_supported(e)?;
                 progress(Progress::Starting);
                 let entry = ready(e)?.clone();
@@ -179,146 +239,11 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
     store.remove()?;
     Ok((!retained.is_empty()).then(|| {
         format!(
-            "Environment forgotten. Luna left these Docker resources in place: {}. The data volume may contain sign-ins.",
+            "{} Luna left these Docker resources in place: {}. The data volume may contain sign-ins.",
+            if action == Action::Forget { "Environment forgotten." } else { "Environment registration removed." },
             retained.join(", ")
         )
     }))
-}
-
-fn recreate(engine: &Engine<'_>, mut store: Target, request: &Request, progress: &dyn Fn(Progress)) -> Result<Option<String>, String> {
-    let e = ready(&store.entry)?;
-    if e.layout2() || !image::layout_enabled() {
-        return Err("Recreate is only available for legacy environments.".into());
-    }
-    engine.owned_volume(e)?;
-    exclusive(engine, &e.record.volume, e.record.container_id.as_deref())?;
-    if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| !other.archive() && other.record.name == e.record.name) {
-        return Err("Remove or forget the replacement before recreating from this archive.".into());
-    }
-    sidecar::preflight(true)?;
-    progress(Progress::Downloading);
-    let image = super::super::coordinator::select(&e.record.name)?;
-    let _pin = image::pin(&store.root, &image)?;
-    let bytes = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()?;
-    let hash = format!("{:x}", Sha256::digest(&bytes));
-    let next = Driver::new_entry(engine, e.record.name.clone(), &image, hash)?;
-    progress(Progress::CheckingActivity);
-    let notice = scan(engine, e, &next.image_id)?;
-    review_copy(&e.record.volume, &notice, request.reviewed.as_deref())?;
-    if !e.archive() {
-        retire(engine, &mut store)?;
-    }
-    engine.owned_volume(&store.entry)?;
-    exclusive(engine, &store.entry.record.volume, None)?;
-    let next = store.replace(next)?;
-    update::fault("after-archive")?;
-    progress(Progress::Starting);
-    Driver::complete(engine, next, &image, bytes).map(|_| None)
-}
-
-// The same signed program scans before retirement and copies from the
-// immutable source mount. Never mount a socket, work or destination here.
-fn scan(engine: &Engine<'_>, e: &Entry, image: &str) -> Result<String, String> {
-    engine.owned_volume(e)?;
-    let labels = labels(e, "scan");
-    let mount = format!("type=volume,source={},target=/luna-old,readonly,volume-nocopy", e.record.volume);
-    let bytes = engine.call(
-        &[
-            "run",
-            "--rm",
-            "--pull",
-            "never",
-            "--network",
-            "none",
-            "--read-only",
-            "--user",
-            "0:0",
-            "--cap-drop",
-            "ALL",
-            "--cap-add",
-            "DAC_OVERRIDE",
-            "--security-opt",
-            GUARD,
-            "--label",
-            &labels[0],
-            "--label",
-            &labels[1],
-            "--label",
-            &labels[2],
-            "--mount",
-            &mount,
-            "--entrypoint",
-            "/usr/bin/python3",
-            image,
-            "-I",
-            "-B",
-            "/usr/local/bin/recreate.py",
-            "scan",
-        ],
-        Input::None,
-        Duration::from_secs(30 * 60),
-    )?;
-    let output = std::str::from_utf8(&bytes).map_err(|_| RECOVERY)?.trim();
-    if let Some(why) = output.strip_prefix("Cannot copy ") {
-        return Err(format!("Cannot copy {why}. Fix the source and retry Recreate."));
-    }
-    Ok(output.strip_prefix("Checked").ok_or("The source scan did not finish.")?.to_owned())
-}
-
-fn review_copy(volume: &str, notice: &str, reviewed: Option<&str>) -> Result<(), String> {
-    // The scanner escapes line breaks in names. Only the first line
-    // describes changes to copied files. Runtime paths can come and go.
-    let (links, runtime) = notice.split_once('\n').unwrap_or((notice, ""));
-    let stable = format!("Review before Recreate ({volume}).{}", links.trim_end());
-    if notice.trim().is_empty() || reviewed.and_then(|s| s.lines().next()) == Some(stable.as_str()) {
-        return Ok(());
-    }
-    Err(format!("{stable}\n{runtime} Choose Recreate again to accept these changes."))
-}
-
-#[test]
-fn runtime_leftovers_do_not_invalidate_a_copy_review() {
-    let old = review_copy("v", " hard link a\nFIFO b", None).unwrap_err();
-    assert!(old.contains("FIFO b"));
-    assert!(review_copy("v", " hard link a\nsocket c", Some(&old)).is_ok());
-    assert!(review_copy("v", " hard link d\nsocket c", Some(&old)).is_err());
-    assert!(review_copy("other", " hard link a", Some(&old)).is_err());
-    let sockets = review_copy("v", " \nsocket a", None).unwrap_err();
-    assert!(review_copy("v", " \nsocket b", Some(&sockets)).is_ok());
-}
-
-pub(super) fn retire(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
-    sidecar::check_removal(engine, store)?;
-    let e = &store.entry;
-    engine.owned_volume(e)?;
-    let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
-    exclusive(engine, &e.record.volume, Some(id))?;
-    if !e.retiring() {
-        // Once sealed and idle the old guest can never be restarted. The
-        // receipt survives a crash both before and after container removal.
-        if present(engine, e, false, Some(id))? {
-            stop(engine, e)?;
-        }
-        exclusive(engine, &e.record.volume, Some(id))?;
-        store.entry.migration = Some(super::super::store::Migration::Retiring);
-        store.save()?;
-        interrupt("after-retiring")?;
-    } else if engine.has_container(id)? && engine.existing(e)? != State::Stopped {
-        return Err(RECOVERY.into());
-    }
-    let e = &store.entry;
-    let id = e.record.container_id.as_deref().ok_or(RECOVERY)?;
-    if present(engine, e, false, Some(id))? {
-        update::stopped(engine, e)?;
-        engine.run(&["container", "rm", id])?;
-        interrupt("after-retire-container")?;
-        if present(engine, e, false, Some(id))? {
-            return Err(RECOVERY.into());
-        }
-    }
-    sidecar::remove(engine, store)?;
-    engine.owned_volume(&store.entry)?;
-    Ok(())
 }
 
 fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
@@ -368,25 +293,92 @@ fn receipts(e: &Entry) -> [(bool, Option<&str>); 2] {
     [(true, if e.seed_removed { None } else { e.seed_id.as_deref() }), (false, e.record.container_id.as_deref())]
 }
 
+fn candidates(e: &Entry) -> impl Iterator<Item = (String, Option<&str>)> {
+    let update = e.update.as_ref().map(|j| (container_name(&update::candidate(e, j), false), j.candidate.as_deref()));
+    receipts(e).into_iter().map(|(seed, id)| (container_name(e, seed), id)).chain(update)
+}
+
+pub(super) fn resource_names(e: &Entry) -> Vec<String> {
+    let mut names: Vec<_> = candidates(e)
+        .map(|(name, id)| if let Some(id) = id { format!("container {name} ({id})") } else { format!("container {name}") })
+        .collect();
+    names.push(format!("volume {}", e.record.volume));
+    if e.sidecar.is_some() {
+        names.push(format!("container {}", sidecar::name(e, "proxy")));
+        if e.separate_projects() {
+            names.push(format!("volume {}", sidecar::name(e, "work")));
+        }
+        names.extend(["bin", "state", "socket"].map(|role| format!("volume {}", sidecar::name(e, role))));
+    }
+    names
+}
+
+fn stopped_receipts(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
+    engine.check_entry(e)?;
+    for (name, recorded) in candidates(e) {
+        let named = engine.container_named(&name)?;
+        for id in recorded.into_iter().chain(named.as_deref().filter(|id| Some(*id) != recorded)) {
+            if engine.has_container(id)? {
+                let c = engine.inspect("container", id)?;
+                if c["Id"] != id || container_state(&c)? != State::Stopped {
+                    return Err("A Docker guest or initializer is still running.".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+struct PreflightError {
+    reason: String,
+    blockage: Option<Blockage>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Blockage {
+    Receipt,
+    Projects,
+}
+
+impl PreflightError {
+    fn blocked(reason: impl Into<String>) -> Self {
+        Self { reason: reason.into(), blockage: Some(Blockage::Receipt) }
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.blockage.is_some()
+    }
+}
+
+impl From<String> for PreflightError {
+    fn from(reason: String) -> Self {
+        Self { reason, blockage: None }
+    }
+}
+
 // A name may veto the operation, never supply a missing receipt.
-fn present(engine: &Engine<'_>, e: &Entry, seed: bool, id: Option<&str>) -> Result<bool, String> {
+fn present(engine: &Engine<'_>, e: &Entry, seed: bool, id: Option<&str>) -> Result<bool, PreflightError> {
     let named = engine.container_named(&container_name(e, seed))?;
     let found = match id {
         Some(id) if engine.has_container(id)? => Some(id),
         _ => None,
     };
     if named.as_deref() != found {
-        return Err(RECOVERY.into());
+        return Err(PreflightError::blocked(RECOVERY));
     }
     Ok(found.is_some())
 }
 
 fn volume_present(engine: &Engine<'_>, e: &Entry) -> Result<bool, String> {
+    removal_volume(engine, e).map_err(|error| error.reason)
+}
+
+fn removal_volume(engine: &Engine<'_>, e: &Entry) -> Result<bool, PreflightError> {
     let Some(v) = engine.volume(&e.record.volume)? else { return Ok(false) };
     if e.volume_created.as_ref().is_none_or(String::is_empty) {
-        return Err(RECOVERY.into());
+        return Err(PreflightError::blocked(RECOVERY));
     }
-    verify_volume(e, &v)?;
+    verify_volume(e, &v).map_err(PreflightError::blocked)?;
     Ok(true)
 }
 
@@ -403,23 +395,40 @@ fn removal_state(engine: &Engine<'_>, e: &Entry, id: &str, seed: bool) -> Result
     container_state(&c)
 }
 
-fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, String> {
+fn preflight(engine: &Engine<'_>, e: &Entry) -> Result<Option<State>, PreflightError> {
     engine.check_entry(e)?;
     if e.volume_created.as_ref().is_some_and(String::is_empty) {
-        return Err(RECOVERY.into());
+        return Err(PreflightError::blocked(RECOVERY));
     }
-    let volume = volume_present(engine, e)?;
+    let volume = removal_volume(engine, e)?;
+    let projects_recorded = e.separate_projects() && e.sidecar.as_ref().is_some_and(|s| s.work_created.is_some());
+    if projects_recorded {
+        let existing = engine.volume(&sidecar::name(e, "work"))?;
+        let removing = e.removal.as_ref().is_some_and(|j| j.phase == RemovalPhase::RemovingVolume);
+        sidecar::verify_work_volume(e, existing, removing)
+            .map_err(|reason| PreflightError { reason, blockage: Some(Blockage::Projects) })?;
+    }
     let mut management = None;
     for (seed, id) in receipts(e) {
         if !present(engine, e, seed, id)? {
             continue;
         }
         if !volume || e.removal.as_ref().is_some_and(|j| j.phase == RemovalPhase::RemovingVolume) {
-            return Err(RECOVERY.into());
+            return Err(PreflightError::blocked(RECOVERY));
         }
-        let state = removal_state(engine, e, id.unwrap(), seed)?;
+        let id = id.unwrap();
+        let c = engine.inspect("container", id)?;
+        let state = container_state(&c)?;
+        if seed || e.ready || !e.seed_removed {
+            verify_container(e, id, seed, &c).map_err(PreflightError::blocked)?;
+            if !projects_recorded {
+                sidecar::verify_work(engine, e, false)?;
+            }
+        } else if c["Id"] != id || c["Name"] != format!("/{}", container_name(e, false)) || !owned(e, &c["Config"]["Labels"], "container") {
+            return Err(PreflightError::blocked(RECOVERY));
+        }
         if state == State::Running && (seed || !e.ready && !e.seed_removed || e.removal.is_some()) {
-            return Err("An initializer or unfinished environment is running. Nothing was removed.".into());
+            return Err("An initializer or unfinished environment is running. Nothing was removed.".to_owned().into());
         }
         if !seed {
             management = Some(state);
@@ -435,11 +444,10 @@ pub(super) fn cleanup_unrecorded(engine: &Engine<'_>, e: &Entry, seed: bool, ret
     let Some(id) = engine.container_named(&name)? else { return Ok(()) };
     let c = engine.inspect("container", &id)?;
     let role = if seed { "seed" } else { "container" };
-    if c["Id"] == id
-        && c["Name"] == format!("/{name}")
-        && owned(e, &c["Config"]["Labels"], role)
-        && container_state(&c) == Ok(State::Stopped)
-    {
+    if c["Id"] != id || c["Name"] != format!("/{name}") || container_state(&c)? != State::Stopped {
+        return Err("The unrecorded Docker container could not be verified as stopped. Retry.".into());
+    }
+    if owned(e, &c["Config"]["Labels"], role) {
         engine.run(&["container", "rm", &id])?;
         if engine.has_container(&id)? {
             return Err(RECOVERY.into());
@@ -467,14 +475,6 @@ fn holders(engine: &Engine<'_>, name: &str, except: Option<&str>) -> Result<Vec<
     Ok(users)
 }
 
-pub(super) fn exclusive(engine: &Engine<'_>, name: &str, except: Option<&str>) -> Result<(), String> {
-    let users = holders(engine, name, except)?;
-    if users.is_empty() {
-        return Ok(());
-    }
-    Err(format!("Recreate blocked. These containers still mount {name} and could use its sign-ins: {}. Remove those containers in Docker Desktop first.",users.join(", ")))
-}
-
 // Docker has no conditional volume removal. A failed removal is
 // retryable unless the engine confirms a container still pins the volume.
 pub(super) fn forget_volume(engine: &Engine<'_>, name: &str, retained: &mut Vec<String>) -> Result<(), String> {
@@ -490,7 +490,12 @@ pub(super) fn forget_volume(engine: &Engine<'_>, name: &str, retained: &mut Vec<
     Ok(())
 }
 
-fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), retained: &mut Vec<String>) -> Result<(), String> {
+fn remove_incomplete(
+    engine: &Engine<'_>,
+    store: &mut Target,
+    progress: &dyn Fn(Progress),
+    retained: &mut Vec<String>,
+) -> Result<(), String> {
     let e = store.entry.clone();
     engine.check_entry(&e)?;
     match e.recovery_reason {
@@ -501,13 +506,16 @@ fn forget(engine: &Engine<'_>, store: &mut Target, progress: &dyn Fn(Progress), 
     }
     // The unpublished candidate can only have started as a probe.
     if let Some(j) = &e.update {
-        if e.lost_candidate() {
-            cleanup_unrecorded(engine, &update::candidate(&e, j), false, retained)?;
+        if j.phase == logic::Phase::Creating && j.candidate.is_none() {
+            let mut candidates = Vec::new();
+            cleanup_unrecorded(engine, &update::candidate(&e, j), false, &mut candidates)?;
+            if !e.layout3() && !candidates.is_empty() {
+                return Err(format!("{} remains. Check Docker Desktop before removing this environment.", candidates.join(", ")));
+            }
+            retained.extend(candidates);
         }
         if let Some(id) = update::discard_candidate(engine, &e, j)? {
-            retained.push(format!("unverified replacement container {id}"));
-            retained.push(format!("volume {}", e.record.volume));
-            return sidecar::forget(engine, store, retained);
+            return Err(format!("Unverified replacement container {id} remains. Check Docker Desktop before removing this environment."));
         }
     }
     // An interrupted replacement may not have checkpointed its volume
@@ -566,8 +574,8 @@ pub(super) fn preserve_library(engine: &Engine<'_>, e: &Entry, exporter: impl Fn
     let legacy = e.seed_version < 3;
     let bytes = if legacy { exporter()? } else { Vec::new() };
     let digest = if legacy { format!("{:x}", Sha256::digest(&bytes)) } else { e.core_hash.clone() };
-    let data = format!("{}/luna", e.record.root());
-    let mount = format!("type=volume,source={},target={},volume-nocopy,readonly", e.record.volume, e.record.root());
+    let data = e.data();
+    let mount = format!("type=volume,source={},target={},volume-nocopy,readonly", e.record.volume, e.root());
     let tags = labels(e, "library");
     let mut args = vec![
         "run",
@@ -618,7 +626,7 @@ pub(super) fn preserve_library(engine: &Engine<'_>, e: &Entry, exporter: impl Fn
 }
 
 fn prepare_removal(engine: &Engine<'_>, e: &Entry, discard: bool) -> Result<(), String> {
-    if preflight(engine, e)? == Some(State::Running) {
+    if preflight(engine, e).map_err(|error| error.reason)? == Some(State::Running) {
         if e.ready {
             stop(engine, e)?;
         } else {
@@ -676,7 +684,7 @@ fn remove(engine: &Engine<'_>, store: &mut Target, discard: bool, progress: &dyn
     }
     update::fault("removing-volume")?;
     for (seed, id) in receipts(&e) {
-        if present(engine, &e, seed, id)? {
+        if present(engine, &e, seed, id).map_err(|error| error.reason)? {
             return Err(RECOVERY.into());
         }
     }

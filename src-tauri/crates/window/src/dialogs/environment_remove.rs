@@ -7,12 +7,15 @@ use std::rc::Rc;
 
 type Submit = Box<dyn FnOnce(bool, &mut App)>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     Remove,
-    Recreate,
-    ForgetMissingReceipt,
-    ForgetOtherEngine,
+    Forget { resources: Vec<String>, engine: ForgetEngine },
+}
+
+pub(crate) enum ForgetEngine {
+    Current,
+    Other,
+    Unavailable,
 }
 
 pub(crate) struct View {
@@ -21,8 +24,6 @@ pub(crate) struct View {
     name: String,
     volume: String,
     action: Action,
-    blockers: Option<String>,
-    review: Option<String>,
     discard: bool,
     submit: Option<Submit>,
 }
@@ -31,7 +32,6 @@ pub(crate) fn open(
     name: String,
     volume: String,
     action: Action,
-    (blockers, review): (Option<String>, Option<String>),
     submit: impl FnOnce(bool, &mut App) + 'static,
     window: &mut Window,
     cx: &mut App,
@@ -43,17 +43,7 @@ pub(crate) fn open(
         }
         let models = l.models.clone();
         let layer = cx.weak_entity();
-        let view = cx.new(|_| View {
-            models,
-            layer,
-            name,
-            volume,
-            action,
-            discard: false,
-            submit: if action == Action::Recreate && blockers.is_some() { None } else { Some(Box::new(submit)) },
-            blockers,
-            review,
-        });
+        let view = cx.new(|_| View { models, layer, name, volume, action, discard: false, submit: Some(Box::new(submit)) });
         l.show(Dialog::EnvironmentRemove(view), window, cx);
     });
 }
@@ -74,24 +64,10 @@ impl Render for View {
             let _ = layer.update(cx, |l, cx| l.close(window, cx));
         });
         let view = cx.weak_entity();
-        let forget = !matches!(self.action, Action::Remove | Action::Recreate);
-        let action = if self.action == Action::Recreate {
-            "Recreate"
-        } else if forget {
-            "Forget"
-        } else {
-            "Remove"
-        };
-        let explanation = match self.action {
-            Action::ForgetOtherEngine => {
-                "Luna will delete only the registry entry and the chat list on this PC. The container and volume may still exist on the other Docker backend. You can remove them in Docker Desktop."
-            }
-            Action::ForgetMissingReceipt => {
-                "Luna will delete the chat list on this PC and the registry entry. On the original Docker engine, Luna will remove resources with verified receipts, including the data volume. Unverified resources may remain."
-            }
-            Action::Recreate => {
-                "Luna copies projects, home and accounts, including sign-ins and CLI history. Runtime sockets and FIFOs are skipped. Hard links across trees become separate files. The guest library, Luna settings, chats and helper records stay in the archive. Keep the old volume and PC chat list until you no longer need them."
-            }
+        let forget = matches!(self.action, Action::Forget { .. });
+        let action = if forget { "Forget" } else { "Remove" };
+        let explanation = match &self.action {
+            Action::Forget { .. } => "Luna will delete only the registration and chat list on this PC.",
             Action::Remove if self.discard => {
                 "Luna will skip the final Library export. Removing the volumes permanently discards unsaved edits, accounts, projects and Luna data. Luna also deletes the containers and local chat list."
             }
@@ -105,17 +81,24 @@ impl Render for View {
             .gap(u(8.))
             .p(u(12.))
             .child(format!("{action} {}?", self.name))
-            .child(format!("Docker volume: {}", self.volume))
-            .child(if self.action == Action::Recreate { self.blockers.as_deref().unwrap_or(explanation) } else { explanation }.to_owned())
-            .children(self.review.clone())
-            .child(div().font_weight(gpui::FontWeight::BOLD).child(if self.action == Action::Recreate {
-                "The old environment cannot start again."
-            } else {
-                "This cannot be undone."
-            }));
-        if self.action == Action::Remove {
+            .child(explanation)
+            .child(div().font_weight(gpui::FontWeight::BOLD).child("This cannot be undone."));
+        if let Action::Forget { resources, engine } = &self.action {
+            let note = match engine {
+                ForgetEngine::Current => {
+                    "Docker containers and volumes, including any accounts and projects they contain, stay in Docker Desktop."
+                }
+                ForgetEngine::Other => {
+                    "These resources may remain on the previous Docker engine. Luna cannot check whether anything is running there."
+                }
+                ForgetEngine::Unavailable => {
+                    "Luna has no volume creation receipt. Docker is unavailable, so Luna cannot check whether these resources exist or are running."
+                }
+            };
+            body = body.child(note).child("Docker resource names").children(resources.iter().cloned());
+        } else {
             let weak = view.clone();
-            body = body.child(ui::check(
+            body = body.child(format!("Docker data volume {}", self.volume)).child(ui::check(
                 "environment-discard",
                 &p,
                 "Discard unsaved Library edits",
@@ -148,13 +131,7 @@ impl Render for View {
         ui::frame(
             &p,
             "environment-remove",
-            if self.action == Action::Recreate {
-                "Recreate environment"
-            } else if forget {
-                "Forget environment"
-            } else {
-                "Remove environment"
-            },
+            if forget { "Forget environment" } else { "Remove environment" },
             u(490.),
             close,
             div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(buttons),

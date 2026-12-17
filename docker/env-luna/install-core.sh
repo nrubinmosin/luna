@@ -3,8 +3,8 @@ set -eu
 umask 077
 
 # Called by the host only before a provisioned container is handed to the
-# window. The volume is guest-owned. Never return an archive or a host path.
-dir=${HOME%/home}/luna
+# window. The volume is guest-owned. Use the guest's data directory.
+dir=$HOME/.luna
 test -d "$dir" && test ! -L "$dir" && test -O "$dir" || exit 1
 cd "$dir"
 case "$1" in

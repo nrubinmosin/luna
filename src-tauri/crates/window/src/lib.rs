@@ -11,6 +11,7 @@
 mod accounts;
 mod banner;
 mod board;
+mod chat_ids;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 pub mod desktop;

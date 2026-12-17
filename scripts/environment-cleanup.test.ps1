@@ -69,7 +69,6 @@ $registryImage = "sha256:$('c' * 64)"
 $imageId = "sha256:$('d' * 64)"
 $image = 'env-luna:provision-test'
 $Sidecar = $false
-$Recreate = $false
 $volume = 'p-test'
 $foreign = 'foreign-test'
 $suffix = '-luna-test'
@@ -230,9 +229,9 @@ if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not r
         $commands.Add("$($Request.op) $($Request.id)")
         @{ prompt = $true; exited = $true }
     }
-    $live[0].account = "$root/luna/accounts/anthropic/acceptance-claude"
-    $live[1].account = "$root/luna/accounts/openai/acceptance-codex"
-    foreach ($row in $live) { $row.cwd = "$root/work" }
+    $live[0].account = "$root/.luna/accounts/anthropic/acceptance-claude"
+    $live[1].account = "$root/.luna/accounts/openai/acceptance-codex"
+    foreach ($row in $live) { $row.cwd = "$root/projects" }
     foreach ($row in $live) {
         $survivors = @($row)
         $seated = if ($row.provider -ceq 'claude') { 'Some("first"), None' } else { 'Some("first"), Some("second")' }

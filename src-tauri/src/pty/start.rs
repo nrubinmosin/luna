@@ -385,9 +385,9 @@ pub(crate) fn codex_git_envs(sandbox: &str) -> Vec<(&'static str, String)> {
 /// The curl a chat's status hooks post with (codex/hooks.rs `command`), a
 /// Codex chat's and a Claude Code chat's alike, by an absolute path found
 /// now, so no shell looks for one in the project's folder: on Windows its
-/// own alone, `%SystemRoot%\System32\curl.exe`; elsewhere the first that will
-/// do in the absolute entries of this process's PATH (who writes in one of
-/// those is out of scope, as for git). It will do if it is a file with an
+/// own alone, `%SystemRoot%\System32\curl.exe`; in a Docker guest,
+/// `/usr/bin/curl`; elsewhere the first that will do in the absolute
+/// entries of this process's PATH. It will do if it is a file with an
 /// execute bit (`runnable`), its path stands bare in a shell (`usable_curl`)
 /// and it is new enough (`curl_new_enough`). None, and the chat gets no
 /// hooks, its status read off the session's files and screen; the log says
@@ -421,7 +421,9 @@ const CURL_PROBE: std::time::Duration = std::time::Duration::from_secs(if cfg!(t
 
 /// The folders a chat's curl is looked for in, in order.
 fn curl_dirs() -> Vec<std::path::PathBuf> {
-    if cfg!(windows) {
+    if crate::core_volume::root().is_some() {
+        vec!["/usr/bin".into()]
+    } else if cfg!(windows) {
         std::env::var_os("SystemRoot").map(|root| std::path::Path::new(&root).join("System32")).into_iter().collect()
     } else {
         std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default()

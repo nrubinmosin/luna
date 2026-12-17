@@ -57,7 +57,7 @@ jobs:
     needs: verify
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     permissions:
       contents: read
       attestations: read
@@ -89,7 +89,7 @@ jobs:
     needs: verify
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     permissions:
       contents: read
       packages: write
@@ -120,7 +120,13 @@ jobs:
           "digest=$digest" >> $env:GITHUB_OUTPUT
           docker pull --platform linux/amd64 "$env:IMAGE@$digest"
           if ($LASTEXITCODE) { throw 'Could not pull the pushed manifest by digest' }
-          Test-EnvImageRecipe "$env:IMAGE@$digest" "env-image-$env:GITHUB_RUN_ID-luna-test"
+          Test-EnvImageRecipe "$env:IMAGE@$digest" "env-image-$env:GITHUB_RUN_ID-luna-test" $env:RUNNER_TEMP
+          ./scripts/env-image-sbom.ps1 -Reference "$env:IMAGE@$digest" -Out "$env:RUNNER_TEMP/environment-image.spdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: environment-image-sbom
+          path: ${{ runner.temp }}/environment-image.spdx.json
+          if-no-files-found: error
 
   attest:
     needs: build
@@ -131,10 +137,18 @@ jobs:
       attestations: write
       id-token: write
     steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: environment-image-sbom
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/nrubinmosin/env-luna
           subject-digest: ${{ needs.build.outputs.digest }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/nrubinmosin/env-luna
+          subject-digest: ${{ needs.build.outputs.digest }}
+          sbom-path: environment-image.spdx.json
 
   sign:
     needs: [verify, build, attest]

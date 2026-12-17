@@ -382,7 +382,7 @@ impl Connection {
                     }
                     lifecycle::run(target, action, &request, progress)
                 })?;
-                if matches!(action, Action::Remove | Action::Forget | Action::Recreate) {
+                if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
@@ -489,10 +489,11 @@ fn list_with_offer(
             let offered = offered_update(row, offer.ok().flatten(), refresh);
             let (delivery, control_error) = super::monitor::row_status(&rec.id);
             json!({
-                "id":rec.id,"name":if row.archived{format!("{} (archive)",rec.name.as_str())}else{rec.name.as_str().to_owned()},"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
+                "id":rec.id,"name":rec.name.as_str(),"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
                 "settingsDelivery":delivery,
                 "controlError":control_error,"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
-                "archiveReady":row.archive_ready,"blockers":row.blockers,"recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
+                "forgetResources":row.forget_resources,
+                "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
     })
@@ -531,9 +532,6 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         [(false, &compatible, true, false), (true, &incompatible, false, false), (true, &compatible, false, true)]
     {
         let rows = vec![maintenance::Row {
-            archived: false,
-            archive_ready: false,
-            blockers: None,
             record: record.clone(),
             supported: installed,
             needs_seed_refresh: false,
@@ -543,6 +541,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
             removing: false,
             status: "Checking",
             removable: false,
+            forget_resources: None,
         }];
         let value = list_with_offer(None, true, Ok(rows), Ok(Some(offer)));
         let row = &value["environments"][0];
@@ -550,9 +549,6 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         assert_eq!(row["offeredDigest"].as_str().is_some(), available);
     }
     let rows = vec![maintenance::Row {
-        archived: false,
-        archive_ready: false,
-        blockers: None,
         record,
         supported: true,
         needs_seed_refresh: true,
@@ -562,6 +558,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         removing: false,
         status: "Checking",
         removable: false,
+        forget_resources: None,
     }];
     let mut same = ImageDescriptor::update_test_offer(1);
     same.image_version = rows[0].record.image_version;
@@ -583,7 +580,7 @@ fn fixture_image() -> Result<ImageDescriptor, String> {
         match std::env::var("LUNA_TEST_SIGNED_CREATION") {
             Ok(port) => crate::environments::provision_test::creation_fixture(
                 port.parse().map_err(|_| "Invalid fixture registry port")?,
-                if image::layout_enabled() { image::PROXY_IMAGE } else { 1 },
+                image::PROXY_IMAGE,
             ),
             Err(_) => local_image(),
         }

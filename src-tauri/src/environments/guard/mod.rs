@@ -9,13 +9,14 @@ mod engine;
 mod launch;
 mod runtime;
 mod shell;
+#[cfg(all(luna_test, target_os = "linux"))]
 mod startup;
 
 pub(crate) use launch::{Mode, TIMEOUT, URL_ENV};
 pub(crate) use runtime::{admit, answer, configure, from_args, hook, Launch};
 
 #[cfg(all(luna_test, target_os = "linux"))]
-pub(crate) use runtime::{configure_fake_volume, provision_bind_check};
+pub(crate) use runtime::configure_fake_volume;
 
 #[cfg(all(luna_test, target_os = "linux"))]
 pub(crate) fn fake_check_command(command: &str, mode: Mode) -> bool {

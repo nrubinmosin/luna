@@ -26,7 +26,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   state, provider, account, group (I = 1, or `"mine"`) or q (name, folder, account, id).
   `q` also matches a CLI session id, whole or a prefix of at least 8 characters.
   Pass `nextCursor` as `cursor` for the next page (50 rows by default).
-- "Copy ID" in a chat copies the CLI's own session id. A tool that takes one `id`
+- "Copy Luna ID" copies the chat's Luna id. "Copy session ID" copies the CLI's own
+  session id once it is known. A tool that takes one `id`
   (`luna_session_get`, `luna_session_send`, `luna_message_list`, `luna_report_get`,
   `luna_session_wait`) accepts it whole in place of Luna's id; `ids` takes Luna's ids only.
   An id two sessions share is refused, with their Luna ids.
