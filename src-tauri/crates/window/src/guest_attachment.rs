@@ -9,6 +9,7 @@ pub const MAX_FILE: u64 = 32 << 20;
 pub const MAX_FILES: usize = 20;
 pub const MAX_BATCH: u64 = 100 << 20;
 pub const CHUNK: usize = 64 << 10;
+pub const INSERT_UNCERTAIN: &str = "The paste may have arrived. Check the chat before you try again.";
 const MAX_NAME: usize = 120;
 const ROOT: &str = "/home/agent/.luna/attachments";
 
@@ -58,12 +59,22 @@ pub fn valid_ticket(ticket: &str) -> bool {
 
 pub fn clean_name(name: &str) -> String {
     let clean = |c: char| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' };
-    let name = name.trim_matches(['.', ' ']);
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
-    let ext: String = ext.chars().take(16).map(clean).collect();
-    let stem: String = stem.chars().take(MAX_NAME - ext.len() - 1).map(clean).collect();
-    let stem = if stem.trim_matches(['.', ' ']).is_empty() { "file" } else { stem.trim_matches(['.', ' ']) };
-    if ext.is_empty() { stem.into() } else { format!("{stem}.{ext}") }
+    let clean: String = name.chars().map(clean).collect();
+    let name = clean.trim_matches(['.', ' ']);
+    if name.is_empty() {
+        return "file".into();
+    }
+    if name.len() <= MAX_NAME {
+        return name.into();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && ext.len() <= 16
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        let stem = stem[..MAX_NAME - ext.len() - 1].trim_end_matches(['.', ' ']);
+        return format!("{stem}.{ext}");
+    }
+    name[..MAX_NAME].trim_end_matches(['.', ' ']).into()
 }
 
 pub fn file_name(index: usize, name: &str) -> String {
@@ -102,6 +113,23 @@ pub fn paste_text(paths: &[String], bracketed: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_file_names_are_sanitized_idempotently() {
+        let alphabet = [' ', '.', '\\', '/', '\n', '\x1b', '\0', 'a', '9', '_', '-', '🖼', 'é'];
+        let mut seed = 41_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        let names = (0..4096).map(|_| (0..random() % 256).map(|_| alphabet[random() % alphabet.len()]).collect());
+        for odd in ["v1.2 notes for the release".into(), format!("a.{}b", " ".repeat(128))].into_iter().chain(names) {
+            let clean = clean_name(&odd);
+            assert_eq!(clean_name(&clean), clean, "{odd:?}");
+            assert!(!clean.is_empty() && clean.len() <= MAX_NAME);
+            assert!(clean.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_ ".contains(&b)));
+        }
+    }
 
     #[test]
     fn a_guest_must_return_the_exact_ordered_paths() {

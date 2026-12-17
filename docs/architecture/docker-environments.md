@@ -560,10 +560,17 @@ whose local chat list is already gone.
 It checks the live PTY generation before opening or advancing a transfer.
 The guest stores chunks in a held private directory and publishes the
 completed batch with a directory rename. It checks the generation again
-when it queues the paste into the PTY. Cancellation, EOF or an expired
-transfer removes staging. Startup sweeps staging left by an interrupted
-core. The guest reserves space before writes and evicts completed batches
-oldest first under its 1 GiB quota. Chat deletion removes the chat's copies.
+when it queues the paste into the PTY. One worker owns the transfer state
+and handles storage and cleanup through a bounded queue. The request
+reader can revoke a ticket immediately and continues to dispatch keystrokes
+while the worker is in a filesystem operation. Cancellation, EOF or expiry
+removes staging. Startup sweeps staging left by an interrupted core.
+Scans skip unexpected entries and omit their names from logs. When the
+complete batch is ready for publication, the worker scans completed batches
+and evicts the oldest after a successful insert. The 1 GiB and 1,024-batch
+limits apply to completed batches. Active transfers can use extra space.
+A core crash between publication and insertion can leave a completed
+batch for later quota eviction. Chat deletion removes the chat's copies.
 
 ## Limits
 

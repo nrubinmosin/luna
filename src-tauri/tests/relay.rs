@@ -535,14 +535,77 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     assert!(ui.response(7).is_null());
     assert!(!chat_dir.join(format!(".pending-{canceled}")).exists());
 
+    // Eleven sparse 96 MiB batches put the store above quota without
+    // writing 1 GiB. Even then, a begin and canceled publish evict nothing.
+    let older: Vec<_> = (0..11)
+        .map(|index| {
+            let batch = chat_dir.join(format!("{index:032x}"));
+            fs::create_dir(&batch).unwrap();
+            guest.own(&batch, 0o700);
+            for index in 1..=3 {
+                let path = batch.join(format!("{index}-old.bin"));
+                fs::File::create(&path).unwrap().set_len(MAX_FILE).unwrap();
+                guest.own(&path, 0o600);
+            }
+            batch
+        })
+        .collect();
+    let store = guest.dir.join("test-attachment-store");
+    fs::create_dir(&store).unwrap();
+    guest.own(&store, 0o700);
+    let hold = |step: &str| fs::write(store.join(format!("{step}.hold")), []).unwrap();
+    let waiting = |step: &str| {
+        let deadline = Instant::now() + WAIT;
+        while !store.join(format!("{step}.waiting")).exists() {
+            assert!(Instant::now() < deadline, "worker never reached {step}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let release = |step: &str| fs::remove_file(store.join(format!("{step}.hold"))).unwrap();
+    let echo = |ui: &mut Relay, marker: &str| {
+        let start = Instant::now();
+        ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":format!("{marker}\r")}}));
+        ui.find(|_, frame| frame["payload"]["data"].as_str().filter(|data| data.contains(marker)).map(|_| ()));
+        start.elapsed()
+    };
+    let echo_stalled = |ui: &mut Relay, step: &str| {
+        let elapsed = echo(ui, &format!("slow-store-{step}"));
+        eprintln!("PTY echo with {step} paused: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{step} blocked the request reader for {elapsed:?}");
+    };
+    hold("begin");
+    ui.send(8, COMMAND, begin(generation, json!([{"name":"empty","size":0}])));
+    waiting("begin");
+    echo_stalled(&mut ui, "begin");
+    release("begin");
+    let aborted = ui.response(8)["ticket"].as_str().unwrap().to_owned();
+    assert!(older.iter().all(|batch| batch.exists()));
+    ui.send(9, COMMAND, json!({"op":"ready","ticket":aborted}));
+    assert_eq!(ui.response(9)["paths"].as_array().unwrap().len(), 1);
+    hold("scan");
+    hold("publish");
+    ui.send(10, COMMAND, json!({"op":"insert","ticket":aborted,"bracketed":true}));
+    waiting("scan");
+    echo_stalled(&mut ui, "scan");
+    release("scan");
+    waiting("publish");
+    ui.send(11, COMMAND, json!({"op":"cancel","ticket":aborted}));
+    echo_stalled(&mut ui, "publish");
+    release("publish");
+    assert!(ui.error(10).contains("no longer active"));
+    assert!(ui.response(11).is_null());
+    assert!(older.iter().all(|batch| batch.exists()));
+    assert!(!chat_dir.join(&aborted).exists());
+    assert!(!chat_dir.join(format!(".pending-{aborted}")).exists());
+
     let baseline = Instant::now();
     ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"paste-probe-baseline\r"}}));
     ui.find(|_, frame| frame["payload"]["data"].as_str().filter(|data| data.contains("paste-probe-baseline")).map(|_| ()));
     let baseline = baseline.elapsed();
     let started = Instant::now();
-    ui.send(8, COMMAND, begin(generation, files));
-    let ticket = ui.response(8)["ticket"].as_str().unwrap().to_owned();
-    let mut sequence = 9u64;
+    ui.send(12, COMMAND, begin(generation, files));
+    let ticket = ui.response(12)["ticket"].as_str().unwrap().to_owned();
+    let mut sequence = 13u64;
     let encoded = STANDARD.encode(vec![b'x'; CHUNK]);
     let mut samples = Vec::new();
     for (index, size) in [MAX_FILE, MAX_FILE, MAX_FILE, MAX_BATCH - 3 * MAX_FILE].into_iter().enumerate() {
@@ -587,6 +650,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     let installed = chat_dir.join(&ticket);
     assert_eq!(fs::metadata(installed.join("1-same.txt")).unwrap().len(), MAX_FILE);
     assert_eq!(fs::metadata(installed.join("4-4.txt")).unwrap().len(), MAX_BATCH - 3 * MAX_FILE);
+    assert_eq!(older.iter().filter(|batch| batch.exists()).count(), 9);
     ui.frame(5, json!({"id":0,"cmd":"write_session","args":{"id":chat,"data":"\r"}}));
     let expected = paths.iter().map(|path| format!("\x1b[200~{}\x1b[201~ ", path.as_str().unwrap())).collect::<String>();
     let mut pasted = String::new();

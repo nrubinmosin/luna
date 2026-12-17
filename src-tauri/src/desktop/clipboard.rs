@@ -161,30 +161,72 @@ fn drop_files_for(bytes: &[u8], ansi: &dyn Fn(&[u8]) -> Option<String>, max_file
     Ok(names.into_iter().map(PathBuf::from).collect())
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+fn files_or_text(files: Result<Vec<PathBuf>, String>, text: impl FnOnce() -> Option<String>) -> Result<Option<Clip>, String> {
+    match files {
+        Ok(files) if !files.is_empty() => Ok(Some(Clip::Files(files))),
+        other => match text().filter(|text| !text.is_empty()) {
+            Some(text) => Ok(Some(Clip::Text(text))),
+            None => other.map(|_| None),
+        },
+    }
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod picture {
-    use image::{DynamicImage, ImageEncoder, Limits};
+    use image::{DynamicImage, ImageDecoder, ImageEncoder, Limits, RgbaImage};
     use std::io::{self, Write};
 
-    pub(super) const ERROR: &str = "The clipboard picture could not be read as a PNG of 32 MiB or less.";
-    const MAX_PNG: usize = luna_window::guest_attachment::MAX_FILE as usize;
+    pub(super) const UNREADABLE: &str = "The clipboard picture could not be read.";
+    pub(super) const TOO_MANY_PIXELS: &str = "The clipboard picture exceeds 256 MiB when decoded.";
+    pub(super) const TOO_LARGE_PNG: &str = "The clipboard picture exceeds 32 MiB as a PNG.";
+    pub(super) const MAX_PNG: usize = luna_window::guest_attachment::MAX_FILE as usize;
+    pub(super) const MAX_DECODED: u64 = 256 << 20;
 
-    pub(super) fn limits() -> Limits {
+    fn limits() -> Limits {
         let mut limits = Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(128 << 20);
+        limits.max_alloc = Some(MAX_DECODED);
         limits
     }
 
-    struct Bounded(Vec<u8>);
+    fn decode_error(error: image::ImageError) -> &'static str {
+        if matches!(error, image::ImageError::Limits(_)) {
+            TOO_MANY_PIXELS
+        } else {
+            UNREADABLE
+        }
+    }
+
+    fn check_bytes(width: u32, height: u32, bytes_per_pixel: u64) -> Result<(), &'static str> {
+        if u64::from(width).saturating_mul(u64::from(height)).saturating_mul(bytes_per_pixel) > MAX_DECODED {
+            return Err(TOO_MANY_PIXELS);
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode(mut decoder: impl ImageDecoder) -> Result<RgbaImage, String> {
+        let (width, height) = decoder.dimensions();
+        check_bytes(width, height, 4)?;
+        if decoder.total_bytes() > MAX_DECODED {
+            return Err(TOO_MANY_PIXELS.into());
+        }
+        decoder.set_limits(limits()).map_err(decode_error)?;
+        Ok(DynamicImage::from_decoder(decoder).map_err(decode_error)?.into_rgba8())
+    }
+
+    #[derive(Default)]
+    struct Bounded {
+        png: Vec<u8>,
+        too_large: bool,
+    }
 
     impl Write for Bounded {
         fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            if self.0.len() + data.len() > MAX_PNG {
-                return Err(io::Error::other(ERROR));
+            if data.len() > MAX_PNG - self.png.len() {
+                self.too_large = true;
+                return Err(io::Error::other(TOO_LARGE_PNG));
             }
-            self.0.write(data)
+            self.png.write(data)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -193,20 +235,31 @@ mod picture {
     }
 
     pub(super) fn png(bytes: Vec<u8>) -> Result<super::Clip, String> {
-        if bytes.len() <= MAX_PNG && bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-            Ok(super::Clip::Png(bytes))
-        } else {
-            Err(ERROR.into())
+        if bytes.len() > MAX_PNG {
+            return Err(TOO_LARGE_PNG.into());
         }
+        if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR") || bytes.len() < 33 {
+            return Err(UNREADABLE.into());
+        }
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        check_bytes(width, height, 4)?;
+        let decoder = image::codecs::png::PngDecoder::with_limits(io::Cursor::new(&bytes), limits()).map_err(decode_error)?;
+        if decoder.total_bytes() > MAX_DECODED {
+            return Err(TOO_MANY_PIXELS.into());
+        }
+        Ok(super::Clip::Png(bytes))
     }
 
-    pub(super) fn encode(image: DynamicImage) -> Result<super::Clip, String> {
-        let mut out = Bounded(Vec::new());
-        let rgba = image.into_rgba8();
-        image::codecs::png::PngEncoder::new(&mut out)
+    pub(super) fn encode(rgba: RgbaImage) -> Result<super::Clip, String> {
+        let mut out = Bounded::default();
+        if image::codecs::png::PngEncoder::new(&mut out)
             .write_image(&rgba, rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
-            .map_err(|_| ERROR)?;
-        png(out.0)
+            .is_err()
+        {
+            return Err(if out.too_large { TOO_LARGE_PNG } else { "The clipboard picture could not be encoded as PNG." }.into());
+        }
+        Ok(super::Clip::Png(out.png))
     }
 }
 
@@ -308,24 +361,34 @@ mod win {
 
     /// A format's bytes, if the clipboard has it and they are no more than
     /// `MAX_BYTES`. With the clipboard open.
-    fn bytes(_open: &Open, format: u32) -> Option<Vec<u8>> {
+    fn bytes(open: &Open, format: u32) -> Option<Vec<u8>> {
+        format_bytes(open, format, MAX_BYTES, "The clipboard format could not be read.", "The clipboard format is too large.").ok()
+    }
+
+    fn format_bytes(
+        _open: &Open,
+        format: u32,
+        limit: usize,
+        unreadable: &'static str,
+        large: &'static str,
+    ) -> Result<Vec<u8>, &'static str> {
         // SAFETY: the clipboard is open; the handle it gives is its own and
         // stays valid until it is closed, and is only read here, locked.
         unsafe {
-            IsClipboardFormatAvailable(format).ok()?;
-            let handle = GetClipboardData(format).ok()?;
+            IsClipboardFormatAvailable(format).map_err(|_| unreadable)?;
+            let handle = GetClipboardData(format).map_err(|_| unreadable)?;
             let global = HGLOBAL(handle.0);
             let size = GlobalSize(global);
-            if size > MAX_BYTES {
-                return None;
+            if size > limit {
+                return Err(large);
             }
             let at = GlobalLock(global) as *const u8;
             if at.is_null() {
-                return None;
+                return Err(unreadable);
             }
             let copy = std::slice::from_raw_parts(at, size).to_vec();
             let _ = GlobalUnlock(global);
-            Some(copy)
+            Ok(copy)
         }
     }
 
@@ -357,32 +420,27 @@ mod win {
         // SAFETY: asks about a format; reads nothing of it.
         let offered = |format: u32| format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok();
         let files = if attachment && offered(CF_HDROP) {
-            let data = bytes(&open, CF_HDROP).ok_or("The clipboard's file list could not be read.")?;
-            Some(drop_files_for(&data, &ansi, luna_window::guest_attachment::MAX_FILES, false)?)
+            bytes(&open, CF_HDROP)
+                .ok_or_else(|| "The clipboard's file list could not be read.".to_owned())
+                .and_then(|data| drop_files_for(&data, &ansi, luna_window::guest_attachment::MAX_FILES, false))
         } else {
-            bytes(&open, CF_HDROP).and_then(|b| drop_files(&b, &ansi).ok())
+            Ok(bytes(&open, CF_HDROP).and_then(|b| drop_files(&b, &ansi).ok()).unwrap_or_default())
         };
-        if let Some(files) = files {
-            if !files.is_empty() {
-                return Ok(Clip::Files(files));
-            }
-        }
-        if let Some(b) = bytes(&open, CF_UNICODETEXT) {
-            let text = utf16_text(&b);
-            if !text.is_empty() {
-                return Ok(Clip::Text(text));
-            }
+        if let Some(clip) = files_or_text(files, || bytes(&open, CF_UNICODETEXT).map(|b| utf16_text(&b)))? {
+            return Ok(clip);
         }
         // SAFETY: a constant name.
         let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
         if attachment {
             if offered(png) {
-                let data = bytes(&open, png).ok_or(picture::ERROR)?;
+                let data = format_bytes(&open, png, picture::MAX_PNG, picture::UNREADABLE, picture::TOO_LARGE_PNG)?;
                 drop(open);
                 return picture::png(data);
             }
             if let Some(format) = [CF_DIBV5, CF_DIB].into_iter().find(|format| offered(*format)) {
-                let data = bytes(&open, format).ok_or(picture::ERROR)?;
+                // A DIB may include a color profile in addition to pixels.
+                let limit = picture::MAX_DECODED as usize + (1 << 20);
+                let data = format_bytes(&open, format, limit, picture::UNREADABLE, "The clipboard bitmap data is too large.")?;
                 drop(open);
                 return dib(data);
             }
@@ -394,14 +452,16 @@ mod win {
     }
 
     fn dib(data: Vec<u8>) -> Result<Clip, String> {
-        use image::ImageDecoder;
-        let mut decoder =
-            image::codecs::bmp::BmpDecoder::new_without_file_header(std::io::Cursor::new(data)).map_err(|_| picture::ERROR)?;
-        decoder.set_limits(picture::limits()).map_err(|_| picture::ERROR)?;
-        if decoder.total_bytes() > 128 << 20 {
-            return Err(picture::ERROR.into());
+        let decoder =
+            image::codecs::bmp::BmpDecoder::new_without_file_header(std::io::Cursor::new(data)).map_err(|_| picture::UNREADABLE)?;
+        let mut rgba = picture::decode(decoder)?;
+        // Windows screen captures can leave the entire alpha channel zero.
+        if rgba.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
         }
-        picture::encode(image::DynamicImage::from_decoder(decoder).map_err(|_| picture::ERROR)?)
+        picture::encode(rgba)
     }
 
     #[cfg(test)]
@@ -417,8 +477,35 @@ mod win {
         let Clip::Png(bytes) = dib(data.clone()).unwrap() else { panic!("expected PNG") };
         let pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap().into_rgb8();
         assert_eq!(pixels.as_raw(), &[33, 22, 11]);
-        data[4..8].copy_from_slice(&20_000i32.to_le_bytes());
-        assert!(dib(data).is_err());
+        data[4..8].copy_from_slice(&11_520i32.to_le_bytes());
+        data[8..12].copy_from_slice(&11_520i32.to_le_bytes());
+        assert!(matches!(dib(data), Err(reason) if reason == picture::TOO_MANY_PIXELS));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn clipboard_dib_and_dibv5_keep_wide_screenshots_opaque() {
+        let width = 11_520u32;
+        for header in [40usize, 124] {
+            let mut data = vec![0; header + width as usize * 4];
+            data[..4].copy_from_slice(&(header as u32).to_le_bytes());
+            data[4..8].copy_from_slice(&width.to_le_bytes());
+            data[8] = 1;
+            data[12] = 1;
+            data[14] = 32;
+            if header == 124 {
+                data[16] = 3; // BI_BITFIELDS, with an explicit alpha mask.
+                for (offset, mask) in [(40, 0x00ff0000u32), (44, 0x0000ff00), (48, 0x000000ff), (52, 0xff000000)] {
+                    data[offset..offset + 4].copy_from_slice(&mask.to_le_bytes());
+                }
+            }
+            data[header..header + 4].copy_from_slice(&[11, 22, 33, 0]);
+            let Clip::Png(bytes) = dib(data).unwrap() else { panic!("expected PNG") };
+            let pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap().into_rgba8();
+            assert_eq!(pixels.dimensions(), (width, 1));
+            assert_eq!(&pixels.as_raw()[..4], &[33, 22, 11, 255]);
+            assert!(pixels.pixels().all(|pixel| pixel[3] == 255));
+        }
     }
 
     pub fn write_text(text: &str) -> Result<(), String> {
@@ -496,6 +583,7 @@ mod mac {
         unsafe {
             let pb = NSPasteboard::generalPasteboard();
             let mut files = Vec::new();
+            let mut unreadable = false;
             let limit = if attachment { luna_window::guest_attachment::MAX_FILES } else { MAX_FILES };
             if attachment
                 && pb.pasteboardItems().is_some_and(|items| items.count() > limit)
@@ -509,9 +597,7 @@ mod mac {
                     let item = items.objectAtIndex(i);
                     if let Some(url) = item.stringForType(NSPasteboardTypeFileURL) {
                         let path = file_path(&url.to_string());
-                        if attachment && path.is_none() {
-                            return Err("A clipboard file could not be resolved.".into());
-                        }
+                        unreadable |= attachment && path.is_none();
                         files.extend(path);
                     }
                 }
@@ -519,29 +605,30 @@ mod mac {
             // A path that cannot be typed as a quoted one, or longer than any
             // a paste takes: not files, then.
             let fits = |f: &PathBuf| f.to_str().is_some_and(|f| typeable_path(f, false) && f.encode_utf16().count() <= MAX_PATH_UNITS);
-            if !files.is_empty() && (attachment || files.iter().all(fits)) {
-                return Ok(Clip::Files(files));
-            }
-            if let Some(text) = pb.stringForType(NSPasteboardTypeString) {
-                let text = text.to_string();
-                if !text.is_empty() {
-                    return Ok(Clip::Text(text));
-                }
+            let files = if unreadable {
+                Err("A clipboard file could not be resolved.".into())
+            } else if attachment || files.iter().all(fits) {
+                Ok(files)
+            } else {
+                Ok(Vec::new())
+            };
+            if let Some(clip) = files_or_text(files, || pb.stringForType(NSPasteboardTypeString).map(|text| text.to_string()))? {
+                return Ok(clip);
             }
             if attachment {
                 if let Some(data) = pb.dataForType(NSPasteboardTypePNG) {
-                    if data.length() > luna_window::guest_attachment::MAX_FILE as usize {
-                        return Err(picture::ERROR.into());
+                    if data.length() > picture::MAX_PNG {
+                        return Err(picture::TOO_LARGE_PNG.into());
                     }
                     return picture::png(data.to_vec());
                 }
                 if let Some(data) = pb.dataForType(NSPasteboardTypeTIFF) {
                     if data.length() > MAX_BYTES {
-                        return Err(picture::ERROR.into());
+                        return Err("The clipboard TIFF data is too large.".into());
                     }
-                    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data.to_vec()), image::ImageFormat::Tiff);
-                    reader.limits(picture::limits());
-                    return picture::encode(reader.decode().map_err(|_| picture::ERROR)?);
+                    let decoder =
+                        image::codecs::tiff::TiffDecoder::new(std::io::Cursor::new(data.to_vec())).map_err(|_| picture::UNREADABLE)?;
+                    return picture::encode(picture::decode(decoder)?);
                 }
             }
             // A PNG, or the TIFF a screenshot or an image app's copy is: on
@@ -573,6 +660,17 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_unreadable_files_allow_offered_text() {
+        let malformed = || drop_files_for(&[], &|_| None, luna_window::guest_attachment::MAX_FILES, false);
+        assert!(matches!(files_or_text(malformed(), || Some("offered text".into())), Ok(Some(Clip::Text(text))) if text == "offered text"));
+        assert!(files_or_text(malformed(), || None).is_err());
+        assert!(matches!(
+            files_or_text(Ok(vec![PathBuf::from("chosen.png")]), || panic!("text was read before an available file")),
+            Ok(Some(Clip::Files(_)))
+        ));
+    }
 
     fn le32(v: u32) -> [u8; 4] {
         v.to_le_bytes()

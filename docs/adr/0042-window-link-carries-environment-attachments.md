@@ -19,6 +19,9 @@ existing Call lane. The guest owns the copy under
 `/home/agent/.luna/attachments/<chat id>/<transfer id>/`. The window checks
 the complete reply against the paths it expects before it tells the same
 connection to publish the batch and insert a terminal paste.
+Focus changes leave the transfer bound to its original chat on the board.
+Cancellation clears the window promptly and revokes the transfer ticket
+on the original connection when it is still reachable.
 
 Only the terminal's local paste action and file drop can start the transfer.
 The guest can answer an outstanding Call. Neither the guest UI protocol
@@ -26,10 +29,16 @@ nor MCP provides a clipboard request or a desktop file reader.
 
 ## Consequences
 
-Each paste has at most 20 files, 32 MiB per file and 100 MiB total. The
-guest keeps a 1 GiB store, deleting the oldest completed batches to make
-room. Active transfers reserve space and retain private staging until
-insertion, cancellation, relay loss or expiry. Chat deletion removes the
-chat's attachment folder. Guest processes run under the same UID and can
-read or change copies there. The receiving CLI decides whether a pasted
-path becomes an image attachment.
+Each paste has at most 20 files, 32 MiB per file and 100 MiB total. One
+guest worker handles storage through a bounded queue so filesystem work
+does not delay the request reader. It scans the store when a complete
+batch is ready to publish. After it queues the paste, it evicts the oldest
+completed batches above 1 GiB or 1,024 batches. Active transfers retain
+private staging until insertion, cancellation, relay loss or expiry and
+can temporarily take the store over 1 GiB. If the core crashes between
+publication and insertion, the quota treats that batch as eligible for
+later eviction. The window reports uncertainty if the connection ends
+while it awaits the insertion answer. Chat deletion removes the chat's
+attachment folder. Guest processes run under the same UID and can read or
+change copies there. The receiving CLI decides whether a pasted path
+becomes an image attachment.

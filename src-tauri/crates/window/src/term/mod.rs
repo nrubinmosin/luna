@@ -223,7 +223,7 @@ impl EventEmitter<Exited> for TermPane {}
 /// Input waiting behind a paste whose clipboard has not been read yet.
 enum Queued {
     /// A paste: its clipboard once read, None if it could not be.
-    Paste(u64, Option<Option<Clip>>),
+    Paste { id: u64, clip: Option<Option<Clip>>, guest_busy: Option<bool> },
     /// Typed: the IME, a drop.
     Input(String),
     /// A key, encoded as it goes, by the modes the program has then.
@@ -472,7 +472,7 @@ impl TermPane {
         }
         let now = Attachment::capture(&self.models.host);
         if self.scope.same_reader(&now) && !self.scope.same(&now) {
-            self.cancel_attachment();
+            self.attachment_link_lost();
             self.queue.clear();
             self.io.bind(now.clone());
             if self.login_scope.is_some() {
@@ -513,8 +513,12 @@ impl TermPane {
         let (up, epoch) = (core.link().state == LinkState::Up, core.epoch());
         match (up, self.phase) {
             (true, Phase::Waiting) if self.shown => self.start(cx),
-            (true, _) if epoch != self.epoch && self.shown => self.start(cx),
+            (true, _) if epoch != self.epoch && self.shown => {
+                self.attachment_link_lost();
+                self.start(cx);
+            }
             (true, _) if epoch != self.epoch => {
+                self.attachment_link_lost();
                 self.phase = Phase::Waiting;
                 self.io.set_live(false);
                 self.attaching = None;
@@ -522,6 +526,7 @@ impl TermPane {
             }
             (true, Phase::ForCli) => self.on_cli(cx),
             (false, Phase::Starting | Phase::Live(_)) => {
+                self.attachment_link_lost();
                 self.phase = Phase::Waiting;
                 self.io.set_live(false);
                 self.attaching = None;
@@ -542,6 +547,7 @@ impl TermPane {
         if self.models.core.read(cx).link().state == LinkState::Up {
             self.start(cx);
         } else {
+            self.attachment_link_lost();
             self.phase = Phase::Waiting;
             self.io.set_live(false);
             self.attaching = None;
@@ -574,8 +580,11 @@ impl TermPane {
         if self.phase == Phase::Closing {
             return;
         }
-        self.cancel_attachment();
-        self.scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
+        let scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
+        if !self.scope.same(&scope) || scope.ensure_current().is_err() {
+            self.attachment_link_lost();
+        }
+        self.scope = scope;
         if self.scope.ensure_current().is_err() {
             self.io.set_live(false);
             self.phase = if self.scope.same_reader(&Attachment::capture(&self.models.host)) { Phase::Waiting } else { Phase::Ended };
@@ -636,6 +645,7 @@ impl TermPane {
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
             Err(_) if self.models.core.read(cx).link().state != LinkState::Up => {
+                self.attachment_link_lost();
                 self.phase = Phase::Waiting;
                 cx.notify();
                 return;
@@ -646,6 +656,7 @@ impl TermPane {
             // rests, and starts again only when the person shows it again
             // (`Workspace::adopt_refused`).
             Err(e) if adopting => {
+                self.cancel_attachment();
                 log::info!("{} {}: {e}", self.spec.start, self.spec.id);
                 self.parser.attach(Vec::new(), true);
                 self.parser.notice(&format!("\r\n\x1b[31m[{e}]\x1b[0m\r\n"));
@@ -666,6 +677,7 @@ impl TermPane {
         self.models.workspace.update(cx, |w, cx| w.start_answered(&id, permission, cx));
         self.ran = true;
         self.cli_restarts = 0;
+        self.attachment_generation(generation);
         self.phase = Phase::Live(generation);
         self.skills_unhidden = skills_unhidden;
         // It ended before its start had answered: what it printed, then that;
@@ -754,6 +766,7 @@ impl TermPane {
                 }
                 this.parser.attach(Vec::new(), true);
                 this.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
+                this.cancel_attachment();
                 this.phase = Phase::Ended;
                 cx.notify();
             });
@@ -789,7 +802,11 @@ impl TermPane {
         self.shown = on;
         if !on && self.scope.session_paths().is_guest() {
             self.cancel_attachment();
-            self.queue.clear();
+            for entry in &mut self.queue {
+                if let Queued::Paste { guest_busy, .. } = entry {
+                    *guest_busy = None;
+                }
+            }
         }
         if on {
             if self.phase == Phase::Waiting {
@@ -961,6 +978,7 @@ impl TermPane {
 
     /// `pty://exit` for this session.
     pub(crate) fn on_exit(&mut self, generation: u64, code: Option<u32>, cx: &mut Context<Self>) {
+        self.attachment_ended(generation, cx);
         self.exit_code = code;
         match self.phase {
             Phase::Starting => self.heard.push(generation),
@@ -1135,10 +1153,6 @@ impl TermPane {
     /// as a write of its own: the core tells such a write from a person's
     /// keys (docs/cli-compatibility.md, 2.1.325).
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
-        if !focused && self.scope.session_paths().is_guest() {
-            self.cancel_attachment();
-            self.queue.clear();
-        }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.io.write(if focused { "\x1b[I" } else { "\x1b[O" });
         }
@@ -1254,15 +1268,12 @@ impl TermPane {
         }
         self.pastes += 1;
         let id = self.pastes;
-        if !self.enqueue(Queued::Paste(id, None), cx) {
+        let guest = self.scope.session_paths().is_guest();
+        let guest_busy = (guest && self.login_scope.is_none()).then(|| self.attachment_running());
+        if !self.enqueue(Queued::Paste { id, clip: None, guest_busy }, cx) {
             return;
         }
-        let guest = self.scope.session_paths().is_guest();
-        let read = if guest && self.login_scope.is_none() {
-            self.models.host.read_attachment_clipboard()
-        } else {
-            self.models.host.read_clipboard()
-        };
+        let read = if guest_busy.is_some() { self.models.host.read_attachment_clipboard() } else { self.models.host.read_clipboard() };
         let timer = Box::pin(cx.background_executor().timer(CLIPBOARD_WAIT));
         cx.spawn(async move |this, cx| {
             let (clip, error) = match futures::future::select(read, timer).await {
@@ -1272,7 +1283,7 @@ impl TermPane {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Some(error) = error {
-                    if guest && this.queue.iter().any(|q| matches!(q, Queued::Paste(n, _) if *n == id)) {
+                    if guest && this.queue.iter().any(|q| matches!(q, Queued::Paste { id: n, guest_busy: Some(_), .. } if *n == id)) {
                         this.attachment_error(error, cx);
                     } else {
                         log::warn!("paste: {error}");
@@ -1292,7 +1303,7 @@ impl TermPane {
     /// the queue, and types nothing.
     fn pasted(&mut self, id: u64, read: Option<Option<Clip>>, cx: &mut Context<Self>) {
         let Some(slot) = self.queue.iter_mut().find_map(|q| match q {
-            Queued::Paste(n, slot) if *n == id => Some(slot),
+            Queued::Paste { id: n, clip, .. } if *n == id => Some(clip),
             _ => None,
         }) else {
             return;
@@ -1304,16 +1315,16 @@ impl TermPane {
             self.parser.notice(&format!("\r\n\x1b[31m{said}\x1b[0m\r\n"));
             cx.notify();
         }
-        while self.queue.front().is_some_and(|q| !matches!(q, Queued::Paste(_, None))) {
+        while self.queue.front().is_some_and(|q| !matches!(q, Queued::Paste { clip: None, .. })) {
             match self.queue.pop_front() {
-                Some(Queued::Paste(_, Some(Some(clip)))) => match clip {
-                    Clip::Files(paths) if self.scope.session_paths().is_guest() => {
-                        self.start_attachment(attachment::Source::Files(paths), cx);
+                Some(Queued::Paste { clip: Some(Some(clip)), guest_busy, .. }) => match (clip, guest_busy) {
+                    (Clip::Files(paths), Some(busy)) => {
+                        self.start_attachment(attachment::Source::Files(paths), busy, cx);
                     }
-                    Clip::Png(png) if self.scope.session_paths().is_guest() => {
-                        self.start_attachment(attachment::Source::Picture(png), cx);
+                    (Clip::Png(png), Some(busy)) => {
+                        self.start_attachment(attachment::Source::Picture(png), busy, cx);
                     }
-                    clip => {
+                    (clip, _) => {
                         if let Some(text) = self.clip_text(clip) {
                             self.type_in(&text, cx);
                         }
@@ -1358,7 +1369,7 @@ impl TermPane {
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
         let target = self.models.host.session_paths();
         if target.is_guest() {
-            self.start_attachment(attachment::Source::Files(paths.to_vec()), cx);
+            self.start_attachment(attachment::Source::Files(paths.to_vec()), false, cx);
         } else if let Some(text) = paste::paths_text(paths, Quoting::for_target(target)) {
             let framed = self.paste_framed(&text);
             self.send_input(&framed, cx);

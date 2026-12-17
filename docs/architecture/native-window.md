@@ -233,10 +233,14 @@ The terminal's attachment task reads local files and encodes chunks on a
 background executor. Only one chunk waits for a reply at a time. While the
 clipboard format is being read, the pane's ordinary paste queue still
 preserves input order. During the file transfer, keystrokes travel on Send
-and output follows the normal PTY path. The pane checks the binding,
-generation and focus before confirming insertion. It cancels if it leaves
-that chat, and compares each response path byte for byte with the expected
-guest folder and sanitized name. Guest events cannot start a file read.
+and output follows the normal PTY path. Before confirming insertion, the
+pane checks the connection and PTY generation and compares each response
+path byte for byte with the expected guest folder and sanitized name.
+An active transfer survives focus changes while its chat stays on the board.
+Cancel drops its window state immediately and sends cleanup on the original
+connection in the background. The task ignores late replies. When the
+connection drops after insertion was requested, the pane reports the
+uncertain outcome. Guest events cannot start a file read.
 See [ADR-0042](../adr/0042-window-link-carries-environment-attachments.md).
 
 Each call runs on a thread of its own. Tests in native.rs hold the dispatch to

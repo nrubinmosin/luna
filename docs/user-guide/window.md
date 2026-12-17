@@ -416,11 +416,16 @@ foreground and background keep their colors.
   or drop files on the terminal. Luna copies the selected files into the
   environment and pastes their guest paths. If the CLI recognizes a path
   as an image, it attaches the picture. You can keep typing while the
-  transfer runs. Use **Cancel** to stop it. Switching panes or losing the
-  connection also cancels it. You can send up to 20 files at a time,
-  32 MiB each and 100 MiB total. Put folders in `projects` or clone them
-  there. Deleting the chat removes its copies. The environment keeps
-  up to 1 GiB of attachments and removes the oldest batches first.
+  transfer runs, and text pastes still work. You can switch focus or open a
+  dialog while it runs. The chat leaving the board, ending or restarting,
+  or the environment connection closing or changing stops the transfer.
+  **Cancel** closes the progress strip immediately. If the connection drops
+  while Luna is waiting for the insertion answer, check the chat before
+  trying again. You can send up to 20 files at a time, 32 MiB each and
+  100 MiB total. Put folders in `projects` or clone them there. Deleting the
+  chat removes its copies. Each environment keeps up to 1 GiB and 1,024
+  completed batches, removing the oldest first on a successful paste.
+  Active transfers can temporarily use extra space.
 - **Scrolling:** the wheel, or Shift+PageUp and Shift+PageDown, go through the
   lines above the screen; typing goes back to the bottom. Where the CLI takes
   the mouse, the wheel is its.

@@ -883,12 +883,15 @@ fn requests(
         }
         match req.cmd.as_str() {
             luna_window::guest_attachment::COMMAND => {
-                let refused = || Err(crate::corecmd::ATTACHMENT_NEEDS_GUEST_UI.into());
                 #[cfg(target_os = "linux")]
-                let result = attachments.as_ref().map_or_else(refused, |connection| connection.call(req.args));
-                #[cfg(not(target_os = "linux"))]
-                let result = refused();
-                answer(replies, req.id, result);
+                if let Some(connection) = &attachments {
+                    let (id, out) = (req.id, replies.clone());
+                    if let Err(error) = connection.submit(req.args, move |result| answer(&out, id, result)) {
+                        answer(replies, id, Err(error));
+                    }
+                    continue;
+                }
+                answer(replies, req.id, Err(crate::corecmd::ATTACHMENT_NEEDS_GUEST_UI.into()));
             }
             "info" => answer(replies, req.id, serde_json::to_value(Welcome::of_this_process(started)).map_err(|e| e.to_string())),
             cmd if matches!(cmd, "shutdown" | "quit_all") || fixture_idle_shutdown(cmd) => {

@@ -372,6 +372,17 @@ impl Dir {
         sys::named_directories(&self.file, accepts)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn child_names(&self) -> io::Result<Vec<std::ffi::OsString>> {
+        sys::child_names(&self.file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn private_file_len(&self, name: &str) -> io::Result<u64> {
+        one_name(name)?;
+        sys::private_file_len(&self.file, name)
+    }
+
     /// The file `name` in this folder, opened as itself for reading and
     /// held by the handle's own word to a plain file (no link, no reparse
     /// point, no FIFO waited on); None where nothing is there.
@@ -1391,6 +1402,31 @@ mod sys {
             }
         }
         Ok(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn child_names(dir: &File) -> io::Result<Vec<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(list(dir)?.into_iter().map(|name| std::ffi::OsString::from_vec(name.into_bytes())).collect())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn private_file_len(dir: &File, name: &str) -> io::Result<u64> {
+        let name = c(name)?;
+        // SAFETY: the live directory and NUL-terminated name. O_PATH inspects
+        // links and special files without opening their targets.
+        let file = own(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) })?;
+        let metadata = file.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+            || metadata.nlink() != 1
+            || super::mount(dir)? != super::mount(&file)?
+        {
+            return Err(io::Error::other("The file is not private"));
+        }
+        Ok(metadata.len())
     }
 
     #[cfg(target_os = "linux")]
