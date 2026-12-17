@@ -81,6 +81,51 @@ impl Proposal {
         Ok(())
     }
 }
+
+const REASONS_PER_ITEM: usize = 8;
+const AUTHORS_PER_ITEM: usize = 128;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Attribution {
+    reasons: Vec<Proposal>,
+    other_sessions: BTreeSet<String>,
+    direct: bool,
+}
+
+impl Attribution {
+    fn sessions(&self) -> impl Iterator<Item = &str> {
+        self.reasons.iter().map(|p| p.session.as_str()).chain(self.other_sessions.iter().map(String::as_str))
+    }
+
+    fn record(&mut self, author: Proposal) -> Result<()> {
+        if let Some(first) = self.reasons.iter_mut().find(|p| p.session == author.session) {
+            *first = author;
+        } else if !self.other_sessions.contains(&author.session) {
+            if self.reasons.len() < REASONS_PER_ITEM {
+                self.reasons.push(author);
+            } else if self.reasons.len() + self.other_sessions.len() < AUTHORS_PER_ITEM {
+                self.other_sessions.insert(author.session);
+            } else {
+                return Err("This Library item has too many pending authors. Wait for review.".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        let sessions: BTreeSet<_> = self.sessions().collect();
+        if self.reasons.is_empty()
+            || self.reasons.len() > REASONS_PER_ITEM
+            || sessions.len() != self.reasons.len() + self.other_sessions.len()
+            || sessions.len() > AUTHORS_PER_ITEM
+            || sessions.iter().any(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err(INVALID.into());
+        }
+        self.reasons.iter().try_for_each(Proposal::validate)
+    }
+}
 fn item(key: &str) -> Result<(Kind, &str)> {
     let (kind, name) = key.split_once('/').ok_or(INVALID)?;
     portable(name)?;
@@ -233,15 +278,31 @@ struct Operation {
     submitted: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal: Option<Proposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attribution: Option<Attribution>,
 }
 
 impl Operation {
+    fn sessions(&self) -> impl Iterator<Item = &str> {
+        self.proposal.iter().map(|p| p.session.as_str()).chain(self.attribution.iter().flat_map(Attribution::sessions))
+    }
+
+    fn reverted(&self) -> bool {
+        self.from.is_none() && self.base == self.submitted
+    }
+
     fn original(&self) -> &str {
         self.from.as_deref().unwrap_or(&self.key)
     }
     fn validate(&self, bytes: Option<&Content>) -> Result<()> {
         if let Some(proposal) = &self.proposal {
             proposal.validate()?;
+        }
+        if let Some(attribution) = &self.attribution {
+            if self.proposal.is_some() || self.from.is_some() {
+                return Err(INVALID.into());
+            }
+            attribution.validate()?;
         }
         let kind = item(&self.key)?.0;
         if let Some(from) = &self.from {

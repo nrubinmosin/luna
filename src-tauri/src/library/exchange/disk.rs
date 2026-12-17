@@ -280,6 +280,116 @@ fn read_one(root: &Dir, key: &str) -> Result<Option<Content>> {
     Budget::default().one(&group, key)
 }
 
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn empty_skill(root: &Dir, key: &str) -> Result<bool> {
+    let (kind, name) = item(key)?;
+    if kind != Kind::Skill {
+        return Ok(false);
+    }
+    let Some(group) = folder(root, "skills", false)? else { return Ok(false) };
+    let Some(dir) = folder(&group, name, false)? else { return Ok(false) };
+    let mut files = Content::default();
+    Budget::default().walk(&dir, "", &mut files)?;
+    Ok(files.0.is_empty())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn patch_item(dirs: &Dirs, root: &Dir, key: &str, old: Option<&Content>, new: Option<&Content>, shell: bool) -> Result<()> {
+    let actual = if shell && empty_skill(root, key)? { None } else { read_one(root, key)? };
+    if actual.as_ref() != old || !root.same_directory(&dirs.open_root()?) {
+        return Err(CHANGED.into());
+    }
+    let (kind, name) = item(key)?;
+    let group = folder(root, category(key)?, new.is_some())?.ok_or(CHANGED)?;
+    let sub = match kind {
+        Kind::Skill | Kind::System => Some(folder(&group, name, new.is_some())?.ok_or(CHANGED)?),
+        Kind::Instructions => None,
+    };
+    let item_dir = sub.as_ref().unwrap_or(&group);
+    let empty = Content::default();
+    let (before, after) = (&old.unwrap_or(&empty).0, &new.unwrap_or(&empty).0);
+    let mut paths: Vec<_> = before.keys().chain(after.keys()).collect::<BTreeSet<_>>().into_iter().collect();
+    // Keep SKILL.md until last on a delete so an interrupted patch is
+    // still visible as a smaller skill, and publish it first on creation.
+    paths.sort_by_key(|path| if new.is_some() { path.as_str() != "SKILL.md" } else { path.as_str() == "SKILL.md" });
+    for path in paths {
+        let (expected, value) = (before.get(path), after.get(path));
+        if expected == value {
+            continue;
+        }
+        let mut nested = None;
+        let leaf = match kind {
+            Kind::Skill => {
+                let mut parts = path.split('/');
+                let leaf = parts.next_back().ok_or(INVALID)?;
+                for part in parts {
+                    nested = Some(folder(nested.as_ref().unwrap_or(item_dir), part, value.is_some())?.ok_or(CHANGED)?);
+                }
+                leaf
+            }
+            Kind::Instructions => name,
+            Kind::System => "TEXT.md",
+        };
+        let parent = nested.as_ref().unwrap_or(item_dir);
+        patch_file(parent, leaf, expected, value)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn patch_file(parent: &Dir, leaf: &str, expected: Option<&String>, value: Option<&String>) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_PATCH.with(|after| match after.get() {
+        Some(0) => {
+            after.set(None);
+            true
+        }
+        Some(n) => {
+            after.set(Some(n - 1));
+            false
+        }
+        None => false,
+    }) {
+        return Err("Injected patch failure".into());
+    }
+    let check = || -> Result<()> {
+        if read(parent, leaf, MAX_FILE)?.map(|b| STANDARD.encode(b)).as_ref() != expected {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    };
+    check()?;
+    let Some(value) = value else {
+        parent.remove_single_file(leaf)?;
+        if parent.open_file(leaf)?.is_some() {
+            return Err(CHANGED.into());
+        }
+        return sync(parent);
+    };
+    let tmp = format!(".luna-{}{}", crate::secret::random_hex(16), super::super::TMP_SUFFIX);
+    let file = create(parent, &tmp, &STANDARD.decode(value)?)?;
+    let publish = || -> Result<()> {
+        #[cfg(unix)]
+        if let Some(old) = parent.open_file(leaf)? {
+            file.set_permissions(old.metadata()?.permissions())?;
+            file.sync_all()?;
+        }
+        check()?;
+        parent.rename(parent, &file, &tmp, leaf, expected.is_some())?;
+        sync(parent)
+    };
+    let result = publish();
+    if result.is_err() {
+        parent.remove_file(&file, &tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_PATCH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 // On a case-insensitive disk looking up either spelling opens the
 // same file. Bind a review to the spelling the inventory actually has.
 pub(super) fn selected(root: &Dir, source: String, keys: BTreeSet<&str>) -> Result<Manifest> {

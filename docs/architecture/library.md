@@ -712,16 +712,23 @@ random ID and binds the source, item, base hash and submitted hash.
 `incoming.json` indexes host submissions by target ID and operation ID.
 A decision stays queued for its target until a matching receipt comes
 back from that target. Only then can it enter the 512-entry replay
-history. Each target has room for 1,024 pending items and up to 2,048
-pending and unconfirmed items combined. When full, the host defers new
-submissions and keeps existing decisions. A newer save needs a new review.
+history. Superseded guest returns use acknowledgments without taking
+space in that history. Each target can stage up to 1,024 pending items and
+2,048 pending and unconfirmed items combined, within its encoded byte share
+of a 5 MiB guest budget. This PC has a separate 768 KiB share. The host
+enforces each session's pending limit too. When full, the host defers new
+submissions and keeps existing decisions.
 The host binds a view token to the row, requester, source, old and
 new names, current hashes and exclusions. The window pages the file
 inventory and both versions of every changed text. Accept requires the
-last page and per-file binary confirmation.
+last page and per-file binary confirmation. Unopened rows omit proposal
+reasons. Refresh keeps the order of surviving rows and clears the
+selection when the selected operation or view changes.
 The native core rechecks the view under the Library lock. Only the
-matching window's coordinator operation can accept or reject. A tool
-request expires after 120 seconds without deciding the edit. Listing
+matching window's coordinator operation can accept or reject for MCP
+callers and environments. An unconfined same-user process can claim
+the window role at the native endpoint, as described in the threat model.
+A tool request expires after 120 seconds without deciding the edit. Listing
 opens existing data read-only and inspects just the requested items.
 This PC's coordinator serves Library Review even when Docker
 environments are unavailable.
@@ -754,8 +761,7 @@ and new names by spelling or content hash and travels as one edit.
 The guest uses the journaled pair to recognize an accepted move even
 if the content changed after the first scan. Clean removals run
 before additions. Receipts, decisions and final exports drain in pages
-of up to 128 edits. Each target can stage a full snapshot of additions
-and a full snapshot of deletions. The final read-only export includes
+of up to 128 edits. The final read-only export includes
 all pages under a 14 MiB cap. A slow volume can still delay a start.
 
 ### MCP reads and proposals
@@ -773,17 +779,22 @@ and snapshot checks. The native core stages a return under its own inbox
 source, **This PC**, without installing or creating a Library entry.
 Competing sessions' proposals remain individually reviewable. A new
 proposal for the same item from the same native session archives and
-supersedes its previous version. The native source acknowledges its own
-resolved rows and uses the existing bounded replay history.
+supersedes its previous version. Native resolutions consume no guest
+replay history. Returning the item to its base withdraws the pending row.
 
-The guest core uses the Library lock and the exchange's recoverable
-replacement to publish in its working copy. It records the session and
-reason in `guest.json` before publishing. The journal and stopped-volume
-export attach attribution only to the matching item digest (including a
-deletion). The ordinary return, receipt and supersession rules still
-apply. The authenticated connection determines the environment. The
-guest's own session label and reason are untrusted metadata. The host
-persists them with the queued operation and escapes invisible characters
-before showing them in Review. They are bound to the review token.
-A session can have at most eight pending proposals per target, subject
-also to the inbox's existing limits.
+The guest core uses the Library lock, rechecks the base, and publishes
+each changed file through a temporary sibling and a held rename. It
+preserves the mode of an existing file. Deletion removes the known files
+and records any remaining skill directory as absent from exchange while it
+contains only local files or empty folders. A failed patch reports failure
+and the next scan reads the resulting files. Proposed keys are excluded
+from rename pairing.
+
+The guest journals contributors in `guest.json` before writing. Each
+pending item can carry eight session labels and reasons, further session
+IDs for quota accounting, and an indicator for direct file edits. The
+return is still one operation per destination. The authenticated
+connection determines the environment. The host treats the attribution as
+untrusted metadata, binds it to the review token, and escapes invisible
+characters before displaying it. The limit is eight pending items per
+session and target.

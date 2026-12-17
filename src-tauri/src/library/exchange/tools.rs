@@ -9,6 +9,15 @@ type Diagnostics = BTreeMap<String, &'static str>;
 pub(super) fn read_source(dirs: &Dirs) -> Result<(Option<Dir>, Manifest, Diagnostics)> {
     let Some(root) = verified_root(dirs)? else { return Ok((None, absent(dirs), BTreeMap::new())) };
     let (manifest, reasons) = inventory(&root, incarnation(dirs, &root)?)?;
+    #[cfg(target_os = "linux")]
+    let (manifest, reasons) = if crate::core_volume::root().is_some() {
+        let (mut manifest, mut reasons) = (manifest, reasons);
+        guest::unexclude_deleted(dirs, &root, &mut manifest)?;
+        reasons.retain(|key, _| manifest.skipped.contains(key));
+        (manifest, reasons)
+    } else {
+        (manifest, reasons)
+    };
     if !root.same_directory(&dirs.open_root()?) {
         return Err(CHANGED.into());
     }
@@ -204,9 +213,6 @@ impl Change {
             }
             part
         });
-        if old == bytes.as_ref() {
-            return Err("The proposal makes no change to this Library item.".into());
-        }
         let mut expected = current.items.clone();
         if let Some(bytes) = &bytes {
             bytes.checked(&key)?;
@@ -228,6 +234,7 @@ impl Change {
             from: None,
             base,
             proposal: Some(proposal),
+            attribution: None,
         };
         op.validate(bytes.as_ref())?;
         Ok(Return { op, bytes })
@@ -243,17 +250,28 @@ pub(crate) fn propose(caller: &str, args: &Value) -> std::result::Result<Value, 
     let proposal = Proposal { session: caller.into(), label: crate::agents::label(caller).chars().take(120).collect(), why: why.into() };
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
-        {
+        let result = {
             let _guard = super::super::lock()?;
-            guest::propose(&Dirs::current(), change, proposal).map_err(|e| e.to_string())?;
-        }
+            guest::propose(&Dirs::current(), change, proposal).map_err(|e| e.to_string())
+        };
         save_point();
-        return Ok(
-            json!({"status":"The change took effect in this environment and awaits the operator's Library Review. Nothing changed on This PC."}),
-        );
+        let (preserved, reverted) = result?;
+        let mut status = if reverted {
+            "The item returned to its exchange base in this environment. The pending edit will be withdrawn. Nothing changed on This PC."
+                .to_owned()
+        } else {
+            "The change took effect in this environment and awaits the operator's Library Review. Nothing changed on This PC.".to_owned()
+        };
+        if preserved {
+            status.push_str(" Only Library files were removed. Local files such as .git and folders were left in place.");
+        }
+        return Ok(json!({"status":status}));
     }
     let id = host::propose(change, proposal).map_err(|e| e.to_string())?;
-    Ok(json!({"id":id,"status":"This proposal awaits the operator's Library Review. Nothing changed on This PC."}))
+    Ok(match id {
+        Some(id) => json!({"id":id,"status":"This proposal awaits the operator's Library Review. Nothing changed on This PC."}),
+        None => json!({"status":"The pending edit was withdrawn. Nothing changed on This PC."}),
+    })
 }
 
 #[cfg(test)]

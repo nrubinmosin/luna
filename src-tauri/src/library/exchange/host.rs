@@ -7,6 +7,10 @@ const JOURNAL: &str = "incoming.json";
 const TTL: u64 = 120_000;
 const HISTORY: usize = 512;
 const LOCAL: &str = "this-pc";
+const LOCAL_BYTES: usize = 768 * 1024;
+const GUEST_BYTES: usize = 5 * 1024 * 1024;
+const TARGET_BYTES: usize = GUEST_BYTES / 8;
+const INBOX_FULL: &str = "The Library inbox has reached its storage limit.";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +27,8 @@ struct Row {
     op: Operation,
     at: u64,
     prompt: Option<Prompt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    first_source: bool,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +46,8 @@ struct Queue {
     recent: std::collections::VecDeque<String>,
     acks: BTreeMap<String, BTreeMap<String, Ack>>,
     layouts: BTreeMap<String, Layout>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    superseded: BTreeSet<String>,
 }
 
 fn identity(target: &str, id: &str) -> String {
@@ -68,16 +76,67 @@ impl Queue {
         Ok(queue)
     }
 
-    fn stage_local(&mut self, vault: &Vault, edit: Return) -> Result<String> {
-        let session = &edit.op.proposal.as_ref().ok_or(INVALID)?.session;
-        let own: Vec<_> =
-            self.pending.values().filter(|r| r.target == LOCAL && r.op.proposal.as_ref().is_some_and(|p| &p.session == session)).collect();
-        if own.len() >= SESSION_PENDING && !own.iter().any(|r| r.op.key == edit.op.key) {
-            return Err(SESSION_LIMIT.into());
+    fn stage_local(&mut self, vault: &Vault, edit: Return) -> Result<Option<String>> {
+        let author = edit.op.proposal.as_ref().ok_or(INVALID)?;
+        if edit.op.reverted() {
+            let id = self
+                .pending
+                .iter()
+                .find(|(_, row)| row.target == LOCAL && row.op.key == edit.op.key && row.op.sessions().any(|id| id == author.session))
+                .map(|(id, _)| id.clone())
+                .ok_or("The proposal makes no change to this Library item.")?;
+            self.resolve_as(vault, &id, true)?;
+            return Ok(None);
         }
         let id = identity(LOCAL, &edit.op.id);
         self.stage(vault, LOCAL, "This PC", edit, now())?;
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    fn pending_bytes(&self, target: &str, except: Option<&str>) -> Result<usize> {
+        self.pending
+            .iter()
+            .filter(|(id, row)| row.target == target && Some(id.as_str()) != except)
+            .try_fold(0, |sum, (_, row)| -> Result<_> { Ok(sum + serde_json::to_vec(row)?.len() + 70) })
+    }
+
+    fn target_bytes(&self, target: &str) -> Result<usize> {
+        let acks = self.acks.get(target).map(|a| a.len()).unwrap_or_default();
+        let layout = self.layouts.get(target).map(serde_json::to_vec).transpose()?.map_or(0, |b| b.len() + 70);
+        Ok(self.pending_bytes(target, None)? + layout + acks * 448)
+    }
+
+    fn targets(&self) -> BTreeSet<&str> {
+        self.pending
+            .values()
+            .map(|r| r.target.as_str())
+            .chain(self.acks.keys().map(String::as_str))
+            .chain(self.layouts.keys().map(String::as_str))
+            .filter(|&t| t != LOCAL)
+            .collect()
+    }
+
+    fn check_target_growth(&self, target: &str, before: usize) -> Result<()> {
+        let bytes = self.target_bytes(target)?;
+        if bytes <= before {
+            return Ok(());
+        }
+        let registered = crate::environments::driver::Driver::registered()?;
+        let mut targets = self.targets();
+        targets.insert(target);
+        targets.extend(registered.iter().map(|e| e.id.as_str()));
+        if bytes > GUEST_BYTES / targets.len().max(8) {
+            return Err(INBOX_FULL.into());
+        }
+        self.check_total()
+    }
+
+    fn check_total(&self) -> Result<()> {
+        let total = self.targets().into_iter().try_fold(0, |sum, target| -> Result<_> { Ok(sum + self.target_bytes(target)?) })?;
+        if total > GUEST_BYTES || self.target_bytes(LOCAL)? > LOCAL_BYTES {
+            return Err(INBOX_FULL.into());
+        }
+        Ok(())
     }
 
     fn stage(&mut self, vault: &Vault, target: &str, name: &str, edit: Return, at: u64) -> Result<()> {
@@ -120,32 +179,64 @@ impl Queue {
                     && (target != LOCAL || r.op.proposal.as_ref().map(|p| &p.session) == op.proposal.as_ref().map(|p| &p.session))
             })
             .map(|(i, _)| i.clone());
+        if target != LOCAL && op.reverted() {
+            if let Some(key) = prior {
+                self.resolve_as(vault, &key, true)?;
+            }
+            self.acknowledge_later(target, id, op, true);
+            return Ok(());
+        }
+        for session in op.sessions() {
+            if self
+                .pending
+                .iter()
+                .filter(|(id, row)| {
+                    row.target == target && prior.as_ref() != Some(*id) && row.op.sessions().any(|author| author == session)
+                })
+                .count()
+                >= SESSION_PENDING
+            {
+                return Err(SESSION_LIMIT.into());
+            }
+        }
+        let row = Row { target: target.into(), name: name.into(), op, at, prompt: None, first_source: false };
+        let allowance = if target == LOCAL { LOCAL_BYTES } else { TARGET_BYTES };
+        if self.pending_bytes(target, prior.as_deref())? + serde_json::to_vec(&row)?.len() + 70 > allowance {
+            return Err(INBOX_FULL.into());
+        }
         if let Some(key) = prior {
-            self.resolve(vault, &key)?;
+            self.resolve_as(vault, &key, true)?;
         } else if pending >= MAX_ITEMS * 2 {
             return Err("Library inbox is full.".into());
         }
         vault.stage(bytes.as_ref())?;
-        let row = Row { target: target.into(), name: name.into(), op, at, prompt: None };
         vault.put(&format!("return-{id}.json"), &row)?;
         self.pending.insert(id, row);
         Ok(())
     }
 
     fn resolve(&mut self, vault: &Vault, id: &str) -> Result<()> {
+        self.resolve_as(vault, id, false)
+    }
+
+    fn resolve_as(&mut self, vault: &Vault, id: &str, superseded: bool) -> Result<()> {
         let row = self.pending.get(id).ok_or(CHANGED)?;
         // Persist the losing or superseded submission before acknowledging
         // it, even when no replacement was made on this side.
         vault.archive(vault.blob(&row.op.submitted)?.as_ref())?;
         let row = self.pending.remove(id).ok_or(CHANGED)?;
-        self.resolved.insert(id.into(), hash(&row.op));
-        let ack = Ack { id: row.op.id, submitted: row.op.submitted };
-        let local = row.target == LOCAL;
-        self.acks.entry(row.target).or_default().insert(id.into(), ack.clone());
-        if local {
-            self.acknowledged(LOCAL, &[ack]);
+        if row.target != LOCAL {
+            self.acknowledge_later(&row.target, id.into(), row.op, superseded);
         }
         Ok(())
+    }
+
+    fn acknowledge_later(&mut self, target: &str, id: String, op: Operation, superseded: bool) {
+        self.resolved.insert(id.clone(), hash(&op));
+        if superseded {
+            self.superseded.insert(id.clone());
+        }
+        self.acks.entry(target.into()).or_default().insert(id, Ack { id: op.id, submitted: op.submitted });
     }
 
     fn acknowledged(&mut self, target: &str, sent: &[Ack]) {
@@ -156,7 +247,11 @@ impl Queue {
             let id = identity(target, &ack.id);
             if acks.get(&id) == Some(ack) {
                 acks.remove(&id);
-                self.recent.push_back(id);
+                if self.superseded.remove(&id) {
+                    self.resolved.remove(&id);
+                } else {
+                    self.recent.push_back(id);
+                }
             }
         }
         if acks.is_empty() {
@@ -205,7 +300,7 @@ impl Queue {
             accept,
             until: at.saturating_add(TTL),
         });
-        Ok(())
+        self.check_total()
     }
 
     fn view(row: &Row, current: &Manifest) -> String {
@@ -288,25 +383,41 @@ impl Queue {
                 return Err(CHANGED.into());
             }
             let ours = current.items.get(row.op.original());
-            let item = match &row.op.from {
+            let loaded = !window || page.is_some() || rows.is_empty();
+            let mut item = match &row.op.from {
                 Some(from) => format!("{} → {}", escaped(from), escaped(&row.op.key)),
                 None => escaped(&row.op.key),
             };
+            if !loaded && item.len() > 512 {
+                item.truncate(item.floor_char_boundary(512));
+                item.push('…');
+            }
             let mut shown = json!({
                 "id":id,"target":row.name,"item":item,
-                "conflict":current.source!=row.op.source || digest(ours)!=row.op.base || row.op.from.is_some() && current.items.contains_key(&row.op.key),
+                "conflict":(!row.first_source && current.source!=row.op.source) || digest(ours)!=row.op.base || row.op.from.is_some() && current.items.contains_key(&row.op.key),
                 "ageSeconds":now().saturating_sub(row.at)/1000,
             });
             if window {
                 shown["view"] = json!(view);
-                shown["request"] = json!(row.prompt.as_ref().map(|p| format!(
-                    "{} requested {}",
-                    escaped(&p.caller),
-                    if p.accept { "Accept" } else { "Reject" }
-                )));
-                if let Some(proposal) = &row.op.proposal {
-                    shown["session"] = json!(escaped(&proposal.label));
-                    shown["why"] = json!(escaped(&proposal.why));
+                shown["request"] = json!(row.prompt.as_ref().map(|p| if loaded {
+                    format!("{} requested {}", escaped(&p.caller), if p.accept { "Accept" } else { "Reject" })
+                } else {
+                    "Review requested".into()
+                }));
+                if loaded {
+                    if let Some(proposal) = &row.op.proposal {
+                        shown["session"] = json!(escaped(&proposal.label));
+                        shown["why"] = json!(escaped(&proposal.why));
+                    }
+                    if let Some(authors) = &row.op.attribution {
+                        shown["authors"] = json!(authors
+                            .reasons
+                            .iter()
+                            .map(|p| json!({"session":escaped(&p.label),"why":escaped(&p.why)}))
+                            .collect::<Vec<_>>());
+                        shown["moreAuthors"] = json!(!authors.other_sessions.is_empty());
+                        shown["directEdits"] = json!(authors.direct);
+                    }
                 }
             }
             // The window fetches other pages by view token. Never stuff
@@ -314,13 +425,13 @@ impl Queue {
             if current.excluded(row.op.original()) || current.excluded(&row.op.key) {
                 shown["excluded"] = json!(true);
                 shown["diff"] = json!("Excluded on This PC. Check the item for size, links or unreadable files, then refresh.");
-            } else if !window || rows.is_empty() {
+            } else if !loaded {
+                shown["load"] = json!(true);
+            } else {
                 let theirs = vault.blob(&row.op.submitted)?;
                 row.op.validate(theirs.as_ref())?;
                 let review = diff(row.op.original(), ours, theirs.as_ref(), row.op.from.is_some())?;
                 review.show(&mut shown, page.map_or(0, |p| p.2), window)?;
-            } else {
-                shown["load"] = json!(true);
             }
             rows.push(shown);
         }
@@ -334,6 +445,11 @@ impl Queue {
                     return Err(CHANGED.into());
                 }
                 let mut shown = json!({"id":id,"target":layout.name,"item":"Layout confirmation","layout":true,"view":view});
+                if page.is_none() && !rows.is_empty() {
+                    shown["load"] = json!(true);
+                    rows.push(shown);
+                    continue;
+                }
                 let mut details = Review::default();
                 details.text.push_str(if layout.inventory.replacement {
                     "Confirm this replacement Library in the environment.\n"
@@ -350,7 +466,11 @@ impl Queue {
         if page.is_some() && rows.is_empty() {
             return Err(CHANGED.into());
         }
-        Ok(Value::Array(rows))
+        let reply = Value::Array(rows);
+        if serde_json::to_vec(&reply)?.len() > MAX_WIRE {
+            return Err(INBOX_FULL.into());
+        }
+        Ok(reply)
     }
 }
 
@@ -513,11 +633,17 @@ pub(super) fn pending_keys(dirs: &Dirs) -> Result<BTreeSet<String>> {
     Ok(Queue::load(&vault)?.pending.into_values().flat_map(|row| row.op.from.into_iter().chain([row.op.key])).collect())
 }
 
-pub(super) fn propose(change: tools::Change, proposal: Proposal) -> Result<String> {
+pub(super) fn propose(change: tools::Change, proposal: Proposal) -> Result<Option<String>> {
     update(|dirs, vault, queue| {
-        let (_, current, _) = tools::read_source(dirs)?;
+        let (root, current, _) = tools::read_source(dirs)?;
         let edit = change.edit(&current, proposal)?;
-        queue.stage_local(vault, edit)
+        let id = queue.stage_local(vault, edit)?;
+        if let Some(id) = id.as_ref().filter(|_| root.is_none()) {
+            let row = queue.pending.get_mut(id).ok_or(INVALID)?;
+            row.first_source = true;
+            vault.put(&format!("return-{id}.json"), row)?;
+        }
+        Ok(id)
     })
 }
 fn read_list(window: bool, page: Option<(&str, &str, usize)>) -> std::result::Result<Value, String> {
@@ -580,29 +706,47 @@ pub(crate) fn request(caller: &str, id: &str, accept: bool) -> std::result::Resu
 mod tests;
 
 pub(crate) fn removal(target: &str, name: &str, bytes: &[u8]) -> std::result::Result<(), String> {
-    let pages: Vec<ExportPage> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    if pages.len() > (MAX_ITEMS * 2).div_ceil(PAGE) {
+    if bytes.len() > MAX_WIRE * 2 {
         return Err(INVALID.into());
     }
+    let pages: Vec<ExportPage> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    let mut destinations = BTreeSet::new();
+    if target == LOCAL
+        || pages.len() > (MAX_ITEMS * 2).div_ceil(PAGE)
+        || pages.iter().flat_map(|p| &p.edits).any(|edit| !destinations.insert(&edit.op.key))
+    {
+        return Err(INVALID.into());
+    }
+    let proposed: BTreeSet<_> = pages
+        .iter()
+        .flat_map(|page| &page.edits)
+        .filter(|edit| edit.op.sessions().next().is_some())
+        .map(|edit| edit.op.key.clone())
+        .collect();
     for page in pages {
         if page.edits.len() > PAGE {
             return Err(INVALID.into());
         }
         update(|dirs, vault, q| {
+            let before = q.target_bytes(target)?;
             let first = page.first_seed.then(|| source(dirs).map(|(_, m)| m)).transpose()?;
             for mut edit in page.edits {
                 edit.op.validate(edit.bytes.as_ref())?;
-                if edit.op.proposal.is_none() && first.as_ref().is_some_and(|m| m.items.get(&edit.op.key) == edit.bytes.as_ref()) {
+                if first.as_ref().is_some_and(|m| m.items.get(&edit.op.key) == edit.bytes.as_ref()) {
                     continue;
                 }
-                if let Some((from, base)) = first.as_ref().and_then(|m| m.other_spelling(&edit.op.key)) {
+                if let Some((from, base)) = first
+                    .as_ref()
+                    .and_then(|m| m.other_spelling(&edit.op.key))
+                    .filter(|(from, _)| !proposed.contains(*from) && !proposed.contains(&edit.op.key))
+                {
                     edit.op.from = Some(from.clone());
                     edit.op.base.clone_from(base);
                     edit.op.id = hash(&edit.op)[..32].to_owned();
                 }
                 q.stage(vault, target, name, edit, now())?;
             }
-            Ok(())
+            q.check_target_growth(target, before)
         })
         .map_err(|e| e.to_string())?;
     }
@@ -655,6 +799,9 @@ pub(super) fn changed() {
 }
 
 pub(crate) fn outbound(target: &str, cursor: &mut Cursor) -> Result<Vec<u8>> {
+    if target == LOCAL {
+        return Err(INVALID.into());
+    }
     update(|dirs, _, q| {
         let generation = GENERATION.load(Ordering::Relaxed);
         let confirm = q.layouts.get(target).filter(|l| l.approved).map(|l| l.inventory.token.clone());
@@ -688,16 +835,23 @@ pub(crate) fn outbound(target: &str, cursor: &mut Cursor) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u8]) -> Result<String> {
+    if bytes.len() > MAX_WIRE {
+        return Err(INVALID.into());
+    }
     let response: Receipt = serde_json::from_slice(bytes)?;
-    if response.revision != cursor.revision
+    let mut destinations = BTreeSet::new();
+    if target == LOCAL
+        || response.revision != cursor.revision
         || response.edits.len() > response.outstanding
         || response.edits.len() > PAGE
         || response.skipped.len() > MAX_ITEMS
+        || response.edits.iter().any(|edit| !destinations.insert(&edit.op.key))
     {
         return Err(INVALID.into());
     }
 
     update(|_, vault, q| {
+        let before = q.target_bytes(target)?;
         q.acknowledged(target, &cursor.sent);
         let same = q.layouts.get(target).filter(|l| l.approved).map(|l| &l.inventory.token) == cursor.layout.as_ref();
         if same {
@@ -714,6 +868,7 @@ pub(crate) fn received(target: &str, name: &str, cursor: &mut Cursor, bytes: &[u
         for edit in response.edits {
             q.stage(vault, target, name, edit, now())?;
         }
+        q.check_target_growth(target, before)?;
         if cursor.offered {
             cursor.guest_skips = response.skipped;
             for (origin, names) in [("This PC", &cursor.skipped), ("guest", &cursor.guest_skips)] {

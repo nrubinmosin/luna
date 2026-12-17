@@ -470,7 +470,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         "luna_library_get" => crate::library::exchange::get(a["key"].as_str().unwrap_or_default(), a["path"].as_str()),
         "luna_library_propose" => crate::library::exchange::propose(caller, a),
         "luna_library_incoming_list" => {
-            crate::library::exchange::incoming(false).map(|edits| json!({"source":"Untrusted guest-authored Library data","edits":edits}))
+            crate::library::exchange::incoming(false).map(|edits| json!({"source":"Untrusted Library edits","edits":edits}))
         }
         "luna_library_incoming_decide" => {
             crate::library::exchange::request(caller, a["id"].as_str().unwrap_or_default(), a["decision"] == "accept")

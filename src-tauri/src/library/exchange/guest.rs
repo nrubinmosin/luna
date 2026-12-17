@@ -20,17 +20,22 @@ struct Journal {
     revision: String,
     bases: BTreeMap<String, String>,
     pending: BTreeMap<String, Operation>,
-    // Recorded before publish. A scan or stopped-volume export attaches
-    // the reason only if it finds exactly the bytes the session proposed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     proposed: BTreeMap<String, Proposed>,
+    // A proposed deletion can leave a skill directory holding only
+    // local files or empty folders. That shell is absent from exchange.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    preserved: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proposed {
     submitted: String,
-    author: Proposal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<Proposal>,
+    #[serde(default)]
+    attribution: Attribution,
 }
 
 // A spelling belongs to one snapshot. Compare logical items across
@@ -40,11 +45,13 @@ fn paired(
     bases: &BTreeMap<String, String>,
     items: &BTreeMap<String, String>,
     pending: &BTreeMap<String, Operation>,
+    proposed: &BTreeMap<String, Proposed>,
 ) -> BTreeMap<String, String> {
     let mut names: BTreeMap<_, _> = items.keys().map(|k| (k.clone(), k.clone())).collect();
-    let mut additions: BTreeSet<_> = items.keys().filter(|k| !bases.contains_key(*k) && !k.starts_with("system/")).cloned().collect();
+    let mut additions: BTreeSet<_> =
+        items.keys().filter(|k| !bases.contains_key(*k) && !proposed.contains_key(*k) && !k.starts_with("system/")).cloned().collect();
     for pass in 0..3 {
-        for (old, base) in bases.iter().filter(|(k, _)| !items.contains_key(*k)) {
+        for (old, base) in bases.iter().filter(|(k, _)| !items.contains_key(*k) && !proposed.contains_key(*k)) {
             if names.contains_key(old) {
                 continue;
             }
@@ -68,22 +75,46 @@ fn paired(
 }
 
 impl Journal {
+    fn load(vault: &Vault) -> Result<Self> {
+        let mut journal: Self = vault.get(JOURNAL)?;
+        for entry in journal.proposed.values_mut() {
+            if let Some(author) = entry.author.take() {
+                entry.attribution.record(author)?;
+            }
+        }
+        Ok(journal)
+    }
+
+    fn unexclude_deleted(&self, root: &Dir, local: &mut Manifest) {
+        for key in &self.preserved {
+            if local.skipped.contains(key) && empty_skill(root, key).unwrap_or(false) {
+                local.skipped.remove(key);
+            }
+        }
+    }
+
     fn operations(&self, local: &Manifest, source: &str) -> BTreeMap<String, Operation> {
-        let names = paired(&self.bases, &local.hashes, &self.pending);
+        let names = paired(&self.bases, &local.hashes, &self.pending, &self.proposed);
+        let destinations: BTreeSet<_> = names.values().collect();
         let mut result = BTreeMap::new();
         for key in names.keys().chain(self.bases.keys()).chain(self.pending.keys()).chain(self.proposed.keys()).collect::<BTreeSet<_>>() {
+            if !names.contains_key(key) && destinations.contains(key) {
+                continue;
+            }
             let actual = names.get(key).unwrap_or(key);
             let submitted = local.hashes.get(actual).cloned().unwrap_or_default();
             let base = self.bases.get(key).cloned().unwrap_or_default();
             let prior = self.pending.get(key);
-            let proposal = self.proposed.get(actual).filter(|p| p.submitted == submitted).map(|p| &p.author);
-            if prior.is_none() && proposal.is_none() && base == submitted && key == actual {
+            let attribution = self.proposed.get(actual).map(|p| {
+                let mut authors = p.attribution.clone();
+                authors.direct |= p.submitted != submitted;
+                authors
+            });
+            if prior.is_none() && base == submitted && key == actual {
                 continue;
             }
             let op = match prior {
-                Some(op) if op.submitted == submitted && op.key == *actual && (proposal.is_none() || op.proposal.as_ref() == proposal) => {
-                    op.clone()
-                }
+                Some(op) if op.submitted == submitted && op.key == *actual && op.attribution == attribution => op.clone(),
                 _ => Operation {
                     // Stable even for an export between the edit and the
                     // next scan. A subsequent change has a different id.
@@ -93,7 +124,8 @@ impl Journal {
                     from: (key != actual).then(|| key.clone()),
                     base,
                     submitted,
-                    proposal: proposal.cloned(),
+                    proposal: None,
+                    attribution,
                 },
             };
             result.insert(key.clone(), op);
@@ -108,9 +140,10 @@ impl Journal {
         if self.source.is_empty() && host.is_none() {
             return Ok(vec![]);
         }
-        let (root, local) = source(dirs)?;
+        let (root, mut local) = source(dirs)?;
         let before = hash(self);
-        self.proposed.retain(|key, p| local.excluded(key) || digest(local.items.get(key)) == p.submitted);
+        self.preserved.retain(|key| local.skipped.contains(key));
+        self.unexclude_deleted(&root, &mut local);
         if let Some(install) = vault.get::<Option<Installing>>(INSTALL)? {
             if install.before == before {
                 for (key, next) in install.next {
@@ -130,7 +163,9 @@ impl Journal {
             // No prior journal can pair these names. An existing guest
             // spelling is a proposed move against today's host item.
             for key in local.items.keys() {
-                if let Some((from, base)) = first.other_spelling(key) {
+                if let Some((from, base)) =
+                    first.other_spelling(key).filter(|(from, _)| !self.proposed.contains_key(key) && !self.proposed.contains_key(*from))
+                {
                     self.bases.insert(from.clone(), base.clone());
                 }
             }
@@ -139,10 +174,11 @@ impl Journal {
             &self.source
         };
         let dirty = self.operations(&local, origin);
-        let here = paired(&self.bases, &local.hashes, &self.pending);
+        let here = paired(&self.bases, &local.hashes, &self.pending, &self.proposed);
         // An accepted move may also change the bytes. Both snapshots
         // must agree on the move even when the base hash no longer matches.
-        let incoming = host.map(|m| paired(&self.bases, &m.hashes, &self.pending)).unwrap_or_default();
+        let incoming = host.map(|m| paired(&self.bases, &m.hashes, &self.pending, &self.proposed)).unwrap_or_default();
+        self.pending.retain(|key, _| dirty.contains_key(key));
         let keys: BTreeSet<_> = here.keys().chain(self.bases.keys()).chain(dirty.keys()).chain(incoming.keys()).cloned().collect();
         let mut wanted = local.items.clone();
         let mut removals = BTreeMap::new();
@@ -158,7 +194,7 @@ impl Journal {
             let equal = host.is_some() && at == dest && there == next;
             if let Some(op) = dirty.get(&key) {
                 let ack = host.is_some() && acks.iter().any(|a| a.id == op.id && a.submitted == op.submitted);
-                if !ack && (!equal || self.pending.contains_key(&key) || op.proposal.is_some()) {
+                if !ack && (!equal || self.pending.contains_key(&key)) {
                     if self.pending.get(&key) != Some(op) {
                         vault.archive(there)?;
                         let mut op = op.clone();
@@ -170,6 +206,9 @@ impl Journal {
                 }
             }
             if host.is_none() {
+                if !self.pending.contains_key(&key) {
+                    self.proposed.remove(at);
+                }
                 continue;
             }
             if !equal {
@@ -202,9 +241,14 @@ impl Journal {
                     replace(dirs, &root, vault, &key, None, &old, None)?;
                 }
                 for (key, old) in additions {
-                    replace(dirs, &root, vault, &key, None, &old, host.items.get(&key))?;
+                    if self.preserved.contains(&key) && old.is_empty() && empty_skill(&root, &key)? {
+                        patch_item(dirs, &root, &key, None, host.items.get(&key), true)?;
+                    } else {
+                        replace(dirs, &root, vault, &key, None, &old, host.items.get(&key))?;
+                    }
                 }
-                let after = source(dirs)?.1;
+                let mut after = source(dirs)?.1;
+                self.unexclude_deleted(&root, &mut after);
                 if after.items != expected.items {
                     return Err(CHANGED.into());
                 }
@@ -218,7 +262,11 @@ impl Journal {
     fn receipt(&self, vault: &Vault, known: &[String]) -> Result<Receipt> {
         let mut edits = Vec::new();
         let mut size = 0;
+        let mut destinations = BTreeSet::new();
         for op in self.pending.values().filter(|op| !known.contains(&op.id)).take(PAGE) {
+            if !destinations.insert(&op.key) {
+                return Err(INVALID.into());
+            }
             let bytes = vault.blob(&op.submitted)?;
             op.validate(bytes.as_ref())?;
             let edit = Return { op: op.clone(), bytes };
@@ -234,43 +282,71 @@ impl Journal {
 
 pub(super) fn pending_keys(dirs: &Dirs, local: &Manifest) -> Result<BTreeSet<String>> {
     let Some(vault) = Vault::existing(dirs)? else { return Ok(BTreeSet::new()) };
-    let journal: Journal = vault.get(JOURNAL)?;
+    let journal = Journal::load(&vault)?;
     Ok(journal
         .operations(local, &journal.source)
         .into_iter()
-        .filter(|(_, op)| !journal.source.is_empty() || op.proposal.is_some())
+        .filter(|(_, op)| !journal.source.is_empty() || op.attribution.is_some())
         .flat_map(|(original, op)| [original, op.key])
         .collect())
 }
 
-pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) -> Result<()> {
-    let (root, local) = source(dirs)?;
+#[cfg(target_os = "linux")]
+pub(super) fn unexclude_deleted(dirs: &Dirs, root: &Dir, local: &mut Manifest) -> Result<()> {
+    if let Some(vault) = Vault::existing(dirs)? {
+        Journal::load(&vault)?.unexclude_deleted(root, local);
+    }
+    Ok(())
+}
+
+pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) -> Result<(bool, bool)> {
+    let (root, mut local) = source(dirs)?;
     let vault = Vault::open(dirs)?;
-    let mut journal: Journal = vault.get(JOURNAL)?;
+    let mut journal = Journal::load(&vault)?;
+    journal.unexclude_deleted(&root, &mut local);
     let edit = change.edit(&local, proposal.clone())?;
+    if edit.op.reverted() {
+        return Err("The proposal makes no change to this Library item.".into());
+    }
     let key = &edit.op.key;
     let own: BTreeSet<_> = journal
         .operations(&local, &journal.source)
         .into_values()
-        .filter(|op| op.proposal.as_ref().is_some_and(|p| p.session == proposal.session))
+        .filter(|op| op.sessions().any(|id| id == proposal.session))
         .map(|op| op.key)
         .collect();
     if own.len() >= SESSION_PENDING && !own.contains(key) {
         return Err(SESSION_LIMIT.into());
     }
     // Even before the first seed, bound the journal of offline edits.
-    journal.proposed.retain(|k, p| local.excluded(k) || digest(local.items.get(k)) == p.submitted);
     if journal.proposed.len() >= MAX_ITEMS * 2 && !journal.proposed.contains_key(key) {
         return Err("Library inbox is full.".into());
     }
-    journal.proposed.insert(key.clone(), Proposed { submitted: edit.op.submitted, author: proposal });
+    let base = journal.bases.get(key).map_or("", String::as_str);
+    let pending = journal.proposed.entry(key.clone()).or_insert_with(|| Proposed {
+        submitted: base.into(),
+        author: None,
+        attribution: Attribution::default(),
+    });
+    pending.attribution.direct |= pending.submitted != edit.op.base;
+    pending.attribution.record(proposal)?;
+    pending.submitted.clone_from(&edit.op.submitted);
+    let preserve = edit.bytes.is_none() && item(key)?.0 == Kind::Skill;
+    let shell = journal.preserved.contains(key);
+    if preserve {
+        journal.preserved.insert(key.clone());
+    }
+    let reverted = base == edit.op.submitted && (!journal.source.is_empty() || edit.bytes.is_none());
+    vault.archive(local.items.get(key))?;
     vault.put(JOURNAL, &journal)?;
-    replace(dirs, &root, &vault, key, None, &edit.op.base, edit.bytes.as_ref())
+    patch_item(dirs, &root, key, local.items.get(key), edit.bytes.as_ref(), shell)
+        .map_err(|error| format!("The Library patch failed. The next scan will report any files that changed. {error}"))?;
+    Ok((preserve, reverted))
 }
 
 pub(super) fn update(dirs: &Dirs, offer: &Offer) -> Result<Receipt> {
     let vault = Vault::open(dirs)?;
-    let mut journal: Journal = vault.get(JOURNAL)?;
+    let mut journal = Journal::load(&vault)?;
     let before = hash(&journal);
     let skipped = journal.reconcile(dirs, &vault, offer.manifest.as_ref(), &offer.decisions)?;
     if before != hash(&journal) {
@@ -361,7 +437,7 @@ pub(crate) fn respond(bytes: &[u8], connection: u64) -> Result<Vec<u8>> {
         update(&dirs, &offer)?
     } else {
         let vault = Vault::open(&dirs)?;
-        vault.get::<Journal>(JOURNAL)?.receipt(&vault, &offer.known)?
+        Journal::load(&vault)?.receipt(&vault, &offer.known)?
     };
     if offer.manifest.is_some() || offer.confirm.is_some() {
         let overview = super::super::overview_confirming(true, offer.confirm.as_deref().map(super::super::Confirmation::Token))?;
@@ -388,7 +464,7 @@ pub(crate) fn export(data: &std::path::Path) -> Result<Vec<u8>> {
             if v.get::<Option<Installing>>(INSTALL)?.is_some() {
                 return Err(CHANGED.into());
             }
-            v.get(JOURNAL)?
+            Journal::load(&v)?
         }
     };
     let legacy = folder(&data, "library", false)?;
@@ -408,7 +484,8 @@ pub(crate) fn export(data: &std::path::Path) -> Result<Vec<u8>> {
         None => return Err(INVALID.into()),
     };
     let source = if j.source.is_empty() { hash(&root.id()?) } else { j.source.clone() };
-    let local = scan(&root, source.clone())?;
+    let mut local = scan(&root, source.clone())?;
+    j.unexclude_deleted(&root, &mut local);
     if !local.skipped.is_empty() {
         return Err(INVALID.into());
     }

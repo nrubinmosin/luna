@@ -23,6 +23,9 @@ SHA-256 before the text. Select **More** to see the rest. Accept stays
 disabled until you reach the last page and check each binary file.
 Luna shows both versions of changed text, including UTF-16 with a byte
 order mark. It escapes invisible formatting characters.
+If the edit is replaced while you are reading it, open the new version
+and read through its last page before deciding. New requests are marked in
+the list without moving the open edit.
 
 - **Accept** replaces that item on This PC, lays it out here and sends it
   to other environments. A conflict means This PC changed since the guest
@@ -72,9 +75,13 @@ session can have up to eight proposals awaiting review per target.
 
 On This PC, a proposal goes straight to **Library → Review**. In an
 environment, it changes that environment's working copy at once and goes
-through the same exchange as a direct file edit. Review shows the target,
-the session name and its reason as untrusted text. Proposals survive the
-session and a Luna restart. Accept or reject them using the same Review
+through the same exchange as a direct file edit. An environment proposal
+writes only its changed files. Deleting a skill there removes its Library
+files and preserves local metadata such as `.git` and remaining folders.
+Review shows the target and up to eight contributing sessions with their
+reasons as untrusted text. It also marks further authors and direct file
+edits. Returning an item to its base withdraws the pending row.
+Proposals survive the session and a Luna restart. Accept or reject them using the same Review
 controls as edits from an environment. Only **Accept** applies a proposal
 to This PC and lets it reach other environments.
 

@@ -51,7 +51,7 @@ fn mcp_library_host_proposal_is_durable_and_reviewed_with_its_source_and_reason(
     .unwrap();
     let vault = Vault::open(&pc.dirs).unwrap();
     let mut queue = Queue::default();
-    let id = queue.stage_local(&vault, change.edit(&original, author()).unwrap()).unwrap();
+    let id = queue.stage_local(&vault, change.edit(&original, author()).unwrap()).unwrap().unwrap();
     queue.commit(&vault).unwrap();
     let mut queue = Queue::load(&vault).unwrap();
     assert_eq!(snapshot(&pc), original);
@@ -76,7 +76,7 @@ fn mcp_library_host_proposal_is_durable_and_reviewed_with_its_source_and_reason(
 
     let updated = snapshot(&pc);
     let change = tools::Change::parse(&json!({"key":"skills/demo","base":updated.hashes["skills/demo"],"action":"delete"})).unwrap();
-    let id = queue.stage_local(&vault, change.edit(&updated, author()).unwrap()).unwrap();
+    let id = queue.stage_local(&vault, change.edit(&updated, author()).unwrap()).unwrap().unwrap();
     assert!(skill.is_dir());
     let shown = rows(&queue, &vault, &pc);
     assert!(queue.decide(&pc.dirs, &vault, &id, shown[0]["view"].as_str().unwrap(), true).unwrap());
@@ -114,12 +114,18 @@ fn mcp_library_first_proposal_does_not_create_the_default_source_until_accept() 
     let vault = Vault::open(&pc.dirs).unwrap();
     let mut queue = Queue::default();
     let edit = write("skills/demo", None, "SKILL.md", "first").edit(&current, author()).unwrap();
-    let id = queue.stage_local(&vault, edit).unwrap();
+    let id = queue.stage_local(&vault, edit).unwrap().unwrap();
+    queue.pending.get_mut(&id).unwrap().first_source = true;
+    let second =
+        queue.stage_local(&vault, write("skills/next", None, "SKILL.md", "next").edit(&current, author()).unwrap()).unwrap().unwrap();
+    queue.pending.get_mut(&second).unwrap().first_source = true;
     queue.commit(&vault).unwrap();
     assert!(!pc.dirs.root.exists());
     let listed = list(&pc.dirs, true, None).unwrap();
-    assert_eq!(listed[0]["conflict"], false);
-    assert!(queue.decide(&pc.dirs, &vault, &id, listed[0]["view"].as_str().unwrap(), true).unwrap());
+    let row = listed.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(row["conflict"], false);
+    assert!(queue.decide(&pc.dirs, &vault, &id, row["view"].as_str().unwrap(), true).unwrap());
+    assert_eq!(rows(&queue, &vault, &pc)[0]["conflict"], false);
     assert_eq!(fs::read_to_string(pc.dirs.skills().join("demo/SKILL.md")).unwrap(), "first");
 }
 
@@ -137,20 +143,20 @@ fn mcp_library_environment_proposal_uses_the_working_copy_and_normal_exchange() 
     assert_eq!(read(&pc), "original");
     assert!(guest::pending_keys(&guest.dirs, &snapshot(&guest)).unwrap().contains(key));
     let edit = guest_save(&guest);
-    assert_eq!(edit.op.proposal, Some(author()));
+    assert_eq!(edit.op.attribution.as_ref().unwrap().reasons, [author()]);
     assert_eq!(edit.op.base, *base);
     let vault = Vault::open(&pc.dirs).unwrap();
     let mut queue = Queue::default();
     let id = stage(&mut queue, &vault, edit);
     let shown = rows(&queue, &vault, &pc);
     assert_eq!(shown[0]["target"], "work");
-    assert_eq!(shown[0]["session"], "Reviewer");
+    assert_eq!(shown[0]["authors"][0]["session"], "Reviewer");
     assert!(!queue.decide(&pc.dirs, &vault, &id, shown[0]["view"].as_str().unwrap(), false).unwrap());
     let ack = queue.acks["target"][&id].clone();
     assert!(deliver(&guest, host, vec![ack]).is_none());
     assert_eq!(read(&guest), "original");
     guest.instructions("one", "a direct edit");
-    assert_eq!(guest_save(&guest).op.proposal, None);
+    assert_eq!(guest_save(&guest).op.attribution, None);
 }
 
 #[test]
@@ -168,7 +174,7 @@ fn mcp_library_environment_caps_pending_before_the_first_exchange() {
     let offer = Offer { manifest: Some(Manifest::empty()), ..Default::default() };
     let receipt = guest::update(&guest.dirs, &offer).unwrap();
     assert_eq!(receipt.edits.len(), SESSION_PENDING);
-    assert!(receipt.edits.iter().all(|edit| edit.op.proposal == Some(author())));
+    assert!(receipt.edits.iter().all(|edit| edit.op.attribution.as_ref().unwrap().reasons == [author()]));
 }
 #[test]
 fn first_seed_preserves_existing_guest_content_and_reject_waits_for_matching_ack() {
@@ -194,6 +200,173 @@ fn first_seed_preserves_existing_guest_content_and_reject_waits_for_matching_ack
     assert_eq!(deliver(&g, snapshot(&pc), vec![wrong]), Some(edit));
     assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
     assert_eq!(read(&g), "original");
+}
+
+#[test]
+fn proposed_addition_cannot_be_paired_with_a_same_content_deletion() {
+    let pc = fixture("proposal-rename-pc");
+    let guest = fixture("proposal-rename-guest");
+    pc.skill("old", "same");
+    let bytes = fs::read_to_string(pc.dirs.skills().join("old/SKILL.md")).unwrap();
+    deliver(&guest, snapshot(&pc), vec![]);
+    fs::remove_dir_all(guest.dirs.skills().join("old")).unwrap();
+    guest::propose(&guest.dirs, write("skills/new", None, "SKILL.md", &bytes), author()).unwrap();
+
+    let receipt = guest::update(&guest.dirs, &Offer::default()).unwrap();
+    assert_eq!(receipt.edits.len(), 2);
+    assert!(receipt.edits.iter().all(|edit| edit.op.from.is_none()));
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let mut addition = None;
+    for edit in receipt.edits {
+        let new = edit.op.key == "skills/new";
+        let id = stage(&mut queue, &vault, edit);
+        if new {
+            addition = Some(id);
+        }
+    }
+    let id = addition.unwrap();
+    let view = Queue::view(&queue.pending[&id], &snapshot(&pc));
+    assert!(queue.decide(&pc.dirs, &vault, &id, &view, true).unwrap());
+    let acks = queue.acks["target"].values().cloned().collect();
+    let receipt = guest::update(&guest.dirs, &Offer { manifest: Some(snapshot(&pc)), decisions: acks, ..Default::default() }).unwrap();
+    assert_eq!(receipt.edits.len(), 1);
+    assert_eq!(receipt.edits[0].op.key, "skills/old");
+    assert_eq!(fs::read_to_string(guest.dirs.skills().join("new/SKILL.md")).unwrap(), bytes);
+}
+
+#[test]
+fn guest_patch_keeps_local_files_and_reports_partial_writes() {
+    let pc = fixture("patch-pc");
+    let guest = fixture("patch-guest");
+    pc.skill("demo", "before");
+    fs::write(pc.dirs.skills().join("demo/script"), "old script").unwrap();
+    let host = snapshot(&pc);
+    deliver(&guest, host.clone(), vec![]);
+    let skill = guest.dirs.skills().join("demo");
+    fs::create_dir(skill.join(".git")).unwrap();
+    fs::create_dir(skill.join("empty")).unwrap();
+    fs::write(skill.join(".git/config"), "local metadata").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(skill.join("script"), fs::Permissions::from_mode(0o751)).unwrap();
+    }
+    let key = "skills/demo";
+    guest::propose(&guest.dirs, write(key, Some(&host.hashes[key]), "script", "new script"), author()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(skill.join("script")).unwrap().permissions().mode() & 0o777, 0o751);
+    }
+    let base = snapshot(&guest).hashes[key].clone();
+    let changes = tools::Change::parse(&json!({"key":key,"base":base,"action":"write","files":[
+        {"path":"SKILL.md","text":"saved first"},{"path":"script","text":"failed"}
+    ]}))
+    .unwrap();
+    FAIL_PATCH.set(Some(1));
+    assert!(guest::propose(&guest.dirs, changes, author()).unwrap_err().to_string().contains("next scan"));
+    let partial = guest_save(&guest);
+    assert_eq!(partial.bytes.unwrap().0["script"], STANDARD.encode("new script"));
+    assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), "saved first");
+    let base = snapshot(&guest).hashes[key].clone();
+    let delete = tools::Change::parse(&json!({"key":key,"base":base,"action":"delete"})).unwrap();
+    assert!(guest::propose(&guest.dirs, delete, author()).unwrap().0);
+    let deletion = guest_save(&guest);
+    assert!(deletion.bytes.is_none());
+    assert!(skill.join("empty").is_dir());
+    assert_eq!(fs::read_to_string(skill.join(".git/config")).unwrap(), "local metadata");
+}
+
+#[test]
+fn guest_review_keeps_each_author_and_direct_edits() {
+    let pc = fixture("authors-pc");
+    let guest = fixture("authors-guest");
+    let key = "instructions/one.md";
+    pc.instructions("one", "original");
+    deliver(&guest, snapshot(&pc), vec![]);
+    guest.instructions("one", "direct");
+    for i in 0..=REASONS_PER_ITEM {
+        let base = snapshot(&guest).hashes[key].clone();
+        let by = Proposal { session: format!("session-{i}"), label: format!("Reviewer {i}"), why: format!("Reason {i}") };
+        guest::propose(&guest.dirs, write(key, Some(&base), "one.md", &format!("changed {i}")), by).unwrap();
+    }
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    stage(&mut queue, &vault, guest_save(&guest));
+    let reply = rows(&queue, &vault, &pc);
+    assert_eq!(reply[0]["authors"].as_array().unwrap().len(), REASONS_PER_ITEM);
+    assert_eq!(reply[0]["authors"][0]["why"], "Reason 0");
+    assert_eq!(reply[0]["moreAuthors"], true);
+    assert_eq!(reply[0]["directEdits"], true);
+}
+
+#[test]
+fn returning_to_base_withdraws_review_without_spending_replay_history() {
+    let pc = fixture("revert-pc");
+    let guest = fixture("revert-guest");
+    let key = "instructions/one.md";
+    pc.instructions("one", "original");
+    let host = snapshot(&pc);
+    deliver(&guest, host.clone(), vec![]);
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    for text in ["first", "superseded", "original"] {
+        let base = snapshot(&guest).hashes[key].clone();
+        guest::propose(&guest.dirs, write(key, Some(&base), "one.md", text), author()).unwrap();
+        stage(&mut queue, &vault, guest_save(&guest));
+    }
+    assert!(queue.pending.is_empty());
+    let acks: Vec<_> = queue.acks["target"].values().cloned().collect();
+    assert!(deliver(&guest, host.clone(), acks.clone()).is_none());
+    queue.acknowledged("target", &acks);
+    assert!(queue.recent.is_empty());
+
+    let change = write(key, Some(&host.hashes[key]), "one.md", "local suggestion");
+    queue.stage_local(&vault, change.edit(&host, author()).unwrap()).unwrap().unwrap();
+    let restore = write(key, Some(&host.hashes[key]), "one.md", "original");
+    assert!(queue.stage_local(&vault, restore.edit(&host, author()).unwrap()).unwrap().is_none());
+    assert!(queue.pending.is_empty() && queue.recent.is_empty());
+}
+
+#[test]
+fn hostile_guest_cannot_exhaust_the_inbox_or_attach_reasons_to_unloaded_rows() {
+    let pc = fixture("hostile-inbox");
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let current = snapshot(&pc);
+    let mut queue = Queue::default();
+    let edit = |i, anonymous: bool| {
+        let mut edit = write(&format!("skills/item-{i}"), None, "SKILL.md", "text").edit(&current, author()).unwrap();
+        edit.op.proposal = None;
+        edit.op.attribution = Some(Attribution {
+            reasons: (0..REASONS_PER_ITEM)
+                .map(|p| Proposal {
+                    session: if anonymous { format!("session-{i}-{p}") } else { format!("known-{p}") },
+                    label: "🦀".repeat(120),
+                    why: "\u{0007}".repeat(500),
+                })
+                .collect(),
+            ..Default::default()
+        });
+        edit
+    };
+    for i in 0..SESSION_PENDING {
+        queue.stage(&vault, "hostile", "hostile", edit(i, false), 0).unwrap();
+    }
+    assert_eq!(queue.stage(&vault, "hostile", "hostile", edit(SESSION_PENDING, false), 0).unwrap_err().to_string(), SESSION_LIMIT);
+    let i = (SESSION_PENDING..MAX_ITEMS).find(|&i| queue.stage(&vault, "hostile", "hostile", edit(i, true), 0).is_err()).unwrap();
+    assert!(i < MAX_ITEMS);
+    assert!(queue.target_bytes("hostile").unwrap() <= TARGET_BYTES);
+    queue.stage(&vault, "other", "other", edit(i, false), 0).unwrap();
+    queue.stage_local(&vault, write("skills/native", None, "SKILL.md", "native").edit(&current, author()).unwrap()).unwrap();
+    queue.commit(&vault).unwrap();
+    let shown = rows(&queue, &vault, &pc);
+    assert!(shown
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .all(|row| row["load"] == true && row.get("authors").is_none() && row.get("why").is_none()));
 }
 
 #[test]
