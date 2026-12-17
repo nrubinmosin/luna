@@ -317,7 +317,7 @@ impl Connection {
     }
 
     pub(crate) fn dispatch(&self, args: Value) -> Result<Value, String> {
-        let op = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
+        let op: Operation = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
         if !op.allowed_on(crate::core_volume::root().is_some(), image::environments_enabled()) {
             return Err("Docker environments require a This PC window connection.".into());
         }
