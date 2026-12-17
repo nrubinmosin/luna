@@ -65,9 +65,8 @@ impl WatchState {
         if let Some((start, stalled, busy)) = self.freeze {
             if busy {
                 let probe = probe.filter(|probe| probe.posted == start);
-                let end = probe
-                    .and_then(|probe| probe.replied)
-                    .or_else(|| interrupted.then(|| if last_round > start { last_round } else { now }))?;
+                let recovery = if last_round > start { last_round } else { now };
+                let end = probe.and_then(|probe| probe.replied).or(interrupted.then_some(recovery))?;
                 self.freeze = None;
                 let work = probe.map(|probe| probe.work).filter(|(_, tasks)| *tasks != 0);
                 return Some(Finding {
