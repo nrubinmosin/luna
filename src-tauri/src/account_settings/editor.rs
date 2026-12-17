@@ -6,6 +6,8 @@ use crate::held::Dir;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 
+pub(crate) mod paste;
+
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Format {
@@ -28,6 +30,7 @@ pub(crate) enum ConfigWrite {
     Saved { revision: String, will_overwrite_on_sync: bool, durability_error: Option<String> },
     Conflict { revision: Option<String> },
     Invalid { problem: ConfigProblem },
+    CommentLoss { key: luna_window::settings_paste::Key },
 }
 
 struct Target {
@@ -446,20 +449,35 @@ pub(crate) fn write_account_config_checked(
     let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).map_err(|_| "Invalid settings payload")?;
     let text = String::from_utf8(bytes).map_err(|_| "Settings payload is not UTF-8")?;
     limit(text.len())?;
-    crate::accounts::validate_name(&name)?;
+    with_config_writer(provider, &name, &account_id, true, |target, root| {
+        let warning = sync_child(root, provider, &name, &settings_sync_state(), Some(text.as_bytes()));
+        write_config(target, provider, &text, revision.as_deref(), force, warning)
+    })
+}
+
+fn with_config_writer<T>(
+    provider: Provider,
+    name: &str,
+    account_id: &str,
+    require_idle: bool,
+    write: impl FnOnce(&Target, &Path) -> Result<T, String>,
+) -> Result<T, String> {
+    crate::accounts::validate_name(name)?;
     let root = crate::accounts::accounts_root()?;
-    let account = root.join(provider.accounts_dir()).join(&name).to_string_lossy().into_owned();
-    // Take the CLI hold before the settings lock, and start the held
-    // filesystem walk only under the lock shared with root changes.
-    let _account = crate::account_use::hold(&[account])?;
+    // Take the CLI hold before the settings lock, then start the held
+    // filesystem walk under the lock shared with root changes.
+    let account = root.join(provider.accounts_dir()).join(name).to_string_lossy().into_owned();
+    #[cfg(target_os = "linux")]
+    if crate::background::blocks_guest_account(&account) {
+        return Err("A previous helper exit is unconfirmed".into());
+    }
+    let _account = if require_idle { Some(crate::account_use::hold(&[account])?) } else { None };
     let _editing = editing()?;
-    let current_root = crate::accounts::accounts_root()?;
-    if current_root != root {
+    if crate::accounts::accounts_root()? != root {
         return Err("The accounts root changed. Open the account again.".into());
     }
-    let target = Target::open(&root, provider, &name, &account_id)?;
-    let warning = sync_child(&root, provider, &name, &settings_sync_state(), Some(text.as_bytes()));
-    write_config(&target, provider, &text, revision.as_deref(), force, warning)
+    let target = Target::open(&root, provider, name, account_id)?;
+    write(&target, &root)
 }
 
 fn write_config(
