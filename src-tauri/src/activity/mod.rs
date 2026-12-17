@@ -375,6 +375,10 @@ fn state() -> &'static Mutex<State> {
     s
 }
 
+pub(crate) fn diagnostic_counts() -> (Option<u64>, Option<u64>) {
+    state().try_lock().map_or((None, None), |state| (Some(state.summary.sessions.len() as u64), Some(state.summary.busy as u64)))
+}
+
 /// A session's track, made on first sight with the turn count it had when it
 /// last went away.
 fn track<'a>(tracks: &'a mut HashMap<String, Track>, ended: &mut HashMap<String, u32>, id: &str) -> &'a mut Track {

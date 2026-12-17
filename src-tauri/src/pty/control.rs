@@ -50,15 +50,23 @@ pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<()
         crate::activity::submitting(&id);
     }
     let state = manager();
-    let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let sessions = {
+        let _time = crate::diagnostics::time("lock-wait", "pty-sessions");
+        state.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let s = sessions.get(&id).ok_or("no such session")?;
     if reply {
         return s.input_tx.send(Input::Bytes(data.into_bytes()));
     }
-    if let Some(held) = s.held_keys.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    let mut held = {
+        let _time = crate::diagnostics::time("lock-wait", "pty-held-keys");
+        s.held_keys.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    if let Some(held) = held.as_mut() {
         held.push(data);
         return Ok(());
     }
+    drop(held);
     take_keys(s, data)
 }
 
@@ -141,7 +149,11 @@ fn take_keys(s: &Session, data: String) -> Result<(), String> {
         s.stashing.store(true, Ordering::Relaxed);
     }
     // Queueing, so the command returns at once however busy the pty is.
-    s.input_tx.send(Input::Bytes(data.into_bytes()))
+    let data = data.into_bytes();
+    s.input_tx.send(match crate::diagnostics::keys::take() {
+        Some(key) => Input::Traced(data, key),
+        None => Input::Bytes(data),
+    })
 }
 
 /// Codex on Windows takes its text as key events (`as_key_events`), not as a

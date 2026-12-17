@@ -62,6 +62,8 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 pub(super) static WRITES: Mutex<()> = Mutex::new(());
 
 fn links() -> std::sync::MutexGuard<'static, Links> {
+    let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::LinkLock);
+    let _time = crate::diagnostics::time("lock-wait", "environment-links");
     LINKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 

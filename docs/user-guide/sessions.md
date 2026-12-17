@@ -124,10 +124,16 @@ Both halves log to `luna.log`, next to the exe, or under `%LOCALAPPDATA%\rm-luna
 when that folder is not writable: warnings and errors, and the events a problem
 is read back from (each session started, exited and deleted, each helper turn,
 each MCP call with who called which tool on which session, how it ended and how
-long it took, each notice, the awake hold set and let go). Sessions are named by
-id and chat name, so a deleted one can still be told apart. What is said in a
-chat never goes in. Every line names the version; each launch opens with a
+long it took, each notice, the awake hold set and let go). The log identifies
+sessions by ID. Every line names the version. Each launch opens with a
 `START` line naming version and build.
+
+If Luna freezes or stops responding to input, note the approximate local
+time and whether the chat was on This PC or in a Docker environment. Include
+the lines from `luna.log` around that time when you report the problem. If the
+log has just rotated, look in `luna.log.1` in the same folder. Review the
+excerpt before sharing it because ordinary log lines can include local paths
+and environment names.
 
 The log also says how each run ended: Luna's own reasons (tray Quit, an update,
 Windows signing out or shutting down); a small watcher logs the exit code when

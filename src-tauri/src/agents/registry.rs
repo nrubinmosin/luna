@@ -360,13 +360,9 @@ pub fn set_task_for_test(id: &str, task: &str) {
     reg().lock().unwrap_or_else(|e| e.into_inner()).tasks.insert(id.to_string(), task.to_string());
 }
 
-/// A session as the log names it: the id with the chat's name, which is what
-/// is left to go by once the session is deleted.
+/// A session as the log names it, including after deletion.
 pub fn label(id: &str) -> String {
-    match chat_name(id) {
-        Some(name) => format!("{id} \"{name}\""),
-        None => id.to_string(),
-    }
+    id.to_owned()
 }
 
 /// A bearer token: 160 bits from the OS's CSPRNG, as 40 hex characters.

@@ -69,11 +69,13 @@ macro_rules! dressed {
 
 /// Asks for a folder; `None` if the person cancels.
 pub fn folder(ask: &Ask, parent: Option<&dyn Parent>) -> Option<PathBuf> {
+    let _dialog = luna_window::diagnostics::native_dialog();
     dressed!(rfd::FileDialog::new(), ask, parent).pick_folder()
 }
 
 /// Asks for a file to open; `None` if the person cancels.
 pub fn file(ask: &Ask, parent: Option<&dyn Parent>) -> Option<PathBuf> {
+    let _dialog = luna_window::diagnostics::native_dialog();
     dressed!(rfd::FileDialog::new(), ask, parent).pick_file()
 }
 
@@ -81,13 +83,19 @@ pub fn file(ask: &Ask, parent: Option<&dyn Parent>) -> Option<PathBuf> {
 /// returns: the future holds neither `ask` nor `parent`.
 pub fn folder_async(ask: &Ask, parent: Option<&dyn Parent>) -> impl std::future::Future<Output = Option<PathBuf>> + 'static {
     let picked = dressed!(rfd::AsyncFileDialog::new(), ask, parent).pick_folder();
-    async move { picked.await.map(|h| h.path().to_path_buf()) }
+    async move {
+        let _dialog = luna_window::diagnostics::native_dialog();
+        picked.await.map(|h| h.path().to_path_buf())
+    }
 }
 
 /// `file`, awaited, as `folder_async`.
 pub fn file_async(ask: &Ask, parent: Option<&dyn Parent>) -> impl std::future::Future<Output = Option<PathBuf>> + 'static {
     let picked = dressed!(rfd::AsyncFileDialog::new(), ask, parent).pick_file();
-    async move { picked.await.map(|h| h.path().to_path_buf()) }
+    async move {
+        let _dialog = luna_window::diagnostics::native_dialog();
+        picked.await.map(|h| h.path().to_path_buf())
+    }
 }
 
 #[cfg(test)]

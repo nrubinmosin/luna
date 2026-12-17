@@ -1740,8 +1740,8 @@ fn check_device_lost(device: &ID3D11Device) -> bool {
     let device_state = unsafe { device.GetDeviceRemovedReason() };
     match device_state {
         Ok(_) => false,
-        Err(err) => {
-            log::error!("DirectX device lost detected: {:?}", err);
+        Err(_) => {
+            log::error!(target: "luna.gpu.device-lost", "DirectX device lost");
             true
         }
     }

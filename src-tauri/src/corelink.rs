@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// How long a core just started gets to write its `core.json`.
@@ -105,6 +105,7 @@ struct Conn {
     core: Option<CoreId>,
     same_release: bool,
     close: Mutex<Option<Close>>,
+    diagnostic_end: OnceLock<&'static str>,
 }
 
 /// How many bytes of frames may wait for the writer: keystrokes and a paste
@@ -159,6 +160,7 @@ impl Conn {
                 core,
                 same_release,
                 close: Mutex::new(None),
+                diagnostic_end: OnceLock::new(),
             }
         })
     }
@@ -171,14 +173,17 @@ impl Conn {
         if let Err(refused) = self.backlog.reserve_in_order(len, self.max as u64) {
             let kb = refused.waiting / 1024;
             if refused.first {
-                crate::log::warn("core", &format!("the core is not taking input: {kb} KB waiting to be written; refusing more"));
+                crate::diagnostics::record("link-input-full", "connection-writer", kb);
             }
             return Err(format!("the core is not taking input: {kb} KB waiting to be written"));
         }
         self.out.try_send(frame).map_err(|e| {
             self.backlog.release(len);
             match e {
-                std::sync::mpsc::TrySendError::Full(_) => "too many frames waiting for the core".into(),
+                std::sync::mpsc::TrySendError::Full(_) => {
+                    crate::diagnostics::record("link-input-full", "connection-frame-limit", 1);
+                    "too many frames waiting for the core".into()
+                }
                 std::sync::mpsc::TrySendError::Disconnected(_) => "the core is not reachable".into(),
             }
         })
@@ -189,6 +194,16 @@ impl Conn {
         if let Some(close) = self.close.lock().unwrap_or_else(|e| e.into_inner()).take() {
             close();
         }
+    }
+
+    fn note_end(&self, cause: &'static str) {
+        let _ = self.diagnostic_end.set(cause);
+    }
+
+    fn log_end(&self, fallback: &'static str) {
+        let cause = self.diagnostic_end.get().copied().unwrap_or(fallback);
+        let kind = if self.target == luna_window::identity::Target::ThisPc { "native-link-ended" } else { "guest-link-ended" };
+        crate::diagnostics::record(kind, cause, self.serial);
     }
 
     fn fail_pending(&self, why: &str) {
@@ -216,9 +231,10 @@ fn identity(core: &Welcome) -> CoreId {
 /// reached, no request is let in after, and no frame is taken.
 fn writer(mut stream: impl Write, frames: std::sync::mpsc::Receiver<Vec<u8>>, conn: std::sync::Weak<Conn>, backlog: &Backlog) {
     for frame in frames {
+        let _time = crate::diagnostics::time("link-write", "connection-writer");
         if let Err(e) = stream.write_all(&frame).and_then(|_| stream.flush()) {
-            crate::log::warn("core", &format!("writing to the core failed: {e}"));
             if let Some(conn) = conn.upgrade() {
+                conn.note_end(crate::diagnostics::io_kind(e.kind()));
                 conn.fail_pending(&format!("the core is not reachable: {e}"));
                 conn.close();
             }
@@ -300,7 +316,7 @@ fn same_release(core: &Welcome) -> bool {
 }
 
 fn link() -> &'static Mutex<LinkState> {
-    static L: std::sync::OnceLock<Mutex<LinkState>> = std::sync::OnceLock::new();
+    static L: OnceLock<Mutex<LinkState>> = OnceLock::new();
     L.get_or_init(|| Mutex::new(LinkState { state: "starting", ..Default::default() }))
 }
 
@@ -383,6 +399,9 @@ fn connect() {
                     link = rejoin(generation);
                     continue;
                 };
+                if rejoined {
+                    crate::diagnostics::record("link-reattached", "this-pc", conn.serial);
+                }
                 let reader = crate::native::native_reader(conn.serial);
                 hold(stream, conn, up, reader);
                 {
@@ -398,7 +417,6 @@ fn connect() {
             // Not over a restart that began while the way back was tried.
             let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
             if GENERATION.load(Ordering::SeqCst) == generation && !RESTARTING.load(Ordering::SeqCst) {
-                crate::log::warn("core", "the core went away");
                 set(LinkState { state: "down", core: None, error: None, ..Default::default() });
             }
         }
@@ -449,10 +467,7 @@ fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
     }
     let Found::Current(found) = discover().filter(Found::running)? else { return None };
     match hello(&found, "ui") {
-        Ok((stream, core)) if core.fingerprint == env!("LUNA_CORE_FP") => {
-            crate::log::warn("core", "the core let this window go and is still running; going back to it");
-            Some((stream, core))
-        }
+        Ok((stream, core)) if core.fingerprint == env!("LUNA_CORE_FP") => Some((stream, core)),
         _ => None,
     }
 }
@@ -464,7 +479,11 @@ fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
 /// power rule's states carry it (`status::event::stamp`), so the window can
 /// tell a late state of a core since replaced from the new core's.
 fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_window::Mailbox, luna_window::identity::Binding)>) {
-    while let Ok((kind, payload)) = ipc::read_frame(&mut stream) {
+    let cause = loop {
+        let (kind, payload) = match ipc::read_frame(&mut stream) {
+            Ok(frame) => frame,
+            Err(error) => break crate::diagnostics::io_kind(error.kind()),
+        };
         match kind {
             ipc::EVENT => {
                 let Some(reader) = &reader else { continue };
@@ -472,7 +491,7 @@ fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_wi
                     luna_window::status::event::stamp(&ev.event, &mut ev.payload, up);
                     if !crate::native::native_event(reader, up, &ev.event, ev.payload, payload.len()) {
                         conn.close();
-                        break;
+                        break "window-inbox-ended";
                     }
                 }
             }
@@ -490,7 +509,8 @@ fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_wi
             }
             _ => {}
         }
-    }
+    };
+    conn.log_end(cause);
     if let Some((inbox, origin)) = reader {
         inbox.retire(&origin);
     }
@@ -498,6 +518,14 @@ fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_wi
     let waiting = conn.pending.lock().unwrap_or_else(|e| e.into_inner()).take();
     for (_, tx) in waiting.into_iter().flatten() {
         let _ = tx.send(Err("the core stopped".into()));
+    }
+}
+
+#[cfg(luna_test)]
+pub(crate) fn drop_test_link() {
+    if let Some(conn) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        conn.note_end("test-link-killed");
+        conn.close();
     }
 }
 
@@ -1149,11 +1177,12 @@ fn ask(conn: &Conn, cmd: String, args: Value, within: Option<Duration>) -> Resul
 
 /// A request handed to `conn`'s writer, not waited on: its number and where
 /// its answer comes (`answer_to`).
-type Asked = (u64, std::sync::mpsc::Receiver<Result<Value, String>>);
+type Asked = (u64, &'static str, std::sync::mpsc::Receiver<Result<Value, String>>);
 
 /// One request queued on `conn` (`ask`'s first half): waits on nothing.
 fn submit(conn: &Conn, cmd: String, args: Value) -> Result<Asked, String> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let name = corecmd::diagnostic_name(&cmd);
     let frame = ipc::encode(ipc::REQ, &Req { id, cmd, args }).map_err(|e| e.to_string())?;
     let (tx, rx) = channel();
     match conn.pending.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -1165,7 +1194,7 @@ fn submit(conn: &Conn, cmd: String, args: Value) -> Result<Asked, String> {
         forget(conn, id);
         return Err(e);
     }
-    Ok((id, rx))
+    Ok((id, name, rx))
 }
 
 /// The request `id` on `conn` waited for no more.
@@ -1176,14 +1205,17 @@ fn forget(conn: &Conn, id: u64) {
 }
 
 /// The answer to a request `submit` queued on `conn` (`ask`'s second half).
-fn answer_to(conn: &Conn, (id, rx): Asked, within: Option<Duration>) -> Result<Value, String> {
+fn answer_to(conn: &Conn, (id, name, rx): Asked, within: Option<Duration>) -> Result<Value, String> {
     let Some(within) = within else { return rx.recv().unwrap_or_else(|_| Err("the core stopped".into())) };
     match rx.recv_timeout(within) {
         Ok(answer) => answer,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             forget(conn, id);
             // An answer that came as the entry went is still the answer.
-            rx.try_recv().unwrap_or_else(|_| Err(format!("no answer from the core within {} ms", within.as_millis())))
+            rx.try_recv().unwrap_or_else(|_| {
+                crate::diagnostics::record("command-timeout", name, within.as_millis() as u64);
+                Err(format!("no answer from the core within {} ms", within.as_millis()))
+            })
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the core stopped".into()),
     }
@@ -1479,10 +1511,16 @@ fn passes(cmd: &str, on: corecmd::Lane) -> Result<(), String> {
 /// sends keep their order; the write is the writer's (`Conn`).
 pub fn core_send(cmd: String, args: Value) -> Result<(), String> {
     passes(&cmd, corecmd::Lane::Send)?;
-    let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-    let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the core is not running")?;
+    let (_taking, conn) = {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::LinkLock);
+        let _time = crate::diagnostics::time("lock-wait", "native-link");
+        let taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or("the core is not running")?;
+        (taking, conn)
+    };
     check_connection(Some(&conn))?;
-    let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
+    let id = luna_window::diagnostics::keys::wire_id(&cmd);
+    let frame = ipc::encode(ipc::SEND, &Req { id, cmd, args }).map_err(|e| e.to_string())?;
     conn.send(frame)
 }
 

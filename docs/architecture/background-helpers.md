@@ -741,17 +741,10 @@ Luna does not mirror a CLI's transcript, but it does keep text of its own:
 | `<data>/agents/<id>-<hash>.md` (`agents/said.rs`, `agents/delivery.rs`) | a notice's or cut `wait`'s full answer (every message since the question), long prompts and messages sent as files, undelivered text named to its sender | swept after a week |
 
 What is never kept: the CLIs' own transcripts and rollouts (Luna reads them in
-place), and chat text in `luna.log`, which names sessions. A helper's turn that
-failed (its process gone with anything but success, or its stream saying it
-failed) is logged with its cause, on one line (run.rs `log_failed_end`), with
-what may be a secret taken out (`redacted`: the word after `Bearer`, values under a credential's label, a
-URL's user info and everything after its host, any run of 24 or more letters,
-digits, `-` and `_` with a digit in it): how
-the process went, the error its stream gave (Claude Code's `result` text or
-subtype, Codex's `turn.failed`, or Luna's own stop's reason), at most 200
-characters, and the last 1,000 bytes of its stderr; the CLI's own words, so a
-caller's "failed" has a cause on record. Luna's own stop is logged as info,
-any other as a warning.
+place), and chat text in `luna.log`, which names sessions by ID. The app log
+records a failed helper's exit status and whether Luna stopped it or the
+CLI reported a failure (`background/run.rs` `log_failed_end`). The helper's
+own record holds the CLI's words.
 
 ## Failure modes
 

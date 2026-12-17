@@ -425,6 +425,7 @@ impl luna_window::Desktop for NativeHost {
     }
 
     fn placement(&self, displays: &[Screen], min: (f64, f64)) -> Option<Placement> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::ReadFile);
         let state = window_state::load()?;
         let displays: Vec<window_state::Display> =
             displays.iter().map(|d| window_state::Display { id: d.id.clone(), area: bounds(d.area) }).collect();

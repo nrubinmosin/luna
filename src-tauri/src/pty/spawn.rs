@@ -85,13 +85,15 @@ struct PtyOutput<'a> {
     id: &'a str,
     data: &'a str,
     offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_timing: Option<luna_window::diagnostics::keys::CoreOutput>,
 }
 
 fn emit_pieces<'a>(id: &'a str, mut text: &'a str, mut offset: u64, mut emit: impl FnMut(PtyOutput<'a>)) {
     while !text.is_empty() {
         let end = text.floor_char_boundary(text.len().min(luna_window::guest_wire::PTY_PIECE_MAX));
         let (piece, rest) = text.split_at(end);
-        emit(PtyOutput { id, data: piece, offset });
+        emit(PtyOutput { id, data: piece, offset, key_timing: None });
         offset += end as u64;
         text = rest;
     }
@@ -637,10 +639,12 @@ pub(super) async fn spawn(
     let input_tx = Arc::new(input_tx);
     let replies = Arc::downgrade(&input_tx);
     let size = Arc::new(Mutex::new((INITIAL_ROWS, INITIAL_COLS)));
+    let key_output = Arc::new(crate::diagnostics::keys::Output::default());
     {
         let id = id.clone();
         let master = pair.master;
         let size_slot = Arc::clone(&size);
+        let key_output = Arc::clone(&key_output);
         std::thread::spawn(move || {
             // A broken pipe stays broken: say so once, then keep the master
             // alive for the session's own teardown rather than closing the pty
@@ -649,15 +653,26 @@ pub(super) async fn spawn(
             for msg in input_rx {
                 let len = msg.len();
                 match msg {
-                    Input::Bytes(chunk) if writable => {
+                    Input::Bytes(_) | Input::Traced(..) if writable => {
+                        let _time = crate::diagnostics::time("pty-write", "pty-writer");
+                        let (chunk, key) = match msg {
+                            Input::Bytes(chunk) => (chunk, None),
+                            Input::Traced(chunk, key) => (chunk, Some(key)),
+                            Input::Resize(_) => unreachable!(),
+                        };
                         // Key events only where ConPTY reads them (see `as_key_events`).
                         let chunk = if cfg!(windows) && provider == Provider::Codex { as_key_events(&chunk) } else { chunk };
+                        if let Some(key) = key {
+                            key_output.arm(key);
+                            #[cfg(luna_test)]
+                            slow_test_write();
+                        }
                         if let Err(e) = write_input(&mut writer, &chunk) {
-                            crate::log::warn("pty", &format!("write to {id} failed: {e}"));
+                            crate::diagnostics::record("pty-write-failed", crate::diagnostics::io_kind(e.kind()), 1);
                             writable = false;
                         }
                     }
-                    Input::Bytes(_) => {}
+                    Input::Bytes(_) | Input::Traced(..) => {}
                     Input::Resize(size) => {
                         if let Err(e) = master.resize(size) {
                             crate::log::warn("pty", &format!("resize of {id} failed: {e}"));
@@ -701,14 +716,18 @@ pub(super) async fn spawn(
         // arrives inside a frame into one event. What waits for it is bounded
         // (`OUTPUT_PIECES`): past that the reader waits, and the CLI's writes
         // with it, rather than drop or reorder output.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(OUTPUT_PIECES);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, Option<luna_window::diagnostics::keys::CoreOutput>)>(OUTPUT_PIECES);
         let reading = id.clone();
         let transcript_session = id.clone();
         let sent = Arc::clone(&sent);
         let emitter = std::thread::spawn(move || {
             // Carry bytes of a UTF-8 sequence split across reads.
             let mut carry: Vec<u8> = Vec::new();
-            while let Ok(first) = rx.recv() {
+            let mut timing = None;
+            while let Ok((first, key)) = rx.recv() {
+                if key.is_some() {
+                    timing = key;
+                }
                 carry.extend_from_slice(&first);
                 // Keep collecting for one frame, so a burst becomes one event.
                 let deadline = std::time::Instant::now() + FRAME;
@@ -718,7 +737,12 @@ pub(super) async fn spawn(
                         break;
                     }
                     match rx.recv_timeout(left) {
-                        Ok(more) => carry.extend_from_slice(&more),
+                        Ok((more, key)) => {
+                            if key.is_some() {
+                                timing = key;
+                            }
+                            carry.extend_from_slice(&more);
+                        }
                         Err(_) => break,
                     }
                     if carry.len() >= luna_window::guest_wire::PTY_PIECE_MAX {
@@ -730,7 +754,13 @@ pub(super) async fn spawn(
                 // Counted before it goes out: a backlog taken in between
                 // has it, and the pane drops the event by its offset.
                 let offset = sent.lock().unwrap_or_else(|e| e.into_inner()).took(&carry[..used], text.len());
-                emit_pieces(&id, &text, offset, |piece| crate::emit::to_ui("pty://output", piece));
+                emit_pieces(&id, &text, offset, |mut piece| {
+                    piece.key_timing = timing.take().map(|mut key| {
+                        key.read_to_emit_us = crate::diagnostics::keys::monotonic_us().saturating_sub(key.read_us);
+                        key
+                    });
+                    crate::emit::to_ui("pty://output", piece);
+                });
                 carry.drain(..used);
             }
             id
@@ -747,6 +777,7 @@ pub(super) async fn spawn(
                 match reader.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        let mut timing = key_output.read();
                         let thread_changed = {
                             let mut modes = modes.lock().unwrap_or_else(|e| e.into_inner());
                             let before = (provider == Provider::Codex).then(|| modes.thread().map(str::to_owned)).flatten();
@@ -784,7 +815,7 @@ pub(super) async fn spawn(
                                 sb.bytes.extend(piece.iter().copied());
                                 sb.written += piece.len() as u64;
                                 drop(sb);
-                                if !hand_on(&tx, piece, &mut behind, &reading) {
+                                if !hand_on(&tx, (piece, timing.take()), &mut behind, &reading) {
                                     break 'read;
                                 }
                             }
@@ -961,17 +992,28 @@ fn text_of(carry: &[u8]) -> (String, usize) {
 /// channel is full (`OUTPUT_PIECES`): the reader then reads nothing more, and
 /// the CLI's writes wait, but nothing is dropped and nothing overtakes. The
 /// first wait is logged (`behind`). False once the emitter is gone.
-fn hand_on(tx: &std::sync::mpsc::SyncSender<Vec<u8>>, piece: Vec<u8>, behind: &mut bool, who: &str) -> bool {
+fn hand_on<T>(tx: &std::sync::mpsc::SyncSender<T>, piece: T, behind: &mut bool, who: &str) -> bool {
     match tx.try_send(piece) {
         Err(std::sync::mpsc::TrySendError::Full(piece)) => {
             if !*behind {
                 *behind = true;
                 crate::log::warn("pty", &format!("{who}'s output is ahead of what goes to the window; reading it waits"));
             }
+            let _time = crate::diagnostics::time("output-queue-wait", "pty-emitter");
             tx.send(piece).is_ok()
         }
         sent => sent.is_ok(),
     }
+}
+
+#[cfg(luna_test)]
+fn slow_test_write() {
+    static DELAY: std::sync::Once = std::sync::Once::new();
+    DELAY.call_once(|| {
+        if std::env::var_os("LUNA_TEST_DIAGNOSTICS").is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        }
+    });
 }
 
 /// The reader's word that session `id` of spawn `generation` exited with

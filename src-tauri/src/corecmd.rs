@@ -137,6 +137,10 @@ pub fn lane(cmd: &str) -> Option<Lane> {
     COMMANDS.iter().find(|(c, _)| *c == cmd).map(|&(_, l)| l)
 }
 
+pub(crate) fn diagnostic_name(cmd: &str) -> &'static str {
+    COMMANDS.iter().find(|(name, _)| *name == cmd).map_or("other-command", |&(name, _)| name)
+}
+
 /// Shared account policy and parent templates have a single writer.
 pub(crate) fn shared_account_command(cmd: &str) -> bool {
     matches!(

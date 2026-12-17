@@ -645,11 +645,13 @@ fn holding(displays: &[Rect], r: Rect) -> Option<usize> {
 /// update this runs in: `ShowWindow` sends the window its size, move and
 /// activation at once, which gpui could not take while the app is borrowed.
 fn show(window: &mut Window, background: bool, cx: &mut App) {
+    crate::diagnostics::visible(true);
     #[cfg(windows)]
     if let Some(hwnd) = hwnd(window) {
         use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow};
         cx.foreground_executor()
             .spawn(async move {
+                let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::WindowShow);
                 // SAFETY: this window's own handle, on the thread that made
                 // it, which hides it and never destroys it before the app quits.
                 unsafe {
@@ -675,6 +677,7 @@ fn show(window: &mut Window, background: bool, cx: &mut App) {
 /// which `show` brings back. Elsewhere there is no tray to come back from,
 /// and closing quits (`on_close`). On Windows on a task, as `show`.
 fn hide(window: &mut Window, cx: &mut App) {
+    crate::diagnostics::visible(false);
     #[cfg(windows)]
     if let Some(hwnd) = hwnd(window) {
         use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};

@@ -14,6 +14,8 @@ struct Output<'a> {
     id: &'a str,
     data: &'a str,
     offset: u64,
+    #[serde(default)]
+    key_timing: Option<crate::diagnostics::keys::CoreOutput>,
 }
 
 fn id(s: &str) -> bool {
@@ -42,7 +44,16 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
     }
     match name {
         event::PTY_OUTPUT => Output::deserialize(value).is_ok_and(|o| {
-            id(o.id) && !o.data.is_empty() && o.data.len() <= max_output && o.offset.checked_add(o.data.len() as u64).is_some()
+            id(o.id)
+                && !o.data.is_empty()
+                && o.data.len() <= max_output
+                && o.offset.checked_add(o.data.len() as u64).is_some()
+                && o.key_timing.is_none_or(|key| {
+                    key.id != 0
+                        && key.receive_to_write_us <= 60_000_000
+                        && key.write_to_read_us <= 60_000_000
+                        && key.read_to_emit_us <= 60_000_000
+                })
         }),
         event::PTY_EXIT => crate::models::PtyExit::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::PTY_INPUT_REFUSED => crate::models::InputRefused::deserialize(value).is_ok_and(|v| id(&v.id)),
@@ -180,6 +191,14 @@ mod tests {
             assert!(!valid_event(name, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         }
         assert!(valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
+        let timing = serde_json::json!({
+            "id": 13, "received_us": 1000, "read_us": 4000, "receive_to_write_us": 2000, "write_to_read_us": 1000,
+            "read_to_emit_us": 1500
+        });
+        let mut output = serde_json::json!({"id":"same","data":"test","offset":0,"key_timing":timing});
+        assert!(valid_event(event::PTY_OUTPUT, &output, 64));
+        output["key_timing"]["secret"] = "LEAK_MARKER".into();
+        assert!(!valid_event(event::PTY_OUTPUT, &output, 64));
         assert!(!valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":u64::MAX}), 64));
     }
 

@@ -69,6 +69,7 @@ use std::sync::{Arc, Mutex};
 /// What the UI sends a session, in the order it sent it.
 enum Input {
     Bytes(Vec<u8>),
+    Traced(Vec<u8>, crate::diagnostics::keys::Key),
     Resize(PtySize),
 }
 
@@ -76,7 +77,7 @@ impl Input {
     /// What it counts for in the bytes waiting (`InputTx`).
     fn len(&self) -> u64 {
         match self {
-            Input::Bytes(b) => b.len() as u64,
+            Input::Bytes(b) | Input::Traced(b, _) => b.len() as u64,
             Input::Resize(_) => 0,
         }
     }
@@ -138,8 +139,7 @@ impl InputTx {
         if let Err(refused) = self.waiting.reserve_in_order(len, INPUT_MAX) {
             let waiting_kb = refused.waiting / 1024;
             if refused.first {
-                let id = &self.id;
-                crate::log::warn("pty", &format!("{id}'s CLI is not taking input: {waiting_kb} KB waiting to be written; refusing more"));
+                crate::diagnostics::record("pty-input-full", "pty-writer", waiting_kb);
                 crate::emit::to_ui("pty://input-refused", InputRefused { id: &self.id, waiting_kb });
             }
             return Err(format!("the session is not taking input: {waiting_kb} KB waiting to be written"));

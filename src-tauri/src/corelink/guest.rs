@@ -94,6 +94,8 @@ impl GuestLink {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::LinkLock);
+        let _time = crate::diagnostics::time("lock-wait", "guest-link-slot");
         self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -149,6 +151,7 @@ impl GuestLink {
     pub(crate) fn start(self: Arc<Self>, generation: u64, inbox: luna_window::Mailbox, deliver: Arc<Deliver>) {
         std::thread::spawn(move || {
             let mut delay = Duration::ZERO;
+            let mut previously_connected = false;
             let mut prepared = !self.lock().preparing;
             loop {
                 if !delay.is_zero() {
@@ -202,6 +205,9 @@ impl GuestLink {
                 if !self.publish(LinkState { state: "up", core: Some(welcome), ..Default::default() }, Some(&conn), &*deliver) {
                     return;
                 }
+                if std::mem::replace(&mut previously_connected, true) {
+                    crate::diagnostics::record("link-reattached", "environment", conn.serial);
+                }
                 #[cfg(all(luna_test, windows))]
                 if delay.is_zero() && std::env::var_os("LUNA_TEST_ENVIRONMENT_FAULT").is_some() {
                     let stop = relay.stop();
@@ -237,7 +243,8 @@ impl GuestLink {
         // Detach and writer failure can clear the live binding before EOF.
         let origin = self.binding(generation);
         let Some(revision) = origin.revision else { return };
-        read(reader, conn, &self.id, revision, deliver);
+        let cause = read(reader, conn, &self.id, revision, deliver);
+        conn.log_end(cause);
         inbox.retire(&origin);
     }
 
@@ -295,6 +302,7 @@ impl GuestLink {
             if !slot.active {
                 return Err("the environment was detached".into());
             }
+            let _time = crate::diagnostics::time("docker-lock-held", "spawn-relay-with-link-slot");
             let (owner, reader, writer) = Relay::spawn(command).map_err(|e| e.to_string())?;
             slot.relay = Some(owner.stop());
             Ok((owner, reader, writer))
@@ -359,7 +367,8 @@ impl GuestLink {
         passes(&cmd, Lane::Send)?;
         let slot = self.lock();
         let conn = slot.connection(origin)?;
-        let frame = ipc::encode(ipc::SEND, &Req { id: 0, cmd, args }).map_err(|e| e.to_string())?;
+        let id = luna_window::diagnostics::keys::wire_id(&cmd);
+        let frame = ipc::encode(ipc::SEND, &Req { id, cmd, args }).map_err(|e| e.to_string())?;
         conn.send(frame)
     }
 }
@@ -373,11 +382,15 @@ fn test_fault() -> String {
     fault.trim().to_owned()
 }
 
-fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revision: u64, deliver: &Deliver) {
-    while let Ok((kind, bytes)) = ipc::read_frame(reader) {
+fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revision: u64, deliver: &Deliver) -> &'static str {
+    loop {
+        let (kind, bytes) = match ipc::read_frame(reader) {
+            Ok(frame) => frame,
+            Err(error) => return crate::diagnostics::io_kind(error.kind()),
+        };
         match kind {
             ipc::EVENT if bytes.len() <= MAX_EVENT => {
-                let Ok(mut event) = serde_json::from_slice::<Event>(&bytes) else { break };
+                let Ok(mut event) = serde_json::from_slice::<Event>(&bytes) else { return "invalid-event" };
                 // Only the inspected relay can name an origin. Never pass
                 // through a second routing label from the payload.
                 if ["target", "targetId", "environmentId"].iter().any(|key| event.payload.get(key).is_some())
@@ -398,26 +411,26 @@ fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revisi
                 }
                 luna_window::status::event::stamp(&event.event, &mut event.payload, revision);
                 if !deliver(revision, &event.event, event.payload, bytes.len()) {
-                    break;
+                    return "window-inbox-ended";
                 }
             }
             ipc::RES => {
-                let Ok(res) = serde_json::from_slice::<Response>(&bytes) else { break };
+                let Ok(res) = serde_json::from_slice::<Response>(&bytes) else { return "invalid-response" };
                 if res.id < 10 || res.id >= super::NEXT_ID.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
+                    return "invalid-response-id";
                 }
                 let result = match (res.ok, res.err) {
                     (None, Some(err)) if err.len() <= 4096 => Err(err),
                     (Some(ok), None) => Ok(ok),
-                    _ => break,
+                    _ => return "invalid-response",
                 };
                 let mut pending = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(pending) = pending.as_mut() else { break };
+                let Some(pending) = pending.as_mut() else { return "attachment-ended" };
                 // Expired answers have no recipient. IDs are never reused.
                 let Some(tx) = pending.remove(&conn.key(res.id)) else { continue };
                 let _ = tx.send(result);
             }
-            _ => break,
+            _ => return "invalid-frame",
         }
     }
 }

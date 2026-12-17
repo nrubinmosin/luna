@@ -1110,7 +1110,9 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let trace = crate::diagnostics::keys::begin(self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc));
         let changed = {
+            let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::TerminalLock);
             let mut term = self.parser.term.lock();
             let scrolled = term.grid().display_offset() != 0;
             if scrolled {
@@ -1118,7 +1120,7 @@ impl TermPane {
             }
             term.selection.take().is_some() || scrolled
         };
-        let sent = self.io.write(text);
+        let sent = crate::diagnostics::keys::sending(trace, || self.io.write(text));
         if changed {
             cx.notify();
         }
@@ -1149,6 +1151,7 @@ impl TermPane {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let _input = crate::diagnostics::keys::input_time(0);
         if self.take_key(ev, cx) {
             cx.stop_propagation();
         }
@@ -1701,6 +1704,7 @@ impl Focusable for TermPane {
 
 impl Render for TermPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderTerminal);
         self.renders += 1;
         #[cfg(feature = "shots")]
         if let Some(b) = &self.bench {
@@ -1873,6 +1877,7 @@ impl EntityInputHandler for TermPane {
     }
 
     fn replace_text_in_range(&mut self, _range: Option<Range<usize>>, text: &str, _window: &mut Window, cx: &mut Context<Self>) {
+        let _input = crate::diagnostics::keys::input_time(0);
         let changed = self.marked.take().is_some();
         if !text.is_empty() {
             self.send_input(text, cx);

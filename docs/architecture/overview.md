@@ -180,7 +180,7 @@ and the helper goes on as its parent's.
 | What agents are owed by the person's chats, held sends, spawns under way, untold lines | core | `<data>/chat-ties.json` |
 | Spawn history | core | `<data>/agents.jsonl` |
 | Library ledger | core and window | `<data>/library-state.json` |
-| Log | both | `<data>/luna.log` |
+| [Log and incident diagnostics](diagnostics.md) | both | `<data>/luna.log` |
 
 A settings file that will not read or parse is an error, never the defaults:
 the cache keeps what it read last (the defaults until a first good read), a

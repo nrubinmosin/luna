@@ -54,7 +54,15 @@ pub fn write(level: &str, source: &str, message: &str) {
 
 /// Records a notice whose caller needs to know whether the append succeeded.
 pub(crate) fn write_checked(level: &str, source: &str, message: &str) -> std::io::Result<()> {
-    let at = stamp();
+    append(&stamp(), level, source, message)
+}
+
+pub(crate) fn write_at(at: jiff::Timestamp, level: &str, source: &str, message: &str) {
+    let at = jiff::ZonedDateTime::new(at, jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let _ = append(&at, level, source, message);
+}
+
+fn append(at: &str, level: &str, source: &str, message: &str) -> std::io::Result<()> {
     let p = path();
     let _guard = lock().lock().map_err(|_| std::io::Error::other("log lock is poisoned"))?;
     // Other processes of this Luna (its exit watcher) write here too: the
@@ -85,7 +93,7 @@ pub(crate) fn write_checked(level: &str, source: &str, message: &str) -> std::io
             let line = format!("{} {} {:<5} [{}] {}\n", at, env!("CARGO_PKG_VERSION"), level, source, one_line);
             f.write_all(line.as_bytes())
         };
-        put(&at, level, source, message)?;
+        put(at, level, source, message)?;
         // What was moved aside, this file included, said here and not as it
         // happened: the log's own file is opened the same way.
         for note in crate::secret::take_notes() {
@@ -118,9 +126,8 @@ pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let where_ = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_else(|| "unknown".into());
-        let text = format!("{info} at {where_}");
-        error("panic", &text);
-        crate::lifecycle::note_panic(&text);
+        error("panic", &where_);
+        crate::lifecycle::note_panic(&where_);
         previous(info);
     }));
 }
