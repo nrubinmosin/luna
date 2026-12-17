@@ -3237,7 +3237,8 @@ fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
     use crate::Host;
     let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
     let event = crate::event::DOCKER_HELD;
-    let sample = super::held::sample();
+    let mut sample = super::held::sample();
+    sample["name"] = json!("a".repeat(crate::identity::MAX_ENVIRONMENT_NAME));
     assert!(!crate::guest_wire::valid_event(event, &sample, 16384));
     let guest = FakeHost::new();
     guest.session_paths_as(crate::SessionPaths::GuestLinux(1));

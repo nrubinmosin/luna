@@ -146,7 +146,7 @@ function Assert-LibraryPropagation {
             throw 'Missing second environment receipt'
         }
         $mirrorId = $mirror.record.containerId
-        $null = Assert-Container $mirrorId $mirror.record.id 'container'
+        $null = Assert-Container $mirrorId $mirror.record.id 'container' $updateImageId
         Until 'original Library item in the second environment' {
             (Docker-Checked @('exec', '-u', 'agent', $mirrorId, '/usr/bin/test', '-f', "$root/library/$item/SKILL.md") -AllowFailure).Code -eq 0
         } 75
@@ -166,12 +166,15 @@ function Assert-LibraryPropagation {
                 'if test -f "$1"; then cat "$1"; fi', 'sh', $guestEdit)) -ceq 'guest MCP proposal'
         } 75
         Record-Acceptance 'libraryProposalReachedSecondEnvironment' $mirror.record.id
+    } catch {
+        Write-Warning "Library propagation check failed: $_"
+        throw
     } finally {
         $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if ($pending) {
             Drive @('panel close', 'panel settings')
-            Expect-Drive 'environment state' "name: `"$mirrorName`""
+            Expect-Drive 'environment state' "name: `"$mirrorName`"[^}]*status: `"(Running|Stopped)`"[^}]*removable: true" 90
             Drive @("environment remove $mirrorName")
             Expect-Drive 'dialogs' 'environment-remove up'
             Drive @('environment-confirm yes', 'panel close')
