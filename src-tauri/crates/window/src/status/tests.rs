@@ -830,8 +830,16 @@ fn an_install_refused_as_unsaved_offers_retry_install_anyway_or_cancel(cx: &mut 
     // The sessions are stopped by now, and the install is asked for.
     assert_eq!(s.host.calls_of(cmd::STOP_ALL_SESSIONS).len(), 1);
     assert_eq!(s.host.calls_of(desktop::cmd::UPDATE_INSTALL).len(), 1);
-    assert!(s.host.resolve(desktop::cmd::UPDATE_INSTALL, Err("unsaved: chats.json is locked (os error 32)".into())));
+    assert_eq!(s.popover(), None, "Install closed the popover");
+    // Keep button hover out of the panel's frame count.
+    s.cx.simulate_mouse_move(gpui::point(gpui::px(-1.), gpui::px(-1.)), None, gpui::Modifiers::none());
     s.cx.run_until_parked();
+    crate::motion::with_motion(|| {
+        s.cx.update(|_, cx| assert!(!crate::motion::still(cx)));
+        assert!(s.host.resolve(desktop::cmd::UPDATE_INSTALL, Err("unsaved: chats.json is locked (os error 32)".into())));
+        s.cx.run_until_parked();
+        assert_eq!(s.cx.update(|window, cx| window.simulate_next_frame(cx)), 0, "the Update panel reopens without motion");
+    });
     let Update::Unsaved { why, keep, .. } = s.phase() else { panic!("{:?}", s.phase()) };
     assert_eq!((why.as_str(), keep), ("chats.json is locked (os error 32)", false));
     assert_eq!(s.popover(), Some(Popover::Update), "the choice is put in front of the person");
@@ -862,6 +870,13 @@ fn an_install_refused_as_unsaved_offers_retry_install_anyway_or_cancel(cx: &mut 
     assert_eq!(s.host.calls_of(cmd::UPDATE_CALLED_OFF).len(), 1);
     assert!(matches!(s.phase(), Update::Available(_)));
     assert_eq!(s.popover(), None);
+
+    s.cx.simulate_mouse_move(gpui::point(gpui::px(-1.), gpui::px(-1.)), None, gpui::Modifiers::none());
+    s.cx.run_until_parked();
+    crate::motion::with_motion(|| {
+        s.do_v(|v, cx| v.open_popover(Popover::Update, cx));
+        assert!(s.cx.update(|window, cx| window.simulate_next_frame(cx)) > 0, "opening it by choice still animates");
+    });
 }
 
 #[cfg(debug_assertions)]

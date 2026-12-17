@@ -562,14 +562,18 @@ impl Render for DialogLayer {
             .occlude();
         // The popover hangs from what opened it (helpers.rs `place`) over a
         // scrim that hardly shows, in the bottom right corner where no such
-        // control is known; a dialog is in the middle. Either fades in with
-        // its scrim as it opens.
+        // control is known; a dialog is in the middle. Crash notices, held
+        // chats, and Docker guard questions appear right away.
         let layer = if popover {
             layer.items_end().justify_end().bg(crate::kit::scrim(&p).opacity(0.2)).child(open.view())
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        crate::motion::fade_in(open.name(), layer)
+        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::DockerGuard(_)) {
+            layer.into_any_element()
+        } else {
+            crate::motion::fade_in(open.name(), layer)
+        }
     }
 }
 
