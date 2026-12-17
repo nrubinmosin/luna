@@ -229,7 +229,9 @@ impl LibraryPanel {
         });
         let face = page.folder.map_or_else(|| "Everywhere".into(), |f| paths.display(&f.path).into_owned());
         let item_tips = if paths.is_guest() {
-            std::iter::once(None).chain(page.overview.folders.iter().map(|f| Some(f.path.clone().into()))).collect()
+            std::iter::once(None)
+                .chain(page.overview.folders.iter().map(|f| Some(paths.full_display(&f.path).into_owned().into())))
+                .collect()
         } else {
             Vec::new()
         };
@@ -921,7 +923,8 @@ impl LibraryPanel {
                 self.short_text_tipped(
                     "lib-map-where",
                     folder.map_or_else(|| "Everywhere".to_owned(), |f| self.scope_host.session_paths().display(&f.path).into_owned()),
-                    folder.map_or_else(|| "Everywhere".into(), |f| f.path.clone().into()),
+                    folder
+                        .map_or_else(|| "Everywhere".into(), |f| self.scope_host.session_paths().full_display(&f.path).into_owned().into()),
                     Some(p.text_dim),
                     p,
                 )

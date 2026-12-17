@@ -23,6 +23,18 @@ impl SessionPaths {
     pub(crate) const PROJECTS: &str = "/home/agent/projects";
 
     pub(crate) fn display(self, path: &str) -> Cow<'_, str> {
+        match self.abbreviate(path) {
+            Cow::Borrowed(path) => self.full_display(path),
+            Cow::Owned(path) => self.full_display(&path).into_owned().into(),
+        }
+    }
+
+    pub(crate) fn full_display(self, path: &str) -> Cow<'_, str> {
+        if self.is_guest() { crate::viewer::display_path(path) } else { path.into() }
+    }
+
+    /// The editable spelling still resolves to the same folder when submitted.
+    pub(crate) fn abbreviate(self, path: &str) -> Cow<'_, str> {
         if self.is_guest() {
             if path == Self::HOME {
                 return "~".into();
@@ -39,6 +51,10 @@ impl SessionPaths {
             return format!("{}{}", Self::HOME, &path[1..]).into();
         }
         path.into()
+    }
+
+    pub(crate) fn valid_reported_cwd(self, path: &str) -> bool {
+        !self.is_guest() || (path.starts_with('/') && !path.chars().any(char::is_control))
     }
 
     /// Shorten paths in an explanatory message without changing a larger path
@@ -59,14 +75,14 @@ impl SessionPaths {
                 continue;
             }
             shown.push_str(&message[from..start]);
-            shown.push_str(&self.display(&message[start..end]));
+            shown.push('~');
             from = end;
         }
         if from == 0 {
-            return message.into();
+            return self.full_display(message);
         }
         shown.push_str(&message[from..]);
-        shown.into()
+        self.full_display(&shown).into_owned().into()
     }
 }
 
@@ -419,6 +435,8 @@ mod tests {
         assert_eq!(paths.display("/home/agent"), "~");
         assert_eq!(paths.display("/home/agent/projects/site"), "~/projects/site");
         assert_eq!(paths.display("/home/agent2/projects/site"), "/home/agent2/projects/site");
+        assert_eq!(paths.display("/home/agent/projects/é\u{202e}\u{200b}"), "~/projects/é\\u{202e}\\u{200b}");
+        assert_eq!(paths.full_display("/home/agent/projects/a\nb"), "/home/agent/projects/a\\nb");
         assert_eq!(paths.expand("~/projects/site"), "/home/agent/projects/site");
         assert_eq!(paths.expand("~"), "/home/agent");
         assert_eq!(paths.expand("~other/x"), "~other/x");

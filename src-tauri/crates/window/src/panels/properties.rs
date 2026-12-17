@@ -795,7 +795,7 @@ impl Rows<'_> {
                 .text_sm()
                 .child(self.paths.display(path).into_owned())
                 .id(SharedString::from(format!("props-path-{key}")))
-                .tip(self.tips, self.p, vec![path.to_owned().into()]);
+                .tip(self.tips, self.p, vec![self.paths.full_display(path).into_owned().into()]);
             self.row_element(label, value, action)
         } else {
             self.row(key, label, path, action)
@@ -852,7 +852,7 @@ impl Rows<'_> {
             div()
                 .child(reading)
                 .id(SharedString::from(format!("props-reading-{key}")))
-                .tip(self.tips, self.p, vec![value.to_owned().into()])
+                .tip(self.tips, self.p, vec![self.paths.full_display(value).into_owned().into()])
                 .into_any_element()
         }
     }

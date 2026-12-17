@@ -265,7 +265,7 @@ impl Render for OrphanLine {
                             text(second).text_color(p.text_dim).id(gpui::SharedString::from(format!("orphan-cwd-{i}"))).tip(
                                 tips && paths.is_guest() && !asking,
                                 &p,
-                                vec![o.cwd.clone().into()],
+                                vec![paths.full_display(&o.cwd).into_owned().into()],
                             ),
                         ))
                         .children(buttons)

@@ -942,11 +942,11 @@ impl NewChat {
                 ui::list::row(p, on)
                     .id(SharedString::from(id))
                     .selector(move || sel.clone())
-                    .tip(tips && paths.is_guest(), p, vec![path.into()])
+                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(&path).into_owned().into()])
                     .on_click(move |_, _, cx| {
                         let _ = this.update(cx, |v, cx| v.choose_folder(&pick, cx));
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(div().flex_1().min_w_0().truncate().when(paths.is_guest(), |d| d.text_ellipsis_start()).child(label))
                     .child(
                         div()
                             .id(SharedString::from(x_id))
@@ -984,7 +984,7 @@ impl NewChat {
                         ui::target_path(p, paths, if self.folder.is_empty() { "no folder chosen" } else { &self.folder })
                             .flex_1()
                             .id("newchat-selected-folder")
-                            .tip(tips && paths.is_guest(), p, vec![self.folder.clone().into()]),
+                            .tip(tips && paths.is_guest(), p, vec![paths.full_display(&self.folder).into_owned().into()]),
                     ),
             )
             .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
@@ -1017,7 +1017,7 @@ impl NewChat {
                     trust.child(ui::note(p, format!("Project folder: {}", paths.display(&project.key))).id("newchat-trust-project").tip(
                         tips && paths.is_guest(),
                         p,
-                        vec![project.key.clone().into()],
+                        vec![paths.full_display(&project.key).into_owned().into()],
                     ));
             }
             if self.trust_needed() {
@@ -1031,7 +1031,7 @@ impl NewChat {
                 ui::alert(p, Tone::Trouble, paths.display_message(why).into_owned())
                     .id("newchat-refusal")
                     .selector(|| "newchat-refusal".into())
-                    .tip(tips && paths.is_guest(), p, vec![why.clone().into()]),
+                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(why).into_owned().into()]),
             );
         }
         if let Some(why) = &self.list_wait {
@@ -1042,7 +1042,7 @@ impl NewChat {
                 ui::alert(p, Tone::Trouble, format!("Could not create the chat: {}", paths.display_message(e)))
                     .id("newchat-error")
                     .selector(|| "newchat-error".into())
-                    .tip(tips && paths.is_guest(), p, vec![e.clone().into()]),
+                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(e).into_owned().into()]),
             );
         }
         section

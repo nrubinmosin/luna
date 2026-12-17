@@ -148,7 +148,7 @@ fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContex
                 "path":"/home/agent/projects","parent":"/home/agent","entries":[],"next":null,"id":"projects-id"
             }),
         );
-        host.answer(PROJECT_FOLDER_CREATE, Value::Null);
+        host.defer(PROJECT_FOLDER_CREATE);
     });
     let dialog = d.new_chat();
     assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
@@ -164,6 +164,31 @@ fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContex
             "parent":"/home/agent/projects","parent_id":"projects-id","name":"fresh"
         })]
     );
+    assert!(
+        d.host.resolve(
+            PROJECT_FOLDER_CREATE,
+            Err("The folder was created, but its parent moved. Open the parent again to select it.".into())
+        )
+    );
+    d.settle();
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert!(d.drawn("guest-folder-error"));
+    assert!(d.drawn("guest-folder-create"));
+    d.host.answer(
+        FOLDER_CHILDREN,
+        json!({
+            "path":"/home/agent/projects","parent":"/home/agent","entries":[],"next":null,"id":"reopened-id"
+        }),
+    );
+    d.drive("newchat", "browse");
+    d.drive("newchat", "browse");
+    d.drive("newchat", "new-folder");
+    d.cx.simulate_input("fresh");
+    d.settle();
+    d.click("guest-folder-create");
+    assert_eq!(d.calls(PROJECT_FOLDER_CREATE).last().unwrap()["parent_id"], "reopened-id");
+    assert!(d.host.resolve(PROJECT_FOLDER_CREATE, Ok(Value::Null)));
+    d.settle();
     assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects/fresh");
     assert!(!d.drawn("guest-folder-create"));
 }

@@ -67,7 +67,7 @@ pub(crate) struct Browser {
 impl Browser {
     pub fn new(models: Models, initial: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let target = Attachment::capture(&models.host);
-        let label = target.session_paths().display(initial).into_owned();
+        let label = target.session_paths().abbreviate(initial).into_owned();
         let field = cx.new(|cx| InputState::new(window, cx).placeholder("~/projects").default_value(label));
         let mut picker = Self { models, target, field, new_name: None, page: None, error: None, ask: 0, waiting: false, creating: false };
         picker.browse(initial.to_owned(), None, cx);
@@ -214,7 +214,7 @@ impl Render for Browser {
             let alt = |path: String, cursor: Option<String>| {
                 self.act(cx, move |v, window, cx| {
                     if cursor.is_none() {
-                        let label = v.target.session_paths().display(&path).into_owned();
+                        let label = v.target.session_paths().abbreviate(&path).into_owned();
                         v.field.update(cx, |f, cx| f.set_value(label, window, cx));
                     }
                     v.browse(path.clone(), cursor.clone(), cx);
@@ -225,13 +225,13 @@ impl Render for Browser {
             for name in &page.entries {
                 let path = self.target.session_paths().child(&page.path, name);
                 let browse = alt(path.clone(), None);
-                let tip = path.clone();
+                let tip = paths.full_display(&path).into_owned().into();
                 let use_path = self.act(cx, move |v, _, cx| v.choose(path.clone(), cx));
                 rows = rows.child(
                     ui::list::row(&p, false)
                         .id(gpui::SharedString::from(format!("guest-dir-{name}")))
-                        .tip(tips, &p, vec![tip.into()])
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .tip(tips, &p, vec![tip])
+                        .child(div().flex_1().min_w_0().truncate().child(paths.full_display(name).into_owned()))
                         .child(ui::button("guest-dir-browse", &p, "Open", idle, browse))
                         .child(ui::button("guest-dir-select", &p, "Use", idle, use_path)),
                 );
@@ -245,7 +245,7 @@ impl Render for Browser {
                         .child(ui::target_path(&p, paths, &current).flex_1().id("guest-folder-path").tip(
                             tips,
                             &p,
-                            vec![current.clone().into()],
+                            vec![paths.full_display(&current).into_owned().into()],
                         ))
                         .child(ui::button(
                             "guest-folder-current",
@@ -294,10 +294,12 @@ impl Render for Browser {
                 self.act(cx, Self::new_folder),
             )));
         }
-        box_.children(
-            self.error.as_ref().map(|e| {
-                ui::note(&p, paths.display_message(e).into_owned()).id("guest-folder-error").tip(tips, &p, vec![e.clone().into()])
-            }),
-        )
+        box_.children(self.error.as_ref().map(|e| {
+            ui::note(&p, paths.display_message(e).into_owned()).id("guest-folder-error").selector(|| "guest-folder-error".into()).tip(
+                tips,
+                &p,
+                vec![paths.full_display(e).into_owned().into()],
+            )
+        }))
     }
 }

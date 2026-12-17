@@ -811,7 +811,12 @@ impl Render for AccountsPanel {
         } else {
             rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
             if let Some(e) = &self.error {
-                rows.push(ui::alert(&p, Tone::Trouble, self.models.host.session_paths().display_message(e).into_owned()));
+                let paths = self.models.host.session_paths();
+                rows.push(ui::alert(&p, Tone::Trouble, paths.display_message(e).into_owned()).id("accounts-error").tip(
+                    tips && paths.is_guest(),
+                    &p,
+                    vec![paths.full_display(e).into_owned().into()],
+                ));
             }
             if self.native() {
                 let other = self.other_blocks();
@@ -1200,7 +1205,7 @@ impl AccountsPanel {
         let paths = self.models.host.session_paths();
         ui::card(p).children(self.root_error.as_ref().map(|error| {
             ui::alert(p, Tone::Trouble, paths.display_message(error).into_owned())
-                .id("accounts-root-error").tip(tips && paths.is_guest(), p, vec![error.clone().into()])
+                .id("accounts-root-error").tip(tips && paths.is_guest(), p, vec![paths.full_display(error).into_owned().into()])
         })).child(
             div()
                 .flex()
@@ -1250,7 +1255,7 @@ impl AccountsPanel {
     fn question_text(&self, a: &Account, id: &Identity, cx: &gpui::App) -> String {
         let mut text = format!(
             "Deletes the folder {} and the login stored in it. Nothing signs you out anywhere else, and nothing here can bring it back.",
-            self.models.host.session_paths().display(&id.path)
+            self.models.host.session_paths().full_display(&id.path)
         );
         let chats = self.models.workspace.read(cx).chats_on(a.provider.into(), &a.name);
         if !chats.is_empty() {

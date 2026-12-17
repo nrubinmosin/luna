@@ -200,7 +200,7 @@ impl Render for DeleteChat {
             body = body.child(ui::target_path(&p, paths, path).px(u(4.)).py(u(2.)).bg(p.well).id("delete-worktree-path").tip(
                 paths.is_guest() && ui::tips_on(window),
                 &p,
-                vec![path.clone().into()],
+                vec![paths.full_display(path).into_owned().into()],
             ));
         }
         if !lines.is_empty() {

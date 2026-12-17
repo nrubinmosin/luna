@@ -56,7 +56,12 @@ fn create_in(volume: &Path, parent: &Path, parent_id: &str, name: &str) -> Resul
             format!("Could not create the folder: {e}")
         }
     })?;
-    if !open_browsed(volume, parent).is_ok_and(|current| current.same_directory(&held)) {
+    confirm_created_parent(volume, parent, &held)
+}
+
+#[cfg(target_os = "linux")]
+fn confirm_created_parent(volume: &Path, parent: &Path, held: &crate::held::Dir) -> Result<(), String> {
+    if !open_browsed(volume, parent).is_ok_and(|current| current.same_directory(held)) {
         return Err("The folder was created, but its parent moved. Open the parent again to select it.".into());
     }
     Ok(())
@@ -207,10 +212,20 @@ mod tests {
         fs::create_dir_all(&parent).unwrap();
         fs::create_dir(&outside).unwrap();
         let held = open_browsed(home.path(), &parent).unwrap();
+        confirm_created_parent(home.path(), &parent, &held).unwrap();
         fs::rename(&parent, &moved).unwrap();
         symlink(&outside, &parent).unwrap();
         held.create_directory("new").unwrap();
         assert!(moved.join("new").is_dir());
         assert!(!outside.join("new").exists());
+        let error = confirm_created_parent(home.path(), &parent, &held).unwrap_err();
+        assert!(error.contains("its parent moved"));
+    }
+
+    #[test]
+    fn the_browser_refuses_to_cross_a_mount_other_than_projects() {
+        // /proc is a real mount on the Linux runners. No mounted test fixture is needed.
+        let Err(error) = open_browsed(Path::new("/"), Path::new("/proc")) else { panic!("browser crossed into /proc") };
+        assert_eq!(error, "The browser cannot cross to another filesystem");
     }
 }

@@ -950,7 +950,7 @@ impl LibraryPanel {
                     .child(ui::well(p, ui::target_path(p, self.scope_host.session_paths(), &o.root)).flex_1().id("lib-root").tip(
                         self.tips,
                         p,
-                        vec![o.root.clone().into()],
+                        vec![self.scope_host.session_paths().full_display(&o.root).into_owned().into()],
                     ))
                     .child(ui::button(
                         "lib-open",
@@ -980,7 +980,7 @@ impl LibraryPanel {
                 self.short_text_tipped(
                     "lib-source-problem",
                     self.scope_host.session_paths().display_message(problem).into_owned(),
-                    problem.clone().into(),
+                    self.scope_host.session_paths().full_display(problem).into_owned().into(),
                     Some(p.error),
                     p,
                 )
@@ -1100,12 +1100,14 @@ impl LibraryPanel {
             v.show_problems = false;
             cx.notify();
         });
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(u(5.))
-            .p(u(10.))
-            .children(self.problems(o, error, sync).into_iter().map(|problem| ui::alert(p, Tone::Attention, problem)));
+        let paths = self.scope_host.session_paths();
+        let body = div().flex().flex_col().gap(u(5.)).p(u(10.)).children(self.problems(o, error, sync).into_iter().enumerate().map(
+            |(i, problem)| {
+                ui::alert(p, Tone::Attention, paths.display_message(&problem).into_owned())
+                    .id(SharedString::from(format!("lib-layout-problem-{i}")))
+                    .tip(self.tips && paths.is_guest(), p, vec![paths.full_display(&problem).into_owned().into()])
+            },
+        ));
         self.sheet("lib-problem-list", "Layout problems", body, close, p)
     }
 
@@ -1411,7 +1413,7 @@ impl LibraryPanel {
                                     self.short_text_tipped(
                                         "lib-editor-path",
                                         paths.display(&path).into_owned(),
-                                        path.into(),
+                                        paths.full_display(&path).into_owned().into(),
                                         Some(p.text_dim),
                                         p,
                                     )

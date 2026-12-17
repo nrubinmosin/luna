@@ -2881,6 +2881,8 @@ impl Workspace {
             } else if let Some(prompt) = meta.first_prompt.as_deref() {
                 changed |= self.state.set_name(id, prompt, NameSource::Prompt);
             }
+            let paths = self.state.session_paths;
+            let cwd = meta.cwd.filter(|cwd| paths.valid_reported_cwd(cwd));
             let live = Live {
                 context: meta.context,
                 context_auto_compact: meta.context_auto_compact,
@@ -2888,7 +2890,7 @@ impl Workspace {
                 draft: meta.draft,
                 held: meta.held,
                 prompt_hidden: meta.prompt_hidden,
-                cwd: meta.cwd.clone(),
+                cwd: cwd.clone(),
             };
             if self.live.get(id) != Some(&live) {
                 self.live.insert(id.clone(), live);
@@ -2918,14 +2920,13 @@ impl Workspace {
                     cx,
                 );
             }
-            let paths = self.state.session_paths;
             let c = self.state.find_mut(id).expect("found");
             if next != c.status {
                 c.status = next;
                 changed = true;
             }
             // Where the CLI's own worktree is, to resume in.
-            if let Some(cwd) = meta.cwd.filter(|cwd| is_worktree(paths, chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
+            if let Some(cwd) = cwd.filter(|cwd| is_worktree(paths, chat.provider, cwd) && c.worktree_path.as_ref() != Some(cwd)) {
                 c.worktree_path = Some(cwd);
                 changed = true;
             }

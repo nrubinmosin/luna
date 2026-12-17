@@ -19,7 +19,6 @@ mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 mod docker_guard;
-
 pub(crate) mod environment_remove;
 pub mod held;
 pub(crate) mod helpers;
@@ -570,11 +569,7 @@ impl Render for DialogLayer {
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        if matches!(open, Dialog::DockerGuard(_) | Dialog::Crash(_) | Dialog::Held(_)) {
-            layer.into_any_element()
-        } else {
-            crate::motion::fade_in(open.name(), layer)
-        }
+        crate::motion::fade_in(open.name(), layer)
     }
 }
 

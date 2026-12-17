@@ -99,7 +99,7 @@ fn label(id: impl Into<SharedString>, p: &Palette, text: impl Into<SharedString>
 }
 
 fn path_label(id: &'static str, p: &Palette, paths: crate::SessionPaths, path: &str, tips: bool) -> Stateful<Div> {
-    ui::target_path(p, paths, path).id(id).tip(tips, p, vec![path.to_owned().into()])
+    ui::target_path(p, paths, path).id(id).tip(tips, p, vec![paths.full_display(path).into_owned().into()])
 }
 
 /// One usage window: what it is, how full (0 to 1), when it resets.

@@ -428,7 +428,7 @@ fn notice(p: &crate::theme::Palette, models: &Models, n: StateNotice, tips: bool
         .py(u(3.))
         .bg(crate::kit::bar(p.attention))
         .text_color(p.on_status)
-        .tip(tips && shown != n.text, p, vec![n.text.into()])
+        .tip(tips && shown != n.text, p, vec![paths.full_display(&n.text).into_owned().into()])
         .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(shown))
         .children(n.retry.then(|| action("retry", "Retry")))
         .children(n.ok.then(|| action("ok", "OK")))
