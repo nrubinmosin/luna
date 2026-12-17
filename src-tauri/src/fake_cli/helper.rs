@@ -181,6 +181,10 @@ fn codex_stream_with_args(account: &Path, cwd: &Path, args: &[String], input: im
 
 fn fixture_reply(provider: Provider, args: &[String], cwd: &Path, prompt: &str) -> Result<String> {
     #[cfg(target_os = "linux")]
+    if prompt.lines().any(|line| line.trim() == "acceptance-tools-path") {
+        interactive::environment_tools(cwd)?;
+    }
+    #[cfg(target_os = "linux")]
     if let Some(fixture) = prompt.lines().map(str::trim).find(|line| matches!(*line, "guard-fixture" | "guard-retry" | "guard-replay")) {
         if std::env::var_os("LUNA_MCP_TOKEN").is_some() {
             return Err("the fake guard helper must not have a Luna MCP token".into());

@@ -19,6 +19,11 @@ const GIT_RUN_FOR: Duration = Duration::from_secs(3);
 fn git_executable() -> Option<&'static Path> {
     static GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
     GIT.get_or_init(|| {
+        // Guest tools installed in the home volume must stay out of the
+        // core's executable discovery even when the image's Git is missing.
+        if crate::core_volume::root().is_some() {
+            return Some(PathBuf::from("/usr/bin/git"));
+        }
         let path = std::env::var_os("PATH")?;
         let name = if cfg!(windows) { "git.exe" } else { "git" };
         // Only absolute PATH entries. In particular, do not use Windows'

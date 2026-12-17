@@ -175,6 +175,10 @@ fn spawn_helper(parent: &str, provider: Provider, prompt: &str) -> Result<String
 }
 
 pub(crate) fn helper_turn_finishes_once(parent: &str, provider: Provider) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if crate::core_volume::root().is_some_and(|r| r.join(".luna/acceptance-fixture").is_file()) {
+        helper_reply(parent, provider, "acceptance-tools-path", ANSWER)?;
+    }
     let edit =
         provider == Provider::Claude && crate::core_volume::root().is_some_and(|r| r.join("library/skills/acceptance-review").is_dir());
     helper_reply(parent, provider, if edit { "acceptance-library-edit" } else { "fake helper turn" }, ANSWER).map(|_| ())

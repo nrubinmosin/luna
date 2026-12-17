@@ -611,6 +611,17 @@ function Invoke-AcceptanceChats {
     $chats = @(Observe @{ op = 'list' } | Sort-Object provider)
     if ($chats.Count -ne 2 -or $chats[0].provider -cne 'claude' -or $chats[1].provider -cne 'codex' -or
         !$chats[0].pid -or !$chats[1].pid -or $chats[0].pid -eq $chats[1].pid) { throw 'Missing distinct guest chat PIDs' }
+    $node = Join-Path $stage 'tools-node.tar.xz'
+    $guestNode = "$root/projects/tools-node.tar.xz"
+    try {
+        Save-EnvImageTestNode $node | Out-Null
+        Docker-Checked @('cp', $node, "${id}:$guestNode") 60 | Out-Null
+        $toolsTest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'env-image-tools.test.sh') -Raw
+        Guest @('/bin/sh', '-c', $toolsTest, 'tools-test', 'setup-path', $guestNode) 60 | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $node -ErrorAction SilentlyContinue
+        Guest @('/usr/bin/rm', '-f', '--', $guestNode) | Out-Null
+    }
     # Keep both panes on the board through reattachment so each is laid out
     # and can receive its own repaint resize when the target comes back.
     Drive @('put 1 1', 'put 2 2')
@@ -636,6 +647,8 @@ function Invoke-AcceptanceChats {
         # the previous turn's end during the wait and signal a dropped call.
         Observe @{ op = 'helper'; id = $chat.id } 40 | Out-Null
         Record-Acceptance "$($chat.provider)HelperTurn"
+        Type-Chat $row 'acceptance-tools-path'
+        Until 'guest chat tool PATH' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-TOOLS-PATH' }).screen }
         $fingerprints += @{ provider = $chat.provider; pid = $chat.pid; chat = $chat.id; conversation = $seen.conversation }
         $marker = New-AcceptanceMarker
         $markers += "LUNA-FAKE-SCROLL $($chat.id)"

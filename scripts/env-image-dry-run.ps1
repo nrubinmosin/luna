@@ -12,7 +12,9 @@ $tag = "env-luna:$name"
 $work = New-Item -ItemType Directory -Path (Join-Path $Out $name)
 $metadata = Join-Path $work.FullName 'metadata.json'
 $manifest = Join-Path $work.FullName $EnvImageAsset
+$sbom = Join-Path $work.FullName 'environment-image.spdx.json'
 $badContext = Join-Path $work.FullName 'bad-snapshot'
+$recipeFiles = @('Dockerfile', 'entrypoint.sh', 'init-volume.sh', 'install-core.sh', 'install-tools.sh', 'inrelease.sha256')
 $id = $null
 try {
     $build = @('buildx', 'build', '--platform', $EnvImagePlatform, '--provenance=false', '--sbom=false', '--load',
@@ -32,9 +34,10 @@ try {
         ($local.Contains('Descriptor') -and $local.Descriptor.digest -cne $digest)) {
         throw 'The attestation subject is not the loaded platform manifest'
     }
-    Test-EnvImageRecipe $tag $name
+    Test-EnvImageRecipe $tag $name $work.FullName
     & "$PSScriptRoot/env-image-manifest.ps1" -Tag env-v1 -Digest $digest -MinLuna $MinLuna -Out $manifest -Throwaway -OpenSsl $OpenSsl
     if (!$RecipeOnly) {
+        & "$PSScriptRoot/env-image-sbom.ps1" -Reference $tag -Out $sbom
         # This public OCI fixture was attested by its own release workflow.
         # Use the same Sigstore and subject checks as signing, but never run
         # the fixture image or give its issuer access to the release key.
@@ -47,7 +50,7 @@ try {
         # pinned one. Simulate that mismatch against the real APT build.
         New-Item -ItemType Directory -Path $badContext | Out-Null
         $recipe = "$PSScriptRoot/../docker/env-luna"
-        foreach ($file in @('Dockerfile', 'entrypoint.sh', 'init-volume.sh', 'install-core.sh', 'inrelease.sha256')) {
+        foreach ($file in $recipeFiles) {
             Copy-Item -LiteralPath (Join-Path $recipe $file) -Destination $badContext
         }
         $pins = Join-Path $badContext 'inrelease.sha256'
@@ -69,9 +72,9 @@ try {
             if ($LASTEXITCODE) { Write-Warning "Left Docker image $tag ($id)" }
         } else { Write-Warning "Did not remove unconfirmed Docker image $tag ($id)" }
     }
-    Remove-Item -LiteralPath $metadata, $manifest -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $metadata, $manifest, $sbom -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $badContext) {
-        foreach ($file in @('Dockerfile', 'entrypoint.sh', 'init-volume.sh', 'install-core.sh', 'inrelease.sha256')) {
+        foreach ($file in $recipeFiles) {
             Remove-Item -LiteralPath (Join-Path $badContext $file) -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $badContext
