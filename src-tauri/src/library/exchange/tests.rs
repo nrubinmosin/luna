@@ -73,6 +73,14 @@ fn mcp_library_host_proposal_is_durable_and_reviewed_with_its_source_and_reason(
     assert!(!skill.join("remove").exists());
     assert_eq!(fs::read_to_string(skill.join("SKILL.md")).unwrap(), "updated");
     assert!(queue.acks.is_empty());
+
+    let updated = snapshot(&pc);
+    let change = tools::Change::parse(&json!({"key":"skills/demo","base":updated.hashes["skills/demo"],"action":"delete"})).unwrap();
+    let id = queue.stage_local(&vault, change.edit(&updated, author()).unwrap()).unwrap();
+    assert!(skill.is_dir());
+    let shown = rows(&queue, &vault, &pc);
+    assert!(queue.decide(&pc.dirs, &vault, &id, shown[0]["view"].as_str().unwrap(), true).unwrap());
+    assert!(!skill.exists());
 }
 
 #[test]

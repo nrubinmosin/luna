@@ -25,6 +25,7 @@ const MAX_FILE: usize = 1 << 20;
 const MAX_ITEM: usize = 2 << 20;
 const MAX_SOURCE: usize = 4 << 20;
 pub(crate) const MAX_WIRE: usize = 7 << 20;
+const MAX_INVENTORY_WIRE: usize = MAX_WIRE - 512 * 1024;
 const MAX_ITEMS: usize = 512;
 const PAGE: usize = 128;
 const MAX_FILES: usize = 4096;
@@ -41,6 +42,9 @@ fn hash(value: &impl Serialize) -> String {
 }
 fn digest(content: Option<&Content>) -> String {
     content.map(hash).unwrap_or_default()
+}
+fn item_wire_size(key: &str, content: &Content) -> Result<usize> {
+    Ok(serde_json::to_vec(content)?.len() + key.len() * 2 + 100)
 }
 fn portable(part: &str) -> Result<()> {
     let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();

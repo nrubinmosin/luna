@@ -23,11 +23,15 @@ pub(crate) fn list() -> std::result::Result<Value, String> {
 fn list_at(dirs: &Dirs) -> Result<Value> {
     let (_, current, excluded) = read_source(dirs)?;
     let settings = crate::settings::get().library;
+    let guest = crate::core_volume::root().is_some();
     #[cfg(target_os = "linux")]
-    let pending = if crate::core_volume::root().is_some() { guest::pending_keys(dirs, &current)? } else { host::pending_keys(dirs)? };
+    let pending = if guest { guest::pending_keys(dirs, &current)? } else { host::pending_keys(dirs)? };
     #[cfg(not(target_os = "linux"))]
     let pending = host::pending_keys(dirs)?;
-    let keys: BTreeSet<_> = current.hashes.keys().chain(excluded.keys()).chain(&pending).collect();
+    let mut keys: BTreeSet<_> = current.hashes.keys().chain(excluded.keys()).collect();
+    if !guest {
+        keys.extend(&pending);
+    }
     let rows = keys
         .into_iter()
         .map(|key| {
@@ -47,8 +51,10 @@ fn list_at(dirs: &Dirs) -> Result<Value> {
                 },
                 _ => vec![],
             };
+            let (shown_key, shown_name) =
+                if item(key).is_ok() { (key.to_string(), name.to_string()) } else { (host::escaped(key), host::escaped(name)) };
             let mut row = json!({
-                "key":key, "kind":kind, "name":name,
+                "key":shown_key, "kind":kind, "name":shown_name,
                 "roles":roles, "version":current.hashes.get(key), "pending":pending.contains(key)
             });
             if let Some(reason) = excluded.get(key) {
@@ -208,7 +214,12 @@ impl Change {
         } else {
             expected.remove(&key);
         }
-        Manifest::from_items(current.source.clone(), expected).validate()?;
+        let expected = Manifest::from_items(current.source.clone(), expected);
+        expected.validate()?;
+        let wire = expected.items.iter().try_fold(0, |total, (key, part)| -> Result<_> { Ok(total + item_wire_size(key, part)?) })?;
+        if wire > MAX_INVENTORY_WIRE {
+            return Err("The proposal would exceed the Library snapshot limit.".into());
+        }
         let op = Operation {
             id: crate::secret::random_hex(16),
             source: current.source.clone(),
@@ -269,6 +280,8 @@ mod tests {
         assert!(Change::parse(&collision).unwrap().edit(&current, author.clone()).is_err());
         assert!(Change::parse(&args("skills/demo", "notes.md")).unwrap().edit(&current, author).is_err());
         assert!(Change::parse(&json!({"key":"skills/demo","action":"write","files":[{"path":"SKILL.md"}]})).is_err());
+        let too_long = json!({"key":"skills/demo","action":"write","files":[{"path":"SKILL.md","text":"ok"}],"why":"é".repeat(501)});
+        assert_eq!(propose("test", &too_long).unwrap_err(), "`why` takes at most 500 characters");
     }
 
     #[test]

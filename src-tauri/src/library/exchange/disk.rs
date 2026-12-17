@@ -425,11 +425,11 @@ pub(super) fn inventory(root: &Dir, source: String) -> Result<(Manifest, BTreeMa
                 budget.one(&dir, &key).ok().flatten()
             };
             if let Some(content) = content {
-                let size = serde_json::to_vec(&content)?.len() + key.len() * 2 + 100;
+                let size = item_wire_size(&key, &content)?;
                 if items.len() < MAX_ITEMS
                     && total + budget.bytes <= MAX_SOURCE
                     && count + budget.files <= MAX_FILES
-                    && wire + size <= MAX_WIRE - 512 * 1024
+                    && wire + size <= MAX_INVENTORY_WIRE
                 {
                     total += budget.bytes;
                     count += budget.files;
