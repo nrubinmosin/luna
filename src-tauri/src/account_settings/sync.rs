@@ -85,7 +85,7 @@ pub(super) fn codex_copy(parent: &str, child: &DocumentMut) -> Result<String, St
         ("", _) => kept,
         (text, _) => format!("{text}\n\n{}", kept.trim_start()),
     };
-    text.parse::<DocumentMut>().map_err(|e| format!("the copy would not be valid TOML, so nothing is written: {e}"))?;
+    check_config(Provider::Codex, &text)?;
     Ok(text)
 }
 
@@ -187,14 +187,12 @@ fn report_sync(provider: Provider, parent: &str, report: &SyncReport) {
     }
 }
 
-// Exercise snapshot invalidation between enumeration and admission with
-// a local source and destination. Production guests have no parent.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest(volume: &Path, provider: Provider, parent_name: &str) -> Result<SyncReport, String> {
     sync_guest_seeing(volume, provider, parent_name, |_| ())
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest_seeing(
     volume: &Path,
     provider: Provider,
@@ -204,7 +202,7 @@ fn sync_guest_seeing(
     sync_guest_identifying(volume, provider, parent_name, before_copy, crate::accounts::guest_sync::identity)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest_identifying(
     volume: &Path,
     provider: Provider,
@@ -215,7 +213,7 @@ fn sync_guest_identifying(
     sync_guest_watching(volume, provider, parent_name, before_copy, identify, crate::accounts::guest_sync::Watch::new)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 fn sync_guest_watching(
     volume: &Path,
     provider: Provider,
@@ -255,6 +253,9 @@ fn sync_guest_watching(
         let a = &account.info;
         before_copy(a);
         let mut copy = || -> Result<(), String> {
+            if crate::background::blocks_guest_account(&a.path) {
+                return Err("A previous helper exit is unconfirmed".into());
+            }
             let _held = sync_gate(provider, &a.path)?;
             let _editing = editing()?;
             // Only trust the usage hold after confirming that both names still
@@ -293,16 +294,26 @@ fn sync_guest_watching(
     Ok(report)
 }
 
-fn local_parents() -> Result<(), String> {
-    if crate::core_volume::root().is_some() {
-        return Err("Manage account settings templates on This PC.".into());
+pub fn sync_settings_now(provider: Provider) -> Result<SyncReport, String> {
+    require_two(provider)?;
+    #[cfg(target_os = "linux")]
+    if let Some(volume) = crate::core_volume::root() {
+        let state = settings_sync_state();
+        let name = match provider {
+            Provider::Claude => state.claude,
+            Provider::Codex => state.codex,
+        }
+        .ok_or("No parent account chosen")?;
+        return sync_guest(volume, provider, &name);
     }
-    Ok(())
+    sync(provider)
 }
 
-pub fn sync_settings_now(provider: Provider) -> Result<SyncReport, String> {
-    local_parents()?;
-    sync(provider)
+fn require_two(provider: Provider) -> Result<(), String> {
+    if crate::accounts::list_accounts()?.iter().filter(|a| a.provider == provider).count() < 2 {
+        return Err("Add a second account of this provider first".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -319,9 +330,12 @@ pub fn settings_sync_state() -> SyncState {
 }
 
 pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result<SyncState, String> {
-    local_parents()?;
     if let Some(name) = &parent {
         crate::accounts::validate_name(name)?;
+        require_two(provider)?;
+        if !crate::accounts::list_accounts()?.iter().any(|a| a.provider == provider && a.name == *name) {
+            return Err("The parent account is gone".into());
+        }
     }
     crate::settings::update(|s| match provider {
         Provider::Claude => s.settings_parents.claude = parent,
@@ -331,7 +345,6 @@ pub fn set_settings_parent(provider: Provider, parent: Option<String>) -> Result
 }
 
 pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
-    local_parents()?;
     crate::settings::update(|s| s.settings_sync_on_start = on)?;
     Ok(settings_sync_state())
 }
@@ -339,10 +352,11 @@ pub fn set_settings_sync_on_start(on: bool) -> Result<SyncState, String> {
 /// Once per core, off the startup path: a parent's settings onto the rest,
 /// for each provider that has a parent. The core knows which accounts are in use.
 pub fn sync_on_start() {
-    if local_parents().is_err() || !crate::settings::get().settings_sync_on_start {
+    if !crate::settings::get().settings_sync_on_start {
         return;
     }
     std::thread::spawn(|| {
+        let Ok(_admission) = crate::environments::update::guest_command() else { return };
         let s = crate::settings::get();
         for (provider, parent) in [(Provider::Claude, &s.settings_parents.claude), (Provider::Codex, &s.settings_parents.codex)] {
             if parent.is_some() {

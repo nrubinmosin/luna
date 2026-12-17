@@ -108,6 +108,7 @@ pub mod cmd {
     /// `{ provider, name }`: `{ path, id }`, the folder the Delete... question
     /// names.
     pub const ACCOUNT_IDENTITY: &str = "account_identity";
+    pub const ACCOUNT_SETTINGS_PASTE: &str = "account_settings_paste";
     pub const EDIT_ACCOUNT_IDENTITY: &str = "edit_account_identity";
     pub const READ_ACCOUNT_CONFIG: &str = "read_account_config";
     pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
@@ -200,6 +201,7 @@ pub mod cmd {
         RENAME_ACCOUNT,
         ACCOUNT_IDENTITY,
         EDIT_ACCOUNT_IDENTITY,
+        ACCOUNT_SETTINGS_PASTE,
         READ_ACCOUNT_CONFIG,
         CHECK_ACCOUNT_CONFIG,
         FORMAT_ACCOUNT_CONFIG,
@@ -900,6 +902,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.edit_nth(i, window, cx));
             true
         }
+        ("paste-settings", Some(Open::Accounts(v))) => v.update(cx, |v, cx| v.paste_drive(rest, window, cx)),
         ("config", Some(Open::Accounts(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))

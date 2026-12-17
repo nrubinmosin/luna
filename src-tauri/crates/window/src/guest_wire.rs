@@ -71,9 +71,56 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
     if !within(value, &mut 64_000) {
         return false;
     }
+    reply_shape(name, value).unwrap_or(false)
+}
+
+pub fn has_reply_shape(name: &str) -> bool {
+    reply_shape(name, &Value::Null).is_some()
+}
+
+pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
+    use crate::settings_paste::*;
+    if action == "select" {
+        return value.as_str().is_some_and(|text| !text.is_empty() && text.len() <= MAX_PATCH);
+    }
+    if !within(value, &mut { MAX_REPLY / 2 }) || value.to_string().len() > MAX_REPLY {
+        return false;
+    }
+    let valid_rows = |keys: Vec<&Key>| {
+        keys.len() <= MAX_ROWS
+            && keys.iter().all(|key| valid_key(key))
+            && keys.iter().copied().collect::<std::collections::BTreeSet<_>>().len() == keys.len()
+    };
+    match action {
+        "beforeLogin" | "afterLogin" => value.is_boolean(),
+        "preview" | "current" => Preview::deserialize(value).is_ok_and(|v| {
+            v.revision.as_deref().is_none_or(hash)
+                && (v.rows.is_empty() || v.revision.is_some())
+                && valid_rows(v.rows.iter().map(|r| &r.key).collect())
+                && v.rows.iter().all(|row| {
+                    row.value.as_ref().is_none_or(|value| {
+                        !row.empty_table
+                            && row.unavailable.is_none()
+                            && bounded_value(&value.data)
+                            && value.toml.as_ref().is_none_or(|text| text.len() <= 2 * MAX_VALUE)
+                    })
+                })
+        }),
+        "apply" => Written::deserialize(value).is_ok_and(|v| match v {
+            Written::Saved { revision, durability_error, .. } => {
+                hash(&revision) && durability_error.as_ref().is_none_or(|s| s.len() <= 4096)
+            }
+            Written::Conflict { revision } => revision.is_none(),
+            Written::CommentLoss { key } => valid_key(&key),
+        }),
+        _ => false,
+    }
+}
+
+fn reply_shape(name: &str, value: &Value) -> Option<bool> {
     use crate::{accounts, dialogs, dto, library};
     use dialogs::{choice, helpers, rows};
-    match name {
+    Some(match name {
         "ensure_claude_session" | "ensure_codex_session" => crate::term::valid_guest_attachment(value),
         "sessions_meta" => typed::<Vec<workspace::Look>>(value),
         "session_properties" => typed::<Option<dto::SessionProperties>>(value),
@@ -119,7 +166,24 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         "format_account_config" => value.is_string(),
         "account_limits" => typed::<Option<crate::status::dto::ClaudeLimits>>(value),
         "codex_limits" => typed::<Option<crate::status::dto::CodexLimits>>(value),
-        "settings_sync_state" => typed::<accounts::SyncState>(value),
+        "settings_sync_state" | "set_settings_parent" | "set_settings_sync_on_start" => value.as_object().is_some_and(|o| {
+            o.len() == 3
+                && o.get("onStart").is_some_and(Value::is_boolean)
+                && ["claude", "codex"].into_iter().all(|key| {
+                    o.get(key).is_some_and(|value| value.is_null() || value.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 256))
+                })
+        }),
+        "sync_settings_now" => value.as_object().is_some_and(|o| {
+            o.len() == 2
+                && ["synced", "failed"].into_iter().all(|key| {
+                    o.get(key).and_then(Value::as_array).is_some_and(|rows| {
+                        rows.len() <= 4096 && rows.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 4096))
+                    })
+                })
+        }),
+        "account_settings_paste" => {
+            ["beforeLogin", "preview", "current", "select", "apply"].into_iter().any(|action| valid_paste_reply(action, value))
+        }
         "helper_settings" | "set_max_helpers" | "set_delegate_auto_compact_tokens" => typed::<settings::HelperSettings>(value),
         "agent_blocked_accounts" => typed::<Vec<String>>(value),
         "copy_on_select" | "set_copy_on_select" => {
@@ -156,8 +220,8 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
         | "claude_trust_folder"
         | "docker_guard_answer"
         | "cli_update_now" => value.is_null(),
-        _ => false,
-    }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -184,6 +248,21 @@ mod tests {
     }
 
     #[test]
+    fn guest_paste_rejects_mismatched_actions_and_unbounded_rows() {
+        use serde_json::json;
+        let row = |data: Value| json!({"key":["k"],"value":{"data":data},"empty_table":false});
+        let preview = |rows| json!({"revision":"a".repeat(64),"rows":rows});
+        assert!(valid_paste_reply("preview", &preview(vec![row(Value::Null)])));
+        assert!(!valid_paste_reply("select", &preview(vec![row(Value::Null)])));
+        assert!(!valid_paste_reply("preview", &preview(vec![row(Value::Null), row(Value::Null)])));
+        assert!(!valid_paste_reply("preview", &preview(vec![row(json!("a".repeat(crate::settings_paste::MAX_VALUE + 1)))])));
+        let rows: Vec<_> = (0..=crate::settings_paste::MAX_ROWS).map(|i| json!({"key":[i.to_string()],"empty_table":false})).collect();
+        assert!(!valid_paste_reply("preview", &preview(rows)));
+        assert!(!valid_paste_reply("prepare", &json!({"seal":"a".repeat(64),"rows":[]})));
+        assert!(!valid_paste_reply("apply", &json!({"status":"conflict","revision":"fixture"})));
+    }
+
+    #[test]
     fn guest_replies_do_not_change_shape_or_admit_desktop_actions() {
         let valid = serde_json::json!({"path":"/work","parent":"/","entries":["Project"],"next":null});
         assert!(valid_reply("folder_children", &valid));
@@ -192,16 +271,9 @@ mod tests {
         assert!(!valid_reply("power_state", &Value::Null));
         assert!(valid_reply("rename_account", &serde_json::json!({"refused":"account in use"})));
         assert!(!valid_reply("rename_account", &serde_json::json!({"refused":"no","name":"wrong"})));
-        for command in [
-            "set_agent_account",
-            "set_settings_parent",
-            "set_settings_sync_on_start",
-            "sync_settings_now",
-            "library_set_accounts",
-            "library_set_audience",
-            "library_set_folder_skill",
-            "library_set_instructions",
-        ] {
+        for command in
+            ["set_agent_account", "library_set_accounts", "library_set_audience", "library_set_folder_skill", "library_set_instructions"]
+        {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
             assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
         }

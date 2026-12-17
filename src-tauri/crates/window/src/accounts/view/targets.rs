@@ -5,7 +5,7 @@ use crate::kit::Tipped;
 use crate::{Targets, dto::LinkState, identity::Target, panels::Open};
 use gpui::App;
 
-fn connected(models: &Models, cx: &App) -> bool {
+pub(super) fn connected(models: &Models, cx: &App) -> bool {
     models.core.read(cx).link().state == LinkState::Up
         && models.host.attachment_current()
         && crate::target_models(&models.host.binding().target, cx).is_some_and(|m| m.workspace == models.workspace)
@@ -33,6 +33,7 @@ impl AccountsPanel {
             self.cancel_login(cx);
         }
         self.displayed_on = None;
+        self.paste_offer = None;
         self.renaming = None;
         self.deleting = None;
         self.choice = None;
@@ -49,7 +50,7 @@ impl AccountsPanel {
     }
 
     fn choose(&mut self, models: Models, window: &mut Window, cx: &mut Context<Self>) {
-        if self.belongs_to(&models) || !connected(&models, cx) || self.editor.is_some() {
+        if self.belongs_to(&models) || !connected(&models, cx) || self.editor.is_some() || self.paste.is_some() {
             return;
         }
         let Some(layer) = self.layer.upgrade() else { return };
