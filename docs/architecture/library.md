@@ -723,6 +723,8 @@ The native core rechecks the view under the Library lock. Only the
 matching window's coordinator operation can accept or reject. A tool
 request expires after 120 seconds without deciding the edit. Listing
 opens existing data read-only and inspects just the requested items.
+This PC's coordinator serves Library Review even when Docker
+environments are unavailable.
 An excluded item gets its own diagnostic and cannot be accepted.
 Other items stay reviewable.
 

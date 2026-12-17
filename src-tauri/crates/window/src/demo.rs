@@ -46,7 +46,9 @@ pub struct FakeHost {
 
 impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
-        Arc::new(FakeHost::default())
+        let host = Arc::new(FakeHost::default());
+        host.answer(crate::panels::cmd::LIBRARY_INBOX, json!([]));
+        host
     }
 
     pub fn session_paths_as(&self, paths: crate::SessionPaths) {
