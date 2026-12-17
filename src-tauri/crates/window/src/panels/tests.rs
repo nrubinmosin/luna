@@ -2301,3 +2301,20 @@ fn library_review_decides_only_the_shown_edit_after_a_window_action(cx: &mut Tes
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":"a","view":"the-shown-version","accept":true})]);
 }
+
+#[gpui::test]
+fn library_review_click_after_a_swap_never_sends_a_decision(cx: &mut TestAppContext) {
+    let first = json!({"id":"first","target":"work","item":"skills/one","view":"shown","diff":"+ first"});
+    let mut f = open_as(cx, |host| host.answer(cmd::LIBRARY_INBOX, json!([first])));
+    let lib = f.library();
+    f.cx.run_until_parked();
+    lib.update(f.cx, |v, cx| v.show_incoming(cx));
+    f.host.answer(
+        cmd::LIBRARY_INBOX,
+        json!([{"id":"replacement","target":"work","item":"skills/one","view":"different","diff":"+ replacement"}]),
+    );
+    assert!(f.mailbox.event(crate::event::LIBRARY_INCOMING, json!({})));
+    f.cx.run_until_parked();
+    lib.update(f.cx, |v, cx| assert!(!v.drive_accept("skills/one", cx)));
+    assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+}

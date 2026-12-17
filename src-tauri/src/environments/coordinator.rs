@@ -83,6 +83,12 @@ pub(crate) enum Operation {
     },
 }
 
+impl Operation {
+    fn allowed_on(&self, guest: bool, environments: bool) -> bool {
+        !guest && (environments || matches!(self, Self::LibraryInbox | Self::LibraryPage { .. } | Self::LibraryReview { .. }))
+    }
+}
+
 #[derive(Default)]
 struct State {
     generation: u64,
@@ -353,8 +359,8 @@ impl Connection {
     }
 
     pub(crate) fn dispatch(&self, args: Value) -> Result<Value, String> {
-        let op = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
-        if crate::core_volume::root().is_some() || !image::environments_enabled() {
+        let op: Operation = serde_json::from_value(args).map_err(|_| "bad arguments for Docker environments")?;
+        if !op.allowed_on(crate::core_volume::root().is_some(), image::environments_enabled()) {
             return Err("Docker environments require a This PC window connection.".into());
         }
         self.run(op)
@@ -812,6 +818,22 @@ fn create(name: EnvironmentName) -> Result<super::EnvironmentRecord, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_review_is_native_only_and_works_without_docker() {
+        for operation in [
+            Operation::LibraryInbox,
+            Operation::LibraryPage { id: "edit".into(), view: "view".into(), index: 0 },
+            Operation::LibraryReview { id: "edit".into(), view: "view".into(), accept: true },
+        ] {
+            assert!(operation.allowed_on(false, false));
+            assert!(!operation.allowed_on(true, true));
+        }
+        let docker = Operation::List { status: false, updates: false, refresh: None };
+        assert!(docker.allowed_on(false, true));
+        assert!(!docker.allowed_on(false, false));
+        assert!(!docker.allowed_on(true, true));
+    }
 
     #[test]
     fn explicit_quit_does_not_wait_for_unknown_guests() {

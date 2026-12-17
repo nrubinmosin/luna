@@ -46,7 +46,9 @@ pub struct FakeHost {
 
 impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
-        Arc::new(FakeHost::default())
+        let host = Arc::new(FakeHost::default());
+        host.answer(crate::panels::cmd::LIBRARY_INBOX, json!([]));
+        host
     }
 
     pub fn session_paths_as(&self, paths: crate::SessionPaths) {
@@ -1021,6 +1023,8 @@ pub fn scenes() -> Vec<Scene> {
                         json!([
                             {"id":"1","target":"work","item":"skills/code-review","conflict":true,
                             "request":"notes requested Accept","view":"shown","ageSeconds":42,
+                            "authors":[{"session":"notes","why":"Give reviewers a way to reproduce the issue."},
+                                       {"session":"checks","why":"Record the tests that ran."}],"moreAuthors":2,"directEdits":true,
                             "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
                             {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."}
                         ]),

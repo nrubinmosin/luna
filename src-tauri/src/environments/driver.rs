@@ -159,6 +159,10 @@ impl Driver {
             .collect())
     }
 
+    pub(crate) fn library_targets() -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record.id.as_str().to_owned()).collect())
+    }
+
     pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
         self.provision(name, image, || core.bytes_for_copy())
     }
