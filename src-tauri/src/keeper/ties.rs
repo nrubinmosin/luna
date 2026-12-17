@@ -689,7 +689,7 @@ mod tests {
         let path = PathBuf::from(format!("/proc/{other}"));
         let core = std::env::current_exe().unwrap();
         let refusal = crate::environments::update::inspect_guest_process(other, &path, &core, "", &mut None).unwrap_err();
-        assert!(refusal.contains("still has work running"));
+        assert!(refusal.contains("A process outside Luna's sessions is still running: sleep."));
         assert!(unrelated.0.try_wait().unwrap().is_none(), "admission refuses without stopping the unrelated process");
 
         assert!(tie(&job, id), "a new tie after the aborted maintenance is admitted");

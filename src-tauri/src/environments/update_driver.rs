@@ -1,4 +1,5 @@
 use super::*;
+use crate::environments::control;
 use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::ipc::GuestIdentity;
 
@@ -77,8 +78,8 @@ impl Driver {
         self.update(target, &request, |_| {})
     }
 
-    pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool) -> Result<Vec<Row>, String> {
-        let root = crate::paths::data_dir();
+    pub(crate) fn update_rows(probe: Option<&(Self, String)>, checking: bool, only: Option<&EnvironmentId>) -> Result<Vec<Row>, String> {
+        let root = probe.map_or_else(crate::paths::data_dir, |(driver, _)| driver.root.clone());
         let entries = Store::snapshot(&root)?;
         let resume = (!cfg!(luna_test) && entries.iter().any(|e| !e.ready && !e.recovery))
             .then(|| image::ResumeImages::compiled(&root).ok())
@@ -87,6 +88,7 @@ impl Driver {
         let pinned = entries.iter().filter_map(|e| e.source().map(|(id, _)| id.clone())).collect::<Vec<_>>();
         Ok(entries
             .into_iter()
+            .filter(|e| if checking { only == Some(&e.record.id) } else { only.is_none_or(|id| id == &e.record.id) })
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
                 let (status, removable, forgettable) = lifecycle::status(&engine, &e, checking);
@@ -266,7 +268,7 @@ fn replace(
                 Ok(())
             },
         ) {
-            if why.contains("luna relay: maintenance refused: ") {
+            if control::maintenance_refused(&why) {
                 store.entry.update.as_mut().unwrap().phase = Phase::Planned;
                 store.save()?;
             }
@@ -533,7 +535,7 @@ fn stop_after(
         engine.call(&["exec", "-u", "agent", id, &exe, "relay-maintenance"], Input::None, Duration::from_secs(30)).map(drop)
     } else if state == Some(GuestState::Live) {
         let command = engine.control_command(entry)?;
-        let sealed = crate::environments::control::Link::connect(entry.record.id.clone(), command, None)?.seal()?;
+        let sealed = control::Link::connect(entry.record.id.clone(), command, None)?.seal_for_stop()?;
         checkpoint()?;
         sealed.stop()
     } else {
@@ -564,7 +566,7 @@ fn stop_after(
         if engine.existing(entry)? == State::Stopped {
             return Ok(());
         }
-        if admitted.as_ref().is_err_and(|e| e.contains("luna relay: maintenance refused: ")) || std::time::Instant::now() >= until {
+        if admitted.as_ref().is_err_and(|e| control::maintenance_refused(e)) || std::time::Instant::now() >= until {
             return admitted.and(Err("The idle environment did not stop.".into()));
         }
         std::thread::sleep(Duration::from_millis(100));

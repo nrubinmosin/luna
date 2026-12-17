@@ -359,7 +359,7 @@ function Invoke-Switch {
         if ($Case -in 'Update', 'EndToEnd') {
             Drive @('panel settings')
             Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
-            Drive @("environment update $name")
+            Drive @("environment update $name", 'environment-confirm yes')
             Expect-Drive 'environment state' 'still has work running' 120
             if ((Checkpoint).record.containerId -cne $id -or ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) {
                 throw 'Busy update changed the container or its running sessions'
@@ -395,7 +395,7 @@ function Invoke-Switch {
             foreach ($point in $failurePoints) {
                 [IO.File]::WriteAllText($interrupt, $point)
                 Wait-IdleUpdateFixture
-                Drive @("environment update $name")
+                Drive @("environment update $name", 'environment-confirm yes')
                 Expect-Drive 'environment state' "Interrupted at the $point checkpoint" 120
                 $rolledBack = Checkpoint
                 if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
@@ -413,7 +413,7 @@ function Invoke-Switch {
             if ($Case -ceq 'EndToEnd') {
                 $lastRefusal = (Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1).LineNumber
             }
-            Drive @("environment update $name")
+            Drive @("environment update $name", 'environment-confirm yes')
             Until 'verified replacement' {
                 if ($Case -ceq 'EndToEnd') {
                     $refusal = Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1

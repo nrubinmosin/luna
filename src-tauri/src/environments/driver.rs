@@ -410,6 +410,38 @@ impl Driver {
         RelayCommand { driver: self, id: id.clone(), container: container.into() }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn open_terminal(
+        &self,
+        id: &EnvironmentId,
+        container: &str,
+        admit: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.with_terminal_target(id, container, |id| {
+            admit()?;
+            self.docker.terminal(id)
+        })
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86_64")))]
+    fn with_terminal_target<T>(
+        &self,
+        id: &EnvironmentId,
+        container: &str,
+        launch: impl FnOnce(&str) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let relay = self.relay_command(id, container);
+        let changed = |why| match why {
+            RelayError::Changed => "The container changed. Check Settings again.".into(),
+            RelayError::Unavailable(why) => why,
+        };
+        let entry = relay.current().map_err(changed)?;
+        self.verify_running(&entry)?;
+        let _launch = Store::relay_gate(&self.root, id, true)?;
+        relay.current().map_err(changed)?;
+        launch(container)
+    }
+
     /// One explicit attachment on a running container may bring up its
     /// guest core. Retries of the UI transport never take this path.
     pub(in crate::environments) fn prepare<G>(
@@ -574,15 +606,19 @@ impl Driver {
     }
 
     fn relay_at_launch(&self, e: &Entry) -> Result<Command, String> {
-        let e = ready(e)?;
+        self.verify_running(e)?;
+        let (id, exe) = relay_target(e)?;
+        self.docker.command(&["exec", "-i", "-u", "agent", id, &exe, "relay-ui"])
+    }
+
+    fn verify_running(&self, e: &Entry) -> Result<(), String> {
+        ready(e)?;
         e.require_current()?;
         let engine = Engine::new(&self.docker)?;
         if engine.existing(e)? != State::Running {
             return Err("the Docker environment is stopped".into());
         }
-        let (id, exe) = relay_target(e)?;
-        engine.check_current()?;
-        self.docker.command(&["exec", "-i", "-u", "agent", id, &exe, "relay-ui"])
+        engine.check_current()
     }
 
     #[cfg(all(luna_test, windows))]

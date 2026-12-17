@@ -501,7 +501,7 @@ mod tests {
             ("library_set_folder_skill", json!({ "path": "C:/a/../b", "skill": "x", "accounts": null })),
             ("library_set_source", json!({ "path": "not/absolute" })),
             ("set_accounts_root", json!({ "path": "not/absolute" })),
-            ("set_codex_trusted_roots", json!({ "roots": ["/fine", "nope"] })),
+            ("edit_codex_trusted_root", json!({ "root": "nope", "add": true })),
             ("account_limits", json!({ "accountPath": "/not/an/account", "force": false })),
             ("codex_limits", json!({ "accountPath": "relative" })),
         ] {

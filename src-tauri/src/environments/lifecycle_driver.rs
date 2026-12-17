@@ -107,6 +107,19 @@ pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> 
     }
 }
 
+pub(in crate::environments) fn retry_status(status: &str, can_forget: bool) -> bool {
+    !can_forget
+        && matches!(
+            status,
+            "Checking"
+                | "Inspection in progress"
+                | "Engine unavailable"
+                | "Docker guest state could not be verified as stopped. Retry."
+                | "Docker resources could not be verified. Retry."
+                | "Docker guest is running. Check Docker Desktop and retry."
+        )
+}
+
 fn offline_forget(e: &Entry) -> bool {
     e.missing_receipt() && e.volume_created.is_none() && e.record.container_id.is_none() && e.seed_id.is_none() && e.update.is_none()
 }

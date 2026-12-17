@@ -252,7 +252,10 @@ impl NativeHost {
                 return Err("the core attachment changed".into());
             }
             if environments::handles(&what) {
-                if host.guest.is_some() || host.binding() != binding {
+                // A confirmed shutdown records a stale-link refusal in the
+                // registry. Its own admission still requires the captured revision.
+                let shutdown = matches!(what.as_str(), "environment_stop" | "environment_remove");
+                if host.guest.is_some() || (!shutdown && host.binding() != binding) {
                     return Err("Environment management requires the current This PC link.".into());
                 }
                 return crate::corelink::for_native_attachment(Some(revision), || {

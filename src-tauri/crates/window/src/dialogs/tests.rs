@@ -210,21 +210,146 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
     });
     d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
     d.settle();
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Checking"))));
-    d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
-    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkUpdates"], true);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["id"], "env");
     d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
     d.settle();
     assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows("Checking"))));
+    d.settle();
     assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows("Running"))));
     d.settle();
-    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
+    assert!(!d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
     d.cx.update(|window, cx| assert!(panels::drive("environment", "stop work", window, cx)));
     d.settle();
+    assert!(d.calls(cmd::ENVIRONMENT_STOP).is_empty());
+    d.drive("environment-confirm", "yes");
+    d.settle();
     assert_eq!(d.calls(cmd::ENVIRONMENT_STOP).len(), 1);
+}
+
+#[gpui::test]
+fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, Value::Null);
+        host.defer(cmd::ENVIRONMENT_LIST);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    let rows = |status| {
+        json!({"revision":3,"available":true,"canCreate":true,"environments":[
+            {"id":"env","name":"work","volume":"work-luna","status":status,"fingerprint":"shown"}
+        ]})
+    };
+    let mut catalog = rows("Checking");
+    catalog["environments"].as_array_mut().unwrap().push(json!({
+        "id":"retry", "name":"staging", "status":"Checking"
+    }));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(catalog)));
+    d.settle();
+    let calls = d.calls(cmd::ENVIRONMENT_LIST);
+    assert_eq!(calls[1]["id"], "env");
+    assert_eq!(calls[2]["id"], "retry");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Err("Timed out checking Docker".into())));
+    d.settle();
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["id"], "retry");
+    let mut retry = rows("Docker resources could not be verified. Retry.");
+    retry["environments"][0]["id"] = json!("retry");
+    retry["environments"][0]["statusRetry"] = json!(true);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(retry)));
+    d.settle();
+    let before = d.calls(cmd::ENVIRONMENT_LIST).len();
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).len(), before);
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["id"], "retry");
+    let mut settled = rows("Stopped");
+    settled["environments"][0]["id"] = json!("retry");
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(settled)));
+    d.settle();
+    assert!(d.calls(cmd::ENVIRONMENT_LIST).iter().any(|args| args["checkUpdates"] == true));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
+    d.host.defer(cmd::ENVIRONMENT_REMOVE);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
+    d.settle();
+    d.click("environment-confirm");
+    d.click("settings-close");
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_REMOVE).len(), 1);
+    d.cx.update(|_, cx| {
+        let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
+        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Pending("Removing..."))));
+    });
+    assert!(d.host.resolve(cmd::ENVIRONMENT_REMOVE, Err("Docker refused removal.".into())));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Docker refused removal."));
+    d.cx.update(|_, cx| {
+        let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
+        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, removal: true }) if reason == "Docker refused removal."));
+    });
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn trusted_folder_browser_writes_only_to_the_chosen_guest(cx: &mut TestAppContext) {
+    use crate::identity::{EnvironmentId, Target};
+    use crate::panels::{self, cmd};
+    let id = "b".repeat(32);
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":3,"available":true,"canCreate":true,"environments":[
+                {"id":id,"name":"work","status":"Checking","fingerprint":"shown"},
+                {"id":"a".repeat(32),"name":"offline","status":"Stopped","fingerprint":"stopped"}
+            ]}),
+        );
+    });
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from(id).unwrap());
+    guest.answer(crate::cmd::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":1}));
+    guest.answer(cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
+    guest.answer(
+        crate::cmd::FOLDER_CHILDREN,
+        json!({"path":"/home/agent/projects","parent":"/home/agent","entries":["repo"],"next":null,"id":"projects"}),
+    );
+    guest.answer(cmd::EDIT_CODEX_TRUSTED_ROOT, json!(["/home/agent/projects", "/home/agent/projects/repo"]));
+    guest.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    for (verb, value) in [("panel", "settings"), ("page", "agents"), ("environment", "trust-folder offline")] {
+        d.cx.update(|window, cx| assert!(panels::drive(verb, value, window, cx)));
+        d.settle();
+    }
+    assert!(!d.drawn("guest-folder-go"));
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "trust-folder work", window, cx)));
+    d.settle();
+    assert!(d.drawn("guest-folder-new"));
+    assert_eq!(guest.calls_of(cmd::TRUST_CODEX_HOOKS), [json!({})]);
+    assert_eq!(guest.calls_of(crate::cmd::FOLDER_CHILDREN), [json!({"path":"/home/agent/projects","cursor":null})]);
+    d.click("guest-dir-select");
+    assert!(d.calls(cmd::EDIT_CODEX_TRUSTED_ROOT).is_empty());
+    assert_eq!(guest.calls_of(cmd::EDIT_CODEX_TRUSTED_ROOT), [json!({"root":"/home/agent/projects/repo","add":true})]);
 }
 
 #[cfg(debug_assertions)]

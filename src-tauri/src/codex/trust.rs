@@ -216,24 +216,41 @@ fn under_root(folder: &str, roots: &[String]) -> bool {
     })
 }
 
-pub fn codex_trusted_roots() -> Vec<String> {
-    crate::settings::get().codex_trusted_roots
+pub fn codex_trusted_roots() -> Result<Vec<String>, String> {
+    Ok(crate::settings::get_checked()?.codex_trusted_roots)
 }
 
-pub fn set_codex_trusted_roots(roots: Vec<String>) -> Result<Vec<String>, String> {
-    let roots: Vec<String> = roots.into_iter().map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
-    // Each one trusts everything under it: a plain absolute folder only, as
-    // the folder picker gives (boundary.rs).
-    for r in &roots {
-        crate::boundary::absolute(r).map_err(|e| format!("{r}: {e}"))?;
-    }
-    crate::settings::update(|s| s.codex_trusted_roots = roots.clone())?;
+pub fn edit_codex_trusted_root(root: String, add: bool) -> Result<Vec<String>, String> {
+    let mut roots = Vec::new();
+    crate::settings::update(|s| {
+        edit_root(&mut s.codex_trusted_roots, &root, add);
+        roots.clone_from(&s.codex_trusted_roots);
+    })?;
     Ok(roots)
+}
+
+fn edit_root(roots: &mut Vec<String>, root: &str, add: bool) {
+    if add {
+        if !roots.iter().any(|saved| saved == root) {
+            roots.push(root.into());
+        }
+    } else {
+        roots.retain(|saved| saved != root);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_apply_to_current_roots_even_if_another_panel_has_stale_data() {
+        let mut roots = vec!["/projects/first".into(), "/projects/keep".into()];
+        edit_root(&mut roots, "/projects/first", false);
+        edit_root(&mut roots, "/projects/other", true);
+        edit_root(&mut roots, "/projects/other", true);
+        assert_eq!(roots, ["/projects/keep", "/projects/other"]);
+    }
 
     #[cfg(windows)]
     #[test]

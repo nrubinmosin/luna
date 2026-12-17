@@ -616,6 +616,37 @@ mod tests {
     }
 
     #[test]
+    fn projects_root_grants_the_resolved_repo_hook_to_chat_and_helper() {
+        let fixture = Fixture::new();
+        let projects = fixture.0.join("projects");
+        let repo = projects.join("repo");
+        let nested = repo.join("nested");
+        let dot = repo.join(".codex");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&dot).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        let file = dot.join("hooks.json");
+        fs::write(&file, r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo s4-hook"}]}]}}"#).unwrap();
+        let account = fixture.0.join("account");
+        let account = account.to_str().unwrap();
+        let cwd = nested.to_str().unwrap();
+        let helper_key = trust::override_key(cwd);
+        assert!(for_chat(account, cwd, None, false, None, None).grants.entries.is_empty());
+        assert!(for_run(account, cwd, Some(&helper_key), true).grants.entries.is_empty());
+        with_test_root(projects.to_str().unwrap(), || {
+            let chat_key = trust::trusted_root_key(cwd).unwrap();
+            let chat = for_chat(account, cwd, Some(&chat_key), false, None, None);
+            let helper = for_run(account, cwd, Some(&helper_key), true);
+            let entry = format!("{}:user_prompt_submit:0:0", file.display());
+            assert_eq!(chat.grants.entries, helper.grants.entries);
+            assert_eq!(helper.grants.entries.len(), 1);
+            assert_eq!(helper.grants.entries[&entry], "sha256:b43d70a55aec58d5e169c10036d032973c3da92ea5ef5360b8e3a8139984b5e7");
+            assert!(helper.skipped.is_empty());
+        });
+    }
+
+    #[test]
     fn a_hook_edit_needs_a_new_hash_and_keeps_the_account_file_untouched() {
         let fixture = Fixture::new();
         let project = fixture.0.join("project");
