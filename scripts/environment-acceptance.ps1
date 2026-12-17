@@ -106,8 +106,17 @@ function Assert-AcceptanceAttachments($Chat) {
     [IO.File]::WriteAllText($file, 'environment acceptance attachment')
     foreach ($clip in @(@{ image = $true }, @{ files = @($file) })) {
         $kind = if ($clip['image']) { 'PNG' } else { 'FILE' }
+        $published = if ($clip['image']) { '1-image.png' } else { '1-acceptance-file.txt' }
         [IO.File]::WriteAllText($clipboard, ($clip | ConvertTo-Json -Compress))
-        Drive @('focus 1', 'keys ctrl-v enter')
+        Drive @('focus 1', 'keys ctrl-v')
+        # Upload leaves the composer usable. Once the guest has published
+        # the file, the window already has an input slot for its path.
+        Until "$kind to be published in the guest" {
+            $check = 'for file in "$1"/*/"$2"; do if test -f "$file"; then exit 0; fi; done; exit 1'
+            (Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $check, 'sh',
+                "$root/.luna/attachments/$($Chat.id)", $published) -AllowFailure).Code -eq 0
+        } 40
+        Drive @('keys enter')
         Until "fake CLI read the transferred $kind" {
             (Observe @{ op = 'inspect'; id = $Chat.id; marker = "LUNA-FAKE-ATTACHMENT-$kind" }).screen
         }
