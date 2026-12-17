@@ -186,7 +186,7 @@ const OPENS: &[Opens] = &[
     popup("settings-editor", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
-    popup("settings-agents-browser", "guest-folder-go", "settings"),
+    popup("settings-agents-browser", "guest-folder-go", "settings-trusted-browser"),
     popup("settings-updates", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-create", "accounts"),

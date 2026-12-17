@@ -7,7 +7,7 @@ use crate::models::Models;
 use crate::panels::ask;
 use crate::scale::u;
 use crate::selector::Selector;
-use gpui::{AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
+use gpui::{App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
 use gpui_component::input::{Input, InputState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -67,6 +67,10 @@ impl Browser {
         let mut picker = Self { models, target, field, page: None, error: None, ask: 0, waiting: false };
         picker.browse(initial.to_owned(), None, cx);
         picker
+    }
+
+    pub(crate) fn focus_path(&self, window: &mut Window, cx: &mut App) {
+        self.field.update(cx, |field, cx| field.focus(window, cx));
     }
 
     fn browse(&mut self, path: String, cursor: Option<String>, cx: &mut Context<Self>) {

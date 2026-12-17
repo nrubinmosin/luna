@@ -1022,23 +1022,20 @@ impl SettingsPanel {
 
     fn pick_trusted_folder(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         if let Target::Docker(id) = &target {
-            if self.trust_browser.as_ref().is_some_and(|(active, _, _)| active == id.as_str()) {
-                self.trust_browser = None;
-                cx.notify();
-                return;
-            }
             let Some(row) = self.environments.as_ref().and_then(|r| r.environments.iter().find(|row| row.id == id.as_str())) else {
                 return;
             };
             let Ok(guest) = self.guest_for_trust(row, cx) else { return };
+            let id = row.id.clone();
             let scope = Attachment::capture(&guest.host);
             let browser = cx.new(|cx| crate::guest_folders::Browser::new(guest, "/home/agent/projects", window, cx));
+            browser.update(cx, |picker, cx| picker.focus_path(window, cx));
             let sub = cx.subscribe(&browser, move |v, _, picked: &crate::guest_folders::Picked, cx| {
                 v.trust_browser = None;
                 v.add_trusted(&scope, target.clone(), picked.0.clone(), cx);
                 cx.notify();
             });
-            self.trust_browser = Some((row.id.clone(), browser, sub));
+            self.trust_browser = Some((id, browser, sub));
             cx.notify();
             return;
         }
@@ -1194,10 +1191,30 @@ impl Render for SettingsPanel {
                     }
                 }),
             );
-        match self.ask.clone() {
+        let frame = match self.ask.clone() {
             Some(ask) => frame.child(self.question(ask, &p, cx).render(&p, "settings-ask")),
             None => frame,
-        }
+        };
+        frame.children(self.trust_browser.as_ref().map(|(id, browser, _)| {
+            let title = self
+                .environments
+                .as_ref()
+                .and_then(|rows| rows.environments.iter().find(|row| &row.id == id))
+                .map_or_else(|| "Choose a trusted folder".into(), |row| format!("Choose a trusted folder for {}", row.name));
+            let close = self.act(cx, |v, window, cx| {
+                v.trust_browser = None;
+                v.focus.focus(window, cx);
+                cx.notify();
+            });
+            div().absolute().inset_0().flex().items_center().justify_center().p(u(12.)).bg(ui::scrim(&p)).occlude().child(ui::frame(
+                &p,
+                "settings-trusted-browser",
+                title,
+                u(620.),
+                close,
+                div().p(u(12.)).tab_group().child(browser.clone()),
+            ))
+        }))
     }
 }
 
@@ -1765,7 +1782,6 @@ impl SettingsPanel {
                     .map(|_| "Saving trusted folders...".into())
             })
             .or_else(|| roots.is_none().then(|| "Reading trusted folders...".into()));
-        let browser = self.trust_browser.as_ref().filter(|(id, _, _)| row.is_some_and(|row| row.id == *id));
         let pick_target = target.clone();
         let mut list = div().flex().flex_col().child(ui::setting_row(
             &format!("settings-trusted-row{key}"),
@@ -1776,7 +1792,7 @@ impl SettingsPanel {
             ui::button(
                 &format!("settings-trusted-add{key}"),
                 p,
-                if browser.is_some() && reason.is_none() { "Close browser" } else { "Add folder..." },
+                "Add folder...",
                 reason.is_none(),
                 self.act(cx, move |v, window, cx| v.pick_trusted_folder(pick_target.clone(), window, cx)),
             )
@@ -1826,7 +1842,7 @@ impl SettingsPanel {
                 );
             }
         }
-        list.children(browser.filter(|_| reason.is_none()).map(|(_, browser, _)| div().px(u(10.)).child(browser.clone())))
+        list
     }
 
     fn cli_group(&self, provider: Provider, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
