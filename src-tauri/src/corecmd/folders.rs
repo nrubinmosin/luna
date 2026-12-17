@@ -224,8 +224,8 @@ mod tests {
 
     #[test]
     fn the_browser_refuses_to_cross_a_mount_other_than_projects() {
-        // /proc is a real mount on the Linux runners. No mounted test fixture is needed.
-        let Err(error) = open_browsed(Path::new("/"), Path::new("/proc")) else { panic!("browser crossed into /proc") };
+        // The Linux runners already mount /dev separately on a local filesystem.
+        let Err(error) = open_browsed(Path::new("/"), Path::new("/dev")) else { panic!("browser crossed into /dev") };
         assert_eq!(error, "The browser cannot cross to another filesystem");
     }
 }
