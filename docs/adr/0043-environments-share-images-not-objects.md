@@ -90,6 +90,12 @@ reached only through folders the operator grants.
   the folder to the environment's host-read list. Read-write approvals are
   never remembered.
 - Publishing on a non-loopback address.
+- Connecting one of the environment's own containers to a This PC network,
+  so it reaches This PC's services by container name. The approval is
+  remembered for that network in that environment. The environment still
+  cannot create, remove, prune or change that network, or disconnect other
+  containers from it. Networks of other environments, networks with Luna's
+  labels and the host network stay refused.
 - Privileged containers, devices, added capabilities and host namespaces,
   as today.
 
@@ -125,15 +131,19 @@ and Settings for the host-read list and the path resolution.
 **Easier**
 
 - A project's gate and lanes run in an environment once the project names
-  its own images. A project can reach This PC's dependency services over
-  published ports.
+  its own images. A project reaches This PC's dependency services over
+  published ports, or by name after its container joins a granted This PC
+  network.
 - Host files stay out of reach unless the operator grants a folder.
 
 **Harder**
 
-- **No shared objects.** An environment cannot reuse This PC's containers,
-  volumes or networks, or overwrite This PC's tags. A project that hard-codes
-  Docker names needs a per-host prefix.
+- **No shared objects beyond a network join.** An environment cannot reuse
+  This PC's containers or volumes, or overwrite This PC's tags. A project
+  that hard-codes Docker names needs a per-host prefix.
+- **A joined network works both ways.** The environment's container sees
+  every service on it, unpublished ones included, and This PC's containers
+  on it can reach the environment's container.
 - **Reads can leave the machine.** A granted folder is readable by every
   session in that environment, and the environment has internet access.
 - **Loopback inside the guest.** `127.0.0.1` in the guest is the guest's
@@ -143,7 +153,8 @@ and Settings for the host-read list and the path resolution.
 **Owed**
 
 - Proxy changes and their tests: the `rm -f` semantics, `container:` for
-  owned targets, the loopback rewrite and the publish hold, finding why
+  owned targets, the loopback rewrite and the publish hold, the held and
+  remembered join of a This PC network, finding why
   `0.0.0.0` failed at the engine, and refusals of foreign objects where they
   are not already enforced.
 - The host-read list in Settings, host-side path resolution, the
@@ -155,7 +166,6 @@ and Settings for the host-read list and the path resolution.
 **Not chosen**
 
 - The raw socket (A).
-- Joining This PC's networks.
 - Transparent per-environment renaming of tags, which would rewrite names
   in every engine response.
 

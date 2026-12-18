@@ -1108,6 +1108,7 @@ minutes. External engine clients retain the management races above.
 | Host reads by grant | Read-only binds of folders on the environment's host-read list need no question. Any other host bind is held, and only read-only approvals can be remembered. The Windows host core resolves junctions and links before matching. Drive roots, the profile, Luna's data folder and account folders are refused even inside a granted folder. |
 | Accepted risks | A granted folder's other files, such as `.env`, are readable by every session in that environment, and the environment can send them out over its internet access. |
 | Ports | Publishing goes to loopback by default. A non-loopback address is held. |
+| This PC networks | Connecting one of the environment's containers to a This PC network is held. The approval is remembered for that network in that environment, and the environment cannot change the network. Accepted: the join works both ways, including services This PC does not publish. Other environments' networks, Luna's networks and the host network are refused. |
 | Clean-up semantics | `volume rm -f` of a missing or foreign volume returns success without reaching the engine. A foreign volume's existence was already hidden. |
 
 The [acceptance case](../testing.md#docker-environment-acceptance) uses one
