@@ -79,6 +79,13 @@ The provisioner creates a dedicated bridge named by `default_network`.
 Empty, default and bridge network modes and endpoint keys use this bridge.
 Explicit host networking needs approval. The none network stays isolated.
 Other networks must have a workload receipt.
+Container network sharing resolves `NetworkMode: container:<name-or-id>`
+against the environment's receipts and inventory. An exact owned name
+takes precedence over a unique owned ID prefix. The proxy inspects the full
+ID, checks the owner label and refuses host networking along the donor
+chain. It writes the immediate donor's full ID into the create request.
+Sharing supplies the network namespace, so the create request cannot also
+specify network endpoints.
 
 The proxy binds `/shared/docker.sock` with mode 0660. The guest must resolve
 its Docker socket through this directory. Replacing the socket refreshes the directory
@@ -173,6 +180,10 @@ create stamps and never-started execs at ten minutes from issuance.
 A container appearing after its stamp expires remains hidden.
 Limit outstanding exec receipts to 256. An independent
 engine client still controls all resources and can race these operations.
+For container network sharing, the proxy verifies the donor chain again
+before forwarding a start or restart. Docker can fall back to a name when
+a donor's full ID is gone. Daemon-initiated starts, including restart
+policies, bypass this recheck.
 
 Compose resolves relative binds against the project directory before
 sending the absolute source to the engine API. Rewrite both bind syntaxes
@@ -200,7 +211,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | --- | --- |
 | Unknown route, method, field, query option or API version, 64-hex name or reserved `luna-env-` or `luna-seed-` prefix at create or rename, client or inherited Luna label | Refuse |
 | Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. Forced volume removal answers 204. Refuse reserved volume creation |
-| Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, container namespace reference | Refuse |
+| Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, `container:` in PID, IPC, UTS, user or cgroup namespace settings | Refuse |
+| `container:` in `NetworkMode` | Allow an owned target with a non-host network namespace. Forward its full ID |
 | Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
 | `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |

@@ -328,7 +328,9 @@ fn host_policy() {
     }
     for key in ["NetworkMode", "PidMode", "IpcMode", "UTSMode", "CgroupnsMode", "UsernsMode"] {
         assert_eq!(prepare(&p, json!({key:"host"})).unwrap().1.len(), 1);
-        assert!(prepare(&p, json!({key:"container:other"})).is_err())
+        if key != "NetworkMode" {
+            assert!(matches!(prepare(&p, json!({key:"container:other"})), Err(Error::Denied("unsupported namespace"))));
+        }
     }
     for field in [
         json!({"MaskedPaths":[]}),
@@ -602,6 +604,244 @@ fn builtins_are_consistent_and_bridge_is_private() {
             assert!(body["NetworkingConfig"]["EndpointsConfig"][network].is_object());
         }
     }
+}
+
+#[test]
+fn container_network_forwards_owned_target_as_full_id() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let donor = "a".repeat(64);
+    let inspect = network_inspect(&donor, "guest", "guest-net");
+    let inventory = json!([
+        {"Id":donor,"Names":["/project-service-1"],"Labels":{OWNER:"guest"}},
+        {"Id":format!("{}b", &donor[..63]),"Names":["/foreign"],"Labels":{OWNER:"other"}},
+    ]);
+    let mut replies = vec![clean_image(), (201, json!({"Id":donor})), created(&donor)];
+    let keys = ["project-service-1", &donor[..12], &donor];
+    for (index, key) in keys.into_iter().enumerate() {
+        let child = format!("{index:064x}");
+        for between in [clean_image(), (201, json!({"Id":child}))] {
+            if key != donor {
+                replies.push((200, inventory.clone()));
+            }
+            replies.extend([inspect.clone(), between]);
+        }
+        replies.push(created(&child));
+    }
+    let engine = fake(root.path(), replies);
+    assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    for key in keys {
+        let mut body = json!({"Image":"i","HostConfig":{"NetworkMode":format!("container:{key}")}});
+        if key == "project-service-1" {
+            body["NetworkingConfig"] = json!({"EndpointsConfig":{}});
+        }
+        let reply = run(&p, "POST", "/containers/create", body.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 201"), "{reply}");
+    }
+    let mut requests = engine.join().unwrap().into_iter().skip(3);
+    for key in keys {
+        for check in 0..2 {
+            if key != donor {
+                assert!(requests.next().unwrap().starts_with("GET /v1.45/containers/json?all=1&filters="));
+            }
+            assert!(requests.next().unwrap().starts_with(&format!("GET /v1.45/containers/{donor}/json ")));
+            if check == 0 {
+                assert!(requests.next().unwrap().starts_with("GET /v1.45/images/i/json "));
+            }
+        }
+        let create = requests.next().unwrap();
+        assert!(create.starts_with("POST /v1.45/containers/create "));
+        let (_, body) = create.split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["HostConfig"]["NetworkMode"], format!("container:{donor}"));
+        requests.next().unwrap();
+    }
+    assert!(requests.next().is_none());
+}
+
+fn network_inspect(id: &str, owner: &str, mode: &str) -> (u16, Value) {
+    (200, json!({"Id":id,"Config":{"Labels":{OWNER:owner}},"HostConfig":{"NetworkMode":mode}}))
+}
+
+fn network_create(p: &Proxy, key: &str) -> String {
+    let body = json!({"Image":"i","HostConfig":{"NetworkMode":format!("container:{key}")}});
+    run(p, "POST", "/containers/create", body.to_string().as_bytes())
+}
+
+#[test]
+fn container_network_refuses_missing_foreign_and_host_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let donor = "a".repeat(64);
+    let mut host_member = network_inspect(&donor, "guest", &"c".repeat(64));
+    host_member.1["NetworkSettings"] = json!({"Networks":{"host":{}}});
+    let engine = fake(
+        root.path(),
+        vec![
+            clean_image(),
+            (201, json!({"Id":donor})),
+            created(&donor),
+            (200, json!([{"Id":"b".repeat(64),"Names":["/no-receipt"],"Labels":{OWNER:"guest"}}])),
+            (404, json!({"message":"engine detail"})),
+            network_inspect(&donor, "other", "guest-net"),
+            network_inspect(&donor, "guest", "host"),
+            host_member,
+        ],
+    );
+    assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    let unavailable = "container network target is missing or not owned by this environment";
+    for (key, reason) in [
+        ("no-receipt", unavailable),
+        (&donor, unavailable),
+        (&donor, unavailable),
+        (&donor, "container network target uses the host network"),
+        (&donor, "container network target uses the host network"),
+        ("", unavailable),
+        ("a/b", unavailable),
+    ] {
+        let reply = network_create(&p, key);
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains(reason) && !reply.contains("engine detail"), "{reply}");
+    }
+    let requests = engine.join().unwrap();
+    assert!(requests[3..].iter().all(|request| request.starts_with("GET /v1.45/containers/")));
+}
+
+#[test]
+fn container_network_counts_only_owned_prefix_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let first = format!("c{}", "a".repeat(63));
+    let second = format!("c{}", "b".repeat(63));
+    let inventory = json!([
+        {"Id":first,"Labels":{OWNER:"guest"}},
+        {"Id":second,"Labels":{OWNER:"guest"}},
+        {"Id":"d".repeat(64),"Names":["/foreign"],"Labels":{OWNER:"other"}},
+    ]);
+    let mut replies = Vec::new();
+    for key in [&first, &second] {
+        replies.extend([clean_image(), (201, json!({"Id":key})), created(key)]);
+    }
+    replies.extend([(200, inventory.clone()), (200, inventory.clone()), (200, inventory)]);
+    let engine = fake(root.path(), replies);
+    for _ in 0..2 {
+        assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    }
+    let ambiguous = network_create(&p, "c");
+    assert!(ambiguous.starts_with("HTTP/1.1 403") && ambiguous.contains("matches multiple owned container IDs"), "{ambiguous}");
+    let foreign = network_create(&p, "d");
+    assert_eq!(foreign, network_create(&p, "absent"));
+    assert!(foreign.starts_with("HTTP/1.1 403") && foreign.contains("missing or not owned"), "{foreign}");
+    let requests = engine.join().unwrap();
+    assert!(requests[6..].iter().all(|request| request.starts_with("GET /v1.45/containers/json?all=1&filters=")));
+}
+
+#[test]
+fn container_network_rechecks_donor_on_start_and_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let donor = "a".repeat(64);
+    let child = "b".repeat(64);
+    let replacement = "c".repeat(64);
+    let donor_inspect = network_inspect(&donor, "guest", "guest-net");
+    let child_inspect = network_inspect(&child, "guest", &format!("container:{donor}"));
+    let mut reused_name = network_inspect(&replacement, "guest", "guest-net");
+    reused_name.1["Name"] = json!(format!("/{donor}"));
+    let mut replies = Vec::new();
+    for key in [&donor, &replacement] {
+        replies.extend([clean_image(), (201, json!({"Id":key})), created(key)]);
+    }
+    replies.extend([donor_inspect.clone(), clean_image(), donor_inspect.clone(), (201, json!({"Id":child})), created(&child)]);
+    for (result, forwarded) in [
+        (donor_inspect.clone(), true),
+        (donor_inspect, true),
+        ((404, Value::Null), false),
+        (reused_name, false),
+        (network_inspect(&donor, "other", "guest-net"), false),
+        (network_inspect(&donor, "guest", "host"), false),
+    ] {
+        replies.extend([child_inspect.clone(), result]);
+        if forwarded {
+            replies.push((204, Value::Null));
+        }
+    }
+    let engine = fake(root.path(), replies);
+    for _ in 0..2 {
+        assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    }
+    assert!(network_create(&p, &donor).starts_with("HTTP/1.1 201"));
+    for action in ["start", "restart"] {
+        let reply = run(&p, "POST", &format!("/containers/{child}/{action}"), &[]);
+        assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+    }
+    for (action, reason) in [
+        ("start", "missing or not owned"),
+        ("restart", "missing or not owned"),
+        ("start", "missing or not owned"),
+        ("restart", "uses the host network"),
+    ] {
+        let reply = run(&p, "POST", &format!("/containers/{child}/{action}"), &[]);
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains(reason), "{reply}");
+    }
+    let requests = engine.join().unwrap();
+    assert!(requests[13].starts_with(&format!("POST /v1.45/containers/{child}/start ")));
+    assert!(requests[16].starts_with(&format!("POST /v1.45/containers/{child}/restart ")));
+    assert!(requests[17..].iter().skip(1).step_by(2).all(|request| request.starts_with(&format!("GET /v1.45/containers/{donor}/json "))));
+    assert!(requests[17..].iter().all(|request| request.starts_with("GET /v1.45/containers/")));
+}
+
+#[test]
+fn container_network_checks_a_donor_that_shares_a_namespace() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let base = "a".repeat(64);
+    let donor = "b".repeat(64);
+    let child = "c".repeat(64);
+    let base_inspect = network_inspect(&base, "guest", "guest-net");
+    let donor_inspect = network_inspect(&donor, "guest", &format!("container:{base}"));
+    let engine = fake(
+        root.path(),
+        vec![
+            clean_image(),
+            (201, json!({"Id":base})),
+            created(&base),
+            base_inspect.clone(),
+            clean_image(),
+            base_inspect.clone(),
+            (201, json!({"Id":donor})),
+            created(&donor),
+            donor_inspect.clone(),
+            base_inspect.clone(),
+            clean_image(),
+            donor_inspect.clone(),
+            base_inspect,
+            (201, json!({"Id":child})),
+            created(&child),
+            network_inspect(&child, "guest", &format!("container:{donor}")),
+            donor_inspect,
+            network_inspect(&base, "guest", "host"),
+        ],
+    );
+    assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    assert!(network_create(&p, &base).starts_with("HTTP/1.1 201"));
+    assert!(network_create(&p, &donor).starts_with("HTTP/1.1 201"));
+    let reply = run(&p, "POST", &format!("/containers/{child}/start"), &[]);
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("uses the host network"), "{reply}");
+    let requests = engine.join().unwrap();
+    assert!(requests[13].contains(&format!("container:{donor}")));
+    assert!(requests[17].starts_with(&format!("GET /v1.45/containers/{base}/json ")));
+}
+
+#[test]
+fn container_network_refuses_explicit_endpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let reply = run(
+        &p,
+        "POST",
+        "/containers/create",
+        br#"{"Image":"i","HostConfig":{"NetworkMode":"container:target"},"NetworkingConfig":{"EndpointsConfig":{"guest-net":{}}}}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("container network mode cannot specify network endpoints"), "{reply}");
 }
 
 #[test]
