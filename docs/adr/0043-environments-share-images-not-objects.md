@@ -122,6 +122,10 @@ reached only through folders the operator grants.
 - A `.env` file inside a granted project folder can be read. Granting the
   folder accepts that. So can a file a hard link inside the folder points
   to; a file bind whose file has more than one link is refused.
+- A container Docker restarts itself (a restart policy, a daemon or Docker
+  Desktop restart) skips the host's recheck of its bind paths. A guest
+  cannot change them, since writable binds may not overlap; a process on
+  the PC still can.
 
 **Where this lives:** the [proxy](../architecture/docker-proxy.md)
 (`src-tauri/crates/docker-proxy/src/`) for the engine rules, the host core
