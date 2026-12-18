@@ -65,6 +65,7 @@ For example,
 ```json
 {
   "environment": "env-1",
+  "environment_name": "work",
   "control_uid": 1001,
   "gid": 1000,
   "default_network": "luna-env-1-bridge",
@@ -83,9 +84,24 @@ Owned workload networks require a receipt. A create request or
 approval. The proxy resolves the target to a full network ID. The native
 core inspects that ID on the environment's verified engine and refuses
 Luna-labeled networks, other environments' networks, and built-in networks.
-A name reused by a different network ID needs a new grant.
-The proxy forwards only the checked IDs and keeps the ownership rules
-for list, inspect, disconnect, delete and prune.
+A name reused by a different network ID needs a new grant. The proxy
+uses the verified ID as `NetworkID` in every foreign endpoint, including
+the implicit primary endpoint and a connect request for a stopped
+container. The container's name and hostname must start with the
+registered environment name followed by a hyphen. The proxy applies the
+same prefix to aliases on the joined network, refuses static IPAM and
+MAC settings, and drops `NET_RAW` on create. Connect requires an eligible
+container that already drops `NET_RAW`. Attached containers cannot be
+renamed, borrow or lend a namespace through the proxy, or run privileged
+exec. The proxy refuses to start or restart an older joined container
+without an eligibility receipt and asks the operator to recreate it.
+An environment can detach its own container from an eligible This PC
+bridge. Network list and inspect use the host's current full-ID grants
+for discovery, including Compose's name filter. A granted bridge exposes
+its Docker configuration, with only owned containers in its endpoint
+map. The proxy drops other endpoint listings, including Services and
+Peers. Grants give no authority to delete or prune a network or change
+another owner's attachments.
 Container network sharing resolves `NetworkMode: container:<name-or-id>`
 against the environment's receipts and inventory. An exact owned name
 takes precedence over a unique owned ID prefix. The proxy inspects the full
@@ -217,7 +233,7 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Request | Action |
 | --- | --- |
 | Unknown route, method, field, query option or API version, 64-hex name or reserved `luna-env-` or `luna-seed-` prefix at create or rename, client or inherited Luna label | Refuse |
-| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. Forced volume removal answers 204. Refuse reserved volume creation |
+| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. List and inspect expose granted This PC networks with only owned endpoints. Forced volume removal answers 204. Refuse reserved volume creation |
 | Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, `container:` in PID, IPC, UTS, user or cgroup namespace settings | Refuse |
 | `container:` in `NetworkMode` | Allow an owned target with a non-host network namespace. Forward its full ID |
 | Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
@@ -509,9 +525,16 @@ one link and answers on that same link.
 The private probe queue also carries full network IDs for join checks.
 The native core keeps the verified network candidates for the matching
 held request. Approval saves those IDs in the environment's grants.
-The proxy checks the grant again before issuing the engine request.
-A failed save prevents the join. The window explains that network access
-works both ways and includes unpublished services.
+The proxy checks the grant again before issuing a join and reads the
+engine-scoped grant IDs on demand for list and inspect. Concurrent
+discovery requests can share a lookup while it is unclaimed. If the host
+cannot supply the grants within eight seconds, discovery shows owned
+networks only.
+A failed save prevents the join. The window shows a bounded snapshot of
+container names and images from the native engine, with a count when
+members cannot be shown. Network access works both ways and includes
+unpublished services. The same answer approves other risks in the
+request once.
 
 ```json
 {"version":1,"command":{"op":"hello"}}

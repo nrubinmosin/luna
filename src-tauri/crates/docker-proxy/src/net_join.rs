@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const LIMIT: usize = 16;
+pub const MAX_GRANTS: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -10,6 +11,11 @@ pub struct Network {
     pub id: String,
     pub name: String,
     pub granted: bool,
+    // The core keeps this snapshot for its window. The proxy only needs IDs and grants.
+    #[serde(skip)]
+    pub members: Vec<(String, String)>,
+    #[serde(skip)]
+    pub omitted: usize,
 }
 
 pub fn valid_id(id: &str) -> bool {

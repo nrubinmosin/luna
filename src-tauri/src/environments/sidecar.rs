@@ -42,7 +42,7 @@ pub(super) fn guest_mount(e: &Entry) -> String {
 }
 
 fn config(e: &Entry) -> String {
-    json!({"environment": e.record.id.as_str(), "control_uid":1001,"gid":1000,
+    json!({"environment": e.record.id.as_str(), "environment_name":e.record.name.as_str(), "control_uid":1001,"gid":1000,
         "default_network":name(e,"bridge"),"socket_volume":name(e,"socket"),
         "guest_work":e.projects(),
         // Layout 1 still shares its work tree with Luna data. No subpath
@@ -830,8 +830,12 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
     driver.docker.command(&["exec", "-i", "-u", USER, &p.id, EXE, "--docker-proxy-control"])
 }
 
-pub(in crate::environments) fn inspect_join_networks(entry: &Entry, ids: &[String]) -> Result<Vec<(String, String)>, String> {
-    use luna_docker_proxy::net_join::{eligible, valid_id, LIMIT};
+pub(in crate::environments) fn inspect_join_networks(
+    entry: &Entry,
+    ids: &[String],
+    preview: bool,
+) -> Result<Vec<luna_docker_proxy::net_join::Network>, String> {
+    use luna_docker_proxy::net_join::{eligible, valid_id, Network, LIMIT};
     let refused = "The This PC network could not be verified.";
     if ids.is_empty() || ids.len() > LIMIT || ids.iter().any(|id| !valid_id(id)) {
         return Err(refused.into());
@@ -846,16 +850,61 @@ pub(in crate::environments) fn inspect_join_networks(entry: &Entry, ids: &[Strin
     if lines.len() != ids.len() {
         return Err(refused.into());
     }
+    let mut remaining = 12;
+    let mut networks = Vec::new();
+    let mut memberships = Vec::new();
+    for (line, id) in lines.into_iter().zip(ids) {
+        let network: Value = serde_json::from_str(line).map_err(|_| refused)?;
+        if network["Id"] != *id {
+            return Err(refused.into());
+        }
+        let name = eligible(&network).ok_or(refused)?;
+        let reported = network["Containers"].as_object().filter(|_| preview);
+        let members =
+            reported.into_iter().flat_map(|map| map.keys()).filter(|id| valid_id(id)).take(remaining).cloned().collect::<Vec<_>>();
+        remaining -= members.len();
+        memberships.push(members);
+        networks.push(Network {
+            id: id.clone(),
+            name: name.into(),
+            granted: false,
+            members: Vec::new(),
+            omitted: reported.map_or(0, |map| map.len()),
+        });
+    }
+    let member_ids = memberships.iter().flatten().map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+    if !member_ids.is_empty() {
+        let details = inspect_network_members(&engine, member_ids.into_iter().collect()).unwrap_or_default();
+        for (network, members) in networks.iter_mut().zip(memberships) {
+            network.members = members.iter().filter_map(|id| details.get(id)).cloned().collect();
+            network.omitted -= network.members.len();
+        }
+    }
+    Ok(networks)
+}
+
+fn inspect_network_members(engine: &Engine<'_>, ids: Vec<&str>) -> Result<std::collections::BTreeMap<String, (String, String)>, String> {
+    let refused = "The network members could not be verified.";
+    let mut args = vec!["container", "inspect", "--format", "{{json .Id}} {{json .Name}} {{json .Config.Image}}"];
+    args.extend(ids.iter().copied());
+    let bytes = engine.run(&args)?;
+    let lines = std::str::from_utf8(&bytes).map_err(|_| refused)?.lines().collect::<Vec<_>>();
+    if lines.len() != ids.len() {
+        return Err(refused.into());
+    }
+    let display =
+        |s: &str| s.chars().take(120).map(|c| if c.is_ascii_alphanumeric() || "-_.:@/".contains(c) { c } else { '?' }).collect::<String>();
     lines
         .into_iter()
         .zip(ids)
         .map(|(line, id)| {
-            let network: Value = serde_json::from_str(line).map_err(|_| refused)?;
-            if network["Id"] != *id {
+            let mut values = serde_json::Deserializer::from_str(line).into_iter::<String>();
+            if values.next().and_then(Result::ok).as_deref() != Some(id) {
                 return Err(refused.into());
             }
-            let name = eligible(&network).ok_or(refused)?;
-            Ok((id.clone(), name.to_owned()))
+            let name = values.next().and_then(Result::ok).ok_or(refused)?;
+            let image = values.next().and_then(Result::ok).ok_or(refused)?;
+            Ok((id.into(), (display(name.trim_start_matches('/')), display(&image))))
         })
         .collect()
 }

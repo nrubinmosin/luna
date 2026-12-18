@@ -16,7 +16,7 @@ use std::path::Path;
 use std::thread;
 
 fn proxy(root: &Path) -> Proxy {
-    let config=strict(br#"{"environment":"guest","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/guest/work","work_volume":"work","socket_volume":"ipc","private_volumes":["management","exe","state"]}"#).unwrap();
+    let config=strict(br#"{"environment":"guest","environment_name":"work","default_network":"guest-net","gid":1000,"control_uid":1001,"guest_work":"/guest/work","work_volume":"work","socket_volume":"ipc","private_volumes":["management","exe","state"]}"#).unwrap();
     Proxy::new(config, root.join("engine"), root.into(), root.join("work")).unwrap()
 }
 
@@ -719,31 +719,40 @@ fn network_inspect(id: &str, owner: &str, mode: &str) -> (u16, Value) {
     (200, json!({"Id":id,"Config":{"Labels":{OWNER:owner}},"HostConfig":{"NetworkMode":mode}}))
 }
 
+fn pc_network(id: &str) -> (u16, Value) {
+    (200, json!({"Id":id,"Name":"pc-deps","Driver":"bridge","Scope":"local","Ingress":false,"ConfigOnly":false,"Labels":{}}))
+}
+
+fn joinable_container(id: &str) -> (u16, Value) {
+    (
+        200,
+        json!({"Id":id,"Name":"/work-client","Config":{"Labels":{OWNER:"guest"},"Hostname":"work-client"},
+        "HostConfig":{"NetworkMode":"guest-net","Privileged":false,"CapDrop":["NET_RAW"]},"State":{"Running":false}}),
+    )
+}
+
+const JOINABLE_CREATE: &[u8] = br#"{"Image":"i","Hostname":"work-client","HostConfig":{"CapDrop":["NET_RAW"]}}"#;
+
 #[test]
 fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
     use std::time::{Duration, Instant};
     let net = "a".repeat(64);
     let container = "c".repeat(64);
-    let snapshot =
-        (200, json!({"Id":net,"Name":"pc-deps","Driver":"bridge","Scope":"local","Ingress":false,"ConfigOnly":false,"Labels":{}}));
+    let snapshot = pc_network(&net);
     for (form, granted, approve, final_grant) in [
         ("mode", false, true, true),
         ("endpoints", false, false, false),
         ("endpoints", true, true, true),
         ("connect", false, true, true),
+        ("connect-bare", true, true, true),
         ("connect", true, true, false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let p = proxy(root.path());
-        let connect = form == "connect";
+        let connect = form.starts_with("connect");
         let mut replies = Vec::new();
         if connect {
-            replies.extend([
-                clean_image(),
-                (201, json!({"Id":container})),
-                created(&container),
-                network_inspect(&container, "guest", "guest-net"),
-            ]);
+            replies.extend([clean_image(), (201, json!({"Id":container})), created(&container), joinable_container(&container)]);
         }
         replies.push(snapshot.clone());
         if approve && !connect {
@@ -751,19 +760,45 @@ fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
         }
         if final_grant {
             if connect {
-                replies.extend([network_inspect(&container, "guest", "guest-net"), (200, Value::Null)]);
+                replies.extend([joinable_container(&container), (200, json!([])), (200, Value::Null)]);
             } else {
                 replies.extend([snapshot.clone(), (201, json!({"Id":container})), created(&container)]);
             }
         }
+        let access_cases = form == "connect" && final_grant;
+        let join_calls = replies.len();
+        if access_cases {
+            let mut attached = joinable_container(&container);
+            attached.1["NetworkSettings"] = json!({"Networks":{"pc-deps":{"NetworkID":net}}});
+            replies.extend([
+                snapshot.clone(),
+                network_inspect(&"d".repeat(64), "other", "pc-deps"),
+                (200, json!([snapshot.1])),
+                attached.clone(),
+                attached.clone(),
+                attached.clone(),
+                attached.clone(),
+                attached,
+                snapshot.clone(),
+                (200, Value::Null),
+            ]);
+        }
         let engine = fake(root.path(), replies);
         if connect {
-            assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+            assert!(run(&p, "POST", "/containers/create?name=work-client", JOINABLE_CREATE).starts_with("HTTP/1.1 201"));
         }
+        let mode = &net[..12];
+        let connect_path = format!("/networks/{mode}/connect");
         let (path, body) = match form {
-            "mode" => ("/containers/create", json!({"Image":"i","HostConfig":{"NetworkMode":"pc-deps"}})),
-            "endpoints" => ("/containers/create", json!({"Image":"i","NetworkingConfig":{"EndpointsConfig":{"pc-deps":{}}}})),
-            _ => ("/networks/pc-deps/connect", json!({"Container":"client"})),
+            "mode" => ("/containers/create?name=work-client", json!({"Image":"i","HostConfig":{"NetworkMode":mode}})),
+            "endpoints" => (
+                "/containers/create?name=work-client",
+                json!({"Image":"i","NetworkingConfig":{"EndpointsConfig":{
+                    "default":{"Aliases":["db"]},"pc-deps":{"Aliases":["db","work-client"],"IPAMConfig":{}}
+                }}}),
+            ),
+            "connect-bare" => (connect_path.as_str(), json!({"Container":"client"})),
+            _ => (connect_path.as_str(), json!({"Container":"client","EndpointConfig":{"Aliases":["db","work-client"],"IPAMConfig":{}}})),
         };
         let response = thread::scope(|s| {
             let (mut client, server) = UnixStream::pair().unwrap();
@@ -832,19 +867,266 @@ fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
         });
         let expected = if final_grant { if connect { "200" } else { "201" } } else { "403" };
         assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{response}");
+        if access_cases {
+            let path = format!("/networks/{net}");
+            assert!(run(&p, "DELETE", &path, &[]).starts_with("HTTP/1.1 404"));
+            let disconnect = format!("{path}/disconnect");
+            assert!(run(&p, "POST", &disconnect, br#"{"Container":"other"}"#).starts_with("HTTP/1.1 404"));
+            let prune = run(&p, "POST", "/networks/prune", &[]);
+            assert!(prune.contains(r#""NetworksDeleted":[]"#), "{prune}");
+            let renamed = run(&p, "POST", &format!("/containers/{container}/rename?name=work-new"), &[]);
+            assert!(renamed.contains("disconnect from the This PC network"), "{renamed}");
+            let exec = run(&p, "POST", &format!("/containers/{container}/exec"), br#"{"Privileged":true}"#);
+            assert!(exec.contains("privileged exec is unavailable"), "{exec}");
+            let shared = network_create(&p, &container);
+            assert!(shared.contains("target is attached to a This PC network"), "{shared}");
+            let response = run(&p, "POST", &disconnect, br#"{"Container":"work-client"}"#);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        }
         let calls = engine.join().unwrap();
         if final_grant {
-            let request = &calls[calls.len() - if connect { 1 } else { 2 }];
+            let request = &calls[join_calls - if connect { 1 } else { 2 }];
             let posted: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
             if connect {
                 assert!(request.starts_with(&format!("POST /v1.45/networks/{net}/connect ")), "{request}");
                 assert_eq!(posted["Container"], container);
-            } else if form == "mode" {
-                assert_eq!(posted["HostConfig"]["NetworkMode"], net);
+                assert_eq!(posted["EndpointConfig"]["NetworkID"], net);
+                if form == "connect-bare" {
+                    assert_eq!(posted["EndpointConfig"], json!({"NetworkID":net}));
+                } else {
+                    assert_eq!(posted["EndpointConfig"]["Aliases"], json!(["work-db", "work-client"]));
+                }
             } else {
-                assert!(posted["NetworkingConfig"]["EndpointsConfig"].get(&net).is_some());
+                assert_eq!(posted["Hostname"], "work-client");
+                assert_eq!(posted["HostConfig"]["CapDrop"], json!(["NET_RAW"]));
+                let endpoints = &posted["NetworkingConfig"]["EndpointsConfig"];
+                assert_eq!(endpoints[&net]["NetworkID"], net);
+                if form == "mode" {
+                    assert_eq!(posted["HostConfig"]["NetworkMode"], net);
+                } else {
+                    assert_eq!(endpoints[&net]["Aliases"], json!(["work-db", "work-client"]));
+                    assert_eq!(endpoints["guest-net"]["Aliases"], json!(["db"]));
+                }
             }
         }
+        assert!(calls.iter().all(|call| !call.starts_with("DELETE ")));
+    }
+}
+
+#[test]
+fn net_join_discovery_uses_current_grants_and_filters_foreign_endpoints() {
+    use std::time::{Duration, Instant};
+    let root = tempfile::tempdir().unwrap();
+    let net = "a".repeat(64);
+    let replacement = "b".repeat(64);
+    let own = "c".repeat(64);
+    let other = "d".repeat(64);
+    let foreign_container = "e".repeat(64);
+    let receipts = json!({"environment":"guest","containers":[own],"networks":[],"volumes":{},"execs":{}});
+    std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+    let p = proxy(root.path());
+    let mut snapshot = pc_network(&net).1;
+    snapshot["Labels"] = json!({"com.docker.compose.project":"pc"});
+    snapshot["Options"] = json!({"com.docker.network.bridge.name":"pc0"});
+    snapshot["IPAM"] = json!({"Config":[{"Subnet":"192.0.2.0/24"}]});
+    snapshot["Containers"] = json!({
+        (&own):{"Name":"work-client"}, (&other):{"Name":"other-job"}, (&foreign_container):{"Name":"pc-db"}
+    });
+    snapshot["Services"] = json!({"pc-db":{"Tasks":[{"Name":"pc-peer"}]}});
+    snapshot["Peers"] = json!([{"Name":"pc-peer"}]);
+    snapshot["OtherEndpoints"] = json!([{"Name":"pc-peer"}]);
+    let mut visible = snapshot.clone();
+    visible["Containers"] = json!({(&own):{"Name":"work-client"}});
+    for key in ["Services", "Peers", "OtherEndpoints"] {
+        visible.as_object_mut().unwrap().remove(key);
+    }
+    let mut ineligible = pc_network(&other).1;
+    ineligible["Labels"] = json!({OWNER:"other"});
+    let listed = (200, json!([snapshot, pc_network(&replacement).1, ineligible]));
+    let inspected = (200, snapshot);
+    let engine = fake(
+        root.path(),
+        vec![
+            listed.clone(),
+            inspected.clone(),
+            listed.clone(),
+            inspected.clone(),
+            inspected.clone(),
+            network_inspect(&foreign_container, "other", "pc-deps"),
+            listed,
+            inspected,
+        ],
+    );
+    let filters = "/networks?filters=%7B%22name%22%3A%7B%22pc-deps%22%3Atrue%7D%7D";
+    let path = format!("/networks/{net}");
+    let inspect = format!("{path}?verbose=true");
+    thread::scope(|s| {
+        let (controller, peer) = UnixStream::pair().unwrap();
+        controller.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let control = &p.control;
+        s.spawn(move || control.serve(peer, uid).unwrap());
+        s.spawn(|| {
+            let mut reader = BufReader::new(controller);
+            let mut send = |command: Value| {
+                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            for granted in [false, false, true, true, false, false] {
+                let start = Instant::now();
+                let probe = loop {
+                    let reply = send(json!({"op":"bind_probe"}));
+                    if !reply["probe"].is_null() {
+                        break reply["probe"].clone();
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(probe["action"], "network_grants");
+                assert!(probe["network_ids"].is_null());
+                let grants = if granted { json!([net, other]) } else { json!([]) };
+                assert_eq!(send(json!({"op":"bind_result","id":probe["id"],"network_grants":grants}))["accepted"], true);
+            }
+        });
+        let list = || {
+            let reply = run(&p, "GET", filters, &[]);
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        assert_eq!(list(), json!([]));
+        assert!(run(&p, "GET", &inspect, &[]).starts_with("HTTP/1.1 404"));
+        assert_eq!(list(), json!([visible]));
+        let reply = run(&p, "GET", &inspect, &[]);
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap(), visible);
+        assert!(run(&p, "DELETE", &path, &[]).starts_with("HTTP/1.1 404"));
+        assert!(run(&p, "POST", &format!("{path}/connect"), br#"{"Container":"pc-db"}"#).starts_with("HTTP/1.1 404"));
+        assert_eq!(list(), json!([]));
+        assert!(run(&p, "GET", &inspect, &[]).starts_with("HTTP/1.1 404"));
+    });
+    let calls = engine.join().unwrap();
+    assert!(calls[0].starts_with(&format!("GET /v1.45{filters} ")), "{}", calls[0]);
+    assert!(calls[1].starts_with(&format!("GET /v1.45{inspect} ")), "{}", calls[1]);
+    assert!(calls.iter().all(|call| call.starts_with("GET ")));
+}
+
+#[test]
+fn net_join_refuses_impersonation_settings_on_create_and_connect() {
+    let net = "a".repeat(64);
+    for (field, value) in [
+        ("IPAMConfig", json!({"IPv4Address":"192.0.2.2"})),
+        ("MacAddress", json!("02:00:00:00:00:02")),
+        ("DNSNames", json!(["db"])),
+        ("NetworkID", json!("b".repeat(64))),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let container = "c".repeat(64);
+        let engine = fake(
+            root.path(),
+            vec![
+                pc_network(&net),
+                clean_image(),
+                (201, json!({"Id":container})),
+                created(&container),
+                joinable_container(&container),
+                pc_network(&net),
+            ],
+        );
+        let endpoint = json!({(field):value});
+        let create = json!({"Image":"i","NetworkingConfig":{"EndpointsConfig":{"pc-deps":endpoint}}});
+        let reply = run(&p, "POST", "/containers/create?name=work-client", create.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("unsupported endpoint settings"), "{reply}");
+        assert!(run(&p, "POST", "/containers/create?name=work-client", JOINABLE_CREATE).starts_with("HTTP/1.1 201"));
+        let connect = json!({"Container":"work-client","EndpointConfig":endpoint});
+        let reply = run(&p, "POST", "/networks/pc-deps/connect", connect.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("unsupported endpoint settings"), "{reply}");
+        assert_eq!(engine.join().unwrap().iter().filter(|call| call.starts_with("POST ")).count(), 1);
+    }
+
+    for (name, body) in [
+        ("db", json!({})),
+        ("work-client", json!({"Hostname":"db"})),
+        ("work-client", json!({"MacAddress":"02:00:00:00:00:02"})),
+        ("work-client", json!({"HostConfig":{"Privileged":true}})),
+        ("work-client", json!({"HostConfig":{"CapAdd":["cap_NET_RAW"]}})),
+        ("work-client", json!({"HostConfig":{"CapAdd":["NET_ADMIN"]}})),
+        ("work-client", json!({"HostConfig":{"CapAdd":["ALL"],"CapDrop":["NET_RAW"]}})),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let engine = fake(root.path(), vec![pc_network(&net)]);
+        let mut body = body;
+        body["Image"] = json!("i");
+        body["HostConfig"]["NetworkMode"] = json!("pc-deps");
+        let reply = run(&p, "POST", &format!("/containers/create?name={name}"), body.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 403") && !reply.contains("awaiting approval"), "{reply}");
+        assert_eq!(engine.join().unwrap().len(), 1);
+    }
+
+    for (section, field, value) in [
+        ("", "Name", json!("/db")),
+        ("Config", "Hostname", json!("db")),
+        ("Config", "MacAddress", json!("02:00:00:00:00:02")),
+        ("HostConfig", "CapDrop", json!([])),
+        ("HostConfig", "CapAdd", json!(["NET_RAW"])),
+        ("HostConfig", "Privileged", json!(true)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let container = "c".repeat(64);
+        let mut inspect = joinable_container(&container);
+        if section.is_empty() {
+            inspect.1[field] = value;
+        } else {
+            inspect.1[section][field] = value;
+        }
+        let engine = fake(root.path(), vec![clean_image(), (201, json!({"Id":container})), created(&container), inspect, pc_network(&net)]);
+        assert!(run(&p, "POST", "/containers/create?name=work-client", JOINABLE_CREATE).starts_with("HTTP/1.1 201"));
+        let reply = run(&p, "POST", "/networks/pc-deps/connect", br#"{"Container":"work-client"}"#);
+        assert!(reply.starts_with("HTTP/1.1 403") && !reply.contains("awaiting approval"), "{reply}");
+        assert_eq!(engine.join().unwrap().iter().filter(|call| call.starts_with("POST ")).count(), 1);
+    }
+}
+
+#[test]
+fn net_join_routes_refuse_ineligible_networks_even_by_id() {
+    let net = "a".repeat(64);
+    for (field, value) in [
+        ("Name", json!("host")),
+        ("Name", json!("none")),
+        ("Name", json!("bridge")),
+        ("Labels", json!({OWNER:"other"})),
+        ("Labels", json!({"io.github.nrubinmosin.luna.role":"bridge"})),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let container = "c".repeat(64);
+        let mut network = pc_network(&net);
+        network.1[field] = value;
+        let engine = fake(
+            root.path(),
+            vec![
+                clean_image(),
+                (201, json!({"Id":container})),
+                created(&container),
+                network.clone(),
+                network.clone(),
+                joinable_container(&container),
+                network,
+            ],
+        );
+        assert!(run(&p, "POST", "/containers/create?name=work-client", JOINABLE_CREATE).starts_with("HTTP/1.1 201"));
+        for body in
+            [json!({"Image":"i","HostConfig":{"NetworkMode":net}}), json!({"Image":"i","NetworkingConfig":{"EndpointsConfig":{(&net):{}}}})]
+        {
+            assert!(run(&p, "POST", "/containers/create?name=work-client", body.to_string().as_bytes()).starts_with("HTTP/1.1 404"));
+        }
+        assert!(run(&p, "POST", &format!("/networks/{net}/connect"), br#"{"Container":"work-client"}"#).starts_with("HTTP/1.1 404"));
+        assert_eq!(engine.join().unwrap().iter().filter(|call| call.starts_with("POST ")).count(), 1);
     }
 }
 

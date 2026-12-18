@@ -3,22 +3,34 @@ use super::{
     store::{Entry, Grants, NetworkGrant, Store},
     EnvironmentId,
 };
-use luna_docker_proxy::net_join::{valid_id, Network};
+use luna_docker_proxy::net_join::{valid_id, Network, MAX_GRANTS};
 use std::path::Path;
 
 const REFUSED: &str = "The This PC network could not be verified.";
 
-pub(super) fn check(entry: &Entry, ids: &[String]) -> Result<Vec<Network>, String> {
-    let inspected = sidecar::inspect_join_networks(entry, ids)?;
-    let mut grants = Store::grants(&crate::paths::data_dir())?;
-    let grants = grants.remove(entry.record.id.as_str()).unwrap_or_default();
+pub(super) fn check(entry: &Entry, ids: &[String], preview: bool) -> Result<Vec<Network>, String> {
+    let grants = load(entry)?;
+    let preview = preview && ids.iter().any(|id| !granted(&grants, &entry.record.engine_id, id));
+    let inspected = sidecar::inspect_join_networks(entry, ids, preview)?;
     Ok(inspected
         .into_iter()
-        .map(|(id, name)| {
-            let granted = granted(&grants, &entry.record.engine_id, &id);
-            Network { id, name, granted }
+        .map(|mut network| {
+            network.granted = granted(&grants, &entry.record.engine_id, &network.id);
+            network
         })
         .collect())
+}
+
+fn load(entry: &Entry) -> Result<Grants, String> {
+    Ok(Store::grants(&crate::paths::data_dir())?.remove(entry.record.id.as_str()).unwrap_or_default())
+}
+
+pub(super) fn visible_ids(entry: &Entry) -> Result<Vec<String>, String> {
+    Ok(engine_ids(&load(entry)?, &entry.record.engine_id))
+}
+
+fn engine_ids(grants: &Grants, engine: &str) -> Vec<String> {
+    grants.network_joins.iter().filter(|grant| grant.engine == engine).map(|grant| grant.id.clone()).collect()
 }
 
 fn granted(grants: &Grants, engine: &str, id: &str) -> bool {
@@ -29,9 +41,9 @@ pub(super) fn verify_networks(entry: &Entry, ids: &[String]) -> Result<Vec<Netwo
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sidecar::inspect_join_networks(entry, ids)?
+    Ok(sidecar::inspect_join_networks(entry, ids, false)?
         .into_iter()
-        .map(|(id, name)| NetworkGrant { engine: entry.record.engine_id.clone(), id, name })
+        .map(|network| NetworkGrant { engine: entry.record.engine_id.clone(), id: network.id, name: network.name })
         .collect())
 }
 
@@ -40,7 +52,7 @@ pub(super) fn add_networks(grants: &mut Grants, networks: Vec<NetworkGrant>) -> 
         if let Some(grant) = grants.network_joins.iter_mut().find(|g| g.engine == network.engine && g.id == network.id) {
             grant.name = network.name;
         } else {
-            if grants.network_joins.len() >= 128 {
+            if grants.network_joins.len() >= MAX_GRANTS {
                 return Err("This environment has too many network grants. Revoke an unused grant in Settings.".into());
             }
             grants.network_joins.push(network);
@@ -96,10 +108,14 @@ fn net_join_grants_persist_and_scope_by_environment_engine_and_network_id() {
     assert_eq!(grants[a.as_str()].network_joins.len(), 1);
     assert!(!grants.contains_key(b.as_str()));
     assert!(granted(&grants[a.as_str()], &engine, &old_id));
+    assert_eq!(engine_ids(&grants[a.as_str()], &engine).as_slice(), std::slice::from_ref(&old_id));
+    assert!(engine_ids(&grants[a.as_str()], "another engine").is_empty());
     assert!(!granted(&grants[a.as_str()], "another engine", &old_id));
     assert!(!granted(&grants[a.as_str()], &engine, &replacement));
     revoke_at(root, &a, &old_id).unwrap();
-    assert!(!granted(&Store::grants(root).unwrap()[a.as_str()], &engine, &old_id));
+    let grants = Store::grants(root).unwrap();
+    assert!(!granted(&grants[a.as_str()], &engine, &old_id));
+    assert!(engine_ids(&grants[a.as_str()], &engine).is_empty());
     add().unwrap();
     Target::open(root, &a).unwrap().remove().unwrap();
     assert!(!Store::grants(root).unwrap().contains_key(a.as_str()));

@@ -225,7 +225,7 @@ fn read(reader: &mut impl BufRead, env: &EnvironmentId) -> Result<Reply, String>
                             || !(1..=NETWORK_LIMIT).contains(&probe.network_ids.len())
                             || probe.network_ids.iter().any(|id| !valid_id(id))
                     }
-                    Action::Commit | Action::Release => !probe.binds.is_empty() || !probe.network_ids.is_empty(),
+                    Action::Commit | Action::Release | Action::NetworkGrants => !probe.binds.is_empty() || !probe.network_ids.is_empty(),
                     _ => !(1..=32).contains(&probe.binds.len()) || !probe.network_ids.is_empty(),
                 }
         })
@@ -328,8 +328,12 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                                 return Ok(ProbeResolution::default());
                             }
                             if matches!(probe.action, Action::NetworkCheck | Action::NetworkVerify) {
-                                let networks = super::net_join::check(e, &probe.network_ids).ok();
+                                let networks = super::net_join::check(e, &probe.network_ids, probe.action == Action::NetworkCheck).ok();
                                 return Ok(ProbeResolution { networks, ..Default::default() });
+                            }
+                            if probe.action == Action::NetworkGrants {
+                                let network_grants = super::net_join::visible_ids(e).ok();
+                                return Ok(ProbeResolution { network_grants, ..Default::default() });
                             }
                             #[cfg(windows)]
                             return Ok(match super::host_read::probe(e, probe) {
@@ -366,6 +370,7 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                         offer_remember(q, &offers);
                         q.networks = network_offers.get(&q.id).map(|(_, networks)| networks.clone()).unwrap_or_default();
                     }
+                    fit_network_preview(q);
                     if !q.valid() {
                         q.remember_folders.clear();
                     }
@@ -390,6 +395,7 @@ struct ProbeResolution {
     resolved: Option<Vec<Resolved>>,
     blocked_by: Option<String>,
     networks: Option<Vec<Network>>,
+    network_grants: Option<Vec<String>>,
 }
 
 fn cache_offer<T>(offers: &mut Offers<T>, id: String, values: Vec<T>) {
@@ -411,6 +417,16 @@ fn offer_remember(question: &mut Question, offers: &Offers) {
     }
 }
 
+fn fit_network_preview(question: &mut Question) {
+    if !question.networks.is_empty() && !question.valid() {
+        // Keep the approval targets and risk details when the membership snapshot will not fit.
+        for network in &mut question.networks {
+            network.omitted += network.members.len();
+            network.members.clear();
+        }
+    }
+}
+
 fn service_bind(
     exchange: &mut impl FnMut(Value) -> Result<Reply, String>,
     resolve: impl FnOnce(&Probe) -> Result<ProbeResolution, String>,
@@ -420,17 +436,19 @@ fn service_bind(
     offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     network_offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     let Some(probe) = exchange(json!({"op":"bind_probe"}))?.probe else { return Ok(false) };
-    let ProbeResolution { resolved, blocked_by, networks } = resolve(&probe)?;
-    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved,"blocked_by":blocked_by,"networks":networks});
+    let ProbeResolution { resolved, blocked_by, networks, network_grants } = resolve(&probe)?;
+    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved,"blocked_by":blocked_by,"networks":networks,
+        "network_grants":network_grants});
     if reply.to_string().len() > 16000 {
         reply["resolved"] = Value::Null;
         reply["networks"] = Value::Null;
+        reply["network_grants"] = Value::Null;
     } else if probe.action == Action::NetworkCheck {
         if let Some(networks) = networks {
             let joins = networks
                 .into_iter()
                 .filter(|network| !network.granted)
-                .map(|network| NetworkJoin { id: network.id, name: network.name })
+                .map(|network| NetworkJoin { id: network.id, name: network.name, members: network.members, omitted: network.omitted })
                 .collect();
             cache_offer(network_offers, probe.id, joins);
         }
@@ -675,12 +693,30 @@ mod tests {
         let id = "d".repeat(32);
         let mut q = question(&env, &id);
         q.joins_network = true;
-        q.networks = vec![NetworkJoin { id: "a".repeat(64), name: "dev".into() }];
+        q.networks = vec![NetworkJoin { id: "a".repeat(64), name: "dev".into(), members: vec![], omitted: 0 }];
         q.remember_folders = vec![r"E:\work".into()];
         register(&mut map, env.clone(), 5, &q).unwrap();
         let answer = Answer { environment: env.clone(), id, allow: true, remember: false };
         assert!(decide(&mut map, 5, answer).unwrap().is_some());
         assert!(matches!(map[&env].response, Some(Decision::Remember { folders: false })));
+    }
+
+    #[test]
+    fn net_join_preview_yields_to_the_required_question_details() {
+        let env = super::super::fresh_id();
+        let network = NetworkJoin { id: "a".repeat(64), name: "dev".into(), members: vec![], omitted: 2 };
+        let mut sample = json!({"environment":env,"id":"c".repeat(32),"fields":["request"],"image":"","target":"container",
+            "entrypoint":[],"command":[""],"joins_network":true,"networks":[network]});
+        let base: Question = serde_json::from_value(sample.clone()).unwrap();
+        sample["command"][0] = json!("x".repeat(16384 - serde_json::to_vec(&base).unwrap().len() - 20));
+        let mut question: Question = serde_json::from_value(sample).unwrap();
+        assert!(question.valid());
+        question.networks[0].members.push(("pc-service".into(), "test/example-image".into()));
+        assert!(!question.valid());
+        fit_network_preview(&mut question);
+        assert!(question.valid());
+        assert_eq!(question.networks[0].id, network.id);
+        assert_eq!(question.networks[0].omitted, 3);
     }
 
     #[test]

@@ -44,6 +44,10 @@ pub struct Question {
 pub struct NetworkJoin {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<(String, String)>,
+    #[serde(default)]
+    pub omitted: usize,
 }
 
 impl Question {
@@ -342,8 +346,19 @@ impl Render for View {
         if q.joins_network {
             body = body
                 .child("The joined container and every container on these networks can reach each other's services, including unpublished services.")
-                .child("Approval saves access for this environment. You can revoke it in Settings.")
-                .children(q.networks.iter().map(|network| show(&network.name)));
+                .child("Allow and save network access approves any other held risks in this request once.")
+                .child("You can revoke the network grant in Settings.");
+            for network in &q.networks {
+                body = body
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(show(&network.name)))
+                    .children(network.members.iter().map(|(name, image)| format!("{} · {}", show(name), show(image))));
+                body = match network.omitted {
+                    0 if network.members.is_empty() => body.child("No containers reported."),
+                    0 => body,
+                    1 => body.child("1 container omitted from this preview."),
+                    count => body.child(format!("{count} containers omitted from this preview.")),
+                };
+            }
         }
         for (label, value) in [("Image", &q.image), ("Target", &q.target)] {
             if !value.is_empty() {
@@ -433,6 +448,11 @@ pub(super) fn network_example(scope: Attachment) -> Pending {
     ask.q.fields = vec!["Join a This PC network".into()];
     ask.q.remember_folders.clear();
     ask.q.joins_network = true;
-    ask.q.networks = vec![NetworkJoin { id: "d".repeat(64), name: "dev-dependencies".into() }];
+    ask.q.networks = vec![NetworkJoin {
+        id: "d".repeat(64),
+        name: "dev-dependencies".into(),
+        omitted: 1,
+        members: vec![("dev-db-1".into(), "postgres:17".into()), ("dev-cache-1".into(), "redis:7".into())],
+    }];
     ask
 }

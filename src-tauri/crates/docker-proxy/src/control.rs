@@ -29,6 +29,7 @@ enum Command {
         resolved: Option<Vec<host_bind::Resolved>>,
         blocked_by: Option<String>,
         networks: Option<Vec<crate::net_join::Network>>,
+        network_grants: Option<Vec<String>>,
     },
     BindMissing {
         ids: Vec<String>,
@@ -94,14 +95,16 @@ struct Hold {
 }
 struct BindProbe {
     question: host_bind::Probe,
-    answer: SyncSender<Result<ProbeResult>>,
+    answers: Vec<SyncSender<Result<ProbeResult>>>,
+    deadline: Instant,
     link: Option<u128>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ProbeResult {
     binds: Option<Vec<host_bind::Resolved>>,
     networks: Option<Vec<crate::net_join::Network>>,
+    network_grants: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -267,23 +270,59 @@ impl Control {
             .ok_or(Error::Denied("This PC network join could not be verified or is no longer granted"))
     }
 
+    pub fn network_grants(&self, environment: &str) -> Result<Vec<String>> {
+        let question = host_bind::Probe {
+            id: format!("{:032x}", random()?),
+            environment: environment.into(),
+            binds: Vec::new(),
+            network_ids: Vec::new(),
+            action: host_bind::Action::NetworkGrants,
+        };
+        self.probe(question)?
+            .network_grants
+            .filter(|ids| ids.len() <= crate::net_join::MAX_GRANTS && ids.iter().all(|id| crate::net_join::valid_id(id)))
+            .ok_or(Error::Denied("This PC network grants could not be verified"))
+    }
+
     fn probe(&self, question: host_bind::Probe) -> Result<ProbeResult> {
-        let id = question.id.clone();
+        use host_bind::Action::NetworkGrants;
         let (answer, rx) = mpsc::sync_channel(1);
-        let ahead = {
+        let (id, deadline) = {
             let mut state = self.0.lock().unwrap();
-            if state.draining || state.binds.len() >= 16 || question.binds.len() > 32 || question.network_ids.len() > crate::net_join::LIMIT
-            {
+            if state.draining || question.binds.len() > 32 || question.network_ids.len() > crate::net_join::LIMIT {
                 return deny("Windows bind or network checks are busy or too large");
             }
-            if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
-                return deny("host bind check is too large");
+            let now = Instant::now();
+            let lookup = question.action == NetworkGrants;
+            // Share a registry read only until the host claims it, so each
+            // caller waits for a lookup that began after its own request.
+            let queued = state
+                .binds
+                .iter_mut()
+                .find(|probe| lookup && probe.question.action == NetworkGrants && probe.link.is_none() && probe.deadline > now);
+            if let Some(probe) = queued {
+                if probe.answers.len() >= 64 {
+                    return deny("too many pending network grant reads");
+                }
+                probe.answers.push(answer);
+                (probe.question.id.clone(), probe.deadline)
+            } else {
+                let lookups = state.binds.iter().filter(|probe| probe.question.action == NetworkGrants).count();
+                let checks = state.binds.len() - lookups;
+                if (lookup && lookups >= 2) || (!lookup && checks >= 16) {
+                    return deny("Windows bind or network checks are busy");
+                }
+                if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
+                    return deny("host bind check is too large");
+                }
+                let id = question.id.clone();
+                let wait = if lookup { 8 } else { 8 + checks as u64 * 7 };
+                let deadline = now + Duration::from_secs(wait);
+                state.binds.push_back(BindProbe { question, answers: vec![answer], deadline, link: None });
+                (id, deadline)
             }
-            let ahead = state.binds.len() as u64;
-            state.binds.push_back(BindProbe { question, answer, link: None });
-            ahead
         };
-        let result = rx.recv_timeout(Duration::from_secs(8 + ahead * 7));
+        let result = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
         result.unwrap_or_else(|_| Ok(ProbeResult::default()))
     }
@@ -461,10 +500,10 @@ impl Control {
                 line.push(b'\n');
                 return Ok(line);
             }
-            Command::BindResult { id, resolved, blocked_by, networks } => {
+            Command::BindResult { id, resolved, blocked_by, networks, network_grants } => {
                 if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
                     let probe = state.binds.remove(i).unwrap();
-                    let result = if let Some(container) = blocked_by {
+                    if let Some(container) = blocked_by {
                         if probe.question.action != host_bind::Action::Reserve
                             || resolved.is_some()
                             || container.len() != 64
@@ -472,13 +511,20 @@ impl Control {
                         {
                             return deny("invalid bind refusal");
                         }
-                        Err(Error::Refusal(format!(
-                            "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
-                        )))
+                        if let Some(answer) = probe.answers.into_iter().next() {
+                            let _ = answer.try_send(Err(Error::Refusal(format!(
+                                "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
+                            ))));
+                        }
                     } else {
-                        Ok(ProbeResult { binds: resolved, networks })
-                    };
-                    let _ = probe.answer.try_send(result);
+                        let result = ProbeResult { binds: resolved, networks, network_grants };
+                        if let Some((last, others)) = probe.answers.split_last() {
+                            for answer in others {
+                                let _ = answer.try_send(Ok(result.clone()));
+                            }
+                            let _ = last.try_send(Ok(result));
+                        }
+                    }
                 }
                 // A request can time out while the host is resolving it.
                 answer.accepted = true;
@@ -590,6 +636,46 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn net_join_grant_reads_share_only_an_unclaimed_lookup() {
+        let control = Control::default();
+        thread::scope(|s| {
+            let first = s.spawn(|| control.network_grants("guest"));
+            let second = s.spawn(|| control.network_grants("guest"));
+            let wait_for = |probe_count, callers| {
+                let start = Instant::now();
+                loop {
+                    let state = control.0.lock().unwrap();
+                    if state.binds.len() == probe_count && state.binds.back().is_some_and(|p| p.answers.len() == callers) {
+                        break;
+                    }
+                    drop(state);
+                    assert!(start.elapsed() < Duration::from_secs(2));
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let claim = || {
+                let reply: serde_json::Value = serde_json::from_slice(&control.handle(42, Command::BindProbe {}).unwrap()).unwrap();
+                reply["probe"]["id"].as_str().unwrap().to_string()
+            };
+            let reply = |id, grants| {
+                control
+                    .handle(42, Command::BindResult { id, resolved: None, blocked_by: None, networks: None, network_grants: Some(grants) })
+                    .unwrap();
+            };
+            wait_for(1, 2);
+            let before = claim();
+            let fresh = s.spawn(|| control.network_grants("guest"));
+            wait_for(2, 1);
+            let id = "a".repeat(64);
+            reply(before, vec![id.clone()]);
+            assert_eq!(first.join().unwrap().unwrap().as_slice(), std::slice::from_ref(&id));
+            assert_eq!(second.join().unwrap().unwrap(), vec![id]);
+            reply(claim(), Vec::new());
+            assert!(fresh.join().unwrap().unwrap().is_empty());
+        });
+    }
 
     #[test]
     fn host_bind_resolved_paths_are_private_until_approval() {
