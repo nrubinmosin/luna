@@ -221,15 +221,56 @@ impl Proxy {
             && (v["Options"].is_null() || v["Options"] == json!({}))
             && r.volumes.get(key).is_some_and(|stamp| v["Labels"][STAMP] == *stamp)
     }
-    pub fn volume(&self, key: &str, r: &Receipts) -> Result<Value> {
+    // Reserve Error::Missing for an engine 404 so deletion can retire the receipt.
+    fn check_volume(&self, key: &str, r: &Receipts) -> Result<bool> {
         if !identifier(key) || !r.volumes.contains_key(key) || self.reserved(key) {
-            return not_found();
+            return Ok(false);
         }
         let v = self.get(&format!("/volumes/{key}"))?;
-        if v["Name"] != key || !self.volume_owned(&v, r) {
-            return not_found();
+        Ok(v["Name"] == key && self.volume_owned(&v, r))
+    }
+    pub fn volume(&self, key: &str, r: &Receipts) -> Result<()> {
+        if self.check_volume(key, r)? { Ok(()) } else { not_found() }
+    }
+    fn check_volume_removal(&self) -> Result<()> {
+        // On a manager, even an unforced delete can fall back to a Swarm volume after a local miss.
+        let info = self.get("/info").map_err(|_| Error::Engine)?;
+        match info["Swarm"]["ControlAvailable"].as_bool() {
+            Some(false) => Ok(()),
+            Some(true) => deny("volume removal is unavailable on a Swarm manager"),
+            None => Err(Error::Engine),
         }
-        Ok(v)
+    }
+    fn remove_volume(&self, req: &Request, key: &str, r: &mut Receipts) -> Result<(u16, Value)> {
+        req.check(&["force"], false, false)?;
+        // Docker's form booleans accept any other nonempty value as true.
+        let force = req.param("force").unwrap_or_default().trim().to_ascii_lowercase();
+        let force = !matches!(force.as_str(), "" | "0" | "no" | "false" | "none");
+        let mut result = match self.check_volume(key, r) {
+            Ok(true) => {
+                self.check_volume_removal()?;
+                // Force makes Moby try a same-named Swarm volume even after local removal succeeds.
+                Response::json(&self.engine, "DELETE", &format!("/volumes/{key}"), &Value::Null)?
+            }
+            Err(Error::Missing) => (404, Value::Null),
+            // Until inspection proves ownership, forced removal is a no-op.
+            _ if force => return Ok((204, Value::Null)),
+            Ok(false) => return not_found(),
+            Err(e) => return Err(e),
+        };
+        if result.0 == 404 {
+            r.volumes.remove(key);
+            if let Err(e) = self.save(r) {
+                eprintln!("Could not persist removal of a missing Docker volume receipt: {e:?}");
+            }
+            if force {
+                result.0 = 204;
+            }
+        } else if (200..300).contains(&result.0) {
+            r.volumes.remove(key);
+            self.save(r)?;
+        }
+        Ok(result)
     }
     fn resource(&self, kind: &str, key: &str, r: &Receipts) -> Result<String> {
         if !identifier(key) {
@@ -611,10 +652,15 @@ impl Proxy {
                 stream = true;
                 self.container(key, &r)?
             }
-            ("volumes", "GET" | "DELETE", []) => {
+            ("volumes", "GET", []) => {
                 req.check(&["force"], false, false)?;
                 self.volume(key, &r)?;
                 key.to_string()
+            }
+            ("volumes", "DELETE", []) => {
+                let result = self.remove_volume(req, key, &mut r)?;
+                drop(r);
+                return output(client, result);
             }
             ("networks", "GET" | "DELETE", []) => {
                 req.check(&["verbose", "scope"], false, false)?;
@@ -669,16 +715,10 @@ impl Proxy {
         let mut result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
             let mut r = volume_guard.unwrap_or_else(|| self.receipts.lock().unwrap());
-            match *kind {
-                "containers" => {
-                    r.retire(&id);
-                }
-                "volumes" => {
-                    r.volumes.remove(&id);
-                }
-                _ => {
-                    r.networks.remove(&id);
-                }
+            if *kind == "containers" {
+                r.retire(&id);
+            } else {
+                r.networks.remove(&id);
             }
             self.save(&r)?;
         } else {
@@ -882,6 +922,9 @@ impl Proxy {
             _upload: None,
         };
         let mut r = self.receipts.lock().unwrap();
+        if kind == "volumes" {
+            self.check_volume_removal()?;
+        }
         let data = self.list(&list, &mut r)?;
         let values = if kind == "volumes" { &data["Volumes"] } else { &data };
         let mut removed = Vec::new();
