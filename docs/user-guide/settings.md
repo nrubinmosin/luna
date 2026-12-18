@@ -440,14 +440,17 @@ guidance and has yet to be verified live in Luna.
 A container the environment starts joins the environment's own network
 unless you name another, and the guest is on that network too. To reach a
 server the guest runs, such as a dev server, have it listen on `0.0.0.0`
-rather than `127.0.0.1`, and address the guest by its hostname: from a
-guest shell, `http://$(hostname):5173`. `host.docker.internal` leads to
-This PC, not to the guest. A browser container started this way can open
-or screenshot the server. Write its output under /home/agent/projects,
-which Docker can bind; the scratchpad under /tmp cannot be mounted. Give
-Chromium `--shm-size=1g` instead of `--ipc=host`, which is held for
-approval. Docker's own name resolution on a shared bridge was checked on
-Docker VMM; the route through an environment has yet to be verified live.
+rather than `127.0.0.1`, and address the guest by its hostname. Expand
+it in the guest shell before you pass the URL on, as in
+`http://$(hostname):5173`. `host.docker.internal` leads to This PC, not
+to the guest. A browser container started this way can open or
+screenshot the server. Mount a folder under /home/agent/projects into it,
+for example `-v "$PWD":/work`, and save screenshots under that mount's
+path in the container; the scratchpad under /tmp cannot be mounted. Pass
+`--shm-size=1g` to `docker run` for Chromium instead of `--ipc=host`,
+which is held for approval. Docker's own name resolution on a shared
+bridge was checked on Docker VMM; the route through an environment has
+yet to be verified live.
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
