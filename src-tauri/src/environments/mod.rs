@@ -13,6 +13,7 @@ mod image_claims;
 #[cfg(target_os = "linux")]
 pub(crate) mod inspect;
 pub(crate) mod monitor;
+mod net_join;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;

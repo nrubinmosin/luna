@@ -310,6 +310,100 @@ impl Endpoint {
         }
         Ok(())
     }
+
+    pub fn foreign(self, id: &str, prefix: &str) -> Result<Self> {
+        let Self {
+            Aliases,
+            IPAMConfig,
+            MacAddress,
+            NetworkID,
+            Links,
+            DriverOpts,
+            EndpointID,
+            DNSNames,
+            Gateway,
+            IPAddress,
+            IPPrefixLen,
+            IPv6Gateway,
+            GlobalIPv6Address,
+            GlobalIPv6PrefixLen,
+        } = self;
+        if IPAMConfig
+            .is_some_and(|ipam| !text(&ipam.IPv4Address).is_empty() || !text(&ipam.IPv6Address).is_empty() || any(&ipam.LinkLocalIPs))
+            || !text(&MacAddress).is_empty()
+            || any(&Links)
+            || options(&DriverOpts)
+            || !text(&EndpointID).is_empty()
+            || any(&DNSNames)
+            || !text(&Gateway).is_empty()
+            || !text(&IPAddress).is_empty()
+            || IPPrefixLen.unwrap_or_default() != 0
+            || !text(&IPv6Gateway).is_empty()
+            || !text(&GlobalIPv6Address).is_empty()
+            || GlobalIPv6PrefixLen.unwrap_or_default() != 0
+            || (!text(&NetworkID).is_empty() && text(&NetworkID) != id)
+        {
+            return deny("static IP, MAC, or unsupported endpoint settings on a This PC network");
+        }
+        let aliases = Aliases
+            .map(|aliases| {
+                aliases
+                    .into_iter()
+                    .map(|alias| {
+                        if !crate::net_join::valid_name(&alias) {
+                            return deny("invalid network alias");
+                        }
+                        let alias = if alias.starts_with(prefix) { alias } else { format!("{prefix}{alias}") };
+                        if !crate::net_join::valid_name(&alias) || alias.len() == prefix.len() {
+                            return deny("invalid prefixed network alias");
+                        }
+                        Ok(alias)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(Self { NetworkID: Some(id.into()), Aliases: aliases, ..Default::default() })
+    }
+}
+
+fn cap_is(cap: &str, expected: &str) -> bool {
+    let upper = cap.to_ascii_uppercase();
+    upper.strip_prefix("CAP_").unwrap_or(&upper) == expected
+}
+
+fn allows_raw_access(caps: &[String]) -> bool {
+    caps.iter().any(|cap| ["ALL", "NET_RAW", "NET_ADMIN"].iter().any(|name| cap_is(cap, name)))
+}
+
+pub fn restricted_network_caps(host: &Value) -> bool {
+    (host["Privileged"].is_null() || host["Privileged"] == false)
+        && host["CapDrop"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().filter_map(Value::as_str).any(|cap| cap_is(cap, "ALL") || cap_is(cap, "NET_RAW")))
+        && match &host["CapAdd"] {
+            Value::Null => true,
+            Value::Array(caps) => {
+                caps.iter().all(|cap| cap.as_str().is_some_and(|cap| !["ALL", "NET_RAW", "NET_ADMIN"].iter().any(|name| cap_is(cap, name))))
+            }
+            _ => false,
+        }
+}
+
+pub fn network_prefix(environment_name: &str) -> Result<String> {
+    if !environment_name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || !environment_name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || environment_name.len() > 61
+    {
+        return deny("the environment name cannot prefix a Docker hostname");
+    }
+    Ok(format!("{environment_name}-"))
+}
+
+pub fn prefixed_hostname(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty())
+        && value.len() <= 63
+        && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 fn clean(path: &str) -> bool {
@@ -568,6 +662,36 @@ impl Host {
 }
 
 impl Create {
+    pub fn pin_networks(&mut self, foreign: &BTreeSet<String>, prefix: &str, name: &str) -> Result<()> {
+        if !prefixed_hostname(name, prefix) {
+            return Err(Error::Refusal(format!("This PC network joins require a container name starting with {prefix}.")));
+        }
+        let hostname = self.Hostname.get_or_insert_with(|| name.into());
+        if hostname.is_empty() {
+            *hostname = name.into();
+        }
+        if !prefixed_hostname(hostname, prefix) {
+            return Err(Error::Refusal(format!("This PC network joins require a hostname starting with {prefix}.")));
+        }
+        if !text(&self.MacAddress).is_empty() {
+            return deny("a This PC network join cannot set a MAC address");
+        }
+        let host = self.HostConfig.get_or_insert_default();
+        if host.Privileged == Some(true) || host.CapAdd.as_deref().is_some_and(allows_raw_access) {
+            return deny("a This PC network join cannot use privileged mode, NET_RAW, or NET_ADMIN");
+        }
+        let drops = host.CapDrop.get_or_insert_default();
+        if !drops.iter().any(|cap| cap_is(cap, "NET_RAW") || cap_is(cap, "ALL")) {
+            drops.push("NET_RAW".into());
+        }
+        let endpoints = self.NetworkingConfig.get_or_insert_default().EndpointsConfig.get_or_insert_default();
+        for id in foreign {
+            let endpoint = endpoints.remove(id).flatten().unwrap_or_default();
+            endpoints.insert(id.clone(), Some(endpoint.foreign(id, prefix)?));
+        }
+        Ok(())
+    }
+
     pub fn publish_all_ports(&mut self, image_ports: &Value) -> Result<()> {
         let host = self.HostConfig.get_or_insert_default();
         if host.PublishAllPorts != Some(true) {
@@ -610,7 +734,7 @@ impl Create {
         Ok(())
     }
 
-    pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts) -> Result<Strings> {
+    pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts, foreign: &mut BTreeSet<String>) -> Result<Strings> {
         stamp(&mut self.Labels, &proxy.config.environment)?;
         if text(&self.Image).is_empty() {
             return deny("image required");
@@ -648,18 +772,21 @@ impl Create {
             // below applies only to containers that attach their own endpoints.
             return Ok(risks);
         }
-        let resolve = |key: &str| match key {
+        let resolve = |key: &str, foreign: &mut BTreeSet<String>| match key {
             "" | "default" | "bridge" => Ok(proxy.config.default_network.clone()),
             "none" | "host" => Ok(key.into()),
-            other => proxy.network(other, receipts),
+            other => proxy.network_for_join(other, receipts, foreign),
         };
-        host.NetworkMode = Some(resolve(text(&host.NetworkMode))?);
+        host.NetworkMode = Some(resolve(text(&host.NetworkMode), foreign)?);
         if let Some(endpoints) = endpoints {
             for (key, value) in std::mem::take(endpoints) {
-                if let Some(endpoint) = &value {
-                    endpoint.check()?
+                let key = resolve(&key, foreign)?;
+                // Foreign endpoints are checked and pinned after resolving the primary network too.
+                if !foreign.contains(&key)
+                    && let Some(endpoint) = &value
+                {
+                    endpoint.check()?;
                 }
-                let key = resolve(&key)?;
                 if matches!(text(&host.NetworkMode), "host" | "none") && text(&host.NetworkMode) != key {
                     return deny("conflicting network modes");
                 }

@@ -17,6 +17,7 @@ const DEADLINE: Duration = Duration::from_secs(600);
 const SHORT_WAIT: Duration = Duration::from_secs(45);
 const RETRY: &str = "waiting for operator approval in the Luna window; retry the same command after they approve";
 const INTERVAL: Duration = Duration::from_secs(5);
+const GRANT_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -24,12 +25,28 @@ enum Command {
     Hello {},
     List {},
     BindProbe {},
-    BindResult { id: String, resolved: Option<Vec<host_bind::Resolved>>, blocked_by: Option<String> },
-    BindMissing { ids: Vec<String> },
+    BindResult {
+        id: String,
+        resolved: Option<Vec<host_bind::Resolved>>,
+        blocked_by: Option<String>,
+        networks: Option<Vec<crate::net_join::Network>>,
+        #[serde(default)]
+        dns_conflict: bool,
+    },
+    SetNetworkGrants {
+        ids: Vec<String>,
+    },
+    BindMissing {
+        ids: Vec<String>,
+    },
     Notices {},
     Drain {},
-    Approve { id: String },
-    Deny { id: String },
+    Approve {
+        id: String,
+    },
+    Deny {
+        id: String,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +63,7 @@ pub struct Details {
     pub entrypoint: Vec<String>,
     #[serde(skip)]
     pub checked_request: Option<String>,
+    pub joins_network: bool,
 }
 
 #[derive(Serialize)]
@@ -82,8 +100,14 @@ struct Hold {
 }
 struct BindProbe {
     question: host_bind::Probe,
-    answer: SyncSender<Result<Option<Vec<host_bind::Resolved>>>>,
+    answer: SyncSender<Result<ProbeResult>>,
     link: Option<u128>,
+}
+
+#[derive(Default)]
+struct ProbeResult {
+    binds: Option<Vec<host_bind::Resolved>>,
+    networks: Option<Vec<crate::net_join::Network>>,
 }
 
 #[derive(Default)]
@@ -91,6 +115,7 @@ struct State {
     draining: bool,
     held: Option<Hold>,
     binds: std::collections::VecDeque<BindProbe>,
+    network_grants: Option<(u128, Instant, Vec<String>)>,
     retries: std::collections::BTreeMap<Key, Instant>,
     #[cfg(test)]
     offset: Duration,
@@ -222,17 +247,57 @@ impl Control {
         action: host_bind::Action,
         binds: Vec<host_bind::Bind>,
     ) -> Result<Vec<host_bind::Resolved>> {
-        let question = host_bind::Probe { id: id.into(), environment: environment.into(), binds, action };
+        let question =
+            host_bind::Probe { id: id.into(), environment: environment.into(), binds, network_ids: Vec::new(), network_join: None, action };
         let count = question.binds.len();
-        let unavailable = Error::Denied("Windows host bind could not be verified");
+        self.probe(question)?
+            .binds
+            .filter(|resolved| resolved.len() == count)
+            .ok_or(Error::Denied("Windows host bind could not be verified"))
+    }
+
+    pub fn resolve_networks(
+        &self,
+        environment: &str,
+        id: &str,
+        join: crate::net_join::Join,
+        verify: bool,
+    ) -> Result<Vec<crate::net_join::Network>> {
+        let ids = join.aliases.keys().cloned().collect::<Vec<_>>();
+        let action = if verify { host_bind::Action::NetworkVerify } else { host_bind::Action::NetworkCheck };
+        let question = host_bind::Probe {
+            id: id.into(),
+            environment: environment.into(),
+            binds: Vec::new(),
+            network_ids: ids.clone(),
+            network_join: Some(join),
+            action,
+        };
+        self.probe(question)?
+            .networks
+            .filter(|networks| {
+                networks.iter().map(|network| &network.id).eq(&ids)
+                    && networks.iter().all(|network| crate::net_join::valid_name(&network.name) && (!verify || network.granted))
+            })
+            .ok_or(Error::Denied("This PC network join could not be verified or is no longer granted"))
+    }
+
+    pub fn network_grants(&self) -> Vec<String> {
+        let state = self.0.lock().unwrap();
+        state.network_grants.as_ref().filter(|(_, until, _)| state.now() < *until).map(|(_, _, ids)| ids.clone()).unwrap_or_default()
+    }
+
+    fn probe(&self, question: host_bind::Probe) -> Result<ProbeResult> {
         let (answer, rx) = mpsc::sync_channel(1);
+        let id = question.id.clone();
         let ahead = {
             let mut state = self.0.lock().unwrap();
-            if state.draining || state.binds.len() >= 16 || count > 32 {
-                return deny("host bind checks are busy or too large");
+            if state.draining || state.binds.len() >= 16 || question.binds.len() > 32 || question.network_ids.len() > crate::net_join::LIMIT
+            {
+                return deny("Windows bind or network checks are busy or too large");
             }
             if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
-                return deny("host bind check is too large");
+                return deny("bind or network check is too large");
             }
             let ahead = state.binds.len() as u64;
             state.binds.push_back(BindProbe { question, answer, link: None });
@@ -240,7 +305,7 @@ impl Control {
         };
         let result = rx.recv_timeout(Duration::from_secs(8 + ahead * 7));
         self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
-        result.unwrap_or(Ok(None))?.filter(|resolved| resolved.len() == count).ok_or(unavailable)
+        result.unwrap_or_else(|_| Ok(ProbeResult::default()))
     }
 
     #[cfg(test)]
@@ -378,6 +443,7 @@ impl Control {
                 state.draining = true;
                 state.retries.clear();
                 state.binds.clear();
+                state.network_grants = None;
                 if let Some(hold) = state.held.take()
                     && let Some(mut client) = hold.client
                 {
@@ -416,7 +482,16 @@ impl Control {
                 line.push(b'\n');
                 return Ok(line);
             }
-            Command::BindResult { id, resolved, blocked_by } => {
+            Command::SetNetworkGrants { ids } => {
+                if !crate::net_join::valid_grants(&ids) {
+                    return deny("invalid network grants");
+                }
+                if !state.draining {
+                    state.network_grants = Some((link, now + GRANT_TTL, ids));
+                }
+                answer.accepted = true;
+            }
+            Command::BindResult { id, resolved, blocked_by, networks, dns_conflict } => {
                 if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
                     let probe = state.binds.remove(i).unwrap();
                     let result = if let Some(container) = blocked_by {
@@ -430,8 +505,10 @@ impl Control {
                         Err(Error::Refusal(format!(
                             "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
                         )))
+                    } else if dns_conflict && probe.question.network_join.is_some() {
+                        Err(Error::Denied(crate::net_join::DNS_CONFLICT))
                     } else {
-                        Ok(resolved)
+                        Ok(ProbeResult { binds: resolved, networks })
                     };
                     let _ = probe.answer.try_send(result);
                 }
@@ -507,6 +584,9 @@ impl Control {
             state.held = None
         }
         state.binds.retain(|probe| probe.link != Some(link));
+        if state.network_grants.as_ref().is_some_and(|(owner, _, _)| *owner == link) {
+            state.network_grants = None;
+        }
         result
     }
 }
@@ -545,6 +625,28 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn net_join_discovery_snapshot_expires_and_clears_on_disconnect() {
+        let control = Control::default();
+        let id = "a".repeat(64);
+        control.handle(42, Command::SetNetworkGrants { ids: vec![id.clone()] }).unwrap();
+        assert_eq!(control.network_grants(), vec![id.clone()]);
+        control.advance(GRANT_TTL.as_secs());
+        assert!(control.network_grants().is_empty());
+        thread::scope(|scope| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            // SAFETY: geteuid has no preconditions.
+            let worker = scope.spawn(|| control.serve(server, unsafe { libc::geteuid() }).unwrap());
+            writeln!(client, "{}", serde_json::json!({"version":1,"command":{"op":"set_network_grants","ids":[id]}})).unwrap();
+            let mut reader = BufReader::new(client);
+            reader.read_line(&mut String::new()).unwrap();
+            assert_eq!(control.network_grants(), vec![id]);
+            drop(reader);
+            worker.join().unwrap();
+            assert!(control.network_grants().is_empty());
+        });
+    }
 
     #[test]
     fn host_bind_resolved_paths_are_private_until_approval() {

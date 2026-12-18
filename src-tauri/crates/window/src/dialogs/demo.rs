@@ -190,6 +190,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-helpers-status", vec!["dialog helpers all status-background"]),
         ("dialog-crash", vec!["dialog crash"]),
         ("dialog-docker-held", vec!["dialog docker-held"]),
+        ("dialog-docker-network-join", vec!["dialog docker-network-join"]),
         ("dialog-docker-guard", vec!["dialog docker-guard"]),
     ]
 }

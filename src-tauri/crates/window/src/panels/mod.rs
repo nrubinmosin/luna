@@ -144,6 +144,7 @@ pub mod cmd {
     pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
     pub const ENVIRONMENT_UPDATE_PROGRESS: &str = "environment_update_progress";
     pub const ENVIRONMENT_HOST_READ: &str = "environment_host_read";
+    pub const ENVIRONMENT_REVOKE_NETWORK: &str = "environment_revoke_network";
 
     pub const CALLED: &[&str] = &[
         ENVIRONMENT_LIST,

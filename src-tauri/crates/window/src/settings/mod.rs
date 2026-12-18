@@ -30,8 +30,8 @@ pub(super) struct EnvironmentSettled {
 
 impl gpui::EventEmitter<EnvironmentSettled> for crate::models::CoreLink {}
 
-pub(crate) struct HostReadChanged;
-impl gpui::EventEmitter<HostReadChanged> for crate::models::CoreLink {}
+pub(crate) struct EnvironmentGrantsChanged;
+impl gpui::EventEmitter<EnvironmentGrantsChanged> for crate::models::CoreLink {}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +85,7 @@ pub(super) struct Environment {
     #[serde(default)]
     pub settings_delivery: Option<String>,
     pub host_read: Option<Vec<String>>,
+    pub network_joins: Option<Vec<crate::dialogs::held::NetworkJoin>>,
     #[serde(default)]
     pub volume: String,
     #[serde(default)]
@@ -274,6 +275,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         control_error: None,
         settings_delivery: None,
         host_read: None,
+        network_joins: None,
         volume: "work-luna".into(),
         fingerprint: "old".into(),
         removable: true,

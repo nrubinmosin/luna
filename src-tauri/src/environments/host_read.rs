@@ -1,8 +1,5 @@
 use super::{
-    driver::{
-        lifecycle::fingerprint,
-        sidecar::{bind_inventory, BindContainer},
-    },
+    driver::sidecar::{bind_inventory, BindContainer},
     store::{BindReservation, BindReservations, Entry, Grants, Store},
     EnvironmentId,
 };
@@ -225,22 +222,15 @@ pub(super) fn edit(id: &EnvironmentId, path: String, add: bool) -> Result<(), St
     }
 }
 
-pub(super) fn remember(entry: &Entry, folders: &[String]) -> Result<(), String> {
+pub(super) fn verify_folders(folders: &[String]) -> Result<Vec<String>, String> {
     let policy = Policy::current()?;
-    let folders = folders
+    folders
         .iter()
         .map(|folder| policy.grant_folder(folder).and_then(|path| if path == *folder { Ok(path) } else { Err(UNVERIFIED.into()) }))
-        .collect::<Result<Vec<_>, _>>()?;
-    let receipt = fingerprint(entry);
-    Store::edit_grants(
-        &crate::paths::data_dir(),
-        &entry.record.id,
-        |current| fingerprint(current) == receipt,
-        |grants| add_folders(grants, folders),
-    )
+        .collect()
 }
 
-fn add_folders(grants: &mut Grants, folders: impl IntoIterator<Item = String>) -> Result<(), String> {
+pub(super) fn add_folders(grants: &mut Grants, folders: impl IntoIterator<Item = String>) -> Result<(), String> {
     grants.host_read.extend(folders);
     grants.host_read.sort_unstable();
     grants.host_read.dedup();

@@ -659,6 +659,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     l.held.push_back(held::example(crate::host::Attachment::capture(&l.models.host)));
                     l.next_docker_ask(window, cx);
                 }),
+                "docker-network-join" => layer.update(cx, |l, cx| {
+                    l.held.push_back(held::network_example(crate::host::Attachment::capture(&l.models.host)));
+                    l.next_docker_ask(window, cx);
+                }),
                 "docker-guard" => layer.update(cx, |l, cx| {
                     l.docker_asks.push_back((
                         std::time::Instant::now(),
