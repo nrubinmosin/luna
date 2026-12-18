@@ -8,6 +8,56 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-18
+
+Docker environments reach This PC only as far as you allow: they read the
+Windows folders you list in Settings without asking, join a Docker network
+the PC already runs once you approve it, and publish ports to loopback.
+Git in an environment signs in through the GitHub CLI, and Ctrl+Backspace
+deletes a word in every chat.
+
+### Added
+
+- Docker environments include Git LFS, and Git over HTTPS to GitHub uses the
+  GitHub CLI's sign-in, so `gh auth login` is the only sign-in Git needs there.
+- Each Docker environment has a host-read folder list in Settings. Read-only
+  binds within granted Windows folders skip approval. You can remember
+  eligible read-only requests directly in the approval dialog.
+- Docker and Compose workloads can share the network of another container
+  owned by the same environment when that container uses a non-host network
+  namespace.
+- An environment's container can join a user-defined This PC Docker
+  bridge after approval. The review shows which services it can reach.
+  Settings lists the remembered network grants and lets you revoke them.
+  Names on a joined network carry the environment's prefix, and Compose
+  can use an approved network as an external one.
+
+### Changed
+
+- Docker workloads in an environment publish to host loopback by default.
+  Luna asks before publishing on another host address. Reach published
+  services from the environment at `host.docker.internal:<port>`.
+
+### Fixed
+
+- Ctrl+Backspace deletes the previous word in chats in a Docker environment
+  and on Linux and macOS, as it does on Windows.
+- `docker volume rm -f` in an environment succeeds when the volume is
+  missing or outside the environment.
+- Luna tells Claude Code and Codex that every pane draws 24-bit color, so
+  Claude Code in a Docker environment no longer falls back to a 256-color
+  palette.
+
+### Security
+
+- Luna resolves Windows host bind paths before approval and blocks mounts
+  that expose the user profile, Luna's data directory or CLI account folders.
+- Writable Windows binds cannot overlap other host binds in Luna's
+  environments. Docker start and restart requests recheck the original
+  sources. Recreate containers whose host binds lack identity receipts.
+- An incompatible sidecar stops serving Docker requests even when Luna
+  cannot load its replacement.
+
 ## [0.29.0] - 2026-12-17
 
 Docker environments are ready for everyday work: short `~/projects` paths,
@@ -2677,7 +2727,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/nrubinmosin/luna/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/nrubinmosin/luna/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/nrubinmosin/luna/compare/v0.28.0...v0.28.1
 [0.28.0]: https://github.com/nrubinmosin/luna/compare/v0.27.1...v0.28.0
