@@ -15,7 +15,7 @@ RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt -o Acquire::Check-Valid-Until=false update --error-on=any \
     && (cd /var/lib/apt/lists && sha256sum --strict -c /tmp/inrelease.sha256) \
     && apt-get -o Acquire::https::CaInfo=/tmp/bootstrap-ca.crt install -y --no-install-recommends \
-    git curl ca-certificates ripgrep procps tini docker-cli docker-compose libgtk-3-0t64 \
+    git git-lfs curl ca-certificates ripgrep procps tini docker-cli docker-compose libgtk-3-0t64 \
     gcc g++ make libc6-dev unzip xz-utils openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 agent && useradd -u 1000 -g 1000 -M -s /bin/bash agent \
@@ -24,6 +24,13 @@ RUN --mount=type=bind,from=tls,source=/etc/ssl/certs/ca-certificates.crt,target=
 
 RUN --mount=type=bind,source=install-tools.sh,target=/tmp/install-tools.sh \
     /bin/sh /tmp/install-tools.sh
+
+# System Git defaults, so a guest needs only `gh auth login`: Git over HTTPS
+# to GitHub takes gh's token, and LFS filters work in every clone.
+RUN git lfs install --system --skip-repo \
+    && git config --system init.defaultBranch master \
+    && git config --system credential.https://github.com.helper '!/usr/local/bin/gh auth git-credential' \
+    && git config --system credential.https://gist.github.com.helper '!/usr/local/bin/gh auth git-credential'
 
 # Keep /var/run -> /run. The driver mounts a read-only directory there.
 COPY --from=plugins /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
