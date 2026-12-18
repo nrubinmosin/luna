@@ -271,7 +271,9 @@ need no separate sign-in. A remote such as `git@github.com:...` uses SSH
 instead and needs an SSH key in the environment. Set the commit author
 once with `git config --global user.name` and
 `git config --global user.email`. Settings from your Git configuration on
-This PC, such as commit signing, do not carry over. New repositories start
+This PC, such as commit signing, do not carry over, so commits made in the
+environment are unsigned. To sign them, create a key in the environment and
+add it to GitHub as a signing key. New repositories start
 on `master`, and symbolic links in a checkout work without extra settings.
 gh keeps its token in a file in the home volume, readable by every chat,
 helper and shell in that environment.
@@ -434,6 +436,21 @@ mapped ports, set `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` in
 the environment running the tests. The override follows the upstream
 guidance and has yet to be verified live in Luna.
 [Testcontainers documentation](https://java.testcontainers.org/supported_docker_environment/continuous_integration/dind_patterns/)
+
+A container the environment starts joins the environment's own network
+unless you name another, and the guest is on that network too. To reach a
+server the guest runs, such as a dev server, have it listen on `0.0.0.0`
+rather than `127.0.0.1`, and address the guest by its hostname. Expand
+it in the guest shell before you pass the URL on, as in
+`http://$(hostname):5173`. `host.docker.internal` leads to This PC, not
+to the guest. A browser container started this way can open or
+screenshot the server. Mount a folder under /home/agent/projects into it,
+for example `-v "$PWD":/work`, and save screenshots under that mount's
+path in the container; the scratchpad under /tmp cannot be mounted. Pass
+`--shm-size=1g` to `docker run` for Chromium instead of `--ipc=host`,
+which is held for approval. Docker's own name resolution on a shared
+bridge was checked on Docker VMM; the route through an environment has
+yet to be verified live.
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
