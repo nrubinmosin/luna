@@ -65,6 +65,7 @@ For example,
 ```json
 {
   "environment": "env-1",
+  "environment_name": "work",
   "control_uid": 1001,
   "gid": 1000,
   "default_network": "luna-env-1-bridge",
@@ -78,7 +79,47 @@ For example,
 The provisioner creates a dedicated bridge named by `default_network`.
 Empty, default and bridge network modes and endpoint keys use this bridge.
 Explicit host networking needs approval. The none network stays isolated.
-Other networks must have a workload receipt.
+Owned workload networks require a receipt. A create request or
+`network connect` can also join a user-defined This PC bridge after
+approval. The proxy resolves the target to a full network ID. The native
+core inspects that ID on the environment's verified engine and refuses
+Luna-labeled networks, other environments' networks, and built-in networks.
+A name reused by a different network ID needs a new grant. The proxy
+uses the verified ID as `NetworkID` in every foreign endpoint, including
+the implicit primary endpoint and a connect request for a stopped
+container. The container's name and hostname must start with the
+registered environment name followed by a hyphen. The proxy applies the
+same prefix to aliases on the joined network, refuses static IPAM and
+MAC settings, and drops `NET_RAW` on create. Connect requires an eligible
+container that already drops `NET_RAW`. Once a grant exists, the native
+core checks the proposed name, hostname and rewritten aliases against
+the names, hostnames and aliases of containers already configured on the
+bridge, including stopped containers. Comparisons fold ASCII case and
+ignore the trailing DNS dot. The check is a snapshot. Concurrent joins
+outside the same proxy, and a This PC container that later takes a
+conflicting name or alias, can still create a clash.
+Attached containers cannot be renamed, borrow or lend a namespace through
+the proxy, or run privileged
+exec. On start and restart requests, the proxy verifies that every
+recorded foreign network ID still resolves to that exact ID. Containers
+with older attachments that lack an eligibility receipt or endpoint ID
+must be recreated. Daemon-managed starts, including restart policies and
+Docker Desktop restarts, bypass the proxy's recheck.
+An environment can detach its own container from an eligible This PC
+bridge. Network list and inspect use the host's current full-ID grants
+for discovery, including Compose's name filter. A granted bridge exposes
+its Docker configuration, with only owned containers in its endpoint
+map. The proxy drops other endpoint listings, including Services and
+Peers, and refuses the `dangling` filter while a network grant can affect
+discovery. Grants give no authority to delete or prune a network or change
+another owner's attachments.
+Container network sharing resolves `NetworkMode: container:<name-or-id>`
+against the environment's receipts and inventory. An exact owned name
+takes precedence over a unique owned ID prefix. The proxy inspects the full
+ID, checks the owner label and refuses host networking along the donor
+chain. It writes the immediate donor's full ID into the create request.
+Sharing supplies the network namespace, so the create request cannot also
+specify network endpoints.
 
 The proxy binds `/shared/docker.sock` with mode 0660. The guest must resolve
 its Docker socket through this directory. Replacing the socket refreshes the directory
@@ -141,6 +182,25 @@ and engine labels and acts by full ID. Targeted calls release the lock after res
 so even a long stop can overlap unrelated operations. Volume calls
 stay serialized because Docker volumes have only a name. They must match a random creation stamp in addition to the
 owner. The private file `/private/receipts.json` is replaced atomically.
+
+Forced volume removal returns HTTP 204 for a missing or foreign volume.
+A name without a receipt is handled locally. A name with a receipt requires
+a successful engine inspection that matches the creation stamp before the
+proxy forwards a delete. If inspection fails, forced removal returns 204.
+The proxy omits `force` upstream so a successful local deletion does not
+also request deletion of a same-named Swarm volume. An engine 404 during
+removal or its ownership check retires the receipt. Other engine errors
+after ownership is verified, such as 409 when a volume is in use, still
+fail. Removal without force returns 404 for a missing or foreign volume.
+
+Before a verified volume delete or volume prune, read the engine's `/info`.
+Refuse with 403 if `Swarm.ControlAvailable` is true. On a manager, even an
+unforced volume delete can fall back to a cluster volume after a local miss.
+An unavailable or incomplete status returns 502. An independent host client
+can still change the engine's Swarm role after the check. The proxy refuses
+Swarm API routes, including `/swarm/init` and `/swarm/join`, through its
+route allowlist.
+
 Before each container create, persist the expected image ID and a random
 pending stamp. Include the stamp in the labels. If the reply is lost, a
 matching list or event can consume the stamp once and recover the full
@@ -154,6 +214,10 @@ create stamps and never-started execs at ten minutes from issuance.
 A container appearing after its stamp expires remains hidden.
 Limit outstanding exec receipts to 256. An independent
 engine client still controls all resources and can race these operations.
+For container network sharing, the proxy verifies the donor chain again
+before forwarding a start or restart. Docker can fall back to a name when
+a donor's full ID is gone. Daemon-initiated starts, including restart
+policies, bypass this recheck.
 
 Compose resolves relative binds against the project directory before
 sending the absolute source to the engine API. Rewrite both bind syntaxes
@@ -180,14 +244,18 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Request | Action |
 | --- | --- |
 | Unknown route, method, field, query option or API version, 64-hex name or reserved `luna-env-` or `luna-seed-` prefix at create or rename, client or inherited Luna label | Refuse |
-| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. Refuse reserved volume creation |
-| Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, container namespace reference | Refuse |
+| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. List and inspect expose granted This PC networks with only owned endpoints. Forced volume removal answers 204. Refuse reserved volume creation |
+| Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, `container:` in PID, IPC, UTS, user or cgroup namespace settings | Refuse |
+| `container:` in `NetworkMode` | Allow an owned target with a non-host network namespace. Forward its full ID |
 | Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
 | `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |
 | Work bind, filtered socket bind | Rewrite |
-| Root, engine socket ancestors, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, Docker and Desktop containerd storage, `/mnt` root, `/mnt/wsl` subtree, `/mnt/host`, `/host_mnt` and drive roots, other docker.sock paths | Refuse. Noncanonical paths also fail closed |
-| Other absolute host bind | Hold with Windows folder or Docker VM path, destination and read-only or read-write access |
+| Engine and runtime paths, unmapped bind sources, protected Windows folders and drive roots | Refuse |
+| Bind of a Windows file or folder | Verify on the Windows host. Allow a granted read-only source. Hold other verified sources with their real path, destination and access mode |
+| Port binding with a missing, empty or unspecified host address | Rewrite to `127.0.0.1` |
+| Port binding with an explicit loopback address | Normalize the address |
+| Port binding with a non-loopback or unparseable host address | Hold with the host address, host port and container port |
 | Privileged create or exec, added capabilities, devices, device requests or cgroup rules, custom runtime, host namespaces, security options beyond no-new-privileges | Hold |
 | Classic tags, image exporter names, pull and tag destinations | Allow free names and matching receipts only |
 | Image tag source, untag or delete | Require ownership. Refuse force and disable parent pruning |
@@ -208,21 +276,76 @@ inspect `Id` and container `Image` matched for both forms of
 multi-platform index digest. A reference pinned to the amd64 manifest
 resolved to that manifest digest.
 
-The approval prompt shows the path as given, rendering both
-`/mnt/host/<drive>/...` and `/host_mnt/<drive>/...` as Windows folders.
-The engine follows symlinks. The sidecar cannot resolve host paths itself.
-Persist approved read-write sources in the environment receipts and refuse
-new outside binds below them, even through the other drive spelling or in
-the same request. This component comparison cannot detect other aliases.
+Both mount syntaxes accept absolute Windows drive paths and Docker
+Desktop's `/run/desktop/mnt/host/<drive>/...`, `/host_mnt/<drive>/...`
+and `/mnt/host/<drive>/...` spellings. The Windows core opens the source
+and resolves local junctions, symbolic links and 8.3 names. The core
+opens each component relative to a held parent and reads link targets
+before following them. It refuses drive
+roots, the user profile, Luna's data directory and known CLI account
+folders, including `test-build/accounts`. It also refuses a directory
+bind that contains protected folders or has a link out of its tree.
+A direct file bind must have exactly one hard link. A directory can
+contain pre-existing hard links whose contents are visible inside the
+mount. Luna does not check the link count of every file in a directory
+tree. Unverifiable paths fail closed.
+
+The host registry keeps each environment's host-read folders. Settings
+can edit the list. When the sidecar accepts **Remember for this
+environment**, the core saves the eligible folders from its own Windows
+check for that request ID. The host matches grants by directory identity
+(volume serial and file ID).
+The proxy forwards the resolved path in the backend's mount layout and
+sets `ReadOnly: true` with recursive read-only protection for each
+read-only bind. Docker cannot create a missing host source. Read-write
+approvals apply once. The proxy records every resolved host source and
+its identity. A writable host bind may not equal, contain or be contained
+by another host bind in the same request or in an existing receipt.
+The native core checks pending and existing binds across its environments
+on the same engine, including stopped containers. An uncertain create
+keeps its reservation until receipt reconciliation recovers the container
+or expires the unused creation stamp. A release checks engine inventory
+for the stamp. The core can retire an old unconfirmed reservation after
+the current sidecar confirms it has no receipt for the stamp and engine
+inventory confirms the stamped container is absent. After environment
+removal, the core uses the same inventory check. A create still running
+after the 600-second grace can complete after its unused stamp expires.
+If an existing bind cannot be verified, the proxy refuses the new bind
+and identifies the container to remove or recreate.
+
+The canonical source removes the original alias from the engine
+request. Docker still opens the path by name. A guest with an overlapping
+writable bind could swap a path component between create and start.
+The overlap rule blocks that combination in either order. The proxy
+rechecks the resolved path and identity on the Windows host before every
+start or restart it forwards. Recreate any container with a changed
+source or a legacy host bind without an identity receipt. A Windows
+process or an independent Docker client with write access can still race
+the time between the check and the engine's open. Separate Luna cores
+that share an engine see existing workloads but do not share pending
+reservations. Docker-managed restarts skip the proxy's start recheck,
+including restarts triggered by a restart policy or by restarting the
+daemon or Docker Desktop. Revoking a grant applies to future creates.
+Existing containers keep their mount configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
 options and foreign targets. Layout 2 installs no Docker guard hook for
 either CLI, including chat, helper and login paths. Only the proxy asks in
 Luna. Provider permissions and This PC behavior are unchanged. Docker
-errors name the refused operation, reason and a safer alternative. As in ordinary Docker Desktop use, a
-PortBindings entry on `0.0.0.0` may expose a service on all interfaces.
+errors name the refused operation, reason and a safer alternative.
 Restart policies can bring workloads back without another approval.
+
+`PublishAllPorts` becomes explicit loopback bindings with ephemeral host
+ports. The proxy uses both the request's `ExposedPorts` and the inspected
+image's exposed ports, preserving explicit mappings. The proxy keeps the
+first occurrence of each binding after rewriting the addresses. Containers
+created before this policy keep their bindings, including wildcard and
+non-loopback addresses, until they are recreated. Engine port allocation
+failures appear as `engine request failed`.
+
+From inside the environment, published ports were reachable at
+`host.docker.internal:<port>` on Docker VMM. WSL 2 remains unverified.
 
 ## Builds and images
 
@@ -384,10 +507,14 @@ after five seconds on stream loss. Notices during gaps can be lost.
 
 The native core starts `docker exec -i` on the verified sidecar ID as
 UID 1001. Mode `--docker-proxy-control` connects to the private socket
-and relays one bounded request and reply at a time. The native worker
-polls every 400 ms and closes a stalled relay after seven seconds. The
-exec helper also exits after ten seconds without progress. Reconnects
-back off to 30 seconds.
+and relays one bounded request and reply at a time. Adoption negotiates
+the control revision before polling or checking the guest listener.
+It retires a verified incompatible sidecar before attempting verified
+installation. The native worker waits 400 ms when idle
+and drains queued bind checks without idle waits, checking for held
+answers between probes. It closes a stalled relay after seven seconds.
+The exec helper also exits after ten seconds without progress.
+Reconnects back off to 30 seconds.
 
 One same-build This PC UI connection receives the question, including
 the registered name and the checked environment ID. The window keeps
@@ -401,18 +528,42 @@ carry neither these questions nor answers.
 
 The private `/control/control.sock` checks Linux SO_PEERCRED against
 `control_uid`. Use the sidecar UID for the native exec client. Send
-newline-delimited JSON. Requests are limited to 1,024 bytes and replies
-to 16,384 bytes, including JSON escaping and the newline. Oversized
+newline-delimited JSON. Requests and replies are limited to 16,384 bytes,
+including JSON escaping and the newline. Oversized
 questions fail closed before admission. A client polls on
 one link and answers on that same link.
 
+The private probe queue also carries full network IDs for join checks.
+The native core keeps the verified network candidates for the matching
+held request. Approval saves those IDs in the environment's grants.
+The proxy checks the grant again before issuing a join. The native worker
+publishes current engine-scoped grant IDs in the background about once a
+second. List and inspect use the same local snapshot for hits and misses.
+It expires after three seconds or when the publishing link closes.
+Revocation takes effect for discovery on refresh or expiry. Join requests
+always check the host's current grants.
+A failed save prevents the join. The window shows a bounded snapshot of
+container names and images from the native engine, with a count when
+members cannot be shown. Network access works both ways and includes
+unpublished services. The same answer approves other risks in the
+request once.
+
 ```json
+{"version":1,"command":{"op":"hello"}}
 {"version":1,"command":{"op":"list"}}
+{"version":1,"command":{"op":"bind_probe"}}
+{"version":1,"command":{"op":"bind_result","id":"<id>","resolved":null}}
+{"version":1,"command":{"op":"bind_missing","ids":["<stamp>"]}}
 {"version":1,"command":{"op":"approve","id":"<id>"}}
 {"version":1,"command":{"op":"deny","id":"<id>"}}
 {"version":1,"command":{"op":"notices"}}
 {"version":1,"command":{"op":"drain"}}
 ```
+
+The idle worker can ask about up to 64 creation stamps with
+`bind_missing`. A busy sidecar returns `missing: null` for retry. A list
+of absent stamps is only evidence about sidecar receipts. Before the
+core releases a reservation it also checks engine inventory.
 
 Before stopping or replacing a proxy the driver sends drain through a
 separate verified exec. It rejects new holds and answers a pending hold
@@ -453,6 +604,14 @@ Changing the request requires another decision. Consume the retry under
 the hold lock and recheck policy before forwarding. Processes sharing
 the same Unix identity and exact request can consume that retry.
 The cache holds 128 approvals, evicting the oldest first. Restart clears it.
+
+The same verified link checks a bind batch before admitting a held
+request. A bind result belongs to the link and probe ID that requested it.
+A missing or rejected result stops the request. The proxy checks again
+after a hold, including for a one-time retry. A remembered approval writes
+only the folders offered by the host for that claim after the sidecar
+accepts the answer. Pre-approval errors sent back to the guest do not
+name the resolved Windows path.
 
 ## Verification and limits
 

@@ -42,7 +42,7 @@ pub(super) fn guest_mount(e: &Entry) -> String {
 }
 
 fn config(e: &Entry) -> String {
-    json!({"environment": e.record.id.as_str(), "control_uid":1001,"gid":1000,
+    json!({"environment": e.record.id.as_str(), "environment_name":e.record.name.as_str(), "control_uid":1001,"gid":1000,
         "default_network":name(e,"bridge"),"socket_volume":name(e,"socket"),
         "guest_work":e.projects(),
         // Layout 1 still shares its work tree with Luna data. No subpath
@@ -524,9 +524,13 @@ pub(super) fn preflight(sidecar: bool) -> Result<(), String> {
 
 pub(super) fn start(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), String> {
     e.require_current()?;
-    preflight(e.sidecar.is_some())?;
-    if e.sidecar.is_some() && (engine.existing(e)? == State::Stopped || !healthy(|| live(engine, &store.entry))) {
-        launch(engine, store, e)?;
+    if e.sidecar.is_some() {
+        let health = health(engine, &store.entry);
+        if engine.existing(e)? == State::Stopped || health != Health::Ready {
+            replace(engine, store, e, health, || preflight(true), asset)?;
+        } else {
+            preflight(true)?;
+        }
     }
     engine.start(e)
 }
@@ -537,12 +541,15 @@ pub(in crate::environments) fn recorded(e: &Entry) -> bool {
 
 pub(super) fn resume(engine: &Engine<'_>, store: &mut Target) -> Result<bool, String> {
     let e = &store.entry;
-    if e.sidecar.is_none() || healthy(|| live(engine, e)) {
+    if e.sidecar.is_none() {
         return Ok(false);
     }
-    preflight(true)?;
+    let health = health(engine, e);
+    if health == Health::Ready {
+        return Ok(false);
+    }
     let entry = e.clone();
-    launch(engine, store, &entry)?;
+    replace(engine, store, &entry, health, || preflight(true), asset)?;
     Ok(true)
 }
 
@@ -558,20 +565,58 @@ pub(in crate::environments) fn shutdown(root: &std::path::Path, e: &Entry) -> Re
     stop(&Engine::new(&driver.docker)?, &mut store)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Ready,
+    Unavailable,
+    Incompatible,
+}
+
+fn health(engine: &Engine<'_>, e: &Entry) -> Health {
+    let Ok(p) = verified_listener(engine, e).or_else(|_| verified_listener(engine, e)) else {
+        return Health::Unavailable;
+    };
+    if compatible(engine, p).is_err() {
+        return Health::Incompatible;
+    }
+    if healthy(|| listener_ready(engine, e, p)) {
+        Health::Ready
+    } else {
+        Health::Unavailable
+    }
+}
+
 fn healthy(mut check: impl FnMut() -> Result<(), String>) -> bool {
     check().is_ok() || check().is_ok()
 }
 
-fn launch(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), String> {
+fn replace(
+    engine: &Engine<'_>,
+    store: &mut Target,
+    e: &Entry,
+    health: Health,
+    preflight: impl FnOnce() -> Result<(), String>,
+    bytes: impl FnOnce(&Engine<'_>) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    if health == Health::Incompatible {
+        // A verified old listener must stop serving even if installation fails.
+        stop(engine, store)?;
+    }
+    preflight()?;
     let checked =
         verify_resources(engine, e, false).and_then(|()| verify_work(engine, e, false)).and_then(|_| cleanup_process(engine, &store.entry));
     journal(store, checked)?;
 
-    let bytes = || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy();
-    #[cfg(test)]
-    let bytes = || if engine.docker.is_scripted() { Ok(b"core".to_vec()) } else { bytes() };
-    let result = install(engine, store, e, bytes()?);
+    let result = bytes(engine).and_then(|bytes| install(engine, store, e, bytes));
     journal(store, result)
+}
+
+fn asset(_engine: &Engine<'_>) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if _engine.docker.is_scripted() {
+        return Ok(b"core".to_vec());
+    }
+    artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()
 }
 
 fn install(engine: &Engine<'_>, store: &mut Target, e: &Entry, bytes: Vec<u8>) -> Result<(), String> {
@@ -592,22 +637,52 @@ fn install(engine: &Engine<'_>, store: &mut Target, e: &Entry, bytes: Vec<u8>) -
     let id = create(engine, store, e, &hash, false)?;
     engine.run(&["container", "start", &id])?;
 
-    live(engine, &store.entry)
+    let p = verified_listener(engine, &store.entry)?;
+    let mut negotiated = compatible(engine, p);
+    for _ in 0..3 {
+        if negotiated.is_ok() {
+            break;
+        }
+        // Startup reconciles receipts before accepting private connections.
+        std::thread::sleep(Duration::from_secs(1));
+        negotiated = compatible(engine, p);
+    }
+    if let Err(why) = negotiated {
+        retire(engine, store)?;
+        return Err(why);
+    }
+    listener_ready(engine, &store.entry, p)
 }
 
 fn hash_matches(engine: &Engine<'_>, p: &Process) -> Result<bool, String> {
     Ok(engine.run(&["exec", "-u", USER, &p.id, "/usr/bin/sha256sum", "--", EXE])? == format!("{}  {EXE}\n", p.hash).as_bytes())
 }
 
-fn live(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
+fn verified_listener<'a>(engine: &Engine<'_>, e: &'a Entry) -> Result<&'a Process, String> {
     let p = e.sidecar.as_ref().and_then(|s| s.process.as_ref()).filter(|p| !p.installer).ok_or(RECOVERY)?;
-    if present(engine, e)? != Some(State::Running)
-        || !hash_matches(engine, p)?
-        // A restart clears the private tmpfs. Supply only our verified
-        // full ID for the narrow work-owner operation inside this sidecar.
-        || (e.separate_projects() && !engine.run(&["exec","-u",USER,&p.id,"/bin/sh","-euc",
-            r#"umask 077; printf '%s' "$1" > /control/self.new; mv -fT /control/self.new /control/self"#,
-            "work-owner",&p.id])?.is_empty())
+    if present(engine, e)? != Some(State::Running) || !hash_matches(engine, p)? {
+        return Err("The Docker proxy is unavailable. Stop and start the environment.".into());
+    }
+    Ok(p)
+}
+
+fn listener_ready(engine: &Engine<'_>, e: &Entry, p: &Process) -> Result<(), String> {
+    // A restart clears the private tmpfs. Supply only our verified
+    // full ID for the narrow work-owner operation inside this sidecar.
+    if (e.separate_projects()
+        && !engine
+            .run(&[
+                "exec",
+                "-u",
+                USER,
+                &p.id,
+                "/bin/sh",
+                "-euc",
+                r#"umask 077; printf '%s' "$1" > /control/self.new; mv -fT /control/self.new /control/self"#,
+                "work-owner",
+                &p.id,
+            ])?
+            .is_empty())
         || engine.run(&[
             "exec",
             "-u",
@@ -738,15 +813,15 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
     if engine.existing(e)? != State::Running {
         return Err(RECOVERY.into());
     }
-    if !healthy(|| live(&engine, e)) {
+    let health = health(&engine, e);
+    if health != Health::Ready {
         // Adoption can repair a dead listener, never start a guest.
         let _work = crate::environments::coordinator::starting()?;
         let mut target = Target::open(&driver.root, &e.record.id)?;
         if lifecycle::fingerprint(&target.entry) != lifecycle::fingerprint(e) || engine.existing(e)? != State::Running {
             return Err(RECOVERY.into());
         }
-        preflight(true)?;
-        launch(&engine, &mut target, e)?;
+        replace(&engine, &mut target, e, health, || preflight(true), asset)?;
         // A new receipt must get a fresh worker on the next scan.
         return Err("The sidecar was replaced.".into());
     }
@@ -755,12 +830,298 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
     driver.docker.command(&["exec", "-i", "-u", USER, &p.id, EXE, "--docker-proxy-control"])
 }
 
+type NetworkMembers = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+pub(in crate::environments) fn inspect_join_networks(
+    entry: &Entry,
+    ids: &[String],
+    join: Option<&luna_docker_proxy::net_join::Join>,
+    preview: bool,
+) -> Result<Vec<luna_docker_proxy::net_join::Network>, String> {
+    use luna_docker_proxy::net_join::{eligible, valid_id, Network, LIMIT};
+    let refused = "The This PC network could not be verified.";
+    if ids.is_empty() || ids.len() > LIMIT || ids.iter().any(|id| !valid_id(id)) {
+        return Err(refused.into());
+    }
+    let driver = Driver::without_registry()?;
+    let engine = Engine::new(&driver.docker)?;
+    engine.check_entry(entry)?;
+    let mut args = vec!["network", "inspect", "--format", "{{json .}}"];
+    args.extend(ids.iter().map(String::as_str));
+    let bytes = engine.run(&args)?;
+    let lines = std::str::from_utf8(&bytes).map_err(|_| refused)?.lines().collect::<Vec<_>>();
+    if lines.len() != ids.len() {
+        return Err(refused.into());
+    }
+    let mut remaining = 12;
+    let mut networks = Vec::new();
+    let mut memberships = Vec::new();
+    let mut attached = NetworkMembers::new();
+    for (line, id) in lines.into_iter().zip(ids) {
+        let network: Value = serde_json::from_str(line).map_err(|_| refused)?;
+        if network["Id"] != *id {
+            return Err(refused.into());
+        }
+        let name = eligible(&network).ok_or(refused)?;
+        if join.is_some() && !network["Containers"].is_null() {
+            let members = network["Containers"].as_object().ok_or(refused)?;
+            attached.insert(id.clone(), members.keys().cloned().collect());
+        }
+        let reported = network["Containers"].as_object().filter(|_| preview);
+        let members =
+            reported.into_iter().flat_map(|map| map.keys()).filter(|id| valid_id(id)).take(remaining).cloned().collect::<Vec<_>>();
+        remaining -= members.len();
+        memberships.push(members);
+        networks.push(Network {
+            id: id.clone(),
+            name: name.into(),
+            granted: false,
+            members: Vec::new(),
+            omitted: reported.map_or(0, |map| map.len()),
+        });
+    }
+    if let Some(join) = join {
+        check_join_dns(&engine, &networks, join, &attached)?;
+    }
+    let member_ids = memberships.iter().flatten().map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+    if !member_ids.is_empty() {
+        let details = inspect_network_members(&engine, member_ids.into_iter().collect()).unwrap_or_default();
+        for (network, members) in networks.iter_mut().zip(memberships) {
+            network.members = members.iter().filter_map(|id| details.get(id)).cloned().collect();
+            network.omitted -= network.members.len();
+        }
+    }
+    Ok(networks)
+}
+
+fn check_join_dns(
+    engine: &Engine<'_>,
+    networks: &[luna_docker_proxy::net_join::Network],
+    join: &luna_docker_proxy::net_join::Join,
+    attached: &NetworkMembers,
+) -> Result<(), String> {
+    use luna_docker_proxy::net_join::{valid_id, DNS_CONFLICT};
+    let refused = "The DNS names on the This PC network could not be verified.";
+    // Include stopped containers and older name-keyed endpoints, which
+    // can acquire their network DNS records on their next start.
+    let filters = networks.iter().flat_map(|network| [&network.id, &network.name]).map(|key| format!("network={key}")).collect::<Vec<_>>();
+    let mut args = vec!["container", "ls", "--all", "--no-trunc", "--format", "{{.ID}}"];
+    for filter in &filters {
+        args.extend(["--filter", filter]);
+    }
+    let listed = engine.run(&args)?;
+    let mut candidates = attached
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .chain(std::str::from_utf8(&listed).map_err(|_| refused)?.lines())
+        .collect::<std::collections::BTreeSet<_>>();
+    if let Some(container) = &join.container {
+        candidates.remove(container.as_str());
+    }
+    if candidates.iter().any(|id| !valid_id(id)) {
+        return Err(refused.into());
+    }
+    // Keep each invocation within Windows command-line limits.
+    for batch in candidates.into_iter().collect::<Vec<_>>().chunks(128) {
+        let mut args = vec![
+            "container",
+            "inspect",
+            "--format",
+            "{{json .Id}} {{json .Name}} {{json .Config.Hostname}} {{json .NetworkSettings.Networks}}",
+        ];
+        args.extend(batch.iter().copied());
+        let inspected = engine.run(&args)?;
+        let mut lines = std::str::from_utf8(&inspected).map_err(|_| refused)?.lines();
+        for id in batch {
+            let line = lines.next().ok_or(refused)?;
+            if join_dns_conflict(join, networks, attached, id, line).ok_or(refused)? {
+                return Err(DNS_CONFLICT.into());
+            }
+        }
+        if lines.next().is_some() {
+            return Err(refused.into());
+        }
+    }
+    Ok(())
+}
+
+fn join_dns_conflict(
+    join: &luna_docker_proxy::net_join::Join,
+    networks: &[luna_docker_proxy::net_join::Network],
+    attached: &NetworkMembers,
+    id: &str,
+    inspected: &str,
+) -> Option<bool> {
+    let mut values = serde_json::Deserializer::from_str(inspected).into_iter::<Value>();
+    if values.next()?.ok()? != id {
+        return None;
+    }
+    let name = values.next()?.ok()?;
+    let hostname = values.next()?.ok()?;
+    let endpoints = values.next()?.ok()?;
+    let name = name.as_str()?;
+    let hostname = hostname.as_str()?;
+    for network in networks {
+        let mut found = false;
+        for (key, endpoint) in endpoints.as_object()? {
+            let pinned = match endpoint.get("NetworkID") {
+                None | Some(Value::Null) => None,
+                Some(id) => Some(id.as_str()?).filter(|id| !id.is_empty()),
+            };
+            if !pinned.map_or(key == &network.name || key == &network.id, |id| id == network.id) {
+                continue;
+            }
+            found = true;
+            if !endpoint.is_object() {
+                return None;
+            }
+            if [name, hostname].into_iter().any(|name| join.claims(&network.id, name)) {
+                return Some(true);
+            }
+            for field in ["Aliases", "DNSNames"] {
+                let values = &endpoint[field];
+                if !values.is_null() {
+                    for alias in values.as_array()? {
+                        if join.claims(&network.id, alias.as_str()?) {
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+        }
+        if !found && attached.get(&network.id).is_some_and(|members| members.contains(id)) {
+            return None;
+        }
+    }
+    Some(false)
+}
+
+fn inspect_network_members(engine: &Engine<'_>, ids: Vec<&str>) -> Result<std::collections::BTreeMap<String, (String, String)>, String> {
+    let refused = "The network members could not be verified.";
+    let mut args = vec!["container", "inspect", "--format", "{{json .Id}} {{json .Name}} {{json .Config.Image}}"];
+    args.extend(ids.iter().copied());
+    let bytes = engine.run(&args)?;
+    let lines = std::str::from_utf8(&bytes).map_err(|_| refused)?.lines().collect::<Vec<_>>();
+    if lines.len() != ids.len() {
+        return Err(refused.into());
+    }
+    let display =
+        |s: &str| s.chars().take(120).map(|c| if c.is_ascii_alphanumeric() || "-_.:@/".contains(c) { c } else { '?' }).collect::<String>();
+    lines
+        .into_iter()
+        .zip(ids)
+        .map(|(line, id)| {
+            let mut values = serde_json::Deserializer::from_str(line).into_iter::<String>();
+            if values.next().and_then(Result::ok).as_deref() != Some(id) {
+                return Err(refused.into());
+            }
+            let name = values.next().and_then(Result::ok).ok_or(refused)?;
+            let image = values.next().and_then(Result::ok).ok_or(refused)?;
+            Ok((id.into(), (display(name.trim_start_matches('/')), display(&image))))
+        })
+        .collect()
+}
+
+fn compatible(engine: &Engine<'_>, p: &Process) -> Result<(), String> {
+    let request = b"{\"version\":1,\"command\":{\"op\":\"hello\"}}\n".to_vec();
+    let output = engine.call(&["exec", "--interactive", "-u", USER, &p.id, EXE, "--docker-proxy-control"], Input::Copy(request), SHORT)?;
+    let reply: Value = serde_json::from_slice(&output).map_err(|_| RECOVERY)?;
+    if reply == json!({"version":1,"accepted":true,"protocol":luna_docker_proxy::host_bind::CONTROL_REVISION}) {
+        Ok(())
+    } else {
+        Err("The Docker sidecar control protocol is incompatible.".into())
+    }
+}
+
+#[cfg(windows)]
+pub(in crate::environments) struct BindContainer {
+    pub id: String,
+    pub labels: Value,
+    pub mounts: Value,
+}
+
+#[cfg(windows)]
+pub(in crate::environments) fn bind_inventory(entry: &Entry) -> Result<Vec<BindContainer>, String> {
+    use luna_docker_proxy::host_bind::WORKLOAD;
+    let driver = Driver::without_registry()?;
+    let engine = Engine::new(&driver.docker)?;
+    if engine.id != entry.record.engine_id {
+        return Err(RECOVERY.into());
+    }
+    let filter = format!("label={WORKLOAD}");
+    let ids = engine.run(&["container", "ls", "--all", "--quiet", "--no-trunc", "--filter", &filter])?;
+    let ids = std::str::from_utf8(&ids).map_err(|_| RECOVERY)?.split_whitespace().collect::<Vec<_>>();
+    if ids.iter().any(|id| !hex(id, 64)) {
+        return Err(RECOVERY.into());
+    }
+    let mut result = Vec::new();
+    for batch in ids.chunks(32) {
+        let mut args = vec!["container", "inspect", "--format", "{{json .Id}} {{json .Config.Labels}} {{json .Mounts}}"];
+        args.extend_from_slice(batch);
+        let inspected = engine.run(&args)?;
+        let lines = std::str::from_utf8(&inspected).map_err(|_| RECOVERY)?.lines().collect::<Vec<_>>();
+        if lines.len() != batch.len() {
+            return Err(RECOVERY.into());
+        }
+        for (line, id) in lines.into_iter().zip(batch) {
+            // Docker's JSON map can contain whitespace inside a label value.
+            let mut values = serde_json::Deserializer::from_str(line).into_iter::<Value>();
+            if values.next().and_then(Result::ok).as_ref().and_then(Value::as_str) != Some(*id) {
+                return Err(RECOVERY.into());
+            }
+            let labels = values.next().and_then(Result::ok).ok_or(RECOVERY)?;
+            let mounts = values.next().and_then(Result::ok).ok_or(RECOVERY)?;
+            result.push(BindContainer { id: (*id).into(), labels, mounts });
+        }
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 #[path = "sidecar_tests.rs"]
 pub(super) mod interruptions;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn net_join_dns_checks_peer_name_hostname_alias_and_dns_records_on_the_same_bridge() {
+        use super::{join_dns_conflict, NetworkMembers};
+        use luna_docker_proxy::net_join::{Join, Network};
+        use serde_json::json;
+        let id = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let join = Join {
+            container: None,
+            name: "work-client".into(),
+            hostname: "work-host".into(),
+            aliases: std::collections::BTreeMap::from([(id.clone(), vec!["work-api".into()])]),
+        };
+        let networks = [Network { id: id.clone(), name: "pc-deps".into(), granted: true, members: vec![], omitted: 0 }];
+        let attached = NetworkMembers::from([(id.clone(), std::collections::BTreeSet::from([peer.clone()]))]);
+        let inspect = |member: &str, name: &str, hostname: &str, endpoints: Value| {
+            join_dns_conflict(
+                &join,
+                &networks,
+                &attached,
+                &peer,
+                &format!("{} {} {} {endpoints}", json!(member), json!(name), json!(hostname)),
+            )
+        };
+        let on_bridge = json!({"pc-deps":{"NetworkID":id}});
+        assert_eq!(inspect(&peer, "/WORK-CLIENT", "pc-host", on_bridge.clone()), Some(true));
+        assert_eq!(inspect(&peer, "/pc-client", "work-HOST.", on_bridge.clone()), Some(true));
+        assert_eq!(inspect(&peer, "/pc-client", "pc-host", json!({"pc-deps":{"Aliases":["WORK-API."]}})), Some(true));
+        assert_eq!(inspect(&peer, "/pc-client", "pc-host", json!({"pc-deps":{"NetworkID":id,"DNSNames":["work-api"]}})), Some(true));
+        assert_eq!(inspect(&peer, "/pc-client", "pc-host", json!({(&id):{"Aliases":["WORK-API."]}})), Some(true));
+        assert_eq!(
+            inspect(&peer, "/pc-client", "pc-host", json!({"pc-deps":{"NetworkID":id},"elsewhere":{"Aliases":["work-api"]}})),
+            Some(false)
+        );
+        assert_eq!(inspect(&peer, "/pc-client", "pc-host", json!({"elsewhere":{"NetworkID":"other"}})), None);
+        assert_eq!(inspect(&peer, "/pc-client", "pc-host", Value::Null), None);
+        assert_eq!(inspect(&id, "/pc-client", "pc-host", on_bridge), None);
+    }
     use super::*;
     use crate::environments::{
         driver::tests::{container_fixture, entry},
@@ -867,7 +1228,7 @@ mod tests {
         let e = sample();
         let docker = Docker::scripted(|_| panic!("missing proxy must not be accessed"));
         let engine = Engine { docker: &docker, id: e.record.engine_id.clone() };
-        assert!(live(&engine, &e).is_err());
+        assert_ne!(health(&engine, &e), Health::Ready);
         let cfg: Value = serde_json::from_str(&config(&e)).unwrap();
         assert!(cfg["work_volume"].is_null());
         for v in [e.record.volume.clone(), name(&e, "bin"), name(&e, "state")] {

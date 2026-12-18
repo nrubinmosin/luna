@@ -1,19 +1,20 @@
 //! The modeled subset of the v1.45 create, connect and exec bodies.
 //! Keep spelling exact, including Moby's mixed CPU, ID and IP casing.
 use super::{
-    Error, Result, deny,
+    Error, Result, deny, host_bind,
     proxy::{Proxy, Receipts},
     strict,
 };
 use rustix::fs::{FileType, Mode, OFlags, fstat, mkdirat, open, openat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::Path;
 
 type Map<T> = BTreeMap<String, T>;
 type Strings = Vec<String>;
-pub const OWNER: &str = "io.github.nrubinmosin.luna.workload";
+pub const OWNER: &str = host_bind::WORKLOAD;
 
 macro_rules! object {
     ($name:ident {$($field:ident:$type:ty),* $(,)?})=>{
@@ -84,6 +85,7 @@ object!(Log {
     Config: Map<String>
 });
 object!(Port { HostIp: String, HostPort: String });
+const LOOPBACK: &str = "127.0.0.1";
 object!(Limit { Name: String, Soft: i64, Hard: i64 });
 object!(Device { PathOnHost: String, PathInContainer: String, CgroupPermissions: String });
 object!(Request {
@@ -308,47 +310,104 @@ impl Endpoint {
         }
         Ok(())
     }
+
+    pub fn foreign(self, id: &str, prefix: &str) -> Result<Self> {
+        let Self {
+            Aliases,
+            IPAMConfig,
+            MacAddress,
+            NetworkID,
+            Links,
+            DriverOpts,
+            EndpointID,
+            DNSNames,
+            Gateway,
+            IPAddress,
+            IPPrefixLen,
+            IPv6Gateway,
+            GlobalIPv6Address,
+            GlobalIPv6PrefixLen,
+        } = self;
+        if IPAMConfig
+            .is_some_and(|ipam| !text(&ipam.IPv4Address).is_empty() || !text(&ipam.IPv6Address).is_empty() || any(&ipam.LinkLocalIPs))
+            || !text(&MacAddress).is_empty()
+            || any(&Links)
+            || options(&DriverOpts)
+            || !text(&EndpointID).is_empty()
+            || any(&DNSNames)
+            || !text(&Gateway).is_empty()
+            || !text(&IPAddress).is_empty()
+            || IPPrefixLen.unwrap_or_default() != 0
+            || !text(&IPv6Gateway).is_empty()
+            || !text(&GlobalIPv6Address).is_empty()
+            || GlobalIPv6PrefixLen.unwrap_or_default() != 0
+            || (!text(&NetworkID).is_empty() && text(&NetworkID) != id)
+        {
+            return deny("static IP, MAC, or unsupported endpoint settings on a This PC network");
+        }
+        let aliases = Aliases
+            .map(|aliases| {
+                aliases
+                    .into_iter()
+                    .map(|alias| {
+                        if !crate::net_join::valid_name(&alias) {
+                            return deny("invalid network alias");
+                        }
+                        let alias = if alias.starts_with(prefix) { alias } else { format!("{prefix}{alias}") };
+                        if !crate::net_join::valid_name(&alias) || alias.len() == prefix.len() {
+                            return deny("invalid prefixed network alias");
+                        }
+                        Ok(alias)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        Ok(Self { NetworkID: Some(id.into()), Aliases: aliases, ..Default::default() })
+    }
+}
+
+fn cap_is(cap: &str, expected: &str) -> bool {
+    let upper = cap.to_ascii_uppercase();
+    upper.strip_prefix("CAP_").unwrap_or(&upper) == expected
+}
+
+fn allows_raw_access(caps: &[String]) -> bool {
+    caps.iter().any(|cap| ["ALL", "NET_RAW", "NET_ADMIN"].iter().any(|name| cap_is(cap, name)))
+}
+
+pub fn restricted_network_caps(host: &Value) -> bool {
+    (host["Privileged"].is_null() || host["Privileged"] == false)
+        && host["CapDrop"]
+            .as_array()
+            .is_some_and(|caps| caps.iter().filter_map(Value::as_str).any(|cap| cap_is(cap, "ALL") || cap_is(cap, "NET_RAW")))
+        && match &host["CapAdd"] {
+            Value::Null => true,
+            Value::Array(caps) => {
+                caps.iter().all(|cap| cap.as_str().is_some_and(|cap| !["ALL", "NET_RAW", "NET_ADMIN"].iter().any(|name| cap_is(cap, name))))
+            }
+            _ => false,
+        }
+}
+
+pub fn network_prefix(environment_name: &str) -> Result<String> {
+    if !environment_name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        || !environment_name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        || environment_name.len() > 61
+    {
+        return deny("the environment name cannot prefix a Docker hostname");
+    }
+    Ok(format!("{environment_name}-"))
+}
+
+pub fn prefixed_hostname(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty())
+        && value.len() <= 63
+        && value.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
+        && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 fn clean(path: &str) -> bool {
     path.starts_with('/') && !path.contains(['\0', '\\']) && !path[1..].split('/').any(|p| matches!(p, "" | ".." | "."))
-}
-
-// Paths with dot segments or repeated separators have already failed
-// clean(). Never offer an exception for engine storage or socket parents.
-fn outside(source: &str, target: &str, ro: bool) -> Result<String> {
-    let path = Path::new(source);
-    if matches!(source, "/" | "/var" | "/var/lib" | "/host_mnt" | "/mnt" | "/mnt/host")
-        || ["/mnt/wsl", "/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker", "/var/lib/desktop-containerd"]
-            .iter()
-            .any(|root| path.starts_with(root))
-        || source.split('/').any(|p| p.eq_ignore_ascii_case("docker.sock"))
-        || source.chars().any(char::is_control)
-        || target.chars().any(char::is_control)
-    {
-        return deny("engine and runtime paths are private");
-    }
-    let location = if let Some(tail) = windows_path(source) {
-        let Some((drive, relative)) = tail.split_once('/') else { return deny("drive roots are private") };
-        if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
-            return deny("invalid drive");
-        }
-        format!("Windows folder {}:\\{}", drive.to_ascii_uppercase(), relative.replace('/', "\\"))
-    } else {
-        format!("Docker VM path {source}")
-    };
-    let mode = if ro { "read-only" } else { "read-write" };
-    Ok(format!("{location} mounted at {target} ({mode}). Path shown as given. The engine follows symlinks."))
-}
-
-fn windows_path(source: &str) -> Option<&str> {
-    source.strip_prefix("/host_mnt/").or_else(|| source.strip_prefix("/mnt/host/"))
-}
-
-// Windows paths can have either Desktop spelling, and drive and folder
-// names may differ only by case. Compare whole directory components.
-fn bind_key(source: &str) -> String {
-    windows_path(source).map_or_else(|| source.to_owned(), |s| format!("/host_mnt/{}", s.to_lowercase()))
 }
 
 pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
@@ -378,13 +437,18 @@ pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
 
 impl Mount {
     fn short(spec: &str) -> Result<Self> {
-        let fields = spec.split(':').collect::<Vec<_>>();
+        let short_volume = matches!(spec.split(':').collect::<Vec<_>>().as_slice(),
+            [_, dest] | [_, dest, "ro" | "rw"] if clean(dest));
+        let drive = !short_volume && matches!(spec.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+        let drive_prefix = if drive { 2 } else { 0 };
+        let fields = spec[drive_prefix..].split(':').collect::<Vec<_>>();
         let (source, target, ro) = match fields.as_slice() {
             [from, to] | [from, to, "rw"] => (*from, *to, false),
             [from, to, "ro"] => (*from, *to, true),
             _ => return deny("invalid volume syntax"),
         };
-        let kind = if source.starts_with('/') { "bind" } else { "volume" };
+        let source = &spec[..drive_prefix + source.len()];
+        let kind = if drive || source.starts_with('/') { "bind" } else { "volume" };
         Ok(Self {
             Type: Some(kind.into()),
             Source: Some(source.into()),
@@ -394,10 +458,7 @@ impl Mount {
         })
     }
 
-    fn writable(&self) -> Option<String> {
-        (text(&self.Type) == "bind" && !self.ReadOnly.unwrap_or(false)).then(|| bind_key(text(&self.Source)))
-    }
-    fn rewrite(&mut self, proxy: &Proxy, receipts: &Receipts, risks: &mut Strings) -> Result<()> {
+    fn rewrite(&mut self, proxy: &Proxy, receipts: &Receipts) -> Result<()> {
         let source = text(&self.Source);
         let target = text(&self.Target);
         if !clean(target) || !matches!(text(&self.Consistency), "" | "default" | "consistent") {
@@ -410,12 +471,12 @@ impl Mount {
                 }
                 proxy.volume(source, receipts)?;
             }
-            "bind" if clean(source) && self.VolumeOptions.is_none() => {
+            "bind" if self.VolumeOptions.is_none() => {
                 if self.BindOptions.take().is_some_and(|b| {
                     !matches!(text(&b.Propagation), "" | "rprivate")
                         || b.NonRecursive == Some(true)
                         || b.ReadOnlyNonRecursive == Some(true)
-                        || b.ReadOnlyForceRecursive == Some(true)
+                        || (b.ReadOnlyForceRecursive == Some(true) && self.ReadOnly != Some(true))
                 }) {
                     return deny("unsupported bind options");
                 }
@@ -432,7 +493,8 @@ impl Mount {
                     (&cfg.socket_volume, None)
                 } else if source == cfg.guest_work {
                     (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, None)
-                } else if let Some(part) = source.strip_prefix(&cfg.guest_work).and_then(|s| s.strip_prefix('/')) {
+                } else if let Some(part) = source.strip_prefix(&cfg.guest_work).and_then(|s| s.strip_prefix('/')).filter(|_| clean(source))
+                {
                     (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, Some(part.to_owned()))
                 } else {
                     // The guest home is an alias for a private data volume.
@@ -440,7 +502,9 @@ impl Mount {
                     if Path::new(source).starts_with("/home/agent") || Path::new("/home/agent").starts_with(source) {
                         return deny("the environment home is private");
                     }
-                    risks.push(outside(source, target, self.ReadOnly.unwrap_or(false))?);
+                    if host_bind::windows_source(source).is_none() || target.chars().any(char::is_control) {
+                        return deny("bind source is not a supported Windows host path");
+                    }
                     return Ok(());
                 };
                 self.Type = Some("volume".into());
@@ -453,7 +517,48 @@ impl Mount {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn host_bind_short_syntax_preserves_single_letter_volumes() {
+    for spec in ["c:/data", "c:/data:ro", "c:/data:rw"] {
+        let mount = Mount::short(spec).unwrap();
+        assert_eq!(text(&mount.Type), "volume");
+        assert_eq!(text(&mount.Source), "c");
+        assert_eq!(text(&mount.Target), "/data");
+    }
+    let bind = Mount::short("c:/project:/data:ro").unwrap();
+    assert_eq!(text(&bind.Type), "bind");
+    assert_eq!(text(&bind.Source), "c:/project");
+}
+
 impl Host {
+    fn prepare_ports(&mut self, risks: &mut Strings) {
+        for (port, bindings) in self.PortBindings.iter_mut().flatten() {
+            let Some(bindings) = bindings else { continue };
+            let mut seen = BTreeSet::new();
+            bindings.retain_mut(|binding| {
+                let address = text(&binding.HostIp);
+                let literal = address.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(address);
+                let ip = literal.parse::<IpAddr>().map(|ip| ip.to_canonical());
+                let (address, held) = match ip {
+                    Ok(ip) if ip.is_unspecified() => (LOOPBACK.to_owned(), false),
+                    Ok(ip) if ip.is_loopback() => (ip.to_string(), false),
+                    _ if address.is_empty() => (LOOPBACK.to_owned(), false),
+                    _ => (address.to_owned(), true),
+                };
+                let host_port = text(&binding.HostPort);
+                if !seen.insert((address.clone(), host_port.to_owned())) {
+                    return false;
+                }
+                if held {
+                    risks.push(format!("Publish container port {port:?} on host address {address:?}, port {host_port:?}"));
+                }
+                binding.HostIp = Some(address);
+                true
+            });
+        }
+    }
+
     fn risks(&self) -> Result<Strings> {
         if self.OomScoreAdj.unwrap_or(0) < 0
             || self.Ulimits.iter().flatten().any(|limit| {
@@ -548,7 +653,7 @@ impl Host {
                 "" | "private" => (),
                 "host" => risks.push(format!("{key} = host")),
                 "none" | "shareable" if key == "IpcMode" => (),
-                value if key == "NetworkMode" && identifier(value) => (),
+                value if key == "NetworkMode" && (identifier(value) || value.starts_with("container:")) => (),
                 _ => return deny("unsupported namespace"),
             }
         }
@@ -557,18 +662,79 @@ impl Host {
 }
 
 impl Create {
-    // Only the final, approved request may alter work. At this point
-    // subpaths can only have come from our work bind rewrite.
-    pub fn materialize(&self, proxy: &Proxy, receipts: &mut Receipts) -> Result<()> {
-        if let Some(mounts) = self.HostConfig.as_ref().and_then(|h| h.Mounts.as_ref()) {
-            let paths = mounts.iter().filter_map(|m| m.VolumeOptions.as_ref()?.Subpath.as_deref()).collect::<Vec<_>>();
-            proxy.prepare_sources(&paths)?;
-            receipts.writable.extend(mounts.iter().filter_map(Mount::writable));
+    pub fn pin_networks(&mut self, foreign: &BTreeSet<String>, prefix: &str, name: &str) -> Result<()> {
+        if !prefixed_hostname(name, prefix) {
+            return Err(Error::Refusal(format!("This PC network joins require a container name starting with {prefix}.")));
+        }
+        let hostname = self.Hostname.get_or_insert_with(|| name.into());
+        if hostname.is_empty() {
+            *hostname = name.into();
+        }
+        if !prefixed_hostname(hostname, prefix) {
+            return Err(Error::Refusal(format!("This PC network joins require a hostname starting with {prefix}.")));
+        }
+        if !text(&self.MacAddress).is_empty() {
+            return deny("a This PC network join cannot set a MAC address");
+        }
+        let host = self.HostConfig.get_or_insert_default();
+        if host.Privileged == Some(true) || host.CapAdd.as_deref().is_some_and(allows_raw_access) {
+            return deny("a This PC network join cannot use privileged mode, NET_RAW, or NET_ADMIN");
+        }
+        let drops = host.CapDrop.get_or_insert_default();
+        if !drops.iter().any(|cap| cap_is(cap, "NET_RAW") || cap_is(cap, "ALL")) {
+            drops.push("NET_RAW".into());
+        }
+        let endpoints = self.NetworkingConfig.get_or_insert_default().EndpointsConfig.get_or_insert_default();
+        for id in foreign {
+            let endpoint = endpoints.remove(id).flatten().unwrap_or_default();
+            endpoints.insert(id.clone(), Some(endpoint.foreign(id, prefix)?));
         }
         Ok(())
     }
 
-    pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts) -> Result<Strings> {
+    pub fn publish_all_ports(&mut self, image_ports: &Value) -> Result<()> {
+        let host = self.HostConfig.get_or_insert_default();
+        if host.PublishAllPorts != Some(true) {
+            return Ok(());
+        }
+        host.PublishAllPorts = Some(false);
+        let image_ports = if image_ports.is_null() { None } else { Some(image_ports.as_object().ok_or(Error::Engine)?) };
+        let bindings = host.PortBindings.get_or_insert_default();
+        // Moby treats bare ports and case variants of the same protocol as
+        // aliases. Preserve existing mappings for those ports.
+        let key = |port: &str| {
+            let (number, protocol) = port.split_once('/').unwrap_or((port, ""));
+            let protocol = if protocol.is_empty() { "tcp" } else { protocol };
+            (number.trim_start_matches('0').to_owned(), protocol.to_lowercase())
+        };
+        let mut mapped: BTreeSet<_> = bindings.keys().map(|port| key(port)).collect();
+        let exposed = self.ExposedPorts.iter().flat_map(|ports| ports.keys()).chain(image_ports.into_iter().flat_map(|ports| ports.keys()));
+        for port in exposed {
+            if mapped.insert(key(port)) {
+                bindings.insert(port.clone(), None);
+            }
+        }
+        // With PublishAllPorts set, Moby also auto-publishes empty bindings.
+        for binding in bindings.values_mut() {
+            let entries = binding.get_or_insert_default();
+            if entries.is_empty() {
+                entries.push(Port { HostIp: Some(LOOPBACK.into()), HostPort: Some(String::new()) });
+            }
+        }
+        Ok(())
+    }
+
+    // Only the final, approved request may alter work. At this point
+    // subpaths can only have come from our work bind rewrite.
+    pub fn materialize(&self, proxy: &Proxy) -> Result<()> {
+        if let Some(mounts) = self.HostConfig.as_ref().and_then(|h| h.Mounts.as_ref()) {
+            let paths = mounts.iter().filter_map(|m| m.VolumeOptions.as_ref()?.Subpath.as_deref()).collect::<Vec<_>>();
+            proxy.prepare_sources(&paths)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts, foreign: &mut BTreeSet<String>) -> Result<Strings> {
         stamp(&mut self.Labels, &proxy.config.environment)?;
         if text(&self.Image).is_empty() {
             return deny("image required");
@@ -586,40 +752,41 @@ impl Create {
             }
         }
         let mut risks = host.risks()?;
+        host.prepare_ports(&mut risks);
         let mut mounts = host.Mounts.take().unwrap_or_default();
         for bind in host.Binds.take().unwrap_or_default() {
             mounts.push(Mount::short(&bind)?)
         }
         for mount in &mut mounts {
-            mount.rewrite(proxy, receipts, &mut risks)?
-        }
-        let writable = mounts.iter().filter_map(Mount::writable).collect::<std::collections::BTreeSet<_>>();
-        for mount in &mounts {
-            if text(&mount.Type) == "bind"
-                && Path::new(&bind_key(text(&mount.Source)))
-                    .ancestors()
-                    .skip(1)
-                    .filter_map(Path::to_str)
-                    .any(|p| receipts.writable.contains(p) || writable.contains(p))
-            {
-                return deny("bind below writable host directory");
-            }
+            mount.rewrite(proxy, receipts)?
         }
         if !mounts.is_empty() {
             host.Mounts = Some(mounts)
         }
-        let resolve = |key: &str| match key {
+        if let Some(target) = text(&host.NetworkMode).strip_prefix("container:") {
+            if endpoints.as_ref().is_some_and(|map| !map.is_empty()) {
+                return deny("container network mode cannot specify network endpoints");
+            }
+            host.NetworkMode = Some(format!("container:{}", proxy.network_container(target, receipts)?));
+            // Sharing supplies the network namespace. The endpoint rewrite
+            // below applies only to containers that attach their own endpoints.
+            return Ok(risks);
+        }
+        let resolve = |key: &str, foreign: &mut BTreeSet<String>| match key {
             "" | "default" | "bridge" => Ok(proxy.config.default_network.clone()),
             "none" | "host" => Ok(key.into()),
-            other => proxy.network(other, receipts),
+            other => proxy.network_for_join(other, receipts, foreign),
         };
-        host.NetworkMode = Some(resolve(text(&host.NetworkMode))?);
+        host.NetworkMode = Some(resolve(text(&host.NetworkMode), foreign)?);
         if let Some(endpoints) = endpoints {
             for (key, value) in std::mem::take(endpoints) {
-                if let Some(endpoint) = &value {
-                    endpoint.check()?
+                let key = resolve(&key, foreign)?;
+                // Foreign endpoints are checked and pinned after resolving the primary network too.
+                if !foreign.contains(&key)
+                    && let Some(endpoint) = &value
+                {
+                    endpoint.check()?;
                 }
-                let key = resolve(&key)?;
                 if matches!(text(&host.NetworkMode), "host" | "none") && text(&host.NetworkMode) != key {
                     return deny("conflicting network modes");
                 }
@@ -629,5 +796,45 @@ impl Create {
             }
         }
         Ok(risks)
+    }
+
+    pub fn host_binds(&self) -> Vec<host_bind::Bind> {
+        self.HostConfig
+            .iter()
+            .flat_map(|host| host.Mounts.iter().flatten())
+            .filter(|mount| text(&mount.Type) == "bind")
+            .map(|mount| host_bind::Bind { source: text(&mount.Source).into(), read_only: mount.ReadOnly == Some(true) })
+            .collect()
+    }
+
+    pub fn rewrite_host_binds(&mut self, backend: host_bind::Backend, resolved: &[host_bind::Resolved], risks: &mut Strings) -> Result<()> {
+        let Some(mounts) = self.HostConfig.as_mut().and_then(|h| h.Mounts.as_mut()) else { return Ok(()) };
+        let mut descriptions = Vec::new();
+        let mut needs_approval = false;
+        for (mount, result) in mounts.iter_mut().filter(|mount| text(&mount.Type) == "bind").zip(resolved) {
+            let read_only = mount.ReadOnly == Some(true);
+            let source = backend.source(&result.source.path).ok_or(Error::Engine)?;
+            mount.Source = Some(source);
+            mount.ReadOnly = Some(read_only);
+            // Docker must fail the bind if the checked source disappears.
+            mount.BindOptions = Some(Bind {
+                Propagation: Some("rprivate".into()),
+                CreateMountpoint: Some(false),
+                ReadOnlyForceRecursive: read_only.then_some(true),
+                ..Default::default()
+            });
+            let mode = if read_only { "read-only" } else { "read-write" };
+            descriptions.push(format!(
+                "{}{} mounted at {} ({mode})",
+                host_bind::DESCRIPTION_PREFIX,
+                result.source.path,
+                text(&mount.Target)
+            ));
+            needs_approval |= !read_only || !result.granted;
+        }
+        if needs_approval || !risks.is_empty() {
+            risks.extend(descriptions);
+        }
+        Ok(())
     }
 }

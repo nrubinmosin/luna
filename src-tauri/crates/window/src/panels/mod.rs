@@ -143,6 +143,8 @@ pub mod cmd {
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
     pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
     pub const ENVIRONMENT_UPDATE_PROGRESS: &str = "environment_update_progress";
+    pub const ENVIRONMENT_HOST_READ: &str = "environment_host_read";
+    pub const ENVIRONMENT_REVOKE_NETWORK: &str = "environment_revoke_network";
 
     pub const CALLED: &[&str] = &[
         ENVIRONMENT_LIST,
@@ -156,6 +158,7 @@ pub mod cmd {
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,
         ENVIRONMENT_UPDATE_PROGRESS,
+        ENVIRONMENT_HOST_READ,
         LIBRARY_INBOX,
         LIBRARY_REVIEW,
         LIBRARY_OVERVIEW,

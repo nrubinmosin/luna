@@ -16,6 +16,53 @@ const MAX: u64 = 1 << 20;
 const SCHEMA: u32 = 6;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 const FAILURES: &str = "lifecycleFailures";
+const GRANTS: &str = "grants";
+#[cfg(windows)]
+const BIND_RESERVATIONS: &str = "hostBindReservations";
+
+#[cfg(windows)]
+#[derive(Deserialize, Serialize)]
+pub(super) struct BindReservation {
+    pub engine: String,
+    pub environment: String,
+    pub observed: bool,
+    pub created: u64,
+    pub sources: Vec<luna_docker_proxy::host_bind::Source>,
+}
+
+#[cfg(windows)]
+pub(super) type BindReservations = std::collections::BTreeMap<String, BindReservation>;
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Grants {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_joins: Vec<NetworkGrant>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NetworkGrant {
+    pub engine: String,
+    pub id: String,
+    pub name: String,
+}
+
+type EnvironmentGrants = std::collections::BTreeMap<String, Grants>;
+
+fn grants(extra: &Extra) -> EnvironmentGrants {
+    extra
+        .get(GRANTS)
+        .and_then(serde_json::Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, row)| serde_json::from_value(row.clone()).ok().map(|row| (id.clone(), row)))
+        .collect()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LifecycleFailures {
@@ -360,6 +407,44 @@ impl Loaded {
 }
 
 impl Store {
+    #[cfg(windows)]
+    pub fn bind_reservations(root: &Path) -> Result<BindReservations, String> {
+        Self::read(root)?
+            .current()?
+            .extra
+            .remove(BIND_RESERVATIONS)
+            .map(serde_json::from_value)
+            .transpose()
+            .map(|rows| rows.unwrap_or_default())
+            .map_err(|why| why.to_string())
+    }
+
+    #[cfg(windows)]
+    pub fn write_bind_reservations(root: &Path, rows: BindReservations) -> Result<(), String> {
+        let mut store = Self::open(root)?;
+        store.extra.insert(BIND_RESERVATIONS.into(), serde_json::to_value(rows).map_err(|why| why.to_string())?);
+        store.save()
+    }
+    pub fn grants(root: &Path) -> Result<EnvironmentGrants, String> {
+        Ok(grants(&Self::read(root)?.current()?.extra))
+    }
+
+    pub fn edit_grants(
+        root: &Path,
+        id: &super::EnvironmentId,
+        check: impl FnOnce(&Entry) -> bool,
+        edit: impl FnOnce(&mut Grants) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut store = Self::open(root)?;
+        if !store.entries.iter().find(|e| e.record.id == *id && e.removal.is_none()).is_some_and(check) {
+            return Err("The Docker environment changed. Check Settings again.".into());
+        }
+        let mut all = grants(&store.extra);
+        edit(all.entry(id.as_str().into()).or_default())?;
+        store.extra.insert(GRANTS.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+        store.save()
+    }
+
     pub(super) fn lifecycle_failures(root: &Path) -> Result<Failures, String> {
         Ok(failures(&Self::read(root)?.current()?.extra))
     }
@@ -645,6 +730,15 @@ impl Target {
         if all.remove(self.entry.record.id.as_str()).is_some() {
             store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
         }
+        match store.extra.get_mut(GRANTS) {
+            Some(serde_json::Value::Object(all)) => {
+                all.remove(self.entry.record.id.as_str());
+            }
+            Some(_) => {
+                store.extra.remove(GRANTS);
+            }
+            None => {}
+        }
         store.save()
     }
 }
@@ -652,6 +746,66 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_read_corrupt_grants_do_not_hide_other_rows_or_block_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        drop(Target::insert(dir.path(), entry).unwrap());
+        let mut store = Store::open(dir.path()).unwrap();
+        store.extra.insert(GRANTS.into(), serde_json::json!({(id.as_str()):{"hostRead":4},"other":{"hostRead":[r"D:\okay"]}}));
+        store.save().unwrap();
+        drop(store);
+        assert_eq!(Store::grants(dir.path()).unwrap()["other"].host_read, [r"D:\okay"]);
+        Target::open(dir.path(), &id).unwrap().remove().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert!(store.extra[GRANTS].get(id.as_str()).is_none());
+    }
+
+    #[test]
+    fn host_read_grants_persist_per_environment_without_changing_lifecycle_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = super::super::driver::test_creation_entry("first");
+        let second = super::super::driver::test_creation_entry("second");
+        let a = first.record.id.clone();
+        let b = second.record.id.clone();
+        let before = serde_json::to_value(&first).unwrap();
+        drop(Target::insert(root, first).unwrap());
+        drop(Target::insert(root, second).unwrap());
+        assert!(Store::grants(root).unwrap().is_empty());
+        Store::edit_grants(
+            root,
+            &a,
+            |_| true,
+            |grants| {
+                grants.host_read.push(r"E:\fixtures".into());
+                grants.extra.insert("futureGrant".into(), serde_json::json!([1]));
+                Ok(())
+            },
+        )
+        .unwrap();
+        Store::edit_grants(
+            root,
+            &a,
+            |_| true,
+            |grants| {
+                grants.host_read.push(r"D:\fixtures".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let grants = Store::grants(root).unwrap();
+        assert_eq!(grants[a.as_str()].host_read, [r"E:\fixtures", r"D:\fixtures"]);
+        assert_eq!(grants[a.as_str()].extra["futureGrant"], serde_json::json!([1]));
+        assert!(!grants.contains_key(b.as_str()));
+        let current = Target::open(root, &a).unwrap();
+        assert_eq!(serde_json::to_value(&current.entry).unwrap(), before);
+        current.remove().unwrap();
+        assert!(Store::grants(root).unwrap().is_empty());
+        assert!(Store::edit_grants(root, &a, |_| true, |_| Ok(())).is_err());
+    }
 
     #[test]
     fn lifecycle_failure_survives_reopen_until_its_goal_is_verified() {

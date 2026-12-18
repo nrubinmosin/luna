@@ -313,11 +313,127 @@ instructions to retry while the question is open. Changing the command
 can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
+Under **Settings → Environments**, each environment starts with an empty
+**Host-read folders** list. Add or remove folders there. An environment
+can mount an existing file or folder beneath a listed folder without
+approval when it requests read-only access. Other verified Windows binds
+open **Review held Docker request** with the real path. Use **Remember
+for this environment** to allow the request and add the listed folders.
+For a file the dialog shows its containing folder before you approve.
+Read-write binds require a one-time approval each time.
+
+Drive roots, your Windows profile, Luna's data directory, and known CLI
+account folders, including the test build's accounts, are always refused.
+A mount also fails if it would expose any of those locations or if Luna
+cannot verify the source. A writable bind cannot overlap another host bind
+in this Luna installation's environments on the same engine. Luna rechecks
+host bind sources on Docker start and restart requests. If a source changed
+or the container predates host bind identity checks, recreate it. A direct file
+bind is refused if the file has multiple hard links. A granted project
+folder can still expose credentials such as its `.env` file and the
+contents of existing hard links inside it. Removing a folder from the list
+affects new requests. Remove existing containers to end their access.
+
+An environment's container can join a user-defined This PC bridge when
+you select **Allow and save network access** in **Review held Docker
+request**. This applies when creating a container with that network or
+running `docker network connect` using its known name or ID. Every
+container on that network can reach the joined container, and it can
+reach their services, including unpublished ones. If two environments
+have grants for the same network, their joined containers can reach each
+other through it. The review shows the names and images of containers
+Luna could verify on the network. Allowing the join also approves any
+other risks listed in that request once.
+
+A joining container's name and hostname must both start with the
+registered environment name followed by a hyphen and fit in a DNS label
+of at most 63 characters. Use a short environment name for network joins
+and avoid the reserved `luna-env` and `luna-seed` prefixes. Luna uses the
+container name when a direct join at create omits a hostname.
+
+For `external: true`, get the grant before starting Compose. From an
+environment named `work`, ask to join `pc-services` with a temporary
+container. After approval, remove the temporary container. Its removal
+keeps the network grant. Once `docker network ls` shows the granted bridge,
+Compose can discover it.
+
+```sh
+docker create --name work-network-approval --network pc-services nginx:alpine
+docker rm work-network-approval
+```
+
+Set a prefixed Compose project name in `compose.yaml` or pass
+`-p work-project`. Use hyphens in service names because underscores in
+the generated container name fail the hostname rule. Keep the
+environment's own network in the service's network list if its services
+should resolve each other by plain name.
+
+```yaml
+name: work-project
+services:
+  app:
+    image: nginx:alpine
+    networks: [default, pc]
+networks:
+  pc:
+    name: pc-services
+    external: true
+```
+
+Luna adds the `work-` prefix to aliases on the joined network that lack
+it. Services can still reach each other by plain service name over the
+environment's own network. Luna refuses the join if the name, hostname or
+rewritten aliases clash with an existing container on the shared bridge.
+A This PC container that takes a conflicting name later can still shadow
+those DNS records. If you plan to use
+`docker network connect` after create, set a prefixed hostname and drop
+`NET_RAW` at create. Recreate containers configured to join before Luna
+enforced these checks if Luna refuses their start. Luna also refuses a
+start or restart request if a recorded network ID changed or disappeared.
+Docker-managed restarts bypass that check.
+
+**Approved network joins** in **Settings → Environments** lists the
+grants. A grant belongs to one environment and one Docker network ID.
+If This PC removes and recreates the network under the same name, the
+next join requires approval. Granted networks appear in Docker list and
+inspect with their configuration and only the environment's own endpoints.
+**Revoke** blocks future create and connect requests for it and hides it
+once the discovery snapshot refreshes or expires within a few seconds.
+Containers already configured to use the network keep
+that configuration, including stopped containers. Use `docker network
+disconnect` to detach a container the environment owns.
+
 The proxy handles Docker approvals. Luna adds no Docker hook
 to Claude Code or Codex. Both CLIs keep their ordinary permissions.
 Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
+
+`docker volume rm -f` succeeds if the volume is missing or outside the
+environment. Removing an environment volume that is in use still fails.
+On a Swarm manager, the filtered socket refuses to delete owned volumes
+or prune volumes.
+
+Use `docker run --network container:<name-or-id>` or Compose's
+`network_mode: service:<name>` to share another container's network. The
+target must already exist, belong to the same environment, and use a
+network namespace other than the host's. The target must be running when
+Docker starts the container that shares its network.
+
+Docker publishes ports on host loopback by default. An empty or unspecified
+host address such as `0.0.0.0` or `::` uses `127.0.0.1`, as does `-P`.
+Publishing on a non-loopback address opens **Review held Docker request**.
+Containers created before this policy keep their configured bindings on
+restart. Recreate them to apply the new policy.
+
+On Docker VMM, reach published services from the environment at
+`host.docker.internal:<port>`. The guest's `127.0.0.1` belongs to the guest.
+Access through `host.docker.internal` has yet to be verified on WSL 2.
+For Testcontainers clients that default to the container's gateway for
+mapped ports, set `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` in
+the environment running the tests. The override follows the upstream
+guidance and has yet to be verified live in Luna.
+[Testcontainers documentation](https://java.testcontainers.org/supported_docker_environment/continuous_integration/dind_patterns/)
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths

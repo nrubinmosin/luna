@@ -449,6 +449,11 @@ pub fn uses_account(account_path: &str) -> bool {
     lock().entries.values().any(|e| crate::pty::same_dir(&e.spec.account_path, account_path))
 }
 
+#[cfg(windows)]
+pub(crate) fn known_account_paths() -> Vec<std::path::PathBuf> {
+    lock().entries.values().filter(|e| !e.spec.account_path.is_empty()).map(|e| e.spec.account_path.as_str().into()).collect()
+}
+
 /// The core is leaving: every turn in progress is stopped with its process
 /// tree, and none starts after.
 pub fn stop_all(reason: crate::agents::Stop) {

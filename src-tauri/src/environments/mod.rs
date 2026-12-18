@@ -6,11 +6,14 @@ pub(crate) mod control;
 pub(crate) mod coordinator;
 pub(crate) mod driver;
 pub(crate) mod guard;
+#[cfg(windows)]
+mod host_read;
 pub(crate) mod image;
 mod image_claims;
 #[cfg(target_os = "linux")]
 pub(crate) mod inspect;
 pub(crate) mod monitor;
+mod net_join;
 mod process;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;

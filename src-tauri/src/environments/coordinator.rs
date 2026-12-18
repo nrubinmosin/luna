@@ -74,6 +74,15 @@ pub(crate) enum Operation {
     HeldAnswer {
         answer: super::approvals::Answer,
     },
+    HostRead {
+        id: EnvironmentId,
+        path: String,
+        add: bool,
+    },
+    RevokeNetwork {
+        id: EnvironmentId,
+        network: String,
+    },
     SettingsDelivery {
         id: EnvironmentId,
     },
@@ -386,6 +395,28 @@ impl Connection {
                 super::approvals::answer(self.window, answer)?;
                 Ok(Value::Null)
             }
+            Operation::HostRead { id, path, add } => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(CHANGED.into());
+                }
+                #[cfg(windows)]
+                {
+                    super::host_read::edit(&id, path, add)?;
+                    list(false, false, None, None)
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (id, path, add);
+                    Err("Host-read folders require Windows.".into())
+                }
+            }
+            Operation::RevokeNetwork { id, network } => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(CHANGED.into());
+                }
+                super::net_join::revoke(&id, &network)?;
+                list(false, false, None, None)
+            }
             Operation::SettingsDelivery { id } => {
                 registered(&id)?;
                 serde_json::to_value(super::monitor::delivery(&id)).map_err(|e| e.to_string())
@@ -630,6 +661,23 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Op
         }
     }
     let mut result = list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str));
+    if let Some(rows) = result["environments"].as_array_mut() {
+        let grants = Store::grants(&root)?;
+        for row in rows {
+            let grant = row["id"].as_str().and_then(|id| grants.get(id));
+            #[cfg(windows)]
+            {
+                let folders = grant.map(|grant| &grant.host_read);
+                row["hostRead"] = json!(folders.map(Vec::as_slice).unwrap_or_default());
+            }
+            let networks = grant
+                .into_iter()
+                .flat_map(|grant| &grant.network_joins)
+                .map(|network| json!({"id":network.id,"name":network.name}))
+                .collect::<Vec<_>>();
+            row["networkJoins"] = json!(networks);
+        }
+    }
     if let (Ok(failures), Some(rows)) = (Store::lifecycle_failures(&root), result["environments"].as_array_mut()) {
         for row in rows {
             if let Some(failure) = row["id"].as_str().and_then(|id| failures.get(id)) {

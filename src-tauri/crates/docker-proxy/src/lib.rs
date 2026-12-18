@@ -3,6 +3,9 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
+pub mod host_bind;
+pub mod net_join;
+
 /// Probe both loopbacks directly, without consulting HTTP proxy settings.
 pub fn engine_exposed() -> bool {
     [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)].map(|ip| ping(SocketAddr::new(ip, 2375))).contains(&true)

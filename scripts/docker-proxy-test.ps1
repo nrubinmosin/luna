@@ -192,10 +192,8 @@ if test -n "$RYUK"; then
     docker logs "$RUN-ryuk" 2>&1 | tee /tmp/ryuk.log
     grep 'containers=1' /tmp/ryuk.log
 fi
-for option in --privileged --volume=/outside:/outside; do
-    if timeout 2 docker run "$option" "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 124; fi
-    sleep 4
-done
+if timeout 2 docker run --volume=/outside:/outside "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 125; fi
+if timeout 2 docker run --privileged "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 124; fi
 '@
     Invoke-Engine run --rm @labels --network $network --user 1000:1000 -e "RUN=$run" -e "IMAGE=$toolchain" -e "RYUK=$ryuk" -e "RESERVED=$client" `
         @connection -v "${work}:/work" --entrypoint /usr/bin/timeout $client 180 /bin/bash -c $case

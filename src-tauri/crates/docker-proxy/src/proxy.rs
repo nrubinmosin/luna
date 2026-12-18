@@ -1,9 +1,9 @@
 use super::{
     Error, Result,
     control::{Control, Details},
-    deny,
+    deny, host_bind,
     model::{self, OWNER, hex_id, identifier, name, parse},
-    strict,
+    net_join, strict,
     wire::{self, Reader, Request, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -35,16 +35,19 @@ impl<'a> Permit<'a> {
 
 const MAX_EXECS: usize = 256;
 // Reconcile against a complete engine inventory before expiring an unresolved stamp.
-const GRACE: u64 = 600;
+const GRACE: u64 = host_bind::RESERVATION_GRACE_SECS;
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 const MAX_PENDING: usize = 1024;
-const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
+const STAMP: &str = host_bind::STAMP;
+const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub environment: String,
+    #[serde(default)]
+    pub environment_name: String,
     pub gid: u32,
     pub control_uid: u32,
     pub guest_work: String,
@@ -76,8 +79,22 @@ pub struct Receipts {
     pending_images: BTreeMap<String, String>,
     #[serde(default)]
     exec_at: BTreeMap<String, u64>,
+    #[serde(default, rename = "writable", skip_serializing)]
+    _legacy_writable: BTreeSet<String>,
     #[serde(default)]
-    pub writable: BTreeSet<String>,
+    pending_binds: BTreeMap<String, Vec<host_bind::Source>>,
+    #[serde(default)]
+    pending_joinable: BTreeSet<String>,
+    #[serde(skip)]
+    inspecting: BTreeSet<String>,
+    #[serde(default)]
+    host_binds: BTreeMap<String, Vec<host_bind::Source>>,
+    #[serde(default)]
+    host_bind_stamps: BTreeMap<String, String>,
+    #[serde(default)]
+    release_binds: BTreeSet<String>,
+    #[serde(default)]
+    joinable: BTreeSet<String>,
 }
 pub struct Proxy {
     pub config: Config,
@@ -87,6 +104,7 @@ pub struct Proxy {
     pub engine: PathBuf,
     private: PathBuf,
     receipts: Mutex<Receipts>,
+    join_admission: Mutex<()>,
     buffered: AtomicUsize,
 }
 
@@ -95,6 +113,9 @@ fn owned(value: &Value, env: &str) -> bool {
 }
 fn id(value: &Value) -> Result<String> {
     value["Id"].as_str().filter(|s| hex_id(s)).map(str::to_owned).ok_or(Error::Engine)
+}
+fn network_mode(value: &Value) -> Result<&str> {
+    value["HostConfig"]["NetworkMode"].as_str().ok_or(Error::Engine)
 }
 fn output(client: &mut Reader, (status, body): (u16, Value)) -> Result<Option<Response>> {
     if status >= 400 {
@@ -151,6 +172,7 @@ impl Proxy {
             work,
             control: Control::default(),
             receipts: Mutex::new(receipts),
+            join_admission: Mutex::new(()),
             buffered: AtomicUsize::new(0),
         })
     }
@@ -221,17 +243,58 @@ impl Proxy {
             && (v["Options"].is_null() || v["Options"] == json!({}))
             && r.volumes.get(key).is_some_and(|stamp| v["Labels"][STAMP] == *stamp)
     }
-    pub fn volume(&self, key: &str, r: &Receipts) -> Result<Value> {
+    // Reserve Error::Missing for an engine 404 so deletion can retire the receipt.
+    fn check_volume(&self, key: &str, r: &Receipts) -> Result<bool> {
         if !identifier(key) || !r.volumes.contains_key(key) || self.reserved(key) {
-            return not_found();
+            return Ok(false);
         }
         let v = self.get(&format!("/volumes/{key}"))?;
-        if v["Name"] != key || !self.volume_owned(&v, r) {
-            return not_found();
-        }
-        Ok(v)
+        Ok(v["Name"] == key && self.volume_owned(&v, r))
     }
-    fn resource(&self, kind: &str, key: &str, r: &Receipts) -> Result<String> {
+    pub fn volume(&self, key: &str, r: &Receipts) -> Result<()> {
+        if self.check_volume(key, r)? { Ok(()) } else { not_found() }
+    }
+    fn check_volume_removal(&self) -> Result<()> {
+        // On a manager, even an unforced delete can fall back to a Swarm volume after a local miss.
+        let info = self.get("/info").map_err(|_| Error::Engine)?;
+        match info["Swarm"]["ControlAvailable"].as_bool() {
+            Some(false) => Ok(()),
+            Some(true) => deny("volume removal is unavailable on a Swarm manager"),
+            None => Err(Error::Engine),
+        }
+    }
+    fn remove_volume(&self, req: &Request, key: &str, r: &mut Receipts) -> Result<(u16, Value)> {
+        req.check(&["force"], false, false)?;
+        // Docker's form booleans accept any other nonempty value as true.
+        let force = req.param("force").unwrap_or_default().trim().to_ascii_lowercase();
+        let force = !matches!(force.as_str(), "" | "0" | "no" | "false" | "none");
+        let mut result = match self.check_volume(key, r) {
+            Ok(true) => {
+                self.check_volume_removal()?;
+                // Force makes Moby try a same-named Swarm volume even after local removal succeeds.
+                Response::json(&self.engine, "DELETE", &format!("/volumes/{key}"), &Value::Null)?
+            }
+            Err(Error::Missing) => (404, Value::Null),
+            // Until inspection proves ownership, forced removal is a no-op.
+            _ if force => return Ok((204, Value::Null)),
+            Ok(false) => return not_found(),
+            Err(e) => return Err(e),
+        };
+        if result.0 == 404 {
+            r.volumes.remove(key);
+            if let Err(e) = self.save(r) {
+                eprintln!("Could not persist removal of a missing Docker volume receipt: {e:?}");
+            }
+            if force {
+                result.0 = 204;
+            }
+        } else if (200..300).contains(&result.0) {
+            r.volumes.remove(key);
+            self.save(r)?;
+        }
+        Ok(result)
+    }
+    fn resource(&self, kind: &str, key: &str, r: &Receipts) -> Result<(String, Value)> {
         if !identifier(key) {
             return not_found();
         }
@@ -244,16 +307,192 @@ impl Proxy {
         } else {
             r.networks.contains(&key) && owned(&v, &r.environment) && v["Driver"] == "bridge"
         } {
-            Ok(key)
+            Ok((key, v))
         } else {
             not_found()
         }
     }
     pub fn network(&self, key: &str, r: &Receipts) -> Result<String> {
-        self.resource("networks", key, r)
+        self.resource("networks", key, r).map(|(id, _)| id)
+    }
+
+    fn list_networks(&self, req: &Request) -> Result<Value> {
+        req.check(&["filters"], false, false)?;
+        let dangling = if let Some(filters) = req.param("filters") {
+            let filters: BTreeMap<String, Value> = strict(filters.as_bytes())?;
+            if filters.keys().any(|key| !matches!(key.as_str(), "name" | "id" | "label" | "driver" | "scope" | "type" | "dangling")) {
+                return deny("unsupported network filter");
+            }
+            filters.contains_key("dangling")
+        } else {
+            false
+        };
+        if dangling && !self.control.network_grants().is_empty() {
+            return deny("the dangling filter is unavailable with This PC network grants");
+        }
+        let mut reply = self.get(&req.target("/networks"))?;
+        let networks = reply.as_array_mut().ok_or(Error::Engine)?;
+        let r = self.receipts.lock().unwrap();
+        // A dangling query sent before a grant arrived still gets an owned-only result.
+        let grants = self.control.network_grants();
+        networks.retain_mut(|network| {
+            if network_owned(network, &r) {
+                return true;
+            }
+            let visible = !dangling
+                && crate::net_join::eligible(network).is_some()
+                && network["Id"].as_str().is_some_and(|id| grants.iter().any(|grant| grant == id));
+            if visible {
+                redact_network_endpoints(network, &r);
+            }
+            visible
+        });
+        Ok(reply)
+    }
+
+    fn inspect_network(&self, req: &Request, key: &str) -> Result<Value> {
+        req.check(&["verbose", "scope"], false, false)?;
+        if !identifier(key) {
+            return not_found();
+        }
+        let inspected = self.get(&req.target(&format!("/networks/{key}")));
+        let r = self.receipts.lock().unwrap();
+        let grants = self.control.network_grants();
+        let mut network = inspected?;
+        if network_owned(&network, &r) && network["Driver"] == "bridge" {
+            if let Some(containers) = network["Containers"].as_object_mut() {
+                containers.retain(|id, _| r.containers.contains(id));
+            }
+            return Ok(network);
+        }
+        let id = id(&network)?;
+        if crate::net_join::eligible(&network).is_none() || !grants.contains(&id) {
+            return not_found();
+        }
+        redact_network_endpoints(&mut network, &r);
+        Ok(network)
+    }
+    pub fn network_for_join(&self, key: &str, r: &Receipts, foreign: &mut BTreeSet<String>) -> Result<String> {
+        if !identifier(key) {
+            return not_found();
+        }
+        let network = self.get(&format!("/networks/{key}"))?;
+        let id = id(&network)?;
+        if r.networks.contains(&id) && owned(&network, &r.environment) && network["Driver"] == "bridge" {
+            return Ok(id);
+        }
+        if crate::net_join::eligible(&network).is_none() {
+            return not_found();
+        }
+        foreign.insert(id.clone());
+        Ok(id)
+    }
+
+    fn has_foreign_network(&self, inspected: &Value, r: &Receipts) -> bool {
+        self.foreign_endpoints(inspected, r).next().is_some()
+    }
+
+    fn foreign_endpoints<'a>(&'a self, inspected: &'a Value, r: &'a Receipts) -> impl Iterator<Item = &'a Value> {
+        inspected["NetworkSettings"]["Networks"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, endpoint)| {
+                *name != &self.config.default_network
+                    && !matches!(name.as_str(), "none" | "host" | "bridge")
+                    && !endpoint["NetworkID"].as_str().is_some_and(|id| r.networks.contains(id))
+            })
+            .map(|(_, endpoint)| endpoint)
+    }
+
+    fn check_joinable(&self, inspected: &Value, container: &str, r: &Receipts, prefix: &str) -> Result<()> {
+        let name = inspected["Name"].as_str().and_then(|name| name.strip_prefix('/')).unwrap_or_default();
+        let hostname = inspected["Config"]["Hostname"].as_str().unwrap_or_default();
+        if !model::prefixed_hostname(name, prefix) || !model::prefixed_hostname(hostname, prefix) {
+            return Err(Error::Refusal(format!("This PC network joins require a container name and hostname starting with {prefix}.")));
+        }
+        if inspected["Config"]["MacAddress"].as_str().is_some_and(|mac| !mac.is_empty()) {
+            return deny("a This PC network join cannot set a MAC address");
+        }
+        if !r.joinable.contains(container) || !model::restricted_network_caps(&inspected["HostConfig"]) {
+            return deny("recreate the container with NET_RAW dropped and without privileged access or added network capabilities");
+        }
+        let mode = network_mode(inspected)?;
+        if mode == "host" || mode.starts_with("container:") {
+            return deny("a This PC network cannot be added to a shared network namespace");
+        }
+        Ok(())
     }
     fn container(&self, key: &str, r: &Receipts) -> Result<String> {
-        self.resource("containers", key, r)
+        self.resource("containers", key, r).map(|(id, _)| id)
+    }
+    fn container_inventory(&self, environment: &str) -> Result<Value> {
+        let filters = json!({"label":[format!("{OWNER}={environment}")]}).to_string();
+        let query = form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters).finish();
+        self.get(&format!("/containers/json?all=1&{query}"))
+    }
+
+    fn network_container_id(&self, key: &str, r: &Receipts) -> Result<String> {
+        if !identifier(key) {
+            return deny(NETWORK_TARGET_MISSING);
+        }
+        if hex_id(key) {
+            return Ok(key.into());
+        }
+        // A daemon prefix lookup would report ambiguity with foreign IDs.
+        let inventory = self.container_inventory(&r.environment)?;
+        let candidates = inventory.as_array().ok_or(Error::Engine)?.iter().filter_map(|row| {
+            let id = row["Id"].as_str()?;
+            (r.containers.contains(id) && owned(row, &r.environment)).then_some((id, &row["Names"]))
+        });
+        if let Some((id, _)) = candidates.clone().find(|(_, names)| {
+            names.as_array().into_iter().flatten().filter_map(Value::as_str).any(|name| name.strip_prefix('/') == Some(key))
+        }) {
+            return Ok(id.into());
+        }
+        let mut prefixes = candidates.map(|(id, _)| id).filter(|id| id.starts_with(key));
+        let id = prefixes.next().ok_or(Error::Denied(NETWORK_TARGET_MISSING))?;
+        if prefixes.next().is_some() {
+            return deny("container network target matches multiple owned container IDs");
+        }
+        Ok(id.into())
+    }
+
+    fn check_network_container(&self, key: &str, r: &Receipts) -> Result<()> {
+        let mut key = key.to_owned();
+        let mut visited = BTreeSet::new();
+        loop {
+            if !hex_id(&key) || !r.containers.contains(&key) {
+                return deny(NETWORK_TARGET_MISSING);
+            }
+            if !visited.insert(key.clone()) {
+                return deny("container network targets form a cycle");
+            }
+            let inspected = match self.get(&format!("/containers/{key}/json")) {
+                Err(Error::Missing) => return deny(NETWORK_TARGET_MISSING),
+                result => result?,
+            };
+            // Docker can interpret a vanished ID as another container's name.
+            if inspected["Id"] != key || !owned(&inspected["Config"], &r.environment) {
+                return deny(NETWORK_TARGET_MISSING);
+            }
+            let mode = network_mode(&inspected)?;
+            if mode == "host" || inspected["NetworkSettings"]["Networks"].get("host").is_some() {
+                return deny("container network target uses the host network");
+            }
+            if self.has_foreign_network(&inspected, r) {
+                return deny("container network target is attached to a This PC network");
+            }
+            let Some(donor) = mode.strip_prefix("container:") else { return Ok(()) };
+            // The immediate donor can itself have inherited a namespace.
+            key = donor.to_owned();
+        }
+    }
+
+    pub fn network_container(&self, key: &str, r: &Receipts) -> Result<String> {
+        let id = self.network_container_id(key, r)?;
+        self.check_network_container(&id, r)?;
+        Ok(id)
     }
 
     fn list(&self, req: &Request, r: &mut Receipts) -> Result<Value> {
@@ -292,10 +531,9 @@ impl Proxy {
             }
             body["Warnings"] = Value::Null;
         } else {
-            let ids = if req.path == "/networks" { &r.networks } else { &r.containers };
             body.as_array_mut()
                 .ok_or(Error::Engine)?
-                .retain(|v| owned(v, &r.environment) && v["Id"].as_str().is_some_and(|key| ids.contains(key)));
+                .retain(|v| owned(v, &r.environment) && v["Id"].as_str().is_some_and(|key| r.containers.contains(key)));
         }
         if limit > 0 {
             body.as_array_mut().ok_or(Error::Engine)?.truncate(limit)
@@ -308,18 +546,25 @@ impl Proxy {
         let mut risks = Vec::new();
         let mut volume = None;
         let mut exec = None;
+        let mut privileged_exec = false;
         let mut path = req.path.clone();
         let mut details = Details::default();
+        let mut binds = Vec::new();
+        let mut resolved = Vec::new();
+        let mut foreign = BTreeSet::new();
+        let mut backend = None;
         let stamp = format!("{:032x}", super::control::random()?);
-        let body = match req.path.as_str() {
+        let mut body = match req.path.as_str() {
             "/containers/create" => {
                 req.check(&["name", "platform"], true, false)?;
                 if let Some(key) = req.param("name") {
                     name(key)?
                 }
                 let mut create: model::Create = parse(&req.body)?;
-                risks = create.prepare(self, &r)?;
-                if !risks.is_empty() {
+                risks = create.prepare(self, &r, &mut foreign)?;
+                self.pin_networks(req, &mut create, &foreign)?;
+                binds = create.host_binds();
+                if !risks.is_empty() || !binds.is_empty() || !foreign.is_empty() {
                     details.image = create.Image.clone().unwrap_or_default();
                     details.target = req.param("name").unwrap_or("(automatic name)").into();
                     details.command = create.Cmd.clone().unwrap_or_default();
@@ -368,6 +613,10 @@ impl Proxy {
                     if id(&inspected)? != key || !owned(&inspected["Config"], &r.environment) {
                         return not_found();
                     }
+                    if self.has_foreign_network(&inspected, &r) {
+                        return deny("privileged exec is unavailable on a This PC network");
+                    }
+                    privileged_exec = true;
                     details.image = inspected["Config"]["Image"].as_str().ok_or(Error::Engine)?.into();
                     details.command = e.Cmd.clone().unwrap_or_default();
                     details.target = format!("{target} ({key})");
@@ -378,8 +627,35 @@ impl Proxy {
             }
         };
         let mut expected_image = None;
+        let join = if foreign.is_empty() {
+            None
+        } else {
+            let endpoints = &body["NetworkingConfig"]["EndpointsConfig"];
+            let aliases = foreign.iter().map(|id| Ok((id.clone(), endpoint_aliases(&endpoints[id])?))).collect::<Result<_>>()?;
+            Some(net_join::Join {
+                container: None,
+                name: req.param("name").unwrap_or_default().into(),
+                hostname: body["Hostname"].as_str().ok_or(Error::Engine)?.into(),
+                aliases,
+            })
+        };
         if !risks.is_empty() || path == "/containers/create" {
             drop(r);
+            if !binds.is_empty() {
+                let info = self.get("/info")?;
+                let desktop = info["OperatingSystem"].as_str().is_some_and(|os| os == "Docker Desktop");
+                let current = desktop
+                    .then(|| info["KernelVersion"].as_str().and_then(host_bind::Backend::from_kernel))
+                    .flatten()
+                    .ok_or(Error::Denied("unknown Docker Desktop Windows mount layout"))?;
+                backend = Some(current);
+                resolved = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Check, binds.clone())?;
+                let mut create: model::Create = serde_json::from_value(body)?;
+                create.rewrite_host_binds(current, &resolved, &mut risks)?;
+                body = serde_json::to_value(create)?;
+                details.checked_request = Some(stamp.clone());
+            }
+            self.describe_network_joins(&stamp, join.as_ref(), &mut risks, &mut details)?;
             if !risks.is_empty() {
                 use sha2::{Digest, Sha256};
                 // Include both the canonical input and the resolution of
@@ -395,7 +671,9 @@ impl Proxy {
                 prepared.sort_all_objects();
                 let mut query = req.query.clone();
                 query.sort_unstable();
-                let digest = Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared))?).into();
+                let identities = resolved.iter().map(|bind| &bind.source).collect::<Vec<_>>();
+                let digest =
+                    Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared, identities))?).into();
                 self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
             }
             if path == "/containers/create" {
@@ -405,59 +683,137 @@ impl Proxy {
             r = self.receipts.lock().unwrap();
             // Names might have moved during approval or image inspection.
             if let Some(key) = &exec {
-                if self.container(key, &r)? != *key {
+                let (id, inspected) = self.resource("containers", key, &r)?;
+                if id != *key {
                     return not_found();
                 }
+                if privileged_exec {
+                    if self.has_foreign_network(&inspected, &r) {
+                        return deny("privileged exec is unavailable on a This PC network");
+                    }
+                    // Exec can leave processes in the container after its receipt expires.
+                    if r.joinable.remove(key) {
+                        self.save(&r)?;
+                    }
+                }
             } else {
-                let mut fresh: model::Create = parse(&req.body)?;
-                fresh.prepare(self, &r)?;
-                fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
-                if serde_json::to_value(fresh)? != body {
+                let (prepared, networks) = self.reprepare_create(req, &r, backend, &resolved, &stamp)?;
+                if networks != foreign || serde_json::to_value(prepared)? != body {
                     return deny("request changed during approval");
                 }
             }
         }
         // Persist a single-use creation stamp before sending. A timeout
         // can lose the response even though the engine created the object.
-        if let Some(image) = &expected_image {
-            if r.pending.len() >= MAX_PENDING {
+        let sources = resolved.iter().map(|bind| bind.source.clone()).collect::<Vec<_>>();
+        if let Some((image, image_ports)) = &expected_image {
+            if r.pending.len() + r.release_binds.len() >= MAX_PENDING {
                 return deny("too many pending creates");
             }
-            let prepared: model::Create = serde_json::from_value(body.clone())?;
-            prepared.materialize(self, &mut r)?;
+            let mut prepared: model::Create = serde_json::from_value(body)?;
+            prepared.publish_all_ports(image_ports)?;
+            if sources.is_empty() && foreign.is_empty() {
+                prepared.materialize(self)?;
+            }
+            body = serde_json::to_value(prepared)?;
+            r.check_binds(&sources)?;
             r.pending_images.insert(stamp.clone(), image.clone());
             r.pending.insert(stamp.clone());
             r.pending_at.insert(stamp.clone(), now());
+            if !sources.is_empty() {
+                r.pending_binds.insert(stamp.clone(), sources.clone());
+            }
+            if model::restricted_network_caps(&body["HostConfig"]) {
+                r.pending_joinable.insert(stamp.clone());
+            }
             self.save(&r)?;
         }
         if exec.is_some() && r.execs.len() >= MAX_EXECS {
             return deny("too many pending execs");
         }
+        let mut join_guard = None;
+        if !sources.is_empty() || !foreign.is_empty() {
+            drop(r);
+            let checked = (|| {
+                if !sources.is_empty() {
+                    let fresh = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Reserve, binds)?;
+                    if !same_binds(&resolved, &fresh) {
+                        return deny("host bind changed or overlaps writable host access");
+                    }
+                }
+                // Keep this proxy's DNS check and engine mutation together
+                // without holding the receipts lock during the native check.
+                join_guard = join.as_ref().map(|_| self.join_admission.lock().unwrap());
+                self.verify_network_joins(&stamp, join.as_ref())
+            })();
+            r = self.receipts.lock().unwrap();
+            let ready = checked.and_then(|()| {
+                if !r.pending.contains(&stamp) || (!sources.is_empty() && r.pending_binds.get(&stamp) != Some(&sources)) {
+                    return deny("host bind changed or overlaps writable host access");
+                }
+                // Volume names and network ownership can change while
+                // Reserve runs. Check them again before sending to Docker.
+                let (mut prepared, networks) = self.reprepare_create(req, &r, backend, &resolved, &stamp)?;
+                let (_, ports) = expected_image.as_ref().ok_or(Error::Engine)?;
+                prepared.publish_all_ports(ports)?;
+                if networks != foreign || serde_json::to_value(&prepared)? != body {
+                    return deny("request changed during host access checks");
+                }
+                prepared.materialize(self)
+            });
+            if let Err(why) = ready {
+                r.cancel_pending(&stamp);
+                if !sources.is_empty() {
+                    r.release_binds.insert(stamp.clone());
+                }
+                self.save(&r)?;
+                drop(r);
+                if !sources.is_empty() {
+                    self.release_bind(&stamp)?;
+                }
+                return Err(why);
+            }
+        }
         let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
-        if let Some(expected) = expected_image
+        drop(join_guard);
+        if let Some((expected, _)) = expected_image
             && result.0 < 500
         {
-            r.pending.remove(&stamp);
-            r.pending_at.remove(&stamp);
-            r.pending_images.remove(&stamp);
             if result.0 != 201 {
-                self.save(&r)?
-            } else {
-                // Preserve Config.Image for ps and Compose. No list or event
-                // can claim the new ID while the check is outstanding.
-                let key = id(&result.1)?;
+                r.cancel_pending(&stamp);
+                self.save(&r)?;
                 drop(r);
-                let actual = self.get(&format!("/containers/{key}/json"));
-                if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
-                    let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
-                    self.save(&self.receipts.lock().unwrap())?;
-                    if !matches!(cleanup, Ok((204 | 404, _))) {
-                        return Err(Error::Engine);
-                    }
-                    return deny("container image changed during creation");
+                if !sources.is_empty() {
+                    self.release_bind(&stamp)?;
                 }
-                r = self.receipts.lock().unwrap();
+                return Ok(result);
             }
+            let key = id(&result.1)?;
+            // Withhold ownership until inspection finishes, while keeping
+            // the creation stamp recoverable if this process exits.
+            r.inspecting.insert(stamp.clone());
+            drop(r);
+            let actual = self.get(&format!("/containers/{key}/json"));
+            if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
+                let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
+                let mut r = self.receipts.lock().unwrap();
+                r.inspecting.remove(&stamp);
+                r.cancel_pending(&stamp);
+                self.save(&r)?;
+                if !matches!(cleanup, Ok((204 | 404, _))) {
+                    return Err(Error::Engine);
+                }
+                return deny("container image changed during creation");
+            }
+            let mut r = self.receipts.lock().unwrap();
+            r.inspecting.remove(&stamp);
+            r.promote_pending(&stamp, &key);
+            self.save(&r)?;
+            drop(r);
+            if !sources.is_empty() {
+                let _ = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Commit, Vec::new());
+            }
+            return Ok(result);
         }
         if result.0 == 201 {
             if let Some((key, stamp)) = volume {
@@ -471,12 +827,168 @@ impl Proxy {
                 r.execs.insert(exec_id, key);
             } else if path == "/networks/create" {
                 r.networks.insert(id(&result.1)?);
-            } else {
-                r.containers.insert(id(&result.1)?);
             }
             self.save(&r)?;
         }
         Ok(result)
+    }
+
+    fn reprepare_create(
+        &self,
+        req: &Request,
+        r: &Receipts,
+        backend: Option<host_bind::Backend>,
+        resolved: &[host_bind::Resolved],
+        stamp: &str,
+    ) -> Result<(model::Create, BTreeSet<String>)> {
+        let mut fresh: model::Create = parse(&req.body)?;
+        let mut foreign = BTreeSet::new();
+        let mut risks = fresh.prepare(self, r, &mut foreign)?;
+        self.pin_networks(req, &mut fresh, &foreign)?;
+        if let Some(backend) = backend {
+            fresh.rewrite_host_binds(backend, resolved, &mut risks)?;
+        }
+        fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.into());
+        Ok((fresh, foreign))
+    }
+
+    fn pin_networks(&self, req: &Request, create: &mut model::Create, foreign: &BTreeSet<String>) -> Result<()> {
+        if !foreign.is_empty() {
+            let prefix = model::network_prefix(&self.config.environment_name)?;
+            create.pin_networks(foreign, &prefix, req.param("name").unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
+    fn describe_network_joins(
+        &self,
+        stamp: &str,
+        join: Option<&net_join::Join>,
+        risks: &mut Vec<String>,
+        details: &mut Details,
+    ) -> Result<()> {
+        if let Some(join) = join {
+            let networks = self.control.resolve_networks(&self.config.environment, stamp, join.clone(), false)?;
+            if networks.iter().any(|network| !network.granted) {
+                risks.push("Join a This PC network".into());
+                details.joins_network = true;
+                details.checked_request = Some(stamp.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_network_joins(&self, stamp: &str, join: Option<&net_join::Join>) -> Result<()> {
+        if let Some(join) = join {
+            self.control.resolve_networks(&self.config.environment, stamp, join.clone(), true)?;
+        }
+        Ok(())
+    }
+
+    fn connect_network(&self, client: &Reader, req: &Request, key: &str) -> Result<(u16, Value)> {
+        req.check(&[], true, false)?;
+        let mut connect: model::Connect = parse(&req.body)?;
+        let mut foreign = BTreeSet::new();
+        let r = self.receipts.lock().unwrap();
+        let (container, inspected) = self.resource("containers", connect.Container.as_deref().unwrap_or_default(), &r)?;
+        let network = self.network_for_join(key, &r, &mut foreign)?;
+        let prefix = if foreign.is_empty() {
+            if let Some(endpoint) = &connect.EndpointConfig {
+                endpoint.check()?;
+            }
+            None
+        } else {
+            let prefix = model::network_prefix(&self.config.environment_name)?;
+            self.check_joinable(&inspected, &container, &r, &prefix)?;
+            connect.EndpointConfig = Some(connect.EndpointConfig.take().unwrap_or_default().foreign(&network, &prefix)?);
+            Some(prefix)
+        };
+        drop(r);
+        connect.Container = Some(container.clone());
+        let mut body = serde_json::to_value(connect)?;
+        let mut guard = None;
+        if let Some(prefix) = prefix {
+            use sha2::{Digest, Sha256};
+            let stamp = format!("{:032x}", super::control::random()?);
+            let mut details = Details { target: container.clone(), ..Default::default() };
+            let mut risks = Vec::new();
+            let join = net_join::Join {
+                container: Some(container.clone()),
+                name: inspected["Name"].as_str().and_then(|name| name.strip_prefix('/')).ok_or(Error::Engine)?.into(),
+                hostname: inspected["Config"]["Hostname"].as_str().ok_or(Error::Engine)?.into(),
+                aliases: BTreeMap::from([(network.clone(), endpoint_aliases(&body["EndpointConfig"])?)]),
+            };
+            self.describe_network_joins(&stamp, Some(&join), &mut risks, &mut details)?;
+            if !risks.is_empty() {
+                body.sort_all_objects();
+                let digest = Sha256::digest(serde_json::to_vec(&("network connect", &network, &body))?).into();
+                self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
+            }
+            let admission = self.join_admission.lock().unwrap();
+            self.verify_network_joins(&stamp, Some(&join))?;
+            let r = self.receipts.lock().unwrap();
+            let (current, inspected) = self.resource("containers", &container, &r)?;
+            if current != container {
+                return not_found();
+            }
+            self.check_joinable(&inspected, &container, &r, &prefix)?;
+            if inspected["Name"].as_str().and_then(|name| name.strip_prefix('/')) != Some(&join.name)
+                || inspected["Config"]["Hostname"] != join.hostname
+            {
+                return deny("container DNS identities changed during approval");
+            }
+            let inventory = self.container_inventory(&r.environment)?;
+            let donor = format!("container:{container}");
+            if inventory.as_array().ok_or(Error::Engine)?.iter().any(|row| row["HostConfig"]["NetworkMode"] == donor) {
+                return deny("another container shares this network namespace");
+            }
+            guard = Some((r, admission));
+        }
+        let response = Response::json(&self.engine, "POST", &req.target(&format!("/networks/{network}/connect")), &body);
+        drop(guard);
+        response
+    }
+
+    fn release_bind(&self, stamp: &str) -> Result<bool> {
+        if self.control.resolve_binds(&self.config.environment, stamp, host_bind::Action::Release, Vec::new()).is_err() {
+            return Ok(false);
+        }
+        let mut r = self.receipts.lock().unwrap();
+        if r.release_binds.remove(stamp) {
+            self.save(&r)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn release_expired_binds(&self) {
+        let releases = self.receipts.lock().unwrap().release_binds.iter().take(16).cloned().collect::<Vec<_>>();
+        for stamp in releases {
+            if !matches!(self.release_bind(&stamp), Ok(true)) {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn missing_bind_receipts(&self, mut ids: Vec<String>) -> Option<Vec<String>> {
+        let r = self.receipts.try_lock().ok()?;
+        ids.retain(|id| !r.pending.contains(id) && !r.host_bind_stamps.values().any(|stamp| stamp == id));
+        Some(ids)
+    }
+
+    fn verify_binds(&self, sources: &[host_bind::Source]) -> Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let id = format!("{:032x}", super::control::random()?);
+        let binds = sources.iter().map(|s| host_bind::Bind { source: s.path.clone(), read_only: s.read_only }).collect();
+        let checked = self
+            .control
+            .resolve_binds(&self.config.environment, &id, host_bind::Action::Verify, binds)
+            .map_err(|_| Error::Denied("host bind could not be rechecked; recreate the container"))?;
+        if !checked.iter().map(|bind| &bind.source).eq(sources) {
+            return deny("host bind changed since creation; recreate the container");
+        }
+        Ok(())
     }
 
     pub fn dispatch(&self, client: &mut Reader, req: Request) -> Result<Option<Response>> {
@@ -555,14 +1067,17 @@ impl Proxy {
             {
                 req.check(&["platform"], false, false)?
             }
-            ("GET", ["containers", "json"] | ["volumes"] | ["networks"]) => {
+            ("GET", ["containers", "json"] | ["volumes"]) => {
                 let list = self.list(&req, &mut self.receipts.lock().unwrap())?;
                 return output(client, (200, list));
             }
+            ("GET", ["networks"]) => return output(client, (200, self.list_networks(&req)?)),
+            ("GET", ["networks", key]) => return output(client, (200, self.inspect_network(&req, key)?)),
             ("POST", ["containers" | "networks" | "volumes", "create"] | ["containers", _, "exec"]) => {
                 let result = self.create(client, &req)?;
                 return output(client, result);
             }
+            ("POST", ["networks", key, "connect"]) => return output(client, self.connect_network(client, &req, key)?),
             _ => return self.target(client, &req, &parts),
         }
         Ok(Some(Response::open(&self.engine, method, &req.target(&req.path), &[], false)?))
@@ -574,6 +1089,8 @@ impl Proxy {
         let mut r = self.receipts.lock().unwrap();
         let mut body = Vec::new();
         let mut stream = false;
+        let mut start_binds = Vec::new();
+        let mut start_networks = BTreeSet::new();
         let id = match (*kind, method, tail) {
             ("containers", "GET", ["json" | "logs" | "stats" | "top" | "changes"])
             | (
@@ -604,31 +1121,92 @@ impl Proxy {
                 };
                 stream = matches!(tail, ["attach" | "logs" | "stats" | "wait"]);
                 req.check(keys, false, tail == ["attach"])?;
-                self.container(key, &r)?
+                let (id, inspected) = self.resource("containers", key, &r)?;
+                if tail == ["rename"] && self.has_foreign_network(&inspected, &r) {
+                    return deny("disconnect from the This PC network before renaming this container");
+                }
+                if matches!(tail, ["start" | "restart"]) {
+                    start_binds = r.host_binds.get(&id).cloned().unwrap_or_default();
+                    if start_binds.is_empty() && has_host_binds(&inspected) {
+                        return deny("host bind has no identity receipt; recreate the container");
+                    }
+                    let mode = network_mode(&inspected)?;
+                    if r.joinable.contains(&id)
+                        && !mode.starts_with("container:")
+                        && inspected["Config"]["NetworkDisabled"] != true
+                        && !inspected["NetworkSettings"]["Networks"].is_object()
+                    {
+                        return deny("container network attachments could not be verified; recreate the container");
+                    }
+                    for endpoint in self.foreign_endpoints(&inspected, &r) {
+                        if !r.joinable.contains(&id) {
+                            return deny("This PC network attachment predates the shared-network checks; recreate the container");
+                        }
+                        let identity = endpoint["NetworkID"]
+                            .as_str()
+                            .filter(|id| net_join::valid_id(id))
+                            .ok_or(Error::Denied("This PC network attachment has no verified ID; recreate the container"))?;
+                        start_networks.insert(identity.to_owned());
+                    }
+                    // The primary mode can still carry the recorded ID when
+                    // Docker omits the corresponding endpoint from inspect.
+                    if !matches!(mode, "" | "default" | "bridge" | "host" | "none")
+                        && mode != self.config.default_network
+                        && !mode.starts_with("container:")
+                        && !r.networks.contains(mode)
+                    {
+                        if !r.joinable.contains(&id) || !net_join::valid_id(mode) {
+                            return deny("This PC network attachment has no verified ID; recreate the container");
+                        }
+                        start_networks.insert(mode.into());
+                    }
+                }
+                if matches!(tail, ["start" | "restart"])
+                    && let Some(donor) = network_mode(&inspected)?.strip_prefix("container:")
+                {
+                    self.check_network_container(donor, &r)?;
+                }
+                id
             }
             ("containers", "GET" | "HEAD", ["archive"]) => {
                 req.check(&["path"], false, false)?;
                 stream = true;
                 self.container(key, &r)?
             }
-            ("volumes", "GET" | "DELETE", []) => {
+            ("volumes", "GET", []) => {
                 req.check(&["force"], false, false)?;
                 self.volume(key, &r)?;
                 key.to_string()
             }
-            ("networks", "GET" | "DELETE", []) => {
+            ("volumes", "DELETE", []) => {
+                let result = self.remove_volume(req, key, &mut r)?;
+                drop(r);
+                return output(client, result);
+            }
+            ("networks", "DELETE", []) => {
                 req.check(&["verbose", "scope"], false, false)?;
                 self.network(key, &r)?
             }
-            ("networks", "POST", ["connect" | "disconnect"]) => {
+            ("networks", "POST", ["disconnect"]) => {
                 req.check(&[], true, false)?;
                 let mut connect: model::Connect = parse(&req.body)?;
                 if let Some(endpoint) = &connect.EndpointConfig {
                     endpoint.check()?
                 }
-                connect.Container = Some(self.container(connect.Container.as_deref().unwrap_or_default(), &r)?);
+                let (container, inspected) = self.resource("containers", connect.Container.as_deref().unwrap_or_default(), &r)?;
+                let mut foreign = BTreeSet::new();
+                let network = self.network_for_join(key, &r, &mut foreign)?;
+                if !foreign.is_empty() {
+                    let attached = inspected["NetworkSettings"]["Networks"]
+                        .as_object()
+                        .is_some_and(|networks| networks.values().any(|endpoint| endpoint["NetworkID"] == network));
+                    if !attached || connect.Force == Some(true) {
+                        return not_found();
+                    }
+                }
+                connect.Container = Some(container);
                 body = serde_json::to_vec(&connect)?;
-                self.network(key, &r)?
+                network
             }
             ("exec", "GET", ["json"]) | ("exec", "POST", ["start" | "resize"]) => {
                 let owner = r.execs.get(*key).ok_or(Error::Missing)?;
@@ -654,9 +1232,9 @@ impl Proxy {
             path.push_str(suffix)
         }
         let target = req.target(&path);
-        // A Docker volume has only a mutable name. Keep that resolution
-        // serialized. All other targets have immutable IDs.
-        let volume_guard = if *kind == "volumes" {
+        // Keep mutable volume names and the rename check serialized with
+        // other engine mutations, including a concurrent network connect.
+        let guard = if *kind == "volumes" || tail == ["rename"] {
             Some(r)
         } else {
             drop(r);
@@ -666,34 +1244,108 @@ impl Proxy {
             return Ok(Some(Response::open(&self.engine, method, &target, &body, req.upgrade)?));
         }
         let data = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body)? };
-        let mut result = Response::json(&self.engine, method, &target, &data)?;
+        self.verify_binds(&start_binds)?;
+        for id in start_networks {
+            if !self.get(&format!("/networks/{id}")).is_ok_and(|network| network["Id"] == id) {
+                return deny("This PC network attachment no longer resolves to its recorded ID; recreate the container");
+            }
+        }
+        let result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
-            let mut r = volume_guard.unwrap_or_else(|| self.receipts.lock().unwrap());
-            match *kind {
-                "containers" => {
-                    r.retire(&id);
-                }
-                "volumes" => {
-                    r.volumes.remove(&id);
-                }
-                _ => {
-                    r.networks.remove(&id);
-                }
+            let mut r = guard.unwrap_or_else(|| self.receipts.lock().unwrap());
+            if *kind == "containers" {
+                r.retire(&id);
+            } else {
+                r.networks.remove(&id);
             }
             self.save(&r)?;
         } else {
-            drop(volume_guard);
-        }
-        if let Some(map) = result.1.get_mut("Containers").and_then(Value::as_object_mut).filter(|_| *kind == "networks" && method == "GET")
-        {
-            let r = self.receipts.lock().unwrap();
-            map.retain(|key, _| r.containers.contains(key));
+            drop(guard);
         }
         output(client, result)
     }
 }
 
+fn endpoint_aliases(endpoint: &Value) -> Result<Vec<String>> {
+    if endpoint["Aliases"].is_null() { Ok(Vec::new()) } else { Ok(serde_json::from_value(endpoint["Aliases"].clone())?) }
+}
+
+fn network_owned(network: &Value, r: &Receipts) -> bool {
+    owned(network, &r.environment) && network["Id"].as_str().is_some_and(|id| r.networks.contains(id))
+}
+
+fn redact_network_endpoints(network: &mut Value, r: &Receipts) {
+    let Some(fields) = network.as_object_mut() else { return };
+    // Keep the v1.45 network configuration. Other fields can describe
+    // endpoints indirectly, such as Services and Peers in verbose inspect.
+    fields.retain(|key, value| match key.as_str() {
+        "Containers" => {
+            if let Some(endpoints) = value.as_object_mut() {
+                endpoints.retain(|id, _| r.containers.contains(id));
+            } else {
+                *value = Value::Null;
+            }
+            true
+        }
+        "Name" | "Id" | "Created" | "Scope" | "Driver" | "EnableIPv4" | "EnableIPv6" | "IPAM" | "Internal" | "Attachable" | "Ingress"
+        | "ConfigFrom" | "ConfigOnly" | "Options" | "Labels" => true,
+        _ => false,
+    });
+}
+
+fn same_binds(before: &[host_bind::Resolved], after: &[host_bind::Resolved]) -> bool {
+    before.iter().zip(after).all(|(old, new)| old.source == new.source && (!old.granted || new.granted))
+}
+
+fn has_host_binds(container: &Value) -> bool {
+    [&container["Mounts"], &container["HostConfig"]["Mounts"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|m| m["Type"] == "bind")
+        || container["HostConfig"]["Binds"].as_array().is_some_and(|binds| !binds.is_empty())
+}
+
 impl Receipts {
+    pub(crate) fn check_binds(&self, sources: &[host_bind::Source]) -> Result<()> {
+        for (i, source) in sources.iter().enumerate() {
+            if sources[..i]
+                .iter()
+                .chain(self.host_binds.values().chain(self.pending_binds.values()).flatten())
+                .any(|old| host_bind::overlaps(source, old))
+            {
+                return deny("host bind overlaps writable host access");
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_pending(&mut self, stamp: &str) {
+        self.pending.remove(stamp);
+        self.pending_at.remove(stamp);
+        self.pending_images.remove(stamp);
+        self.pending_binds.remove(stamp);
+        self.pending_joinable.remove(stamp);
+    }
+
+    fn cancel_pending(&mut self, stamp: &str) {
+        if self.pending_binds.contains_key(stamp) {
+            self.release_binds.insert(stamp.into());
+        }
+        self.forget_pending(stamp);
+    }
+
+    fn promote_pending(&mut self, stamp: &str, key: &str) {
+        if let Some(binds) = self.pending_binds.remove(stamp) {
+            self.host_binds.insert(key.into(), binds);
+            self.host_bind_stamps.insert(key.into(), stamp.into());
+        }
+        if self.pending_joinable.remove(stamp) {
+            self.joinable.insert(key.into());
+        }
+        self.forget_pending(stamp);
+        self.containers.insert(key.into());
+    }
     // Only run after a complete, successful list and stamp recovery.
     fn expire(&mut self, time: u64) -> bool {
         let mut changed = false;
@@ -703,10 +1355,19 @@ impl Receipts {
                 changed = true;
                 time
             });
-            time.saturating_sub(*at) < GRACE
+            self.inspecting.contains(key) || time.saturating_sub(*at) < GRACE
         });
         self.pending_at.retain(|key, _| self.pending.contains(key));
         self.pending_images.retain(|key, _| self.pending.contains(key));
+        self.pending_joinable.retain(|key| self.pending.contains(key));
+        self.pending_binds.retain(|key, _| {
+            if self.pending.contains(key) {
+                true
+            } else {
+                self.release_binds.insert(key.clone());
+                false
+            }
+        });
         self.execs.retain(|key, _| {
             let at = self.exec_at.entry(key.clone()).or_insert_with(|| {
                 changed = true;
@@ -719,6 +1380,11 @@ impl Receipts {
     }
     fn retire(&mut self, key: &str) {
         if self.containers.remove(key) {
+            self.joinable.remove(key);
+            self.host_binds.remove(key);
+            if let Some(stamp) = self.host_bind_stamps.remove(key) {
+                self.release_binds.insert(stamp);
+            }
             self.removed.push_back(key.into());
             if self.removed.len() > 1024 {
                 self.removed.pop_front();
@@ -734,11 +1400,10 @@ impl Receipts {
             && labels[OWNER] == self.environment
             && let Some(stamp) = labels[STAMP].as_str()
             && self.pending_images.get(stamp).is_none_or(|expected| Some(expected.as_str()) == image)
-            && self.pending.remove(stamp)
+            && self.pending.contains(stamp)
+            && !self.inspecting.contains(stamp)
         {
-            self.pending_at.remove(stamp);
-            self.pending_images.remove(stamp);
-            self.containers.insert(key.to_owned());
+            self.promote_pending(stamp, key);
             return true;
         }
         false
@@ -803,9 +1468,7 @@ impl Proxy {
     pub fn reconcile(&self) -> Result<()> {
         let execs = {
             let mut r = self.receipts.lock().unwrap();
-            let filters = json!({"label":[format!("{OWNER}={}",r.environment)]}).to_string();
-            let query = form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters).finish();
-            let body = self.get(&format!("/containers/json?all=1&{query}"))?;
+            let body = self.container_inventory(&r.environment)?;
             let rows = body.as_array().ok_or(Error::Engine)?;
             let live = rows.iter().filter(|v| owned(v, &r.environment)).map(id).collect::<Result<BTreeSet<_>>>()?;
             let changed = r.recover_list(rows);
@@ -882,6 +1545,9 @@ impl Proxy {
             _upload: None,
         };
         let mut r = self.receipts.lock().unwrap();
+        if kind == "volumes" {
+            self.check_volume_removal()?;
+        }
         let data = self.list(&list, &mut r)?;
         let values = if kind == "volumes" { &data["Volumes"] } else { &data };
         let mut removed = Vec::new();
@@ -970,8 +1636,10 @@ mod tests {
         let image = format!("sha256:{}", "a".repeat(64));
         std::thread::scope(|s| {
             s.spawn(|| {
-                for (status, reply) in
+                for (i, (status, reply)) in
                     [(200, json!({"Id":image,"Config":null})), (201, json!({"Id":key})), (200, json!({"Id":key,"Image":image}))]
+                        .into_iter()
+                        .enumerate()
                 {
                     let mut reader = Reader::new(listener.accept().unwrap().0);
                     let mut head = String::new();
@@ -980,8 +1648,18 @@ mod tests {
                     }
                     if status == 200 {
                         assert!(head.starts_with("GET "));
-                        let state = proxy.receipts.try_lock().unwrap();
-                        assert!(state.pending.is_empty() && state.containers.is_empty());
+                        let mut state = proxy.receipts.try_lock().unwrap();
+                        assert!(state.containers.is_empty());
+                        if i == 2 {
+                            let stamp = state.pending.first().unwrap().clone();
+                            assert!(!state.recover(&key, &json!({OWNER:"guest",STAMP:stamp}), Some(&image)));
+                            proxy.save(&state).unwrap();
+                            let mut after_exit: Receipts = strict(&fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
+                            assert!(after_exit.containers.is_empty());
+                            assert!(after_exit.recover(&key, &json!({OWNER:"guest",STAMP:stamp}), Some(&image)));
+                        } else {
+                            assert!(state.pending.is_empty());
+                        }
                     } else {
                         let size = head.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
                         reader.read_exact(&mut vec![0; size]).unwrap();
@@ -999,19 +1677,42 @@ mod tests {
     }
 
     #[test]
-    fn pending_and_never_started_receipts_expire() {
+    fn pending_and_never_started_receipts_expire_and_queue_host_bind_release() {
         let mut r = Receipts::default();
         r.pending.insert("lost".into());
+        r.pending_binds.insert(
+            "lost".into(),
+            vec![host_bind::Source { path: r"E:\test".into(), read_only: true, identity: "file".into(), parents: vec![] }],
+        );
         r.execs.insert("unstarted".into(), "c".into());
         r.execs.insert("running".into(), "c".into());
         r.started.insert("running".into());
         assert!(r.expire(100));
         assert!(!r.expire(100 + GRACE - 1));
+        assert!(r.release_binds.is_empty());
         assert!(r.expire(100 + GRACE));
         assert!(r.pending.is_empty() && r.pending_at.is_empty());
+        assert!(r.pending_binds.is_empty() && r.release_binds.contains("lost"));
         assert_eq!(r.execs.len(), 1);
         assert!(r.exec_at.contains_key("running"));
     }
+
+    #[test]
+    fn host_bind_release_survives_lost_create_reply_and_container_removal() {
+        let mut r = Receipts { environment: "guest".into(), ..Default::default() };
+        let id = "a".repeat(64);
+        let stamp = "b".repeat(32);
+        r.pending.insert(stamp.clone());
+        r.pending_binds.insert(
+            stamp.clone(),
+            vec![host_bind::Source { path: r"E:\test".into(), read_only: true, identity: "file".into(), parents: vec![] }],
+        );
+        assert!(r.recover(&id, &json!({OWNER:"guest",STAMP:stamp}), None));
+        assert!(r.host_binds.contains_key(&id) && r.release_binds.is_empty());
+        r.retire(&id);
+        assert!(!r.host_binds.contains_key(&id) && r.release_binds.contains(&stamp));
+    }
+
     #[test]
     fn visibility_requires_receipts_and_checks_available_labels() {
         let mut r = Receipts { environment: "guest".into(), ..Default::default() };

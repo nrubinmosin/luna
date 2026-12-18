@@ -1,6 +1,6 @@
 //! One held exchange. Listing claims it for that control connection.
 //! Disconnecting the connection before answering cancels the exchange.
-use super::{Error, Result, deny, strict};
+use super::{Error, Result, deny, host_bind, strict};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -11,21 +11,42 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const REQUEST_LIMIT: u64 = 1024;
+const REQUEST_LIMIT: u64 = 16384;
 const REPLY_LIMIT: usize = 16384;
 const DEADLINE: Duration = Duration::from_secs(600);
 const SHORT_WAIT: Duration = Duration::from_secs(45);
 const RETRY: &str = "waiting for operator approval in the Luna window; retry the same command after they approve";
 const INTERVAL: Duration = Duration::from_secs(5);
+const GRANT_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Hello {},
     List {},
+    BindProbe {},
+    BindResult {
+        id: String,
+        resolved: Option<Vec<host_bind::Resolved>>,
+        blocked_by: Option<String>,
+        networks: Option<Vec<crate::net_join::Network>>,
+        #[serde(default)]
+        dns_conflict: bool,
+    },
+    SetNetworkGrants {
+        ids: Vec<String>,
+    },
+    BindMissing {
+        ids: Vec<String>,
+    },
     Notices {},
     Drain {},
-    Approve { id: String },
-    Deny { id: String },
+    Approve {
+        id: String,
+    },
+    Deny {
+        id: String,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +61,9 @@ pub struct Details {
     pub target: String,
     pub command: Vec<String>,
     pub entrypoint: Vec<String>,
+    #[serde(skip)]
+    pub checked_request: Option<String>,
+    pub joins_network: bool,
 }
 
 #[derive(Serialize)]
@@ -74,10 +98,24 @@ struct Hold {
     answer: SyncSender<bool>,
     link: Option<u128>,
 }
+struct BindProbe {
+    question: host_bind::Probe,
+    answer: SyncSender<Result<ProbeResult>>,
+    link: Option<u128>,
+}
+
+#[derive(Default)]
+struct ProbeResult {
+    binds: Option<Vec<host_bind::Resolved>>,
+    networks: Option<Vec<crate::net_join::Network>>,
+}
+
 #[derive(Default)]
 struct State {
     draining: bool,
     held: Option<Hold>,
+    binds: std::collections::VecDeque<BindProbe>,
+    network_grants: Option<(u128, Instant, Vec<String>)>,
     retries: std::collections::BTreeMap<Key, Instant>,
     #[cfg(test)]
     offset: Duration,
@@ -175,7 +213,16 @@ fn visible(input: &str) -> String {
         .collect()
 }
 
-fn approval_error(fields: &str, cause: &str) -> String {
+fn guest_fields(fields: &[String]) -> String {
+    let subject = fields
+        .iter()
+        .map(|field| if field.starts_with(host_bind::DESCRIPTION_PREFIX) { "a Windows host bind" } else { field })
+        .collect::<Vec<_>>()
+        .join(", ");
+    visible(&subject).trim_end_matches('.').to_owned()
+}
+
+fn approval_error(fields: &[String], cause: &str) -> String {
     let detail = match cause {
         "approval expired" => "approval expired after 10 minutes",
         "approval denied" => "approval denied by the operator",
@@ -184,15 +231,83 @@ fn approval_error(fields: &str, cause: &str) -> String {
         RETRY => RETRY,
         other => other,
     };
-    let alternative = if fields.contains("Docker VM path") || fields.contains("Windows folder") {
+    let alternative = if fields.iter().any(|field| field.starts_with(host_bind::DESCRIPTION_PREFIX)) {
         "The folder is outside this environment's project. Put the data in the project folder or ask the operator to approve the request in Luna."
     } else {
         "Remove the option that grants extra access or ask the operator to approve the request in Luna."
     };
-    format!("Luna: {detail}. Operator approval is required for {}. {alternative}", visible(fields).trim_end_matches('.'))
+    format!("Luna: {detail}. Operator approval is required for {}. {alternative}", guest_fields(fields))
 }
 
 impl Control {
+    pub fn resolve_binds(
+        &self,
+        environment: &str,
+        id: &str,
+        action: host_bind::Action,
+        binds: Vec<host_bind::Bind>,
+    ) -> Result<Vec<host_bind::Resolved>> {
+        let question =
+            host_bind::Probe { id: id.into(), environment: environment.into(), binds, network_ids: Vec::new(), network_join: None, action };
+        let count = question.binds.len();
+        self.probe(question)?
+            .binds
+            .filter(|resolved| resolved.len() == count)
+            .ok_or(Error::Denied("Windows host bind could not be verified"))
+    }
+
+    pub fn resolve_networks(
+        &self,
+        environment: &str,
+        id: &str,
+        join: crate::net_join::Join,
+        verify: bool,
+    ) -> Result<Vec<crate::net_join::Network>> {
+        let ids = join.aliases.keys().cloned().collect::<Vec<_>>();
+        let action = if verify { host_bind::Action::NetworkVerify } else { host_bind::Action::NetworkCheck };
+        let question = host_bind::Probe {
+            id: id.into(),
+            environment: environment.into(),
+            binds: Vec::new(),
+            network_ids: ids.clone(),
+            network_join: Some(join),
+            action,
+        };
+        self.probe(question)?
+            .networks
+            .filter(|networks| {
+                networks.iter().map(|network| &network.id).eq(&ids)
+                    && networks.iter().all(|network| crate::net_join::valid_name(&network.name) && (!verify || network.granted))
+            })
+            .ok_or(Error::Denied("This PC network join could not be verified or is no longer granted"))
+    }
+
+    pub fn network_grants(&self) -> Vec<String> {
+        let state = self.0.lock().unwrap();
+        state.network_grants.as_ref().filter(|(_, until, _)| state.now() < *until).map(|(_, _, ids)| ids.clone()).unwrap_or_default()
+    }
+
+    fn probe(&self, question: host_bind::Probe) -> Result<ProbeResult> {
+        let (answer, rx) = mpsc::sync_channel(1);
+        let id = question.id.clone();
+        let ahead = {
+            let mut state = self.0.lock().unwrap();
+            if state.draining || state.binds.len() >= 16 || question.binds.len() > 32 || question.network_ids.len() > crate::net_join::LIMIT
+            {
+                return deny("Windows bind or network checks are busy or too large");
+            }
+            if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
+                return deny("bind or network check is too large");
+            }
+            let ahead = state.binds.len() as u64;
+            state.binds.push_back(BindProbe { question, answer, link: None });
+            ahead
+        };
+        let result = rx.recv_timeout(Duration::from_secs(8 + ahead * 7));
+        self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
+        result.unwrap_or_else(|_| Ok(ProbeResult::default()))
+    }
+
     #[cfg(test)]
     pub fn advance(&self, seconds: u64) {
         self.0.lock().unwrap().offset += Duration::from_secs(seconds);
@@ -214,7 +329,7 @@ impl Control {
             return deny("unexpected data while waiting");
         }
         let key = Key { environment: environment.into(), peer: peer(client.get_ref())?, digest };
-        let reason = fields.join(", ");
+        let reason = fields.clone();
         self.wait(client.get_ref(), key, fields, details, short.then_some(SHORT_WAIT)).map_err(|error| match error {
             Error::Denied(cause) => Error::Refusal(approval_error(&reason, cause)),
             other => other,
@@ -224,7 +339,10 @@ impl Control {
     fn wait(&self, client: &UnixStream, key: Key, fields: Vec<String>, details: Details, short: Option<Duration>) -> Result<()> {
         let uid = key.peer.0;
         let (answer, rx) = mpsc::sync_channel(1);
-        let id = format!("{:032x}", random()?);
+        let id = match &details.checked_request {
+            Some(id) => id.clone(),
+            None => format!("{:032x}", random()?),
+        };
         let question = Question { id: id.clone(), environment: key.environment.clone(), fields, details, age: 600, waiting: false };
         // Check the largest representation including the future age.
         encode(&Answer { version: 1, held: Some(&question), accepted: true })?;
@@ -242,8 +360,8 @@ impl Control {
                 return Err(Error::Refusal(format!(
                     "Luna: Another question is open ({}) for {}. Your request needs approval for {}. Answer the open question in Luna, then retry.",
                     h.question.id,
-                    visible(&h.question.fields.join(", ")).trim_end_matches('.'),
-                    visible(&question.fields.join(", ")).trim_end_matches('.')
+                    guest_fields(&h.question.fields),
+                    guest_fields(&question.fields)
                 )));
             }
             if state.denied.get(&uid).is_some_and(|(at, delay)| now.duration_since(*at) < *delay)
@@ -316,16 +434,21 @@ impl Control {
         state.expire(now);
         let mut answer = Answer { version: 1, held: None, accepted: false };
         match command {
+            Command::Hello {} => {
+                return Ok(format!("{{\"version\":1,\"accepted\":true,\"protocol\":{}}}\n", host_bind::CONTROL_REVISION).into_bytes());
+            }
             Command::Drain {} => {
                 // A different control connection may own the question. Only
                 // shutdown can revoke that claim, and it can only deny.
                 state.draining = true;
                 state.retries.clear();
+                state.binds.clear();
+                state.network_grants = None;
                 if let Some(hold) = state.held.take()
                     && let Some(mut client) = hold.client
                 {
                     client.set_write_timeout(Some(Duration::from_secs(1)))?;
-                    let msg = approval_error(&hold.question.fields.join(", "), "Docker proxy is stopping");
+                    let msg = approval_error(&hold.question.fields, "Docker proxy is stopping");
                     let _ = super::wire::message(&mut client, 403, &msg);
                     let _ = client.shutdown(std::net::Shutdown::Write);
                     let _ = hold.answer.try_send(false);
@@ -350,6 +473,49 @@ impl Control {
                     answer.held = Some(&h.question);
                 }
             }
+            Command::BindProbe {} => {
+                let probe = state.binds.iter_mut().find(|p| p.link.is_none_or(|owner| owner == link)).map(|probe| {
+                    probe.link = Some(link);
+                    &probe.question
+                });
+                let mut line = serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":probe}))?;
+                line.push(b'\n');
+                return Ok(line);
+            }
+            Command::SetNetworkGrants { ids } => {
+                if !crate::net_join::valid_grants(&ids) {
+                    return deny("invalid network grants");
+                }
+                if !state.draining {
+                    state.network_grants = Some((link, now + GRANT_TTL, ids));
+                }
+                answer.accepted = true;
+            }
+            Command::BindResult { id, resolved, blocked_by, networks, dns_conflict } => {
+                if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
+                    let probe = state.binds.remove(i).unwrap();
+                    let result = if let Some(container) = blocked_by {
+                        if probe.question.action != host_bind::Action::Reserve
+                            || resolved.is_some()
+                            || container.len() != 64
+                            || !container.bytes().all(|c| c.is_ascii_hexdigit())
+                        {
+                            return deny("invalid bind refusal");
+                        }
+                        Err(Error::Refusal(format!(
+                            "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
+                        )))
+                    } else if dns_conflict && probe.question.network_join.is_some() {
+                        Err(Error::Denied(crate::net_join::DNS_CONFLICT))
+                    } else {
+                        Ok(ProbeResult { binds: resolved, networks })
+                    };
+                    let _ = probe.answer.try_send(result);
+                }
+                // A request can time out while the host is resolving it.
+                answer.accepted = true;
+            }
+            Command::BindMissing { .. } => return deny("bind receipt lookup unavailable"),
             Command::Approve { ref id } | Command::Deny { ref id } => {
                 if state.held.as_ref().is_some_and(|h| h.link == Some(link) && h.question.id == *id && now < h.deadline) {
                     let hold = state.held.take().unwrap();
@@ -371,7 +537,12 @@ impl Control {
         encode(&answer)
     }
 
+    #[cfg(test)]
     pub fn serve(&self, stream: UnixStream, uid: u32) -> Result<()> {
+        self.serve_with_receipts(stream, uid, |_| Some(Vec::new()))
+    }
+
+    pub fn serve_with_receipts(&self, stream: UnixStream, uid: u32, missing: impl Fn(Vec<String>) -> Option<Vec<String>>) -> Result<()> {
         let mut cred = libc::ucred { uid: 0, gid: 0, pid: 0 };
         let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
         // SAFETY: both output buffers have their stated size and remain
@@ -394,11 +565,27 @@ impl Control {
             if frame.version != 1 {
                 return deny("invalid control version");
             }
-            reader.get_mut().write_all(&self.handle(link, frame.command)?)?;
+            let reply = match frame.command {
+                Command::BindMissing { ids } => {
+                    if ids.is_empty() || ids.len() > 64 || ids.iter().any(|id| id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()))
+                    {
+                        return deny("invalid bind receipt lookup");
+                    }
+                    let mut line = serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"missing":missing(ids)}))?;
+                    line.push(b'\n');
+                    line
+                }
+                command => self.handle(link, command)?,
+            };
+            reader.get_mut().write_all(&reply)?;
         })();
         let mut state = self.0.lock().unwrap();
         if state.held.as_ref().is_some_and(|h| h.link == Some(link)) {
             state.held = None
+        }
+        state.binds.retain(|probe| probe.link != Some(link));
+        if state.network_grants.as_ref().is_some_and(|(owner, _, _)| *owner == link) {
+            state.network_grants = None;
         }
         result
     }
@@ -438,6 +625,38 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn net_join_discovery_snapshot_expires_and_clears_on_disconnect() {
+        let control = Control::default();
+        let id = "a".repeat(64);
+        control.handle(42, Command::SetNetworkGrants { ids: vec![id.clone()] }).unwrap();
+        assert_eq!(control.network_grants(), vec![id.clone()]);
+        control.advance(GRANT_TTL.as_secs());
+        assert!(control.network_grants().is_empty());
+        thread::scope(|scope| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            // SAFETY: geteuid has no preconditions.
+            let worker = scope.spawn(|| control.serve(server, unsafe { libc::geteuid() }).unwrap());
+            writeln!(client, "{}", serde_json::json!({"version":1,"command":{"op":"set_network_grants","ids":[id]}})).unwrap();
+            let mut reader = BufReader::new(client);
+            reader.read_line(&mut String::new()).unwrap();
+            assert_eq!(control.network_grants(), vec![id]);
+            drop(reader);
+            worker.join().unwrap();
+            assert!(control.network_grants().is_empty());
+        });
+    }
+
+    #[test]
+    fn host_bind_resolved_paths_are_private_until_approval() {
+        let fields =
+            vec![format!("{}D:\\private mounted at /fixture (read-only)", host_bind::DESCRIPTION_PREFIX), "Host networking".into()];
+        let refused = approval_error(&fields, "approval denied");
+        assert!(refused.contains("a Windows host bind"));
+        assert!(refused.contains("Host networking"));
+        assert!(!refused.contains("private") && !refused.contains("/fixture"));
+    }
 
     fn test_key() -> Key {
         Key { environment: "guest".into(), peer: (1000, 1000), digest: [1; 32] }

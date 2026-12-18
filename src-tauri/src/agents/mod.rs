@@ -35,6 +35,12 @@ mod owed;
 mod persist;
 mod read;
 mod registry;
+
+#[cfg(windows)]
+pub(crate) fn known_account_paths() -> Vec<std::path::PathBuf> {
+    let registry = registry::reg().lock().unwrap_or_else(|e| e.into_inner());
+    registry.known.values().filter(|known| !known.account_path.is_empty()).map(|known| known.account_path.as_str().into()).collect()
+}
 mod said;
 pub(crate) mod spawn;
 mod teardown;
