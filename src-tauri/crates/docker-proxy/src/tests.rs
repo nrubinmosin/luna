@@ -490,7 +490,54 @@ fn version_response_and_ping_advertise_only_145() {
 }
 
 #[test]
-fn actual_approval_forwards_one_prepared_request() {
+fn published_ports_are_forwarded_on_loopback() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let id = "a".repeat(64);
+    let mut image = clean_image();
+    image.1["Config"]["ExposedPorts"] = json!({"80/tcp":{},"90/tcp":{},"91/udp":{}});
+    let engine = fake(root.path(), vec![image, (201, json!({"Id":id})), created(&id)]);
+    let payload = json!({"Image":"i","ExposedPorts":{"90/tcp":{},"92/tcp":{}},"HostConfig":{
+        "PublishAllPorts":true,
+        "PortBindings":{
+            "80":[{"HostIp":"0.0.0.0","HostPort":"8080"},{"HostIp":"[::]","HostPort":"8080"},{"HostIp":"::0","HostPort":"8089"}],
+            "81/udp":[{"HostIp":"::","HostPort":"8081"}],
+            "82/tcp":[{"HostPort":"8082"}],
+            "83/tcp":[{"HostIp":"","HostPort":"8083"}],
+            "84/tcp":null,
+            "85/tcp":[],
+            "86/tcp":[{"HostIp":"127.0.0.2","HostPort":"8086"}],
+            "87/tcp":[{"HostIp":"[0:0:0:0:0:0:0:1]","HostPort":"8087"}],
+            "88/tcp":[{"HostIp":"0:0:0:0:0:0:0:0","HostPort":"8088"}],
+            "89/tcp":[{"HostIp":"::ffff:0.0.0.0","HostPort":"8088"}]
+        }
+    }});
+    assert!(run(&p, "POST", "/containers/create", payload.to_string().as_bytes()).starts_with("HTTP/1.1 201"));
+    let requests = engine.join().unwrap();
+    let body: Value = serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["HostConfig"]["PublishAllPorts"], false);
+    assert_eq!(
+        body["HostConfig"]["PortBindings"],
+        json!({
+            "80":[{"HostIp":"127.0.0.1","HostPort":"8080"},{"HostIp":"127.0.0.1","HostPort":"8089"}],
+            "81/udp":[{"HostIp":"127.0.0.1","HostPort":"8081"}],
+            "82/tcp":[{"HostIp":"127.0.0.1","HostPort":"8082"}],
+            "83/tcp":[{"HostIp":"127.0.0.1","HostPort":"8083"}],
+            "84/tcp":[{"HostIp":"127.0.0.1","HostPort":""}],
+            "85/tcp":[{"HostIp":"127.0.0.1","HostPort":""}],
+            "86/tcp":[{"HostIp":"127.0.0.2","HostPort":"8086"}],
+            "87/tcp":[{"HostIp":"::1","HostPort":"8087"}],
+            "88/tcp":[{"HostIp":"127.0.0.1","HostPort":"8088"}],
+            "89/tcp":[{"HostIp":"127.0.0.1","HostPort":"8088"}],
+            "90/tcp":[{"HostIp":"127.0.0.1","HostPort":""}],
+            "91/udp":[{"HostIp":"127.0.0.1","HostPort":""}],
+            "92/tcp":[{"HostIp":"127.0.0.1","HostPort":""}]
+        })
+    );
+}
+
+#[test]
+fn published_ports_hold_until_approved() {
     for (approved, changed) in [(true, false), (false, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let p = proxy(root.path());
@@ -515,7 +562,9 @@ fn actual_approval_forwards_one_prepared_request() {
             let control = &p.control;
             s.spawn(move || control.serve(peer, uid).unwrap());
             s.spawn(|| exchange(server, &p));
-            let payload = json!({"Image":"i","Cmd":["true"],"HostConfig":{"Privileged":true,"NetworkMode":if changed{"net1"}else{"bridge"},
+            let payload = json!({"Image":"i","Cmd":["true"],"HostConfig":{"NetworkMode":if changed{"net1"}else{"bridge"},
+                 "PortBindings":{"80/tcp":[{"HostIp":"192.0.2.1","HostPort":"8080"},{"HostIp":"0.0.0.0","HostPort":"8081"},
+                     {"HostIp":"[]","HostPort":"8082"}]},
                  "Binds":["/guest/work/x:/mnt:ro","/var/run/docker.sock:/var/run/docker.sock"]}})
             .to_string();
             write!(client, "POST /v1.45/containers/create?name=workload HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", payload.len())
@@ -541,7 +590,13 @@ fn actual_approval_forwards_one_prepared_request() {
             assert_eq!(held["command"], json!(["true"]));
             assert_eq!(held["target"], "workload");
             assert_eq!(held["environment"], "guest");
-            assert_eq!(held["fields"], json!(["Privileged container"]));
+            assert_eq!(
+                held["fields"],
+                json!([
+                    "Publish container port \"80/tcp\" on host address \"192.0.2.1\", port \"8080\"",
+                    "Publish container port \"80/tcp\" on host address \"[]\", port \"8082\""
+                ])
+            );
             if approved {
                 let command = json!({"op":"approve","id":held["id"]});
                 assert_eq!(send(command.clone())["accepted"], true);
@@ -569,7 +624,9 @@ fn actual_approval_forwards_one_prepared_request() {
             let stamp = actual["Labels"]["io.github.nrubinmosin.luna.receipt"].as_str().unwrap();
             assert_eq!(stamp.len(), 32);
             let expected = json!({"Image":"i","Cmd":["true"],"Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":stamp},
-                "HostConfig":{"Privileged":true,"NetworkMode":"guest-net","Mounts":[
+                "HostConfig":{"NetworkMode":"guest-net",
+                "PortBindings":{"80/tcp":[{"HostIp":"192.0.2.1","HostPort":"8080"},{"HostIp":"127.0.0.1","HostPort":"8081"},
+                    {"HostIp":"[]","HostPort":"8082"}]},"Mounts":[
                 {"Type":"volume","Source":"work","Target":"/mnt","ReadOnly":true,"VolumeOptions":{"NoCopy":true,"Subpath":"x"}},
                 {"Type":"volume","Source":"ipc","Target":"/var/run","ReadOnly":true,"VolumeOptions":{"NoCopy":true}}]}});
             let body = serde_json::to_value(parse::<model::Create>(expected.to_string().as_bytes()).unwrap()).unwrap().to_string();

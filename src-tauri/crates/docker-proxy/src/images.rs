@@ -288,7 +288,7 @@ impl Images {
         })
     }
 
-    pub fn container_image(&self, source: &str) -> Result<String> {
+    pub fn container_image(&self, source: &str) -> Result<(String, Value)> {
         if source.is_empty()
             || source.split('/').any(|p| matches!(p, "" | "." | ".."))
             || !source.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.:@/".contains(&b))
@@ -303,7 +303,7 @@ impl Images {
         {
             return deny("reserved image label");
         }
-        Ok(v["Id"].as_str().ok_or(Error::Engine)?.into())
+        Ok((v["Id"].as_str().ok_or(Error::Engine)?.into(), config["ExposedPorts"].clone()))
     }
 
     fn native(&self, req: &Request) -> Result<()> {
