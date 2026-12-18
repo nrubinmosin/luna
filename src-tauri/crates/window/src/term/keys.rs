@@ -177,7 +177,8 @@ fn named(key: &str, m: Mods, modes: Modes) -> Option<Vec<u8>> {
         // DEL, as xterm and every modern terminal send. Ctrl+Backspace is BS
         // to a Windows console, which makes it the key again; elsewhere it
         // is Alt+Backspace's ESC DEL, the word deletion a Unix CLI knows.
-        // Ctrl+Alt+Backspace stays ESC BS everywhere.
+        // Shift changes neither (it never did); Ctrl+Alt+Backspace stays
+        // ESC BS everywhere.
         "backspace" if m.ctrl && !m.alt && !modes.windows_console => b"\x1b\x7f".to_vec(),
         "backspace" if m.ctrl => with_alt(m, b"\x08"),
         "backspace" => with_alt(m, b"\x7f"),
