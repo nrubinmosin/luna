@@ -217,8 +217,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |
 | Work bind, filtered socket bind | Rewrite |
-| Root, engine socket ancestors, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, Docker and Desktop containerd storage, `/mnt` root, `/mnt/wsl` subtree, `/mnt/host`, `/host_mnt` and drive roots, other docker.sock paths | Refuse. Noncanonical paths also fail closed |
-| Other absolute host bind | Hold with Windows folder or Docker VM path, destination and read-only or read-write access |
+| Engine and runtime paths, unmapped bind sources, protected Windows folders and drive roots | Refuse |
+| Bind of a Windows file or folder | Verify on the Windows host. Allow a granted read-only source. Hold other verified sources with their real path, destination and access mode |
 | Port binding with a missing, empty or unspecified host address | Rewrite to `127.0.0.1` |
 | Port binding with an explicit loopback address | Normalize the address |
 | Port binding with a non-loopback or unparseable host address | Hold with the host address, host port and container port |
@@ -242,12 +242,32 @@ inspect `Id` and container `Image` matched for both forms of
 multi-platform index digest. A reference pinned to the amd64 manifest
 resolved to that manifest digest.
 
-The approval prompt shows the path as given, rendering both
-`/mnt/host/<drive>/...` and `/host_mnt/<drive>/...` as Windows folders.
-The engine follows symlinks. The sidecar cannot resolve host paths itself.
-Persist approved read-write sources in the environment receipts and refuse
-new outside binds below them, even through the other drive spelling or in
-the same request. This component comparison cannot detect other aliases.
+Both mount syntaxes accept absolute Windows drive paths and Docker
+Desktop's `/run/desktop/mnt/host/<drive>/...`, `/host_mnt/<drive>/...`
+and `/mnt/host/<drive>/...` spellings. The Windows core opens the source
+and resolves local junctions, symbolic links and 8.3 names. The core
+opens each component relative to a held parent and reads link targets
+before following them. It refuses drive
+roots, the user profile, Luna's data directory and known CLI account
+folders, including `test-build/accounts`. It also refuses a directory
+bind that contains protected folders or has a link out of its tree.
+Unverifiable paths fail closed.
+
+The host registry keeps each environment's host-read folders. Settings
+and an accepted **Remember for this environment** decision can add a
+folder. The host checks whole path components when matching a grant.
+The proxy forwards the resolved path in the backend's mount layout and
+sets `ReadOnly: true` with recursive read-only protection for each
+read-only bind. Docker cannot create a missing host source. Read-write
+approvals apply once, and the proxy records the resolved writable source
+in its existing receipts so a later bind below it is refused.
+
+The canonical source removes the original alias from the engine
+request. Docker still opens the path by name. A host process able to
+replace a resolved path component or change the contents of a directory
+after inspection can race the engine, which may reopen paths on start or
+restart. Revoking a grant applies to future creates. Existing containers
+keep their mount configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
@@ -445,13 +465,15 @@ carry neither these questions nor answers.
 
 The private `/control/control.sock` checks Linux SO_PEERCRED against
 `control_uid`. Use the sidecar UID for the native exec client. Send
-newline-delimited JSON. Requests are limited to 1,024 bytes and replies
-to 16,384 bytes, including JSON escaping and the newline. Oversized
+newline-delimited JSON. Requests and replies are limited to 16,384 bytes,
+including JSON escaping and the newline. Oversized
 questions fail closed before admission. A client polls on
 one link and answers on that same link.
 
 ```json
 {"version":1,"command":{"op":"list"}}
+{"version":1,"command":{"op":"bind_probe"}}
+{"version":1,"command":{"op":"bind_result","id":"<id>","resolved":null}}
 {"version":1,"command":{"op":"approve","id":"<id>"}}
 {"version":1,"command":{"op":"deny","id":"<id>"}}
 {"version":1,"command":{"op":"notices"}}
@@ -497,6 +519,14 @@ Changing the request requires another decision. Consume the retry under
 the hold lock and recheck policy before forwarding. Processes sharing
 the same Unix identity and exact request can consume that retry.
 The cache holds 128 approvals, evicting the oldest first. Restart clears it.
+
+The same verified link checks a bind batch before admitting a held
+request. A bind result belongs to the link and probe ID that requested it.
+A missing or rejected result stops the request. The proxy checks again
+after a hold, including for a one-time retry. A remembered approval writes
+only the folders offered by the host for that claim after the sidecar
+accepts the answer. Pre-approval errors sent back to the guest do not
+name the resolved Windows path.
 
 ## Verification and limits
 

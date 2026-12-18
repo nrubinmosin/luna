@@ -6,7 +6,9 @@ use crate::{
     identity::{EnvironmentId, MAX_ENVIRONMENT_NAME, Target},
     kit::{self as ui, OnClick, Tipped},
     scale::u,
+    settings::HostReadChanged,
 };
+use gpui::prelude::FluentBuilder;
 use gpui::{App, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,6 +31,8 @@ pub struct Question {
     image: String,
     entrypoint: Vec<String>,
     command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remember_folders: Vec<String>,
 }
 
 impl Question {
@@ -75,18 +79,61 @@ pub(crate) struct View {
     layer: WeakEntity<DialogLayer>,
     ask: Pending,
     sent: bool,
+    remembering: bool,
+    error: Option<String>,
 }
 
 impl View {
-    pub(super) fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
+    fn send(&mut self, allow: bool, remember: bool) -> Option<crate::host::Answer> {
         if self.sent || !self.ask.current() {
-            return;
+            return None;
         }
         self.sent = true;
         let q = &self.ask.q;
-        let result = self.ask.scope.call(cmd::HELD_ANSWER, json!({"environment":q.environment,"id":q.id,"allow":allow}));
-        cx.spawn(async move |_, _| {
-            let _ = result.await;
+        let mut args = json!({"environment":q.environment,"id":q.id,"allow":allow});
+        if remember {
+            args["remember"] = json!(true);
+        }
+        Some(self.ask.scope.call(cmd::HELD_ANSWER, args))
+    }
+
+    pub(super) fn answer(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some(result) = self.send(allow, false) {
+            cx.spawn(async move |_, _| {
+                let _ = result.await;
+            })
+            .detach();
+        }
+    }
+
+    fn remember(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask.q.remember_folders.is_empty() {
+            return;
+        }
+        let Some(result) = self.send(true, true) else { return };
+        self.remembering = true;
+        let layer = self.layer.clone();
+        let core = self.models.core.clone();
+        let id = cx.entity().entity_id();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| match result.await {
+            Ok(_) => {
+                let _ = core.update(cx, |_, cx| cx.emit(HostReadChanged));
+                let _ = cx.update(|window, cx| {
+                    let _ = layer.update(cx, |l, cx| {
+                        if matches!(&l.open, Some(Dialog::Held(v)) if v.entity_id() == id) {
+                            l.close(window, cx);
+                        }
+                    });
+                });
+            }
+            Err(why) => {
+                let _ = this.update(cx, |v, cx| {
+                    v.remembering = false;
+                    v.error = Some(why);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -105,7 +152,7 @@ impl DialogLayer {
             if ask.current() {
                 let layer = cx.weak_entity();
                 let models = self.models.clone();
-                let view = cx.new(|_| View { models, layer, ask, sent: false });
+                let view = cx.new(|_| View { models, layer, ask, sent: false, remembering: false, error: None });
                 self.show(Dialog::Held(view), window, cx);
                 return true;
             }
@@ -127,8 +174,9 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
             let Some(q) = question else {
                 l.held.retain(|p| p.q.id != id || !p.scope.same(&scope));
                 if let Some(Dialog::Held(v)) = &l.open {
-                    let p = &v.read(cx).ask;
-                    if p.q.id == id && p.scope.same(&scope) {
+                    let view = v.read(cx);
+                    let p = &view.ask;
+                    if p.q.id == id && p.scope.same(&scope) && !view.remembering && view.error.is_none() {
                         v.update(cx, |v, _| v.sent = true);
                         l.close(window, cx);
                     }
@@ -199,6 +247,18 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
 }
 
 fn show(s: &str) -> String {
+    if s.starts_with("Windows path ") {
+        return s
+            .chars()
+            .flat_map(|c| {
+                if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                    c.escape_default().collect()
+                } else {
+                    vec![c]
+                }
+            })
+            .collect();
+    }
     s.chars().flat_map(|c| if c.is_ascii_graphic() && c != '\\' || c == ' ' { vec![c] } else { c.escape_default().collect() }).collect()
 }
 
@@ -217,6 +277,22 @@ impl Render for View {
             }) as OnClick
         };
         let q = &self.ask.q;
+        if let Some(error) = &self.error {
+            return ui::frame(
+                &p,
+                "docker-held",
+                "Could not remember host-read access",
+                u(600.),
+                action(false),
+                div().flex().flex_col().p(u(14.)).gap(u(8.)).child(error.clone()).child(ui::button(
+                    "held-deny",
+                    &p,
+                    "Dismiss",
+                    true,
+                    action(false),
+                )),
+            );
+        }
         let name = show(&self.ask.name);
         let mut body = div()
             .flex()
@@ -253,14 +329,33 @@ impl Render for View {
             }else{
                 "The command is no longer waiting. Allow covers one identical retry by the same user in this environment within 10 minutes."
             }).child("Closing this dialog denies the request.");
+        let body = body.when(!q.remember_folders.is_empty(), |body| {
+            body.child("Remembering allows this request once and grants future read-only access to these folders for this environment.")
+                .children(q.remember_folders.iter().cloned())
+        });
+        let remember: OnClick = Rc::new({
+            let view = cx.weak_entity();
+            move |window, cx| {
+                let _ = view.update(cx, |v, cx| v.remember(window, cx));
+            }
+        });
         let buttons = div()
             .flex()
             .flex_none()
             .justify_end()
             .gap(u(8.))
             .p(u(10.))
-            .child(ui::button("held-deny", &p, "Deny", true, action(false)))
-            .child(ui::primary("held-allow", &p, "Allow once", true, action(true)));
+            .child(ui::button("held-deny", &p, "Deny", !self.sent, action(false)))
+            .child(ui::primary("held-allow", &p, "Allow once", !self.sent, action(true)))
+            .when(!q.remember_folders.is_empty(), |buttons| {
+                buttons.child(ui::button(
+                    "held-remember",
+                    &p,
+                    if self.remembering { "Remembering..." } else { "Remember for this environment" },
+                    !self.sent,
+                    remember,
+                ))
+            });
         let scroll = ui::scroll("held-scroll", &p, div().flex_1().min_h_0().child(body));
         ui::frame(
             &p,
@@ -278,7 +373,7 @@ pub(super) fn sample() -> Value {
     let id = "c".repeat(32);
     json!({"id":id,"name":"integration","question":{"environment":"a".repeat(32),"id":id,
         "image":"postgres:17","target":"test-db","command":["postgres","-c","log_statement=all"],"entrypoint":[],
-        "fields":["Mount Windows folder C:\\Users\\dev\\fixtures read-write at /data. The engine follows symlinks."]}})
+        "fields":[r"Windows path E:\Projects\Work\fixtures mounted at /data (read-only)"], "remember_folders":[r"E:\Projects\Work\fixtures"]}})
 }
 
 #[cfg(any(test, feature = "shots", luna_test))]

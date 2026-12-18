@@ -16,6 +16,25 @@ const MAX: u64 = 1 << 20;
 const SCHEMA: u32 = 6;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 const FAILURES: &str = "lifecycleFailures";
+const GRANTS: &str = "grants";
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Grants {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_read: Vec<String>,
+    #[serde(flatten)]
+    extra: Extra,
+}
+
+type EnvironmentGrants = std::collections::BTreeMap<String, Grants>;
+
+fn grants(extra: &Extra) -> Result<EnvironmentGrants, String> {
+    extra.get(GRANTS).map_or_else(
+        || Ok(EnvironmentGrants::new()),
+        |value| serde_json::from_value(value.clone()).map_err(|_| "Invalid Docker environment grants.".into()),
+    )
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LifecycleFailures {
@@ -360,6 +379,28 @@ impl Loaded {
 }
 
 impl Store {
+    #[cfg(any(windows, test))]
+    pub fn grants(root: &Path) -> Result<EnvironmentGrants, String> {
+        grants(&Self::read(root)?.current()?.extra)
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn edit_grants(
+        root: &Path,
+        id: &super::EnvironmentId,
+        check: impl FnOnce(&Entry) -> bool,
+        edit: impl FnOnce(&mut Grants) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut store = Self::open(root)?;
+        if !store.entries.iter().find(|e| e.record.id == *id && e.removal.is_none()).is_some_and(check) {
+            return Err("The Docker environment changed. Check Settings again.".into());
+        }
+        let mut all = grants(&store.extra)?;
+        edit(all.entry(id.as_str().into()).or_default())?;
+        store.extra.insert(GRANTS.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+        store.save()
+    }
+
     pub(super) fn lifecycle_failures(root: &Path) -> Result<Failures, String> {
         Ok(failures(&Self::read(root)?.current()?.extra))
     }
@@ -645,6 +686,10 @@ impl Target {
         if all.remove(self.entry.record.id.as_str()).is_some() {
             store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
         }
+        let mut all = grants(&store.extra)?;
+        if all.remove(self.entry.record.id.as_str()).is_some() {
+            store.extra.insert(GRANTS.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+        }
         store.save()
     }
 }
@@ -652,6 +697,50 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_read_grants_persist_per_environment_without_changing_lifecycle_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = super::super::driver::test_creation_entry("first");
+        let second = super::super::driver::test_creation_entry("second");
+        let a = first.record.id.clone();
+        let b = second.record.id.clone();
+        let before = serde_json::to_value(&first).unwrap();
+        drop(Target::insert(root, first).unwrap());
+        drop(Target::insert(root, second).unwrap());
+        assert!(Store::grants(root).unwrap().is_empty());
+        Store::edit_grants(
+            root,
+            &a,
+            |_| true,
+            |grants| {
+                grants.host_read.push(r"E:\fixtures".into());
+                grants.extra.insert("futureGrant".into(), serde_json::json!([1]));
+                Ok(())
+            },
+        )
+        .unwrap();
+        Store::edit_grants(
+            root,
+            &a,
+            |_| true,
+            |grants| {
+                grants.host_read.push(r"D:\fixtures".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let grants = Store::grants(root).unwrap();
+        assert_eq!(grants[a.as_str()].host_read, [r"E:\fixtures", r"D:\fixtures"]);
+        assert_eq!(grants[a.as_str()].extra["futureGrant"], serde_json::json!([1]));
+        assert!(!grants.contains_key(b.as_str()));
+        let current = Target::open(root, &a).unwrap();
+        assert_eq!(serde_json::to_value(&current.entry).unwrap(), before);
+        current.remove().unwrap();
+        assert!(Store::grants(root).unwrap().is_empty());
+        assert!(Store::edit_grants(root, &a, |_| true, |_| Ok(())).is_err());
+    }
 
     #[test]
     fn lifecycle_failure_survives_reopen_until_its_goal_is_verified() {

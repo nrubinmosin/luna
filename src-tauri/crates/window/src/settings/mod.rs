@@ -30,6 +30,9 @@ pub(super) struct EnvironmentSettled {
 
 impl gpui::EventEmitter<EnvironmentSettled> for crate::models::CoreLink {}
 
+pub(crate) struct HostReadChanged;
+impl gpui::EventEmitter<HostReadChanged> for crate::models::CoreLink {}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Environments {
@@ -81,6 +84,7 @@ pub(super) struct Environment {
     pub control_error: Option<String>,
     #[serde(default)]
     pub settings_delivery: Option<String>,
+    pub host_read: Option<Vec<String>>,
     #[serde(default)]
     pub volume: String,
     #[serde(default)]
@@ -269,6 +273,7 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         status_retry: false,
         control_error: None,
         settings_delivery: None,
+        host_read: None,
         volume: "work-luna".into(),
         fingerprint: "old".into(),
         removable: true,

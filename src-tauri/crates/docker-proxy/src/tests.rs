@@ -322,7 +322,6 @@ fn host_policy() {
         json!({"DeviceCgroupRules":["rule"]}),
         json!({"SecurityOpt":["other"]}),
         json!({"Runtime":"custom"}),
-        json!({"Binds":["/outside:/work"]}),
     ] {
         assert_eq!(prepare(&p, field.clone()).unwrap().1.len(), 1, "{field}")
     }
@@ -926,16 +925,11 @@ fn creation_limits_and_private_roots() {
         "/host_mnt/c",
         "/path/docker.sock",
         "/outside/../run",
+        "/outside",
         "//var/run",
     ] {
         assert!(prepare(&p, json!({"Binds":[format!("{path}:/data:ro")]})).is_err(), "{path}");
     }
-    let (_, risks) = prepare(&p, json!({"Binds":["/host_mnt/c/Users/test:/data:ro","/outside:/other"]})).unwrap();
-    assert!(risks[0].contains(r"Windows folder C:\Users\test") && risks[0].contains("read-only"));
-    let (_, wsl) = prepare(&p, json!({"Binds":["/mnt/host/c/Users/test:/data:ro"]})).unwrap();
-    assert_eq!(risks[0], wsl[0]);
-    assert!(wsl[0].contains("engine follows symlinks"));
-    assert!(risks[1].contains("Docker VM path /outside") && risks[1].contains("read-write"));
     for key in ["luna-env-x", "luna-seed-x"] {
         for family in ["volumes", "networks"] {
             assert!(run(&p, "POST", &format!("/{family}/create"), json!({"Name":key}).to_string().as_bytes()).starts_with("HTTP/1.1 403"));
@@ -1094,18 +1088,103 @@ fn no_nested_binds_under_writable_roots_or_early_directories() {
     std::fs::create_dir(&p.work).unwrap();
     let mut r = super::proxy::Receipts::default();
     let create = |bind: &str| parse::<model::Create>(json!({"Image":"i","HostConfig":{"Binds":[bind]}}).to_string().as_bytes()).unwrap();
-    for bind in ["/mnt/host/d/Projects:/a", "/vm/project:/b"] {
-        let mut c = create(bind);
-        assert!(!c.prepare(&p, &r).unwrap().is_empty());
-        c.materialize(&p, &mut r).unwrap();
-    }
-    for bind in ["/host_mnt/D/projects/sub:/a:ro", "/vm/project/sub:/b"] {
+    let mut c = create("/mnt/host/d/Projects:/a");
+    c.prepare(&p, &r).unwrap();
+    c.materialize(&p, &mut r).unwrap();
+    for bind in ["/host_mnt/D/projects/sub:/a:ro", "/run/desktop/mnt/host/d/projectS/sub:/b", r"D:\Projects\sub:/c"] {
         assert!(create(bind).prepare(&p, &r).is_err());
     }
-    assert!(create("/vm/project2/sub:/b").prepare(&p, &r).is_ok());
-    assert!(prepare(&p, json!({"Binds":["/vm:/x","/vm/sub:/y"]})).is_err());
+    assert!(create("D:/Projects2/sub:/b").prepare(&p, &r).is_ok());
+    assert!(prepare(&p, json!({"Binds":["D:/Fixture:/x","D:/Fixture/sub:/y"]})).is_err());
     assert!(prepare(&p, json!({"NetworkMode":"unowned","Binds":["/guest/work/x:/mnt"]})).is_err());
     assert!(!p.work.join("x").exists())
+}
+
+#[test]
+fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
+    use super::host_bind::{Backend, Resolved};
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let receipts = super::proxy::Receipts::default();
+    let options = [
+        json!({"Binds":[r"E:\alias:/fixtures:ro"]}),
+        json!({"Mounts":[{"Type":"bind","Source":"/run/desktop/mnt/host/e/alias","Target":"/fixtures",
+            "ReadOnly":true,"BindOptions":{"CreateMountpoint":true}}]}),
+        json!({"Binds":["/host_mnt/e/alias:/fixtures"]}),
+    ];
+    for (i, options) in options.into_iter().enumerate() {
+        let mut create = parse::<model::Create>(json!({"Image":"i","HostConfig":options}).to_string().as_bytes()).unwrap();
+        let mut risks = create.prepare(&p, &receipts).unwrap();
+        let read_only = i < 2;
+        assert_eq!(create.host_binds()[0].read_only, read_only);
+        let resolved = Resolved { path: r"D:\real location".into(), granted: true, remember_folder: None };
+        create.rewrite_host_binds(Backend::Vmm, &[resolved], &receipts, &mut risks).unwrap();
+        assert_eq!(risks.is_empty(), read_only);
+        let config = serde_json::to_value(create).unwrap();
+        assert!(config["HostConfig"]["Binds"].is_null());
+        let mount = &config["HostConfig"]["Mounts"][0];
+        assert_eq!(mount["Source"], "/host_mnt/d/real location");
+        assert_eq!(mount["ReadOnly"], read_only);
+        assert_eq!(mount["BindOptions"]["CreateMountpoint"], false);
+        if read_only {
+            assert_eq!(mount["BindOptions"]["ReadOnlyForceRecursive"], true);
+        }
+    }
+}
+
+#[test]
+fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let engine = fake(
+        root.path(),
+        vec![(200, json!({"OperatingSystem":"Docker Desktop","KernelVersion":"7.0.14-linuxkit"})), clean_image(), created(&"f".repeat(64))],
+    );
+    use std::time::{Duration, Instant};
+    let reply = thread::scope(|scope| {
+        let (control, sidecar) = UnixStream::pair().unwrap();
+        control.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let serve = scope.spawn(|| {
+            // SAFETY: geteuid has no preconditions or side effects.
+            p.control.serve(sidecar, unsafe { libc::geteuid() }).unwrap();
+        });
+        let client =
+            scope.spawn(|| run(&p, "POST", "/containers/create", br#"{"Image":"i","HostConfig":{"Binds":["E:/junction:/fixtures:ro"]}}"#));
+        let mut control = BufReader::new(control);
+        let mut call = |command: Value| {
+            writeln!(control.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+            let mut line = String::new();
+            assert_ne!(control.read_line(&mut line).unwrap(), 0);
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
+        let end = Instant::now() + Duration::from_secs(6);
+        let probe = loop {
+            let value = call(json!({"op":"bind_probe"}));
+            if !value["probe"].is_null() {
+                break value["probe"].clone();
+            }
+            assert!(!client.is_finished() && Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(probe["environment"], "guest");
+        assert_eq!(probe["binds"][0], json!({"source":"E:/junction","read_only":true}));
+        assert_eq!(
+            call(json!({"op":"bind_result","id":probe["id"],"resolved":[
+                {"path":r"D:\Real Fixtures","granted":true,"remember_folder":null}
+            ]}))["accepted"],
+            true
+        );
+        drop(control);
+        serve.join().unwrap();
+        client.join().unwrap()
+    });
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    let calls = engine.join().unwrap();
+    let (_, body) = calls[2].split_once("\r\n\r\n").unwrap();
+    let create: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(create["HostConfig"]["Mounts"][0]["Source"], "/host_mnt/d/Real Fixtures");
+    assert_eq!(create["HostConfig"]["Mounts"][0]["ReadOnly"], true);
+    assert!(!body.contains("junction"));
 }
 
 #[test]

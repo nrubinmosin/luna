@@ -1,7 +1,7 @@
 use super::{
     Error, Result,
     control::{Control, Details},
-    deny,
+    deny, host_bind,
     model::{self, OWNER, hex_id, identifier, name, parse},
     strict,
     wire::{self, Reader, Request, Response},
@@ -420,6 +420,9 @@ impl Proxy {
         let mut exec = None;
         let mut path = req.path.clone();
         let mut details = Details::default();
+        let mut binds = Vec::new();
+        let mut resolved = Vec::new();
+        let mut backend = None;
         let stamp = format!("{:032x}", super::control::random()?);
         let mut body = match req.path.as_str() {
             "/containers/create" => {
@@ -429,7 +432,8 @@ impl Proxy {
                 }
                 let mut create: model::Create = parse(&req.body)?;
                 risks = create.prepare(self, &r)?;
-                if !risks.is_empty() {
+                binds = create.host_binds();
+                if !risks.is_empty() || !binds.is_empty() {
                     details.image = create.Image.clone().unwrap_or_default();
                     details.target = req.param("name").unwrap_or("(automatic name)").into();
                     details.command = create.Cmd.clone().unwrap_or_default();
@@ -490,6 +494,23 @@ impl Proxy {
         let mut expected_image = None;
         if !risks.is_empty() || path == "/containers/create" {
             drop(r);
+            if !binds.is_empty() {
+                let info = self.get("/info")?;
+                let desktop = info["OperatingSystem"].as_str().is_some_and(|os| os == "Docker Desktop");
+                let current = desktop
+                    .then(|| info["KernelVersion"].as_str().and_then(host_bind::Backend::from_kernel))
+                    .flatten()
+                    .ok_or(Error::Denied("unknown Docker Desktop Windows mount layout"))?;
+                backend = Some(current);
+                resolved = self.control.resolve_binds(&self.config.environment, binds.clone())?;
+                let mut create: model::Create = serde_json::from_value(body)?;
+                create.rewrite_host_binds(current, &resolved, &self.receipts.lock().unwrap(), &mut risks)?;
+                body = serde_json::to_value(create)?;
+                if binds.iter().all(|bind| bind.read_only) {
+                    details.remember_folders =
+                        resolved.iter().filter_map(|path| path.remember_folder.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+                }
+            }
             if !risks.is_empty() {
                 use sha2::{Digest, Sha256};
                 // Include both the canonical input and the resolution of
@@ -507,6 +528,12 @@ impl Proxy {
                 query.sort_unstable();
                 let digest = Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared))?).into();
                 self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
+                if !binds.is_empty() {
+                    let fresh = self.control.resolve_binds(&self.config.environment, binds)?;
+                    if !same_binds(&resolved, &fresh) {
+                        return deny("host bind changed during approval");
+                    }
+                }
             }
             if path == "/containers/create" {
                 let source = body["Image"].as_str().ok_or(Error::Denied("missing image"))?;
@@ -520,7 +547,10 @@ impl Proxy {
                 }
             } else {
                 let mut fresh: model::Create = parse(&req.body)?;
-                fresh.prepare(self, &r)?;
+                let mut risks = fresh.prepare(self, &r)?;
+                if let Some(backend) = backend {
+                    fresh.rewrite_host_binds(backend, &resolved, &r, &mut risks)?;
+                }
                 fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
                 if serde_json::to_value(fresh)? != body {
                     return deny("request changed during approval");
@@ -808,6 +838,10 @@ impl Proxy {
         }
         output(client, result)
     }
+}
+
+fn same_binds(before: &[host_bind::Resolved], after: &[host_bind::Resolved]) -> bool {
+    before.iter().zip(after).all(|(old, new)| old.path == new.path && (!old.granted || new.granted))
 }
 
 impl Receipts {

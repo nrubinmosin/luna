@@ -1,6 +1,6 @@
 //! One held exchange. Listing claims it for that control connection.
 //! Disconnecting the connection before answering cancels the exchange.
-use super::{Error, Result, deny, strict};
+use super::{Error, Result, deny, host_bind, strict};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const REQUEST_LIMIT: u64 = 1024;
+const REQUEST_LIMIT: u64 = 16384;
 const REPLY_LIMIT: usize = 16384;
 const DEADLINE: Duration = Duration::from_secs(600);
 const SHORT_WAIT: Duration = Duration::from_secs(45);
@@ -22,6 +22,8 @@ const INTERVAL: Duration = Duration::from_secs(5);
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
     List {},
+    BindProbe {},
+    BindResult { id: String, resolved: Option<Vec<host_bind::Resolved>> },
     Notices {},
     Drain {},
     Approve { id: String },
@@ -40,6 +42,8 @@ pub struct Details {
     pub target: String,
     pub command: Vec<String>,
     pub entrypoint: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remember_folders: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -74,10 +78,17 @@ struct Hold {
     answer: SyncSender<bool>,
     link: Option<u128>,
 }
+struct BindProbe {
+    question: host_bind::Probe,
+    answer: SyncSender<Option<Vec<host_bind::Resolved>>>,
+    link: Option<u128>,
+}
+
 #[derive(Default)]
 struct State {
     draining: bool,
     held: Option<Hold>,
+    binds: std::collections::VecDeque<BindProbe>,
     retries: std::collections::BTreeMap<Key, Instant>,
     #[cfg(test)]
     offset: Duration,
@@ -175,7 +186,16 @@ fn visible(input: &str) -> String {
         .collect()
 }
 
-fn approval_error(fields: &str, cause: &str) -> String {
+fn guest_fields(fields: &[String]) -> String {
+    let subject = fields
+        .iter()
+        .map(|field| if field.starts_with(host_bind::DESCRIPTION_PREFIX) { "a Windows host bind" } else { field })
+        .collect::<Vec<_>>()
+        .join(", ");
+    visible(&subject).trim_end_matches('.').to_owned()
+}
+
+fn approval_error(fields: &[String], cause: &str) -> String {
     let detail = match cause {
         "approval expired" => "approval expired after 10 minutes",
         "approval denied" => "approval denied by the operator",
@@ -184,15 +204,36 @@ fn approval_error(fields: &str, cause: &str) -> String {
         RETRY => RETRY,
         other => other,
     };
-    let alternative = if fields.contains("Docker VM path") || fields.contains("Windows folder") {
+    let alternative = if fields.iter().any(|field| field.starts_with(host_bind::DESCRIPTION_PREFIX)) {
         "The folder is outside this environment's project. Put the data in the project folder or ask the operator to approve the request in Luna."
     } else {
         "Remove the option that grants extra access or ask the operator to approve the request in Luna."
     };
-    format!("Luna: {detail}. Operator approval is required for {}. {alternative}", visible(fields).trim_end_matches('.'))
+    format!("Luna: {detail}. Operator approval is required for {}. {alternative}", guest_fields(fields))
 }
 
 impl Control {
+    pub fn resolve_binds(&self, environment: &str, binds: Vec<host_bind::Bind>) -> Result<Vec<host_bind::Resolved>> {
+        let id = format!("{:032x}", random()?);
+        let question = host_bind::Probe { id: id.clone(), environment: environment.into(), binds };
+        let count = question.binds.len();
+        let unavailable = Error::Denied("Windows host bind could not be verified");
+        let (answer, rx) = mpsc::sync_channel(1);
+        {
+            let mut state = self.0.lock().unwrap();
+            if state.draining || state.binds.len() >= 16 || count > 32 {
+                return deny("host bind checks are busy or too large");
+            }
+            if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
+                return deny("host bind check is too large");
+            }
+            state.binds.push_back(BindProbe { question, answer, link: None });
+        }
+        let result = rx.recv_timeout(Duration::from_secs(8));
+        self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
+        result.ok().flatten().filter(|resolved| resolved.len() == count).ok_or(unavailable)
+    }
+
     #[cfg(test)]
     pub fn advance(&self, seconds: u64) {
         self.0.lock().unwrap().offset += Duration::from_secs(seconds);
@@ -214,7 +255,7 @@ impl Control {
             return deny("unexpected data while waiting");
         }
         let key = Key { environment: environment.into(), peer: peer(client.get_ref())?, digest };
-        let reason = fields.join(", ");
+        let reason = fields.clone();
         self.wait(client.get_ref(), key, fields, details, short.then_some(SHORT_WAIT)).map_err(|error| match error {
             Error::Denied(cause) => Error::Refusal(approval_error(&reason, cause)),
             other => other,
@@ -242,8 +283,8 @@ impl Control {
                 return Err(Error::Refusal(format!(
                     "Luna: Another question is open ({}) for {}. Your request needs approval for {}. Answer the open question in Luna, then retry.",
                     h.question.id,
-                    visible(&h.question.fields.join(", ")).trim_end_matches('.'),
-                    visible(&question.fields.join(", ")).trim_end_matches('.')
+                    guest_fields(&h.question.fields),
+                    guest_fields(&question.fields)
                 )));
             }
             if state.denied.get(&uid).is_some_and(|(at, delay)| now.duration_since(*at) < *delay)
@@ -321,11 +362,12 @@ impl Control {
                 // shutdown can revoke that claim, and it can only deny.
                 state.draining = true;
                 state.retries.clear();
+                state.binds.clear();
                 if let Some(hold) = state.held.take()
                     && let Some(mut client) = hold.client
                 {
                     client.set_write_timeout(Some(Duration::from_secs(1)))?;
-                    let msg = approval_error(&hold.question.fields.join(", "), "Docker proxy is stopping");
+                    let msg = approval_error(&hold.question.fields, "Docker proxy is stopping");
                     let _ = super::wire::message(&mut client, 403, &msg);
                     let _ = client.shutdown(std::net::Shutdown::Write);
                     let _ = hold.answer.try_send(false);
@@ -349,6 +391,23 @@ impl Control {
                     h.question.waiting = h.client.as_ref().is_some_and(connected);
                     answer.held = Some(&h.question);
                 }
+            }
+            Command::BindProbe {} => {
+                let probe = state.binds.iter_mut().find(|p| p.link.is_none_or(|owner| owner == link)).map(|probe| {
+                    probe.link = Some(link);
+                    &probe.question
+                });
+                let mut line = serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":probe}))?;
+                line.push(b'\n');
+                return Ok(line);
+            }
+            Command::BindResult { id, resolved } => {
+                if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
+                    let probe = state.binds.remove(i).unwrap();
+                    let _ = probe.answer.try_send(resolved);
+                }
+                // A request can time out while the host is resolving it.
+                answer.accepted = true;
             }
             Command::Approve { ref id } | Command::Deny { ref id } => {
                 if state.held.as_ref().is_some_and(|h| h.link == Some(link) && h.question.id == *id && now < h.deadline) {
@@ -400,6 +459,7 @@ impl Control {
         if state.held.as_ref().is_some_and(|h| h.link == Some(link)) {
             state.held = None
         }
+        state.binds.retain(|probe| probe.link != Some(link));
         result
     }
 }
@@ -438,6 +498,16 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::thread;
+
+    #[test]
+    fn host_bind_resolved_paths_are_private_until_approval() {
+        let fields =
+            vec![format!("{}D:\\private mounted at /fixture (read-only)", host_bind::DESCRIPTION_PREFIX), "Host networking".into()];
+        let refused = approval_error(&fields, "approval denied");
+        assert!(refused.contains("a Windows host bind"));
+        assert!(refused.contains("Host networking"));
+        assert!(!refused.contains("private") && !refused.contains("/fixture"));
+    }
 
     fn test_key() -> Key {
         Key { environment: "guest".into(), peer: (1000, 1000), digest: [1; 32] }

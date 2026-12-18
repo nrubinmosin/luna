@@ -395,6 +395,12 @@ impl Start {
 }
 
 impl PtyManager {
+    #[cfg(windows)]
+    pub(crate) fn known_account_paths(&self) -> Vec<std::path::PathBuf> {
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.values().filter(|s| !s.account_path.is_empty()).map(|s| s.account_path.as_str().into()).collect()
+    }
+
     /// A new number for the session about to start as `id`, once the one
     /// before is through or past waiting for: from here, nothing of an
     /// earlier session of `id` is said to have exited, and one saying so

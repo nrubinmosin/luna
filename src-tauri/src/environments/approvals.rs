@@ -6,6 +6,7 @@ use super::{
     EnvironmentId,
 };
 use crate::{corelink::transport::Relay, coreproc};
+use luna_docker_proxy::host_bind::Probe;
 use luna_window::dialogs::held::Question;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,36 +28,62 @@ pub(crate) struct Answer {
     environment: EnvironmentId,
     id: String,
     allow: bool,
+    #[serde(default)]
+    remember: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Deny,
+    Once,
+    Remember,
 }
 
 struct Pending {
     owner: u64,
     id: String,
     at: Instant,
-    response: Option<bool>,
+    response: Option<Decision>,
+    remember_folders: Vec<String>,
+    saved: Option<mpsc::SyncSender<Result<(), String>>>,
 }
 type PendingMap = HashMap<EnvironmentId, Pending>;
 static PENDING: LazyLock<Mutex<PendingMap>> = LazyLock::new(Default::default);
 
-fn register(map: &mut PendingMap, env: EnvironmentId, owner: u64, id: String) -> Result<(), String> {
+fn register(map: &mut PendingMap, env: EnvironmentId, owner: u64, id: String, remember_folders: Vec<String>) -> Result<(), String> {
     if map.len() >= LIMIT || map.contains_key(&env) {
         return Err(INVALID.into());
     }
-    map.insert(env, Pending { owner, id, at: Instant::now(), response: None });
+    map.insert(env, Pending { owner, id, at: Instant::now(), response: None, remember_folders, saved: None });
     Ok(())
 }
 
-fn decide(map: &mut PendingMap, owner: u64, a: Answer) -> Result<(), String> {
+fn decide(map: &mut PendingMap, owner: u64, a: Answer) -> Result<Option<mpsc::Receiver<Result<(), String>>>, String> {
     let p = map
         .get_mut(&a.environment)
         .filter(|p| owner != 0 && p.owner == owner && p.id == a.id && p.at.elapsed() < DEADLINE && p.response.is_none())
         .ok_or(INVALID)?;
-    p.response = Some(a.allow);
-    Ok(())
+    if a.remember {
+        if !a.allow || p.remember_folders.is_empty() || !cfg!(windows) {
+            return Err("This Docker request cannot be remembered.".into());
+        }
+        let (saved, rx) = mpsc::sync_channel(1);
+        p.saved = Some(saved);
+        p.response = Some(Decision::Remember);
+        Ok(Some(rx))
+    } else {
+        p.response = Some(if a.allow { Decision::Once } else { Decision::Deny });
+        Ok(None)
+    }
 }
 
 pub(super) fn answer(owner: u64, a: Answer) -> Result<(), String> {
-    decide(&mut PENDING.lock().unwrap(), owner, a)
+    let result = decide(&mut PENDING.lock().unwrap(), owner, a)?;
+    if let Some(result) = result {
+        result.recv_timeout(Duration::from_secs(8)).map_err(|_| INVALID)?
+    } else {
+        Ok(())
+    }
 }
 
 struct Claim {
@@ -69,7 +96,7 @@ impl Claim {
     fn take(entry: &Entry, q: &Question) -> Result<Self, String> {
         let env = entry.record.id.clone();
         let window = coreproc::approval_window().ok_or(INVALID)?;
-        register(&mut PENDING.lock().unwrap(), env.clone(), window, q.id.clone())?;
+        register(&mut PENDING.lock().unwrap(), env.clone(), window, q.id.clone(), q.remember_folders.clone())?;
         let claim = Self { env, id: q.id.clone(), window };
         if !coreproc::held_request(window, json!({"name":entry.record.name,"id":q.id,"question":q})) {
             return Err(INVALID.into());
@@ -77,13 +104,34 @@ impl Claim {
         Ok(claim)
     }
 
-    fn result(&self) -> Result<Option<bool>, String> {
+    fn result(&self) -> Result<Option<Decision>, String> {
         if coreproc::approval_window() != Some(self.window) {
             return Err(INVALID.into());
         }
         let map = PENDING.lock().unwrap();
         let p = map.get(&self.env).filter(|p| p.at.elapsed() < DEADLINE && self.id == p.id).ok_or(INVALID)?;
         Ok(p.response)
+    }
+
+    fn remember(&self, entry: &Entry) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let folders = {
+                let pending = PENDING.lock().unwrap();
+                let p = pending.get(&self.env).filter(|p| p.id == self.id && p.response == Some(Decision::Remember)).ok_or(INVALID)?;
+                p.remember_folders.clone()
+            };
+            let result = super::host_read::remember(entry, &folders).map_err(|why| format!("Docker accepted the one-time approval. {why}"));
+            if let Some(saved) = PENDING.lock().unwrap().get_mut(&self.env).and_then(|p| p.saved.take()) {
+                let _ = saved.try_send(result);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = entry;
+            Err(INVALID.into())
+        }
     }
 }
 
@@ -100,19 +148,29 @@ struct Reply {
     version: u32,
     accepted: bool,
     held: Option<Question>,
+    probe: Option<Probe>,
 }
 
-fn read(reader: &mut impl BufRead, env: &EnvironmentId) -> Result<Option<Question>, String> {
+fn read(reader: &mut impl BufRead, env: &EnvironmentId) -> Result<Reply, String> {
     let mut line = Vec::new();
     reader.take(16384).read_until(b'\n', &mut line).map_err(|_| INVALID)?;
     if !line.ends_with(b"\n") {
         return Err(INVALID.into());
     }
     let reply: Reply = serde_json::from_slice(&line).map_err(|_| INVALID)?;
-    if reply.version != 1 || !reply.accepted || reply.held.as_ref().is_some_and(|q| q.environment != *env || !q.valid()) {
+    if reply.version != 1
+        || !reply.accepted
+        || reply.held.as_ref().is_some_and(|q| q.environment != *env || !q.valid())
+        || reply.probe.as_ref().is_some_and(|probe| {
+            probe.environment != env.as_str()
+                || probe.id.len() != 32
+                || !probe.id.bytes().all(|c| c.is_ascii_hexdigit())
+                || !(1..=32).contains(&probe.binds.len())
+        })
+    {
         return Err(INVALID.into());
     }
-    Ok(reply.held)
+    Ok(reply)
 }
 
 pub(super) struct Watch {
@@ -180,26 +238,42 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                 }
             })
             .map_err(|_| INVALID)?;
-        let exchange = |command: Value| {
+        let mut exchange = |command: Value| {
             writeln!(input, "{}", json!({"version":1,"command":command})).map_err(|_| INVALID)?;
             let q = read(&mut reader, &e.record.id)?;
             let _ = beat.try_send(());
             Ok::<_, String>(q)
         };
+        let current_receipt = || {
+            // A registry change invalidates approval even before the
+            // next fleet scan has retired this worker.
+            let snapshot = Store::snapshot(&crate::paths::data_dir())?;
+            Ok(snapshot.iter().any(|r| {
+                r.record.id == e.record.id && super::driver::lifecycle::fingerprint(r) == super::driver::lifecycle::fingerprint(e)
+            }))
+        };
         serve(
             rx,
             down,
-            exchange,
+            |command| {
+                let probe = if command["op"] == "list" { exchange(json!({"op":"bind_probe"}))?.probe } else { None };
+                if let Some(probe) = probe {
+                    #[cfg(windows)]
+                    let resolved = if current_receipt()? { super::host_read::probe(&e.record.id, &probe.binds).ok() } else { None };
+                    #[cfg(not(windows))]
+                    let resolved: Option<Vec<luna_docker_proxy::host_bind::Resolved>> = None;
+                    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved});
+                    if reply.to_string().len() > 16000 {
+                        reply["resolved"] = Value::Null;
+                    }
+                    exchange(reply)?;
+                }
+                Ok(exchange(command)?.held)
+            },
             |q| Claim::take(e, q),
             Claim::result,
-            || {
-                // A registry change invalidates approval even before the
-                // next fleet scan has retired this worker.
-                let snapshot = Store::snapshot(&crate::paths::data_dir())?;
-                Ok(snapshot.iter().any(|r| {
-                    r.record.id == e.record.id && super::driver::lifecycle::fingerprint(r) == super::driver::lifecycle::fingerprint(e)
-                }))
-            },
+            current_receipt,
+            |claim| claim.remember(e),
         )
     })
 }
@@ -209,8 +283,9 @@ fn serve(
     down: &AtomicBool,
     mut exchange: impl FnMut(Value) -> Result<Option<Question>, String>,
     take: impl Fn(&Question) -> Result<Claim, String>,
-    result: impl Fn(&Claim) -> Result<Option<bool>, String>,
+    result: impl Fn(&Claim) -> Result<Option<Decision>, String>,
     current_receipt: impl Fn() -> Result<bool, String>,
+    remember: impl Fn(&Claim) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut pending: Option<Claim> = None;
     let mut waiting = false;
@@ -234,11 +309,14 @@ fn serve(
             waiting = q.waiting;
         }
         if let Some(claim) = &pending {
-            if let Some(allow) = result(claim)? {
-                if !current_receipt()? || !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) || result(claim)? != Some(allow) {
+            if let Some(decision) = result(claim)? {
+                if !current_receipt()? || !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) || result(claim)? != Some(decision) {
                     return Err(INVALID.into());
                 }
-                exchange(json!({"op":if allow{"approve"}else{"deny"},"id":claim.id}))?;
+                exchange(json!({"op":if decision == Decision::Deny {"deny"} else {"approve"},"id":claim.id}))?;
+                if decision == Decision::Remember {
+                    remember(claim)?;
+                }
                 pending = None;
             }
         }
@@ -275,11 +353,16 @@ mod tests {
                     }
                 },
                 |q| {
-                    register(&mut PENDING.lock().unwrap(), env.clone(), 42, q.id.clone())?;
+                    register(&mut PENDING.lock().unwrap(), env.clone(), 42, q.id.clone(), vec![])?;
                     Ok(Claim { window: 42, env: env.clone(), id: q.id.clone() })
                 },
-                |_| if mode == "disconnect" { Err(INVALID.into()) } else { Ok(Some(mode == "approve")) },
+                |_| match mode {
+                    "disconnect" => Err(INVALID.into()),
+                    "approve" => Ok(Some(Decision::Once)),
+                    _ => Ok(Some(Decision::Deny)),
+                },
                 || Ok(mode != "replaced"),
+                |_| panic!("one-time replies are never saved"),
             );
             if matches!(mode, "approve" | "deny") {
                 result.unwrap();
@@ -298,17 +381,18 @@ mod tests {
         let mut map = PendingMap::new();
         let env = super::super::fresh_id();
         let id = "c".repeat(32);
-        let a = || Answer { environment: env.clone(), id: id.clone(), allow: true };
-        register(&mut map, env.clone(), 5, id.clone()).unwrap();
-        assert!(register(&mut map, env.clone(), 6, "other".into()).is_err());
+        let a = || Answer { environment: env.clone(), id: id.clone(), allow: true, remember: false };
+        register(&mut map, env.clone(), 5, id.clone(), vec![]).unwrap();
+        assert!(register(&mut map, env.clone(), 6, "other".into(), vec![]).is_err());
         for _ in 1..LIMIT {
-            register(&mut map, super::super::fresh_id(), 5, id.clone()).unwrap();
+            register(&mut map, super::super::fresh_id(), 5, id.clone(), vec![]).unwrap();
         }
-        assert!(register(&mut map, super::super::fresh_id(), 5, id.clone()).is_err());
+        assert!(register(&mut map, super::super::fresh_id(), 5, id.clone(), vec![]).is_err());
         assert!(decide(&mut map, 6, a()).is_err());
         assert!(decide(&mut map, 5, Answer { id: "b".repeat(32), ..a() }).is_err());
         assert!(decide(&mut map, 5, Answer { environment: super::super::fresh_id(), ..a() }).is_err());
-        decide(&mut map, 5, a()).unwrap();
+        assert!(decide(&mut map, 5, Answer { remember: true, ..a() }).is_err());
+        assert!(decide(&mut map, 5, a()).unwrap().is_none());
         assert!(decide(&mut map, 5, a()).is_err());
         let p = map.get_mut(&env).unwrap();
         p.response = None;
@@ -321,7 +405,7 @@ mod tests {
         let env = super::super::fresh_id();
         let mut q = json!({"version":1,"accepted":true,"held":{"id":"a".repeat(32),"environment":env,"fields":["privileged"],"image":"img","command":[],"entrypoint":[],"target":"test"}});
         let check = |v: &Value| read(&mut format!("{v}\n").as_bytes(), &env);
-        assert!(check(&q).unwrap().is_some());
+        assert!(check(&q).unwrap().held.is_some());
         q["held"]["environment"] = json!(super::super::fresh_id());
         assert!(check(&q).is_err());
         q["held"] = Value::Null;

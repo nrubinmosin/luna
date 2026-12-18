@@ -268,6 +268,14 @@ impl Dir {
         sys::id(file)
     }
 
+    /// Open a single name as itself and keep it from being renamed or
+    /// changed while host bind resolution checks its type or link target.
+    #[cfg(windows)]
+    pub(crate) fn host_path_component(parent: &File, name: &str, traverse: bool) -> io::Result<File> {
+        one_name(name)?;
+        sys::host_path_component(parent, name, traverse)
+    }
+
     pub(crate) fn single_link(file: &File) -> io::Result<bool> {
         sys::single_link(file)
     }
@@ -609,6 +617,11 @@ mod sys {
             FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
             None,
         )
+    }
+
+    pub fn host_path_component(parent: &File, name: &str, traverse: bool) -> io::Result<File> {
+        let access = FILE_READ_ATTRIBUTES | SYNCHRONIZE | if traverse { FILE_TRAVERSE } else { FILE_ACCESS_RIGHTS(0) };
+        create(parent, &wide(name), access.0, FILE_SHARE_READ, FILE_OPEN, FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, None)
     }
 
     pub fn viewer_volume(file: &File) -> io::Result<()> {

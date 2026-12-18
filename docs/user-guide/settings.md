@@ -301,6 +301,22 @@ instructions to retry while the question is open. Changing the command
 can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
+Under **Settings → Environments**, each environment starts with an empty
+**Host-read folders** list. Add or remove folders there. An environment
+can mount an existing file or folder beneath a listed folder without
+approval when it requests read-only access. Other verified Windows binds
+open **Review held Docker request** with the real path. Use **Remember
+for this environment** to allow the request and add the listed folders.
+For a file the dialog shows its containing folder before you approve.
+Read-write binds require a one-time approval each time.
+
+Drive roots, your Windows profile, Luna's data directory, and known CLI
+account folders, including the test build's accounts, are always refused.
+A mount also fails if it would expose any of those locations or if Luna
+cannot verify the source. A granted project folder can contain readable
+credentials such as a project's `.env` file. Removing a folder from the
+list affects new requests. Remove existing containers to end their access.
+
 The proxy handles Docker approvals. Luna adds no Docker hook
 to Claude Code or Codex. Both CLIs keep their ordinary permissions.
 Docker and Compose explain refusals in their output. Classic builds, image
