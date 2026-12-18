@@ -610,7 +610,7 @@ impl Create {
         Ok(())
     }
 
-    pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts) -> Result<Strings> {
+    pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts, foreign: &mut BTreeSet<String>) -> Result<Strings> {
         stamp(&mut self.Labels, &proxy.config.environment)?;
         if text(&self.Image).is_empty() {
             return deny("image required");
@@ -648,10 +648,10 @@ impl Create {
             // below applies only to containers that attach their own endpoints.
             return Ok(risks);
         }
-        let resolve = |key: &str| match key {
+        let mut resolve = |key: &str| match key {
             "" | "default" | "bridge" => Ok(proxy.config.default_network.clone()),
             "none" | "host" => Ok(key.into()),
-            other => proxy.network(other, receipts),
+            other => proxy.network_for_join(other, receipts, foreign),
         };
         host.NetworkMode = Some(resolve(text(&host.NetworkMode))?);
         if let Some(endpoints) = endpoints {

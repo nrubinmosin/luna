@@ -6,7 +6,7 @@ use crate::{
     identity::{EnvironmentId, MAX_ENVIRONMENT_NAME, Target},
     kit::{self as ui, OnClick, Tipped},
     scale::u,
-    settings::HostReadChanged,
+    settings::EnvironmentGrantsChanged,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{App, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
@@ -33,6 +33,17 @@ pub struct Question {
     command: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remember_folders: Vec<String>,
+    #[serde(default)]
+    pub joins_network: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NetworkJoin>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkJoin {
+    pub id: String,
+    pub name: String,
 }
 
 impl Question {
@@ -106,11 +117,11 @@ impl View {
         }
     }
 
-    fn remember(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ask.q.remember_folders.is_empty() {
+    fn remember(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask.q.joins_network && (self.ask.q.remember_folders.is_empty() || !folders) {
             return;
         }
-        let Some(result) = self.send(true, true) else { return };
+        let Some(result) = self.send(true, folders) else { return };
         self.remembering = true;
         let layer = self.layer.clone();
         let core = self.models.core.clone();
@@ -118,7 +129,7 @@ impl View {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| match result.await {
             Ok(_) => {
-                core.update(cx, |_, cx| cx.emit(HostReadChanged));
+                core.update(cx, |_, cx| cx.emit(EnvironmentGrantsChanged));
                 let _ = cx.update(|window, cx| {
                     let _ = layer.update(cx, |l, cx| {
                         if matches!(&l.open, Some(Dialog::Held(v)) if v.entity_id() == id) {
@@ -142,6 +153,10 @@ impl View {
 impl DialogLayer {
     pub(super) fn decide_held(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Held(v)) = &self.open {
+            if allow && v.read(cx).ask.q.joins_network {
+                v.update(cx, |v, cx| v.remember(false, window, cx));
+                return;
+            }
             v.update(cx, |v, cx| v.answer(allow, cx));
             self.close(window, cx);
         }
@@ -293,7 +308,7 @@ impl Render for View {
             return ui::frame(
                 &p,
                 "docker-held",
-                "Could not remember host-read access",
+                if q.joins_network { "Could not save Docker access" } else { "Could not remember host-read access" },
                 u(600.),
                 action(false),
                 div().flex().flex_col().p(u(14.)).gap(u(8.)).child(error.clone()).child(ui::button(
@@ -324,6 +339,12 @@ impl Render for View {
         for field in &q.fields {
             body = body.child(div().font_weight(gpui::FontWeight::BOLD).child(show(field)));
         }
+        if q.joins_network {
+            body = body
+                .child("The joined container and every container on these networks can reach each other's services, including unpublished services.")
+                .child("Approval saves access for this environment. You can revoke it in Settings.")
+                .children(q.networks.iter().map(|network| show(&network.name)));
+        }
         for (label, value) in [("Image", &q.image), ("Target", &q.target)] {
             if !value.is_empty() {
                 body = body.child(format!("{label}   {}", show(value)));
@@ -348,7 +369,7 @@ impl Render for View {
         let remember: OnClick = Rc::new({
             let view = cx.weak_entity();
             move |window, cx| {
-                let _ = view.update(cx, |v, cx| v.remember(window, cx));
+                let _ = view.update(cx, |v, cx| v.remember(true, window, cx));
             }
         });
         let buttons = div()
@@ -358,12 +379,24 @@ impl Render for View {
             .gap(u(8.))
             .p(u(10.))
             .child(ui::button("held-deny", &p, "Deny", !self.sent, action(false)))
-            .child(ui::primary("held-allow", &p, "Allow once", !self.sent, action(true)))
+            .child(ui::primary(
+                "held-allow",
+                &p,
+                if q.joins_network { if self.remembering { "Saving..." } else { "Allow and save network access" } } else { "Allow once" },
+                !self.sent,
+                action(true),
+            ))
             .when(!q.remember_folders.is_empty(), |buttons| {
                 buttons.child(ui::button(
                     "held-remember",
                     &p,
-                    if self.remembering { "Remembering..." } else { "Remember for this environment" },
+                    if self.remembering {
+                        "Saving..."
+                    } else if q.joins_network {
+                        "Also remember folders"
+                    } else {
+                        "Remember for this environment"
+                    },
                     !self.sent,
                     remember,
                 ))
@@ -392,4 +425,14 @@ pub(super) fn sample() -> Value {
 pub(super) fn example(scope: Attachment) -> Pending {
     let event: Event = serde_json::from_value(sample()).unwrap();
     Pending { scope, name: event.name.unwrap(), q: event.question.unwrap(), at: Instant::now() }
+}
+
+#[cfg(any(test, feature = "shots", luna_test))]
+pub(super) fn network_example(scope: Attachment) -> Pending {
+    let mut ask = example(scope);
+    ask.q.fields = vec!["Join a This PC network".into()];
+    ask.q.remember_folders.clear();
+    ask.q.joins_network = true;
+    ask.q.networks = vec![NetworkJoin { id: "d".repeat(64), name: "dev-dependencies".into() }];
+    ask
 }

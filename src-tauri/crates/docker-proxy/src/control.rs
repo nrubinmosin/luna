@@ -24,12 +24,23 @@ enum Command {
     Hello {},
     List {},
     BindProbe {},
-    BindResult { id: String, resolved: Option<Vec<host_bind::Resolved>>, blocked_by: Option<String> },
-    BindMissing { ids: Vec<String> },
+    BindResult {
+        id: String,
+        resolved: Option<Vec<host_bind::Resolved>>,
+        blocked_by: Option<String>,
+        networks: Option<Vec<crate::net_join::Network>>,
+    },
+    BindMissing {
+        ids: Vec<String>,
+    },
     Notices {},
     Drain {},
-    Approve { id: String },
-    Deny { id: String },
+    Approve {
+        id: String,
+    },
+    Deny {
+        id: String,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +57,7 @@ pub struct Details {
     pub entrypoint: Vec<String>,
     #[serde(skip)]
     pub checked_request: Option<String>,
+    pub joins_network: bool,
 }
 
 #[derive(Serialize)]
@@ -82,8 +94,14 @@ struct Hold {
 }
 struct BindProbe {
     question: host_bind::Probe,
-    answer: SyncSender<Result<Option<Vec<host_bind::Resolved>>>>,
+    answer: SyncSender<Result<ProbeResult>>,
     link: Option<u128>,
+}
+
+#[derive(Default)]
+struct ProbeResult {
+    binds: Option<Vec<host_bind::Resolved>>,
+    networks: Option<Vec<crate::net_join::Network>>,
 }
 
 #[derive(Default)]
@@ -222,14 +240,41 @@ impl Control {
         action: host_bind::Action,
         binds: Vec<host_bind::Bind>,
     ) -> Result<Vec<host_bind::Resolved>> {
-        let question = host_bind::Probe { id: id.into(), environment: environment.into(), binds, action };
+        let question = host_bind::Probe { id: id.into(), environment: environment.into(), binds, network_ids: Vec::new(), action };
         let count = question.binds.len();
-        let unavailable = Error::Denied("Windows host bind could not be verified");
+        self.probe(question)?
+            .binds
+            .filter(|resolved| resolved.len() == count)
+            .ok_or(Error::Denied("Windows host bind could not be verified"))
+    }
+
+    pub fn resolve_networks(
+        &self,
+        environment: &str,
+        id: &str,
+        network_ids: Vec<String>,
+        verify: bool,
+    ) -> Result<Vec<crate::net_join::Network>> {
+        let ids = network_ids.clone();
+        let action = if verify { host_bind::Action::NetworkVerify } else { host_bind::Action::NetworkCheck };
+        let question = host_bind::Probe { id: id.into(), environment: environment.into(), binds: Vec::new(), network_ids, action };
+        self.probe(question)?
+            .networks
+            .filter(|networks| {
+                networks.iter().map(|network| &network.id).eq(&ids)
+                    && networks.iter().all(|network| crate::net_join::valid_name(&network.name) && (!verify || network.granted))
+            })
+            .ok_or(Error::Denied("This PC network join could not be verified or is no longer granted"))
+    }
+
+    fn probe(&self, question: host_bind::Probe) -> Result<ProbeResult> {
+        let id = question.id.clone();
         let (answer, rx) = mpsc::sync_channel(1);
         let ahead = {
             let mut state = self.0.lock().unwrap();
-            if state.draining || state.binds.len() >= 16 || count > 32 {
-                return deny("host bind checks are busy or too large");
+            if state.draining || state.binds.len() >= 16 || question.binds.len() > 32 || question.network_ids.len() > crate::net_join::LIMIT
+            {
+                return deny("Windows bind or network checks are busy or too large");
             }
             if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
                 return deny("host bind check is too large");
@@ -240,7 +285,7 @@ impl Control {
         };
         let result = rx.recv_timeout(Duration::from_secs(8 + ahead * 7));
         self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
-        result.unwrap_or(Ok(None))?.filter(|resolved| resolved.len() == count).ok_or(unavailable)
+        result.unwrap_or_else(|_| Ok(ProbeResult::default()))
     }
 
     #[cfg(test)]
@@ -416,7 +461,7 @@ impl Control {
                 line.push(b'\n');
                 return Ok(line);
             }
-            Command::BindResult { id, resolved, blocked_by } => {
+            Command::BindResult { id, resolved, blocked_by, networks } => {
                 if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
                     let probe = state.binds.remove(i).unwrap();
                     let result = if let Some(container) = blocked_by {
@@ -431,7 +476,7 @@ impl Control {
                             "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
                         )))
                     } else {
-                        Ok(resolved)
+                        Ok(ProbeResult { binds: resolved, networks })
                     };
                     let _ = probe.answer.try_send(result);
                 }

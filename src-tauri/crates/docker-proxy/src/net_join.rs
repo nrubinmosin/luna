@@ -1,0 +1,67 @@
+//! Network eligibility is checked by both the proxy and the native core.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const LIMIT: usize = 16;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    pub id: String,
+    pub name: String,
+    pub granted: bool,
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+pub fn eligible(network: &Value) -> Option<&str> {
+    let name = network["Name"].as_str()?;
+    let no_luna_labels = match &network["Labels"] {
+        Value::Null => true,
+        Value::Object(labels) => !labels.keys().any(|label| label.to_ascii_lowercase().starts_with("io.github.nrubinmosin.luna")),
+        _ => false,
+    };
+    (valid_name(name)
+        && !matches!(name, "host" | "none" | "bridge" | "default")
+        && !name.starts_with("luna-env-")
+        && !name.starts_with("luna-seed-")
+        && network["Driver"] == "bridge"
+        && network["Scope"] == "local"
+        && network["Ingress"] == false
+        && network["ConfigOnly"] == false
+        && network["Options"]["com.docker.network.bridge.default_bridge"] != "true"
+        && no_luna_labels)
+        .then_some(name)
+}
+
+#[cfg(test)]
+#[test]
+fn net_join_refuses_luna_owned_and_builtin_networks() {
+    use serde_json::json;
+    let plain = json!({"Name":"pc-deps","Driver":"bridge","Scope":"local","Ingress":false,"ConfigOnly":false,"Labels":{}});
+    assert_eq!(eligible(&plain), Some("pc-deps"));
+    let forbidden = [
+        ("Labels", json!({ (crate::host_bind::WORKLOAD):"other" })),
+        ("Labels", json!({"IO.GITHUB.NRUBINMOSIN.LUNA.role":"bridge"})),
+        ("Name", json!("host")),
+        ("Name", json!("none")),
+        ("Name", json!("bridge")),
+        ("Name", json!("luna-env-private")),
+        ("Options", json!({"com.docker.network.bridge.default_bridge":"true"})),
+        ("Driver", json!("overlay")),
+        ("Scope", json!("swarm")),
+        ("Ingress", json!(true)),
+        ("ConfigOnly", json!(true)),
+    ];
+    for (field, value) in forbidden {
+        let mut network = plain.clone();
+        network[field] = value;
+        assert!(eligible(&network).is_none(), "{network}");
+    }
+}

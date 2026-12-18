@@ -78,7 +78,14 @@ For example,
 The provisioner creates a dedicated bridge named by `default_network`.
 Empty, default and bridge network modes and endpoint keys use this bridge.
 Explicit host networking needs approval. The none network stays isolated.
-Other networks must have a workload receipt.
+Owned workload networks require a receipt. A create request or
+`network connect` can also join a user-defined This PC bridge after
+approval. The proxy resolves the target to a full network ID. The native
+core inspects that ID on the environment's verified engine and refuses
+Luna-labeled networks, other environments' networks, and built-in networks.
+A name reused by a different network ID needs a new grant.
+The proxy forwards only the checked IDs and keeps the ownership rules
+for list, inspect, disconnect, delete and prune.
 Container network sharing resolves `NetworkMode: container:<name-or-id>`
 against the environment's receipts and inventory. An exact owned name
 takes precedence over a unique owned ID prefix. The proxy inspects the full
@@ -498,6 +505,13 @@ newline-delimited JSON. Requests and replies are limited to 16,384 bytes,
 including JSON escaping and the newline. Oversized
 questions fail closed before admission. A client polls on
 one link and answers on that same link.
+
+The private probe queue also carries full network IDs for join checks.
+The native core keeps the verified network candidates for the matching
+held request. Approval saves those IDs in the environment's grants.
+The proxy checks the grant again before issuing the engine request.
+A failed save prevents the join. The window explains that network access
+works both ways and includes unpublished services.
 
 ```json
 {"version":1,"command":{"op":"hello"}}

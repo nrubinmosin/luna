@@ -38,13 +38,22 @@ pub(super) type BindReservations = std::collections::BTreeMap<String, BindReserv
 pub(super) struct Grants {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_joins: Vec<NetworkGrant>,
     #[serde(flatten)]
     extra: Extra,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NetworkGrant {
+    pub engine: String,
+    pub id: String,
+    pub name: String,
+}
+
 type EnvironmentGrants = std::collections::BTreeMap<String, Grants>;
 
-#[cfg(any(windows, test))]
 fn grants(extra: &Extra) -> EnvironmentGrants {
     extra
         .get(GRANTS)
@@ -416,12 +425,10 @@ impl Store {
         store.extra.insert(BIND_RESERVATIONS.into(), serde_json::to_value(rows).map_err(|why| why.to_string())?);
         store.save()
     }
-    #[cfg(any(windows, test))]
     pub fn grants(root: &Path) -> Result<EnvironmentGrants, String> {
         Ok(grants(&Self::read(root)?.current()?.extra))
     }
 
-    #[cfg(any(windows, test))]
     pub fn edit_grants(
         root: &Path,
         id: &super::EnvironmentId,

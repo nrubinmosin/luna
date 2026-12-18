@@ -307,6 +307,21 @@ impl Proxy {
     pub fn network(&self, key: &str, r: &Receipts) -> Result<String> {
         self.resource("networks", key, r).map(|(id, _)| id)
     }
+    pub fn network_for_join(&self, key: &str, r: &Receipts, foreign: &mut BTreeSet<String>) -> Result<String> {
+        if !identifier(key) {
+            return not_found();
+        }
+        let network = self.get(&format!("/networks/{key}"))?;
+        let id = id(&network)?;
+        if r.networks.contains(&id) && owned(&network, &r.environment) && network["Driver"] == "bridge" {
+            return Ok(id);
+        }
+        if crate::net_join::eligible(&network).is_none() {
+            return not_found();
+        }
+        foreign.insert(id.clone());
+        Ok(id)
+    }
     fn container(&self, key: &str, r: &Receipts) -> Result<String> {
         self.resource("containers", key, r).map(|(id, _)| id)
     }
@@ -432,6 +447,7 @@ impl Proxy {
         let mut details = Details::default();
         let mut binds = Vec::new();
         let mut resolved = Vec::new();
+        let mut foreign = BTreeSet::new();
         let mut backend = None;
         let stamp = format!("{:032x}", super::control::random()?);
         let mut body = match req.path.as_str() {
@@ -441,9 +457,9 @@ impl Proxy {
                     name(key)?
                 }
                 let mut create: model::Create = parse(&req.body)?;
-                risks = create.prepare(self, &r)?;
+                risks = create.prepare(self, &r, &mut foreign)?;
                 binds = create.host_binds();
-                if !risks.is_empty() || !binds.is_empty() {
+                if !risks.is_empty() || !binds.is_empty() || !foreign.is_empty() {
                     details.image = create.Image.clone().unwrap_or_default();
                     details.target = req.param("name").unwrap_or("(automatic name)").into();
                     details.command = create.Cmd.clone().unwrap_or_default();
@@ -518,6 +534,7 @@ impl Proxy {
                 body = serde_json::to_value(create)?;
                 details.checked_request = Some(stamp.clone());
             }
+            self.describe_network_joins(&stamp, &foreign, &mut risks, &mut details)?;
             if !risks.is_empty() {
                 use sha2::{Digest, Sha256};
                 // Include both the canonical input and the resolution of
@@ -548,8 +565,11 @@ impl Proxy {
                 if self.container(key, &r)? != *key {
                     return not_found();
                 }
-            } else if serde_json::to_value(self.reprepare_create(req, &r, backend, &resolved, &stamp)?)? != body {
-                return deny("request changed during approval");
+            } else {
+                let (prepared, networks) = self.reprepare_create(req, &r, backend, &resolved, &stamp)?;
+                if networks != foreign || serde_json::to_value(prepared)? != body {
+                    return deny("request changed during approval");
+                }
             }
         }
         // Persist a single-use creation stamp before sending. A timeout
@@ -561,7 +581,7 @@ impl Proxy {
             }
             let mut prepared: model::Create = serde_json::from_value(body)?;
             prepared.publish_all_ports(image_ports)?;
-            if sources.is_empty() {
+            if sources.is_empty() && foreign.is_empty() {
                 prepared.materialize(self)?;
             }
             body = serde_json::to_value(prepared)?;
@@ -577,30 +597,42 @@ impl Proxy {
         if exec.is_some() && r.execs.len() >= MAX_EXECS {
             return deny("too many pending execs");
         }
-        if !sources.is_empty() {
+        if !sources.is_empty() || !foreign.is_empty() {
             drop(r);
-            let fresh = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Reserve, binds);
+            let checked = (|| {
+                if !sources.is_empty() {
+                    let fresh = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Reserve, binds)?;
+                    if !same_binds(&resolved, &fresh) {
+                        return deny("host bind changed or overlaps writable host access");
+                    }
+                }
+                self.verify_network_joins(&stamp, &foreign)
+            })();
             r = self.receipts.lock().unwrap();
-            let ready = fresh.and_then(|fresh| {
-                if !r.pending.contains(&stamp) || r.pending_binds.get(&stamp) != Some(&sources) || !same_binds(&resolved, &fresh) {
+            let ready = checked.and_then(|()| {
+                if !r.pending.contains(&stamp) || (!sources.is_empty() && r.pending_binds.get(&stamp) != Some(&sources)) {
                     return deny("host bind changed or overlaps writable host access");
                 }
                 // Volume names and network ownership can change while
                 // Reserve runs. Check them again before sending to Docker.
-                let mut prepared = self.reprepare_create(req, &r, backend, &resolved, &stamp)?;
+                let (mut prepared, networks) = self.reprepare_create(req, &r, backend, &resolved, &stamp)?;
                 let (_, ports) = expected_image.as_ref().ok_or(Error::Engine)?;
                 prepared.publish_all_ports(ports)?;
-                if serde_json::to_value(&prepared)? != body {
-                    return deny("request changed during host bind reservation");
+                if networks != foreign || serde_json::to_value(&prepared)? != body {
+                    return deny("request changed during host access checks");
                 }
                 prepared.materialize(self)
             });
             if let Err(why) = ready {
                 r.cancel_pending(&stamp);
-                r.release_binds.insert(stamp.clone());
+                if !sources.is_empty() {
+                    r.release_binds.insert(stamp.clone());
+                }
                 self.save(&r)?;
                 drop(r);
-                self.release_bind(&stamp)?;
+                if !sources.is_empty() {
+                    self.release_bind(&stamp)?;
+                }
                 return Err(why);
             }
         }
@@ -669,14 +701,70 @@ impl Proxy {
         backend: Option<host_bind::Backend>,
         resolved: &[host_bind::Resolved],
         stamp: &str,
-    ) -> Result<model::Create> {
+    ) -> Result<(model::Create, BTreeSet<String>)> {
         let mut fresh: model::Create = parse(&req.body)?;
-        let mut risks = fresh.prepare(self, r)?;
+        let mut foreign = BTreeSet::new();
+        let mut risks = fresh.prepare(self, r, &mut foreign)?;
         if let Some(backend) = backend {
             fresh.rewrite_host_binds(backend, resolved, &mut risks)?;
         }
         fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.into());
-        Ok(fresh)
+        Ok((fresh, foreign))
+    }
+
+    fn describe_network_joins(
+        &self,
+        stamp: &str,
+        foreign: &BTreeSet<String>,
+        risks: &mut Vec<String>,
+        details: &mut Details,
+    ) -> Result<()> {
+        if !foreign.is_empty() {
+            let networks = self.control.resolve_networks(&self.config.environment, stamp, foreign.iter().cloned().collect(), false)?;
+            if networks.iter().any(|network| !network.granted) {
+                risks.push("Join a This PC network".into());
+                details.joins_network = true;
+                details.checked_request = Some(stamp.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_network_joins(&self, stamp: &str, foreign: &BTreeSet<String>) -> Result<()> {
+        if !foreign.is_empty() {
+            self.control.resolve_networks(&self.config.environment, stamp, foreign.iter().cloned().collect(), true)?;
+        }
+        Ok(())
+    }
+
+    fn connect_network(&self, client: &Reader, req: &Request, key: &str) -> Result<(u16, Value)> {
+        req.check(&[], true, false)?;
+        let mut connect: model::Connect = parse(&req.body)?;
+        if let Some(endpoint) = &connect.EndpointConfig {
+            endpoint.check()?;
+        }
+        let mut foreign = BTreeSet::new();
+        let r = self.receipts.lock().unwrap();
+        let container = self.container(connect.Container.as_deref().unwrap_or_default(), &r)?;
+        let network = self.network_for_join(key, &r, &mut foreign)?;
+        drop(r);
+        connect.Container = Some(container.clone());
+        let mut body = serde_json::to_value(connect)?;
+        if !foreign.is_empty() {
+            use sha2::{Digest, Sha256};
+            let stamp = format!("{:032x}", super::control::random()?);
+            let mut details = Details { target: container.clone(), ..Default::default() };
+            let mut risks = Vec::new();
+            self.describe_network_joins(&stamp, &foreign, &mut risks, &mut details)?;
+            if !risks.is_empty() {
+                body.sort_all_objects();
+                let digest = Sha256::digest(serde_json::to_vec(&("network connect", &network, &body))?).into();
+                self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
+            }
+            self.verify_network_joins(&stamp, &foreign)?;
+            self.container(&container, &self.receipts.lock().unwrap())?;
+        }
+        Response::json(&self.engine, "POST", &req.target(&format!("/networks/{network}/connect")), &body)
     }
 
     fn release_bind(&self, stamp: &str) -> Result<bool> {
@@ -805,6 +893,7 @@ impl Proxy {
                 let result = self.create(client, &req)?;
                 return output(client, result);
             }
+            ("POST", ["networks", key, "connect"]) => return output(client, self.connect_network(client, &req, key)?),
             _ => return self.target(client, &req, &parts),
         }
         Ok(Some(Response::open(&self.engine, method, &req.target(&req.path), &[], false)?))
@@ -880,7 +969,7 @@ impl Proxy {
                 req.check(&["verbose", "scope"], false, false)?;
                 self.network(key, &r)?
             }
-            ("networks", "POST", ["connect" | "disconnect"]) => {
+            ("networks", "POST", ["disconnect"]) => {
                 req.check(&[], true, false)?;
                 let mut connect: model::Connect = parse(&req.body)?;
                 if let Some(endpoint) = &connect.EndpointConfig {

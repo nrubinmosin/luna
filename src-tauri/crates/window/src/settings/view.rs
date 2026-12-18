@@ -1,8 +1,8 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
 use super::{
-    COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentSettled, EnvironmentWork, Environments, HelperSettings, HostReadChanged,
-    Page, RolledBack, UpdateProgress,
+    COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentGrantsChanged, EnvironmentSettled, EnvironmentWork, Environments,
+    HelperSettings, Page, RolledBack, UpdateProgress,
 };
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
@@ -133,7 +133,7 @@ impl SettingsPanel {
                 v.delivery.insert(change.id.clone(), change.clone());
                 cx.notify();
             }),
-            cx.subscribe(&models.core, |v, _, _: &HostReadChanged, cx| {
+            cx.subscribe(&models.core, |v, _, _: &EnvironmentGrantsChanged, cx| {
                 if !v.changing_environment {
                     v.refresh_environments(cx);
                 }
@@ -570,6 +570,47 @@ impl SettingsPanel {
             );
         }
         Some(rows)
+    }
+
+    fn network_join_rows(
+        &self,
+        p: &Palette,
+        tips: bool,
+        row: &super::Environment,
+        index: usize,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let networks = row.network_joins.as_ref()?;
+        let group = ui::setting_row(
+            &format!("environment-networks-{index}"),
+            p,
+            tips,
+            "Approved network joins",
+            if networks.is_empty() { "No networks approved" } else { "Revoking blocks future create and connect requests" },
+            div(),
+        );
+        Some(div().flex().flex_col().child(group).children(networks.iter().enumerate().map(|(i, network)| {
+            let id = row.id.clone();
+            let network_id = network.id.clone();
+            let short_id = network_id.chars().take(12).collect::<String>();
+            ui::setting_row(
+                &format!("environment-network-{index}-{i}"),
+                p,
+                tips,
+                network.name.clone(),
+                short_id,
+                ui::button(
+                    &format!("environment-network-revoke-{index}-{i}"),
+                    p,
+                    "Revoke",
+                    enabled,
+                    self.act(cx, move |v, _, cx| {
+                        v.change_environment(cmd::ENVIRONMENT_REVOKE_NETWORK, json!({"id":id,"network":network_id}), cx)
+                    }),
+                ),
+            )
+        })))
     }
 
     fn update_environment(&mut self, id: &str, revision: u64, command: &'static str, args: Value, cx: &mut Context<Self>) {
@@ -1788,6 +1829,7 @@ impl SettingsPanel {
                 group_rows =
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
                 group_rows = group_rows.children(self.host_read_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
+                group_rows = group_rows.children(self.network_join_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 if pending.is_some() {
                     continue;
                 }

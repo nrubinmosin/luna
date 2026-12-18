@@ -303,7 +303,7 @@ fn refusal_before_engine() {
 
 fn prepare(p: &Proxy, host: Value) -> super::Result<(Value, Vec<String>)> {
     let mut c: model::Create = parse(json!({"Image":"i","HostConfig":host}).to_string().as_bytes())?;
-    let risks = c.prepare(p, &Default::default())?;
+    let risks = c.prepare(p, &Default::default(), &mut Default::default())?;
     if risks.is_empty() {
         c.materialize(p)?;
     }
@@ -653,7 +653,7 @@ fn builtins_are_consistent_and_bridge_is_private() {
                 .as_bytes(),
             )
             .unwrap();
-            let risks = c.prepare(&p, &Default::default()).unwrap();
+            let risks = c.prepare(&p, &Default::default(), &mut Default::default()).unwrap();
             assert_eq!(!risks.is_empty(), mode == "host");
             let body = serde_json::to_value(c).unwrap();
             assert_eq!(body["HostConfig"]["NetworkMode"], network);
@@ -717,6 +717,135 @@ fn container_network_forwards_owned_target_as_full_id() {
 
 fn network_inspect(id: &str, owner: &str, mode: &str) -> (u16, Value) {
     (200, json!({"Id":id,"Config":{"Labels":{OWNER:owner}},"HostConfig":{"NetworkMode":mode}}))
+}
+
+#[test]
+fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
+    use std::time::{Duration, Instant};
+    let net = "a".repeat(64);
+    let container = "c".repeat(64);
+    let snapshot =
+        (200, json!({"Id":net,"Name":"pc-deps","Driver":"bridge","Scope":"local","Ingress":false,"ConfigOnly":false,"Labels":{}}));
+    for (form, granted, approve, final_grant) in [
+        ("mode", false, true, true),
+        ("endpoints", false, false, false),
+        ("endpoints", true, true, true),
+        ("connect", false, true, true),
+        ("connect", true, true, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let connect = form == "connect";
+        let mut replies = Vec::new();
+        if connect {
+            replies.extend([
+                clean_image(),
+                (201, json!({"Id":container})),
+                created(&container),
+                network_inspect(&container, "guest", "guest-net"),
+            ]);
+        }
+        replies.push(snapshot.clone());
+        if approve && !connect {
+            replies.extend([clean_image(), snapshot.clone()]);
+        }
+        if final_grant {
+            if connect {
+                replies.extend([network_inspect(&container, "guest", "guest-net"), (200, Value::Null)]);
+            } else {
+                replies.extend([snapshot.clone(), (201, json!({"Id":container})), created(&container)]);
+            }
+        }
+        let engine = fake(root.path(), replies);
+        if connect {
+            assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+        }
+        let (path, body) = match form {
+            "mode" => ("/containers/create", json!({"Image":"i","HostConfig":{"NetworkMode":"pc-deps"}})),
+            "endpoints" => ("/containers/create", json!({"Image":"i","NetworkingConfig":{"EndpointsConfig":{"pc-deps":{}}}})),
+            _ => ("/networks/pc-deps/connect", json!({"Container":"client"})),
+        };
+        let response = thread::scope(|s| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let (controller, peer) = UnixStream::pair().unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            controller.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            let mut reader = BufReader::new(controller);
+            // SAFETY: geteuid has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let control = &p.control;
+            s.spawn(move || control.serve(peer, uid).unwrap());
+            s.spawn(|| exchange(server, &p));
+            let body = body.to_string();
+            write!(client, "POST /v1.45{path} HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut send = |command: Value| {
+                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            let start = Instant::now();
+            let mut poll = |op: &str, field: &str| loop {
+                let answer = send(json!({"op":op}));
+                if !answer[field].is_null() {
+                    break answer[field].clone();
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "missing {field}");
+                thread::sleep(Duration::from_millis(5));
+            };
+            let check = poll("bind_probe", "probe");
+            assert_eq!(check["action"], "network_check");
+            assert_eq!(check["network_ids"], json!([net]));
+            send(json!({"op":"bind_result","id":check["id"],"networks":[{"name":"pc-deps","id":net,"granted":granted}]}));
+            if !granted {
+                let held = loop {
+                    let reply = send(json!({"op":"list"}));
+                    if !reply["held"].is_null() {
+                        break reply["held"].clone();
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(held["id"], check["id"]);
+                assert_eq!(held["joins_network"], true);
+                assert_eq!(held["image"], if connect { "" } else { "i" });
+                send(json!({"op":if approve { "approve" } else { "deny" },"id":held["id"]}));
+            }
+            if approve {
+                let probe = loop {
+                    let reply = send(json!({"op":"bind_probe"}));
+                    if !reply["probe"].is_null() {
+                        break reply["probe"].clone();
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(5));
+                    assert!(send(json!({"op":"list"}))["held"].is_null());
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(probe["action"], "network_verify");
+                assert_eq!(probe["network_ids"], json!([net]));
+                send(json!({"op":"bind_result","id":probe["id"],"networks":[{"name":"pc-deps","id":net,"granted":final_grant}]}));
+            }
+            drop(reader);
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            response
+        });
+        let expected = if final_grant { if connect { "200" } else { "201" } } else { "403" };
+        assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{response}");
+        let calls = engine.join().unwrap();
+        if final_grant {
+            let request = &calls[calls.len() - if connect { 1 } else { 2 }];
+            let posted: Value = serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            if connect {
+                assert!(request.starts_with(&format!("POST /v1.45/networks/{net}/connect ")), "{request}");
+                assert_eq!(posted["Container"], container);
+            } else if form == "mode" {
+                assert_eq!(posted["HostConfig"]["NetworkMode"], net);
+            } else {
+                assert!(posted["NetworkingConfig"]["EndpointsConfig"].get(&net).is_some());
+            }
+        }
+    }
 }
 
 fn network_create(p: &Proxy, key: &str) -> String {
@@ -1125,7 +1254,7 @@ fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
     ];
     for (i, options) in options.into_iter().enumerate() {
         let mut create = parse::<model::Create>(json!({"Image":"i","HostConfig":options}).to_string().as_bytes()).unwrap();
-        let mut risks = create.prepare(&p, &receipts).unwrap();
+        let mut risks = create.prepare(&p, &receipts, &mut Default::default()).unwrap();
         let read_only = i < 2;
         assert_eq!(create.host_binds()[0].read_only, read_only);
         let resolved = Resolved { source: bind_source(r"D:\real location", "file", read_only), granted: true, remember_folder: None };

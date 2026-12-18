@@ -3298,3 +3298,17 @@ fn host_read_remember_uses_the_held_id_and_host_connection(cx: &mut TestAppConte
     d.settle();
     assert!(!d.drawn("held-remember"));
 }
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn net_join_dialog_approves_the_held_request_with_no_implicit_folder_grant(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
+    let mut sample = super::held::sample();
+    sample["question"]["joins_network"] = json!(true);
+    sample["question"]["networks"] = json!([{"id":"d".repeat(64),"name":"dev-dependencies"}]);
+    d.mailbox.event(crate::event::DOCKER_HELD, sample);
+    d.settle();
+    d.click("held-allow");
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::HELD_ANSWER), vec![json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true})]);
+}

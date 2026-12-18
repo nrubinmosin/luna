@@ -322,6 +322,21 @@ folder can still expose credentials such as its `.env` file and the
 contents of existing hard links inside it. Removing a folder from the list
 affects new requests. Remove existing containers to end their access.
 
+An environment's container can join a user-defined This PC bridge when
+you select **Allow and save network access** in **Review held Docker
+request**. This applies when creating a container with that network or
+running `docker network connect` using its known name or ID. Every
+container on that network can reach the joined container, and it can
+reach their services, including unpublished ones.
+
+**Approved network joins** in **Settings → Environments** lists the
+grants. A grant belongs to one environment and one Docker network ID.
+If This PC removes and recreates the network under the same name, the
+next join requires approval. **Revoke** blocks future create and connect
+requests for that network. Containers already configured to use the
+network keep that configuration, including stopped containers. Manage
+existing attachments from This PC.
+
 The proxy handles Docker approvals. Luna adds no Docker hook
 to Claude Code or Codex. Both CLIs keep their ordinary permissions.
 Docker and Compose explain refusals in their output. Classic builds, image

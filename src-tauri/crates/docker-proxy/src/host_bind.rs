@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const DESCRIPTION_PREFIX: &str = "Windows path ";
-pub const CONTROL_REVISION: u32 = 3;
+pub const CONTROL_REVISION: u32 = 4;
 pub const WORKLOAD: &str = "io.github.nrubinmosin.luna.workload";
 pub const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
 pub const RESERVATION_GRACE_SECS: u64 = 600;
@@ -21,6 +21,8 @@ pub struct Probe {
     pub id: String,
     pub environment: String,
     pub binds: Vec<Bind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_ids: Vec<String>,
     pub action: Action,
 }
 
@@ -32,6 +34,8 @@ pub enum Action {
     Verify,
     Commit,
     Release,
+    NetworkCheck,
+    NetworkVerify,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

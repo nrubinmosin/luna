@@ -830,6 +830,36 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
     driver.docker.command(&["exec", "-i", "-u", USER, &p.id, EXE, "--docker-proxy-control"])
 }
 
+pub(in crate::environments) fn inspect_join_networks(entry: &Entry, ids: &[String]) -> Result<Vec<(String, String)>, String> {
+    use luna_docker_proxy::net_join::{eligible, valid_id, LIMIT};
+    let refused = "The This PC network could not be verified.";
+    if ids.is_empty() || ids.len() > LIMIT || ids.iter().any(|id| !valid_id(id)) {
+        return Err(refused.into());
+    }
+    let driver = Driver::without_registry()?;
+    let engine = Engine::new(&driver.docker)?;
+    engine.check_entry(entry)?;
+    let mut args = vec!["network", "inspect", "--format", "{{json .}}"];
+    args.extend(ids.iter().map(String::as_str));
+    let bytes = engine.run(&args)?;
+    let lines = std::str::from_utf8(&bytes).map_err(|_| refused)?.lines().collect::<Vec<_>>();
+    if lines.len() != ids.len() {
+        return Err(refused.into());
+    }
+    lines
+        .into_iter()
+        .zip(ids)
+        .map(|(line, id)| {
+            let network: Value = serde_json::from_str(line).map_err(|_| refused)?;
+            if network["Id"] != *id {
+                return Err(refused.into());
+            }
+            let name = eligible(&network).ok_or(refused)?;
+            Ok((id.clone(), name.to_owned()))
+        })
+        .collect()
+}
+
 fn compatible(engine: &Engine<'_>, p: &Process) -> Result<(), String> {
     let request = b"{\"version\":1,\"command\":{\"op\":\"hello\"}}\n".to_vec();
     let output = engine.call(&["exec", "--interactive", "-u", USER, &p.id, EXE, "--docker-proxy-control"], Input::Copy(request), SHORT)?;
