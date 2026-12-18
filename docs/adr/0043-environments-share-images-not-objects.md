@@ -120,7 +120,8 @@ reached only through folders the operator grants.
   user profile, Luna's data folder and every account folder, the test
   build's `test-build/accounts` included.
 - A `.env` file inside a granted project folder can be read. Granting the
-  folder accepts that.
+  folder accepts that. So can a file a hard link inside the folder points
+  to; a file bind whose file has more than one link is refused.
 
 **Where this lives:** the [proxy](../architecture/docker-proxy.md)
 (`src-tauri/crates/docker-proxy/src/`) for the engine rules, the host core
