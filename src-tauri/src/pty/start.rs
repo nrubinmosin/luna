@@ -1382,6 +1382,7 @@ mod tests {
         Redact::assert_probed(l.provider, &l.args);
         // Every pane's CLI ends its environment on the terminal it draws into
         // (`Launch::finished`); the cases below leave it out.
+        assert_eq!(envs.pop(), Some(("COLORTERM".to_string(), "truecolor".to_string())));
         assert_eq!(envs.pop(), Some(("TERM".to_string(), "xterm-256color".to_string())));
         let applied = r.applied(&l.applied, &l.envs);
         let role = golden::developer_instructions(&l.args).map(|v| r.text(&v));
@@ -1615,7 +1616,7 @@ mod tests {
             // Settings' default; the golden account has no `.claude.json`,
             // and none is made (claude/config.rs has the writes).
             ("copy-on-select", UserAction, "off: not written, the account has no .claude.json yet"),
-            ("terminal", Runtime, "TERM=xterm-256color"),
+            ("terminal", Runtime, "TERM=xterm-256color, COLORTERM=truecolor"),
             ("cwd", Runtime, "cwd /golden/project"),
         ];
         // No curl on this machine, no hooks.
@@ -2278,7 +2279,7 @@ mod tests {
         if codex_hook_curl().is_some() {
             want.push(("activity-hooks", Runtime, crate::codex::launch::HOOKS_VALUE.into()));
         }
-        want.push(("terminal", Runtime, "TERM=xterm-256color".into()));
+        want.push(("terminal", Runtime, "TERM=xterm-256color, COLORTERM=truecolor".into()));
         want.push(("cwd", Runtime, "cwd /golden/project".into()));
         want.push(("inherited-env-cleared", Runtime, removed()));
         assert_eq!(s.applied, want.into_iter().map(|(k, c, v)| (k.to_string(), c, v)).collect::<Vec<_>>());
