@@ -388,6 +388,8 @@ displayed foreground even when it comes from the theme. Concealed text
 stays hidden. Block graphics and matching colors set explicitly for both
 foreground and background keep their colors.
 
+- **Ctrl+Backspace** deletes the word before the cursor, on This PC and in a
+  Docker environment alike.
 - **Tab:** Tab and Shift+Tab go to the CLI when its terminal has the keyboard,
   including in the peek. To move through the pane controls, press Shift+F6
   first, then use Tab or Shift+Tab.

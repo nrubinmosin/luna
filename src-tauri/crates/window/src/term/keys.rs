@@ -177,8 +177,9 @@ fn named(key: &str, m: Mods, modes: Modes) -> Option<Vec<u8>> {
         // DEL, as xterm and every modern terminal send. Ctrl+Backspace is BS
         // to a Windows console, which makes it the key again; elsewhere it
         // is Alt+Backspace's ESC DEL, the word deletion a Unix CLI knows.
-        "backspace" if m.ctrl && modes.windows_console => with_alt(m, b"\x08"),
-        "backspace" if m.ctrl => b"\x1b\x7f".to_vec(),
+        // Ctrl+Alt+Backspace stays ESC BS everywhere.
+        "backspace" if m.ctrl && !m.alt && !modes.windows_console => b"\x1b\x7f".to_vec(),
+        "backspace" if m.ctrl => with_alt(m, b"\x08"),
         "backspace" => with_alt(m, b"\x7f"),
         "escape" => with_alt(m, b"\x1b"),
         "space" if m.ctrl => with_alt(m, b"\x00"),
@@ -316,7 +317,8 @@ mod tests {
         assert_eq!(enc("backspace", None, CTRL, console), s(b"\x08"));
         assert_eq!(enc("backspace", None, CTRL_ALT, console), s(b"\x1b\x08"));
         assert_eq!(key("backspace", CTRL), s(b"\x1b\x7f"));
-        assert_eq!(key("backspace", CTRL_ALT), s(b"\x1b\x7f"));
+        assert_eq!(key("backspace", CTRL_ALT), s(b"\x1b\x08"));
+        assert_eq!(key("backspace", CTRL_SHIFT), s(b"\x1b\x7f"));
         assert_eq!(key("escape", Mods::NONE), s(b"\x1b"));
         assert_eq!(key("space", CTRL), s(b"\x00"));
         assert_eq!(key("space", ALT), s(b"\x1b "));
