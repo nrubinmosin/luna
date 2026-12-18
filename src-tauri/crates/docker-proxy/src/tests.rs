@@ -134,9 +134,11 @@ fn volume_remove_force_keeps_owned_volume_conflicts() {
     assert!(reply.starts_with("HTTP/1.1 409 ") && reply.contains("resource conflict"), "{reply}");
     assert!(run(&p, "DELETE", "/volumes/owned?force=1", &[]).starts_with("HTTP/1.1 204 "));
     let requests = server.join().unwrap();
-    for pair in requests.chunks_exact(2) {
-        assert!(pair[0].starts_with("GET /v1.45/volumes/owned "));
-        assert!(pair[1].starts_with("DELETE /v1.45/volumes/owned?force=1 "));
+    let (pairs, remainder) = requests.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    for [inspect, delete] in pairs {
+        assert!(inspect.starts_with("GET /v1.45/volumes/owned "));
+        assert!(delete.starts_with("DELETE /v1.45/volumes/owned?force=1 "));
     }
     assert!(run(&p, "DELETE", "/volumes/owned", &[]).starts_with("HTTP/1.1 404 "));
 }
