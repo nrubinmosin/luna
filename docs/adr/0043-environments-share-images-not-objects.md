@@ -75,8 +75,8 @@ reached only through folders the operator grants.
 - `network_mode: container:<x>` when `<x>` resolves to a container the
   environment owns and that is not on the host network.
 - `docker volume rm -f` of a volume that is missing or not the
-  environment's returns success without reaching the engine, as Docker does
-  for a missing volume. A real failure on an owned volume, such as "in use",
+  environment's returns success, as Docker does for a missing volume: the
+  proxy deletes nothing it cannot prove is the environment's. A real failure on an owned volume, such as "in use",
   still fails.
 - Publishing a port on loopback. An empty host address or `0.0.0.0` becomes
   `127.0.0.1`. The guest reaches published ports, its own and This PC's, at

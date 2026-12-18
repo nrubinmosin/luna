@@ -1109,7 +1109,7 @@ minutes. External engine clients retain the management races above.
 | Accepted risks | A granted folder's other files, such as `.env`, are readable by every session in that environment, and the environment can send them out over its internet access. |
 | Ports | Publishing goes to loopback by default. A non-loopback address is held. |
 | This PC networks | Connecting one of the environment's containers to a This PC network is held. The approval is remembered for that network in that environment, and the environment cannot change the network. Accepted: the join works both ways, including services This PC does not publish. Other environments' networks, Luna's networks and the host network are refused. |
-| Clean-up semantics | `volume rm -f` of a missing or foreign volume returns success without reaching the engine. A foreign volume's existence was already hidden. |
+| Clean-up semantics | `volume rm -f` of a missing or foreign volume returns success, and the proxy deletes nothing it cannot prove is the environment's. Volume removal and prune are refused on a Swarm manager, where Moby could fall through to a cluster volume. A foreign volume's existence was already hidden. |
 
 The [acceptance case](../testing.md#docker-environment-acceptance) uses one
 throwaway test window, signed test fixtures on a loopback registry, and a
