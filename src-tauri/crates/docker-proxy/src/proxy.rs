@@ -231,7 +231,7 @@ impl Proxy {
         }
         Ok(v)
     }
-    fn resource(&self, kind: &str, key: &str, r: &Receipts) -> Result<String> {
+    fn resource(&self, kind: &str, key: &str, r: &Receipts) -> Result<(String, Value)> {
         if !identifier(key) {
             return not_found();
         }
@@ -244,16 +244,29 @@ impl Proxy {
         } else {
             r.networks.contains(&key) && owned(&v, &r.environment) && v["Driver"] == "bridge"
         } {
-            Ok(key)
+            Ok((key, v))
         } else {
             not_found()
         }
     }
     pub fn network(&self, key: &str, r: &Receipts) -> Result<String> {
-        self.resource("networks", key, r)
+        self.resource("networks", key, r).map(|(id, _)| id)
     }
     fn container(&self, key: &str, r: &Receipts) -> Result<String> {
-        self.resource("containers", key, r)
+        self.resource("containers", key, r).map(|(id, _)| id)
+    }
+    pub fn network_container(&self, key: &str, r: &Receipts) -> Result<String> {
+        let (id, inspected) = match self.resource("containers", key, r) {
+            Err(Error::Missing) => return deny("container network target is missing or not owned by this environment"),
+            result => result?,
+        };
+        let mode = inspected["HostConfig"]["NetworkMode"].as_str().ok_or(Error::Engine)?;
+        // An owned container can only inherit a namespace through this check.
+        // Creation fixes that mode and pins its dependency to a full ID.
+        if mode == "host" || inspected["NetworkSettings"]["Networks"].get("host").is_some() {
+            return deny("container network target uses the host network");
+        }
+        Ok(id)
     }
 
     fn list(&self, req: &Request, r: &mut Receipts) -> Result<Value> {

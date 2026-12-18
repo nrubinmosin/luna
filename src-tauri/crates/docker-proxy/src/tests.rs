@@ -190,7 +190,9 @@ fn host_policy() {
     }
     for key in ["NetworkMode", "PidMode", "IpcMode", "UTSMode", "CgroupnsMode", "UsernsMode"] {
         assert_eq!(prepare(&p, json!({key:"host"})).unwrap().1.len(), 1);
-        assert!(prepare(&p, json!({key:"container:other"})).is_err())
+        if key != "NetworkMode" {
+            assert!(matches!(prepare(&p, json!({key:"container:other"})), Err(Error::Denied("unsupported namespace"))));
+        }
     }
     for field in [
         json!({"MaskedPaths":[]}),
@@ -464,6 +466,94 @@ fn builtins_are_consistent_and_bridge_is_private() {
             assert!(body["NetworkingConfig"]["EndpointsConfig"][network].is_object());
         }
     }
+}
+
+#[test]
+fn container_network_forwards_owned_target_as_full_id() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let donor = "a".repeat(64);
+    let inspect = json!({"Id":donor,"Config":{"Labels":{OWNER:"guest"}},"HostConfig":{"NetworkMode":"guest-net"}});
+    let mut replies = vec![clean_image(), (201, json!({"Id":donor})), created(&donor)];
+    let keys = ["project-service-1", &donor[..12], &donor];
+    for index in 0..keys.len() {
+        let child = format!("{index:064x}");
+        replies.extend([(200, inspect.clone()), clean_image(), (200, inspect.clone()), (201, json!({"Id":child})), created(&child)]);
+    }
+    let engine = fake(root.path(), replies);
+    assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    for key in keys {
+        let mut body = json!({"Image":"i","HostConfig":{"NetworkMode":format!("container:{key}")}});
+        if key == "project-service-1" {
+            body["NetworkingConfig"] = json!({"EndpointsConfig":{}});
+        }
+        let reply = run(&p, "POST", "/containers/create", body.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 201"), "{reply}");
+    }
+    let requests = engine.join().unwrap();
+    for (key, requests) in keys.into_iter().zip(requests[3..].chunks_exact(5)) {
+        let lookup = format!("GET /v1.45/containers/{key}/json ");
+        assert!(requests[0].starts_with(&lookup));
+        assert!(requests[2].starts_with(&lookup));
+        assert!(requests[3].starts_with("POST /v1.45/containers/create "));
+        let (_, body) = requests[3].split_once("\r\n\r\n").unwrap();
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["HostConfig"]["NetworkMode"], format!("container:{donor}"));
+    }
+}
+
+#[test]
+fn container_network_refuses_missing_foreign_and_host_targets() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let donor = "a".repeat(64);
+    let inspect =
+        |id: &str, owner: &str, mode: &str| (200, json!({"Id":id,"Config":{"Labels":{OWNER:owner}},"HostConfig":{"NetworkMode":mode}}));
+    let mut host_member = inspect(&donor, "guest", &"c".repeat(64));
+    host_member.1["NetworkSettings"] = json!({"Networks":{"host":{}}});
+    let engine = fake(
+        root.path(),
+        vec![
+            clean_image(),
+            (201, json!({"Id":donor})),
+            created(&donor),
+            (404, json!({"message":"engine detail"})),
+            inspect(&"b".repeat(64), "guest", "guest-net"),
+            inspect(&donor, "other", "guest-net"),
+            inspect(&donor, "guest", "host"),
+            host_member,
+        ],
+    );
+    assert!(run(&p, "POST", "/containers/create", br#"{"Image":"i"}"#).starts_with("HTTP/1.1 201"));
+    let unavailable = "container network target is missing or not owned by this environment";
+    for (key, reason) in [
+        ("missing", unavailable),
+        ("no-receipt", unavailable),
+        ("wrong-owner", unavailable),
+        ("host-target", "container network target uses the host network"),
+        ("host-member", "container network target uses the host network"),
+        ("", unavailable),
+        ("a/b", unavailable),
+    ] {
+        let body = json!({"Image":"i","HostConfig":{"NetworkMode":format!("container:{key}")}});
+        let reply = run(&p, "POST", "/containers/create", body.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 403") && reply.contains(reason) && !reply.contains("engine detail"), "{reply}");
+    }
+    let requests = engine.join().unwrap();
+    assert!(requests[3..].iter().all(|request| request.starts_with("GET /v1.45/containers/")));
+}
+
+#[test]
+fn container_network_refuses_explicit_endpoints() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let reply = run(
+        &p,
+        "POST",
+        "/containers/create",
+        br#"{"Image":"i","HostConfig":{"NetworkMode":"container:target"},"NetworkingConfig":{"EndpointsConfig":{"guest-net":{}}}}"#,
+    );
+    assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("container network mode cannot specify network endpoints"), "{reply}");
 }
 
 #[test]

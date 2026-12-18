@@ -548,7 +548,7 @@ impl Host {
                 "" | "private" => (),
                 "host" => risks.push(format!("{key} = host")),
                 "none" | "shareable" if key == "IpcMode" => (),
-                value if key == "NetworkMode" && identifier(value) => (),
+                value if key == "NetworkMode" && (identifier(value) || value.starts_with("container:")) => (),
                 _ => return deny("unsupported namespace"),
             }
         }
@@ -607,6 +607,13 @@ impl Create {
         }
         if !mounts.is_empty() {
             host.Mounts = Some(mounts)
+        }
+        if let Some(target) = text(&host.NetworkMode).strip_prefix("container:") {
+            if endpoints.as_ref().is_some_and(|map| !map.is_empty()) {
+                return deny("container network mode cannot specify network endpoints");
+            }
+            host.NetworkMode = Some(format!("container:{}", proxy.network_container(target, receipts)?));
+            return Ok(risks);
         }
         let resolve = |key: &str| match key {
             "" | "default" | "bridge" => Ok(proxy.config.default_network.clone()),

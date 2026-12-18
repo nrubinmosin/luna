@@ -307,6 +307,12 @@ Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
+Use `docker run --network container:<name-or-id>` or Compose's
+`network_mode: service:<name>` to share another container's network. The
+target must already exist, belong to the same environment, and use a
+network namespace other than the host's. The target must be running when
+Docker starts the container that shares its network.
+
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
 under that folder. The rest of /home/agent is private. Other host paths

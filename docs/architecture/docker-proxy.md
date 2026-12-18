@@ -79,6 +79,11 @@ The provisioner creates a dedicated bridge named by `default_network`.
 Empty, default and bridge network modes and endpoint keys use this bridge.
 Explicit host networking needs approval. The none network stays isolated.
 Other networks must have a workload receipt.
+Container network sharing resolves `NetworkMode: container:<name-or-id>`
+through the environment's container receipts and the inspected owner label.
+The proxy refuses host-networked targets and rewrites the reference to the
+full container ID. Sharing supplies the network namespace, so the create
+request cannot also specify network endpoints.
 
 The proxy binds `/shared/docker.sock` with mode 0660. The guest must resolve
 its Docker socket through this directory. Replacing the socket refreshes the directory
@@ -181,7 +186,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | --- | --- |
 | Unknown route, method, field, query option or API version, 64-hex name or reserved `luna-env-` or `luna-seed-` prefix at create or rename, client or inherited Luna label | Refuse |
 | Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. Refuse reserved volume creation |
-| Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, container namespace reference | Refuse |
+| Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, `container:` in PID, IPC, UTS, user or cgroup namespace settings | Refuse |
+| `container:` in `NetworkMode` | Allow an owned target with a non-host network namespace. Forward its full ID |
 | Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
 | `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |
