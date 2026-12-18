@@ -3,7 +3,7 @@ use super::{
     control::{Control, Details},
     deny, host_bind,
     model::{self, OWNER, hex_id, identifier, name, parse},
-    strict,
+    net_join, strict,
     wire::{self, Reader, Request, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,7 @@ pub struct Proxy {
     pub engine: PathBuf,
     private: PathBuf,
     receipts: Mutex<Receipts>,
+    join_admission: Mutex<()>,
     buffered: AtomicUsize,
 }
 
@@ -171,6 +172,7 @@ impl Proxy {
             work,
             control: Control::default(),
             receipts: Mutex::new(receipts),
+            join_admission: Mutex::new(()),
             buffered: AtomicUsize::new(0),
         })
     }
@@ -316,21 +318,29 @@ impl Proxy {
 
     fn list_networks(&self, req: &Request) -> Result<Value> {
         req.check(&["filters"], false, false)?;
+        let dangling = if let Some(filters) = req.param("filters") {
+            let filters: BTreeMap<String, Value> = strict(filters.as_bytes())?;
+            if filters.keys().any(|key| !matches!(key.as_str(), "name" | "id" | "label" | "driver" | "scope" | "type" | "dangling")) {
+                return deny("unsupported network filter");
+            }
+            filters.contains_key("dangling")
+        } else {
+            false
+        };
+        if dangling && !self.control.network_grants().is_empty() {
+            return deny("the dangling filter is unavailable with This PC network grants");
+        }
         let mut reply = self.get(&req.target("/networks"))?;
         let networks = reply.as_array_mut().ok_or(Error::Engine)?;
-        // The native registry is authoritative. Keep ordinary discovery
-        // available if it is offline by omitting the granted networks.
-        let grants = if networks.iter().any(|network| crate::net_join::eligible(network).is_some()) {
-            self.control.network_grants(&self.config.environment).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let r = self.receipts.lock().unwrap();
+        // A dangling query sent before a grant arrived still gets an owned-only result.
+        let grants = self.control.network_grants();
         networks.retain_mut(|network| {
             if network_owned(network, &r) {
                 return true;
             }
-            let visible = crate::net_join::eligible(network).is_some()
+            let visible = !dangling
+                && crate::net_join::eligible(network).is_some()
                 && network["Id"].as_str().is_some_and(|id| grants.iter().any(|grant| grant == id));
             if visible {
                 redact_network_endpoints(network, &r);
@@ -345,22 +355,21 @@ impl Proxy {
         if !identifier(key) {
             return not_found();
         }
-        let mut network = self.get(&req.target(&format!("/networks/{key}")))?;
+        let inspected = self.get(&req.target(&format!("/networks/{key}")));
         let r = self.receipts.lock().unwrap();
+        let grants = self.control.network_grants();
+        let mut network = inspected?;
         if network_owned(&network, &r) && network["Driver"] == "bridge" {
             if let Some(containers) = network["Containers"].as_object_mut() {
                 containers.retain(|id, _| r.containers.contains(id));
             }
             return Ok(network);
         }
-        drop(r);
         let id = id(&network)?;
-        if crate::net_join::eligible(&network).is_none()
-            || !self.control.network_grants(&self.config.environment).is_ok_and(|grants| grants.contains(&id))
-        {
+        if crate::net_join::eligible(&network).is_none() || !grants.contains(&id) {
             return not_found();
         }
-        redact_network_endpoints(&mut network, &self.receipts.lock().unwrap());
+        redact_network_endpoints(&mut network, &r);
         Ok(network)
     }
     pub fn network_for_join(&self, key: &str, r: &Receipts, foreign: &mut BTreeSet<String>) -> Result<String> {
@@ -380,13 +389,20 @@ impl Proxy {
     }
 
     fn has_foreign_network(&self, inspected: &Value, r: &Receipts) -> bool {
-        inspected["NetworkSettings"]["Networks"].as_object().is_some_and(|networks| {
-            networks.iter().any(|(name, endpoint)| {
-                name != &self.config.default_network
+        self.foreign_endpoints(inspected, r).next().is_some()
+    }
+
+    fn foreign_endpoints<'a>(&'a self, inspected: &'a Value, r: &'a Receipts) -> impl Iterator<Item = &'a Value> {
+        inspected["NetworkSettings"]["Networks"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, endpoint)| {
+                *name != &self.config.default_network
                     && !matches!(name.as_str(), "none" | "host" | "bridge")
                     && !endpoint["NetworkID"].as_str().is_some_and(|id| r.networks.contains(id))
             })
-        })
+            .map(|(_, endpoint)| endpoint)
     }
 
     fn check_joinable(&self, inspected: &Value, container: &str, r: &Receipts, prefix: &str) -> Result<()> {
@@ -611,6 +627,18 @@ impl Proxy {
             }
         };
         let mut expected_image = None;
+        let join = if foreign.is_empty() {
+            None
+        } else {
+            let endpoints = &body["NetworkingConfig"]["EndpointsConfig"];
+            let aliases = foreign.iter().map(|id| Ok((id.clone(), endpoint_aliases(&endpoints[id])?))).collect::<Result<_>>()?;
+            Some(net_join::Join {
+                container: None,
+                name: req.param("name").unwrap_or_default().into(),
+                hostname: body["Hostname"].as_str().ok_or(Error::Engine)?.into(),
+                aliases,
+            })
+        };
         if !risks.is_empty() || path == "/containers/create" {
             drop(r);
             if !binds.is_empty() {
@@ -627,7 +655,7 @@ impl Proxy {
                 body = serde_json::to_value(create)?;
                 details.checked_request = Some(stamp.clone());
             }
-            self.describe_network_joins(&stamp, &foreign, &mut risks, &mut details)?;
+            self.describe_network_joins(&stamp, join.as_ref(), &mut risks, &mut details)?;
             if !risks.is_empty() {
                 use sha2::{Digest, Sha256};
                 // Include both the canonical input and the resolution of
@@ -703,6 +731,7 @@ impl Proxy {
         if exec.is_some() && r.execs.len() >= MAX_EXECS {
             return deny("too many pending execs");
         }
+        let mut join_guard = None;
         if !sources.is_empty() || !foreign.is_empty() {
             drop(r);
             let checked = (|| {
@@ -712,7 +741,10 @@ impl Proxy {
                         return deny("host bind changed or overlaps writable host access");
                     }
                 }
-                self.verify_network_joins(&stamp, &foreign)
+                // Keep this proxy's DNS check and engine mutation together
+                // without holding the receipts lock during the native check.
+                join_guard = join.as_ref().map(|_| self.join_admission.lock().unwrap());
+                self.verify_network_joins(&stamp, join.as_ref())
             })();
             r = self.receipts.lock().unwrap();
             let ready = checked.and_then(|()| {
@@ -743,6 +775,7 @@ impl Proxy {
             }
         }
         let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
+        drop(join_guard);
         if let Some((expected, _)) = expected_image
             && result.0 < 500
         {
@@ -830,12 +863,12 @@ impl Proxy {
     fn describe_network_joins(
         &self,
         stamp: &str,
-        foreign: &BTreeSet<String>,
+        join: Option<&net_join::Join>,
         risks: &mut Vec<String>,
         details: &mut Details,
     ) -> Result<()> {
-        if !foreign.is_empty() {
-            let networks = self.control.resolve_networks(&self.config.environment, stamp, foreign.iter().cloned().collect(), false)?;
+        if let Some(join) = join {
+            let networks = self.control.resolve_networks(&self.config.environment, stamp, join.clone(), false)?;
             if networks.iter().any(|network| !network.granted) {
                 risks.push("Join a This PC network".into());
                 details.joins_network = true;
@@ -845,9 +878,9 @@ impl Proxy {
         Ok(())
     }
 
-    fn verify_network_joins(&self, stamp: &str, foreign: &BTreeSet<String>) -> Result<()> {
-        if !foreign.is_empty() {
-            self.control.resolve_networks(&self.config.environment, stamp, foreign.iter().cloned().collect(), true)?;
+    fn verify_network_joins(&self, stamp: &str, join: Option<&net_join::Join>) -> Result<()> {
+        if let Some(join) = join {
+            self.control.resolve_networks(&self.config.environment, stamp, join.clone(), true)?;
         }
         Ok(())
     }
@@ -879,25 +912,37 @@ impl Proxy {
             let stamp = format!("{:032x}", super::control::random()?);
             let mut details = Details { target: container.clone(), ..Default::default() };
             let mut risks = Vec::new();
-            self.describe_network_joins(&stamp, &foreign, &mut risks, &mut details)?;
+            let join = net_join::Join {
+                container: Some(container.clone()),
+                name: inspected["Name"].as_str().and_then(|name| name.strip_prefix('/')).ok_or(Error::Engine)?.into(),
+                hostname: inspected["Config"]["Hostname"].as_str().ok_or(Error::Engine)?.into(),
+                aliases: BTreeMap::from([(network.clone(), endpoint_aliases(&body["EndpointConfig"])?)]),
+            };
+            self.describe_network_joins(&stamp, Some(&join), &mut risks, &mut details)?;
             if !risks.is_empty() {
                 body.sort_all_objects();
                 let digest = Sha256::digest(serde_json::to_vec(&("network connect", &network, &body))?).into();
                 self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
             }
-            self.verify_network_joins(&stamp, &foreign)?;
+            let admission = self.join_admission.lock().unwrap();
+            self.verify_network_joins(&stamp, Some(&join))?;
             let r = self.receipts.lock().unwrap();
             let (current, inspected) = self.resource("containers", &container, &r)?;
             if current != container {
                 return not_found();
             }
             self.check_joinable(&inspected, &container, &r, &prefix)?;
+            if inspected["Name"].as_str().and_then(|name| name.strip_prefix('/')) != Some(&join.name)
+                || inspected["Config"]["Hostname"] != join.hostname
+            {
+                return deny("container DNS identities changed during approval");
+            }
             let inventory = self.container_inventory(&r.environment)?;
             let donor = format!("container:{container}");
             if inventory.as_array().ok_or(Error::Engine)?.iter().any(|row| row["HostConfig"]["NetworkMode"] == donor) {
                 return deny("another container shares this network namespace");
             }
-            guard = Some(r);
+            guard = Some((r, admission));
         }
         let response = Response::json(&self.engine, "POST", &req.target(&format!("/networks/{network}/connect")), &body);
         drop(guard);
@@ -1045,6 +1090,7 @@ impl Proxy {
         let mut body = Vec::new();
         let mut stream = false;
         let mut start_binds = Vec::new();
+        let mut start_networks = BTreeSet::new();
         let id = match (*kind, method, tail) {
             ("containers", "GET", ["json" | "logs" | "stats" | "top" | "changes"])
             | (
@@ -1084,8 +1130,35 @@ impl Proxy {
                     if start_binds.is_empty() && has_host_binds(&inspected) {
                         return deny("host bind has no identity receipt; recreate the container");
                     }
-                    if self.has_foreign_network(&inspected, &r) && !r.joinable.contains(&id) {
-                        return deny("This PC network attachment predates the shared-network checks; recreate the container");
+                    let mode = network_mode(&inspected)?;
+                    if r.joinable.contains(&id)
+                        && !mode.starts_with("container:")
+                        && inspected["Config"]["NetworkDisabled"] != true
+                        && !inspected["NetworkSettings"]["Networks"].is_object()
+                    {
+                        return deny("container network attachments could not be verified; recreate the container");
+                    }
+                    for endpoint in self.foreign_endpoints(&inspected, &r) {
+                        if !r.joinable.contains(&id) {
+                            return deny("This PC network attachment predates the shared-network checks; recreate the container");
+                        }
+                        let identity = endpoint["NetworkID"]
+                            .as_str()
+                            .filter(|id| net_join::valid_id(id))
+                            .ok_or(Error::Denied("This PC network attachment has no verified ID; recreate the container"))?;
+                        start_networks.insert(identity.to_owned());
+                    }
+                    // The primary mode can still carry the recorded ID when
+                    // Docker omits the corresponding endpoint from inspect.
+                    if !matches!(mode, "" | "default" | "bridge" | "host" | "none")
+                        && mode != self.config.default_network
+                        && !mode.starts_with("container:")
+                        && !r.networks.contains(mode)
+                    {
+                        if !r.joinable.contains(&id) || !net_join::valid_id(mode) {
+                            return deny("This PC network attachment has no verified ID; recreate the container");
+                        }
+                        start_networks.insert(mode.into());
                     }
                 }
                 if matches!(tail, ["start" | "restart"])
@@ -1172,6 +1245,11 @@ impl Proxy {
         }
         let data = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body)? };
         self.verify_binds(&start_binds)?;
+        for id in start_networks {
+            if !self.get(&format!("/networks/{id}")).is_ok_and(|network| network["Id"] == id) {
+                return deny("This PC network attachment no longer resolves to its recorded ID; recreate the container");
+            }
+        }
         let result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
             let mut r = guard.unwrap_or_else(|| self.receipts.lock().unwrap());
@@ -1186,6 +1264,10 @@ impl Proxy {
         }
         output(client, result)
     }
+}
+
+fn endpoint_aliases(endpoint: &Value) -> Result<Vec<String>> {
+    if endpoint["Aliases"].is_null() { Ok(Vec::new()) } else { Ok(serde_json::from_value(endpoint["Aliases"].clone())?) }
 }
 
 fn network_owned(network: &Value, r: &Receipts) -> bool {

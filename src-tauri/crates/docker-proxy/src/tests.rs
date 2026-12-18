@@ -746,6 +746,7 @@ fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
         ("connect", false, true, true),
         ("connect-bare", true, true, true),
         ("connect", true, true, false),
+        ("connect-conflict", true, true, false),
     ] {
         let root = tempfile::tempdir().unwrap();
         let p = proxy(root.path());
@@ -831,6 +832,14 @@ fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
             let check = poll("bind_probe", "probe");
             assert_eq!(check["action"], "network_check");
             assert_eq!(check["network_ids"], json!([net]));
+            let aliases =
+                if matches!(form, "connect" | "connect-conflict" | "endpoints") { json!(["work-db", "work-client"]) } else { json!([]) };
+            assert_eq!(
+                check["network_join"],
+                json!({
+                    "container":connect.then_some(&container),"name":"work-client","hostname":"work-client","aliases":{(&net):aliases}
+                })
+            );
             send(json!({"op":"bind_result","id":check["id"],"networks":[{"name":"pc-deps","id":net,"granted":granted}]}));
             if !granted {
                 let held = loop {
@@ -858,7 +867,12 @@ fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
                 };
                 assert_eq!(probe["action"], "network_verify");
                 assert_eq!(probe["network_ids"], json!([net]));
-                send(json!({"op":"bind_result","id":probe["id"],"networks":[{"name":"pc-deps","id":net,"granted":final_grant}]}));
+                assert_eq!(probe["network_join"], check["network_join"]);
+                if form == "connect-conflict" {
+                    send(json!({"op":"bind_result","id":probe["id"],"dns_conflict":true}));
+                } else {
+                    send(json!({"op":"bind_result","id":probe["id"],"networks":[{"name":"pc-deps","id":net,"granted":final_grant}]}));
+                }
             }
             drop(reader);
             let mut response = String::new();
@@ -867,6 +881,9 @@ fn net_join_gates_create_and_connect_and_forwards_only_the_verified_ids() {
         });
         let expected = if final_grant { if connect { "200" } else { "201" } } else { "403" };
         assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{response}");
+        if form == "connect-conflict" {
+            assert!(response.contains(super::net_join::DNS_CONFLICT), "{response}");
+        }
         if access_cases {
             let path = format!("/networks/{net}");
             assert!(run(&p, "DELETE", &path, &[]).starts_with("HTTP/1.1 404"));
@@ -949,6 +966,8 @@ fn net_join_discovery_uses_current_grants_and_filters_foreign_endpoints() {
         vec![
             listed.clone(),
             inspected.clone(),
+            (200, json!([])),
+            (404, Value::Null),
             listed.clone(),
             inspected.clone(),
             inspected.clone(),
@@ -960,6 +979,7 @@ fn net_join_discovery_uses_current_grants_and_filters_foreign_endpoints() {
     let filters = "/networks?filters=%7B%22name%22%3A%7B%22pc-deps%22%3Atrue%7D%7D";
     let path = format!("/networks/{net}");
     let inspect = format!("{path}?verbose=true");
+    let dangling = "/networks?filters=%7B%22dangling%22%3A%7B%22true%22%3Atrue%7D%7D";
     thread::scope(|s| {
         let (controller, peer) = UnixStream::pair().unwrap();
         controller.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
@@ -967,43 +987,37 @@ fn net_join_discovery_uses_current_grants_and_filters_foreign_endpoints() {
         let uid = unsafe { libc::geteuid() };
         let control = &p.control;
         s.spawn(move || control.serve(peer, uid).unwrap());
-        s.spawn(|| {
-            let mut reader = BufReader::new(controller);
-            let mut send = |command: Value| {
-                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                serde_json::from_str::<Value>(&line).unwrap()
-            };
-            for granted in [false, false, true, true, false, false] {
-                let start = Instant::now();
-                let probe = loop {
-                    let reply = send(json!({"op":"bind_probe"}));
-                    if !reply["probe"].is_null() {
-                        break reply["probe"].clone();
-                    }
-                    assert!(start.elapsed() < Duration::from_secs(5));
-                    thread::sleep(Duration::from_millis(5));
-                };
-                assert_eq!(probe["action"], "network_grants");
-                assert!(probe["network_ids"].is_null());
-                let grants = if granted { json!([net, other]) } else { json!([]) };
-                assert_eq!(send(json!({"op":"bind_result","id":probe["id"],"network_grants":grants}))["accepted"], true);
-            }
-        });
+        let mut reader = BufReader::new(controller);
+        let mut send = |command: Value| {
+            writeln!(reader.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            serde_json::from_str::<Value>(&line).unwrap()
+        };
         let list = || {
             let reply = run(&p, "GET", filters, &[]);
             assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
             serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap()
         };
+        // The native link arrives but does not service probes during reads.
+        // A hidden match and a real miss must both complete with no round trip.
+        let start = Instant::now();
         assert_eq!(list(), json!([]));
-        assert!(run(&p, "GET", &inspect, &[]).starts_with("HTTP/1.1 404"));
+        let denied = run(&p, "GET", &inspect, &[]);
+        assert!(denied.starts_with("HTTP/1.1 404"));
+        assert_eq!(list(), json!([]));
+        assert_eq!(run(&p, "GET", &inspect, &[]), denied);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(send(json!({"op":"bind_probe"}))["probe"].is_null());
+        assert_eq!(send(json!({"op":"set_network_grants","ids":[net, other]}))["accepted"], true);
+        assert!(run(&p, "GET", dangling, &[]).contains("dangling filter is unavailable"));
         assert_eq!(list(), json!([visible]));
         let reply = run(&p, "GET", &inspect, &[]);
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert_eq!(serde_json::from_str::<Value>(reply.split_once("\r\n\r\n").unwrap().1).unwrap(), visible);
         assert!(run(&p, "DELETE", &path, &[]).starts_with("HTTP/1.1 404"));
         assert!(run(&p, "POST", &format!("{path}/connect"), br#"{"Container":"pc-db"}"#).starts_with("HTTP/1.1 404"));
+        assert_eq!(send(json!({"op":"set_network_grants","ids":[]}))["accepted"], true);
         assert_eq!(list(), json!([]));
         assert!(run(&p, "GET", &inspect, &[]).starts_with("HTTP/1.1 404"));
     });
@@ -1011,6 +1025,107 @@ fn net_join_discovery_uses_current_grants_and_filters_foreign_endpoints() {
     assert!(calls[0].starts_with(&format!("GET /v1.45{filters} ")), "{}", calls[0]);
     assert!(calls[1].starts_with(&format!("GET /v1.45{inspect} ")), "{}", calls[1]);
     assert!(calls.iter().all(|call| call.starts_with("GET ")));
+}
+
+#[test]
+fn net_join_start_and_restart_recheck_each_recorded_foreign_id() {
+    let net = "a".repeat(64);
+    let other = "b".repeat(64);
+    let container = "c".repeat(64);
+    for (operation, result, allowed) in
+        [("start", pc_network(&other), true), ("restart", pc_network(&net), false), ("start", (404, Value::Null), false)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let receipts = json!({"environment":"guest","containers":[container],"networks":[],"volumes":{},"execs":{},"joinable":[container]});
+        std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+        let p = proxy(root.path());
+        let mut attached = joinable_container(&container);
+        attached.1["NetworkSettings"] = json!({"Networks":{
+            "pc-deps":{"NetworkID":net}, "second-pc-net":{"NetworkID":other}
+        }});
+        let mut replies = vec![attached, pc_network(&net), result];
+        if allowed {
+            replies.push((204, Value::Null));
+        }
+        let engine = fake(root.path(), replies);
+        let response = run(&p, "POST", &format!("/containers/{container}/{operation}"), &[]);
+        let calls = engine.join().unwrap();
+        assert!(calls[1].starts_with(&format!("GET /v1.45/networks/{net} ")));
+        assert!(calls[2].starts_with(&format!("GET /v1.45/networks/{other} ")));
+        assert_eq!(calls.len(), if allowed { 4 } else { 3 });
+        if allowed {
+            assert!(response.starts_with("HTTP/1.1 204"));
+        } else {
+            assert!(response.contains("no longer resolves to its recorded ID"), "{response}");
+        }
+    }
+}
+
+#[test]
+fn net_join_start_rechecks_primary_mode_and_refuses_a_malformed_attachment_map() {
+    let net = "a".repeat(64);
+    let container = "c".repeat(64);
+    let root = tempfile::tempdir().unwrap();
+    let receipts = json!({"environment":"guest","containers":[container],"networks":[],"volumes":{},"execs":{},"joinable":[container]});
+    std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+    let p = proxy(root.path());
+    let mut missing = joinable_container(&container);
+    missing.1["HostConfig"]["NetworkMode"] = json!(net);
+    let mut empty = missing.clone();
+    empty.1["NetworkSettings"] = json!({"Networks":{}});
+    let engine = fake(root.path(), vec![missing, empty, pc_network(&"b".repeat(64))]);
+    let path = format!("/containers/{container}/start");
+    assert!(run(&p, "POST", &path, &[]).contains("attachments could not be verified"));
+    assert!(run(&p, "POST", &path, &[]).contains("no longer resolves to its recorded ID"));
+    let calls = engine.join().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].starts_with(&format!("GET /v1.45/networks/{net} ")));
+}
+
+#[test]
+fn net_join_discovery_filters_using_grants_after_the_engine_read() {
+    let net = "a".repeat(64);
+    let inspect = format!("/networks/{net}");
+    for (path, initially, finally, expected) in [
+        (inspect.as_str(), true, false, "404"),
+        ("/networks", true, false, "200"),
+        ("/networks?filters=%7B%22dangling%22%3A%7B%22true%22%3Atrue%7D%7D", false, true, "200"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        let listener = UnixListener::bind(root.path().join("engine")).unwrap();
+        thread::scope(|s| {
+            let (controller, peer) = UnixStream::pair().unwrap();
+            // SAFETY: geteuid has no preconditions.
+            s.spawn(|| p.control.serve(peer, unsafe { libc::geteuid() }).unwrap());
+            let mut reader = BufReader::new(controller);
+            let mut publish = |grant| {
+                let ids = if grant { vec![&net] } else { Vec::new() };
+                writeln!(reader.get_mut(), "{}", json!({"version":1,"command":{"op":"set_network_grants","ids":ids}})).unwrap();
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["accepted"], true);
+            };
+            publish(initially);
+            let request = s.spawn(|| run(&p, "GET", path, &[]));
+            let (upstream, _) = listener.accept().unwrap();
+            let mut engine = BufReader::new(upstream);
+            let mut request_headers = String::new();
+            while !request_headers.ends_with("\r\n\r\n") {
+                assert_ne!(engine.read_line(&mut request_headers).unwrap(), 0);
+            }
+            publish(finally);
+            let row = pc_network(&net).1;
+            let data = if path == inspect { row } else { json!([row]) };
+            super::wire::reply(engine.get_mut(), 200, data.to_string().as_bytes()).unwrap();
+            drop(engine);
+            let response = request.join().unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{response}");
+            if expected == "200" {
+                assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "[]");
+            }
+        });
+    }
 }
 
 #[test]

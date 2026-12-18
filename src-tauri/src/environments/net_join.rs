@@ -3,16 +3,24 @@ use super::{
     store::{Entry, Grants, NetworkGrant, Store},
     EnvironmentId,
 };
-use luna_docker_proxy::net_join::{valid_id, Network, MAX_GRANTS};
+use luna_docker_proxy::net_join::{valid_grants, valid_id, Join, Network, MAX_GRANTS};
 use std::path::Path;
 
 const REFUSED: &str = "The This PC network could not be verified.";
 
-pub(super) fn check(entry: &Entry, ids: &[String], preview: bool) -> Result<Vec<Network>, String> {
+pub(super) fn check(entry: &Entry, ids: &[String], join: &Join, verify: bool) -> Result<Vec<Network>, String> {
     let grants = load(entry)?;
-    let preview = preview && ids.iter().any(|id| !granted(&grants, &entry.record.engine_id, id));
-    let inspected = sidecar::inspect_join_networks(entry, ids, preview)?;
-    Ok(inspected
+    let covers = |grants: &Grants| ids.iter().all(|id| granted(grants, &entry.record.engine_id, id));
+    let all_granted = covers(&grants);
+    if verify && !all_granted {
+        return Err(REFUSED.into());
+    }
+    // Keep an ungranted request from probing peer DNS names before the operator approves it.
+    let inspected = sidecar::inspect_join_networks(entry, ids, verify.then_some(join), !verify && !all_granted);
+    if verify && !covers(&load(entry)?) {
+        return Err(REFUSED.into());
+    }
+    Ok(inspected?
         .into_iter()
         .map(|mut network| {
             network.granted = granted(&grants, &entry.record.engine_id, &network.id);
@@ -26,7 +34,12 @@ fn load(entry: &Entry) -> Result<Grants, String> {
 }
 
 pub(super) fn visible_ids(entry: &Entry) -> Result<Vec<String>, String> {
-    Ok(engine_ids(&load(entry)?, &entry.record.engine_id))
+    let ids = engine_ids(&load(entry)?, &entry.record.engine_id);
+    if valid_grants(&ids) {
+        Ok(ids)
+    } else {
+        Err(REFUSED.into())
+    }
 }
 
 fn engine_ids(grants: &Grants, engine: &str) -> Vec<String> {
@@ -41,7 +54,7 @@ pub(super) fn verify_networks(entry: &Entry, ids: &[String]) -> Result<Vec<Netwo
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(sidecar::inspect_join_networks(entry, ids, false)?
+    Ok(sidecar::inspect_join_networks(entry, ids, None, false)?
         .into_iter()
         .map(|network| NetworkGrant { engine: entry.record.engine_id.clone(), id: network.id, name: network.name })
         .collect())

@@ -354,7 +354,8 @@ container name when a direct join at create omits a hostname.
 For `external: true`, get the grant before starting Compose. From an
 environment named `work`, ask to join `pc-services` with a temporary
 container. After approval, remove the temporary container. Its removal
-keeps the network grant.
+keeps the network grant. Once `docker network ls` shows the granted bridge,
+Compose can discover it.
 
 ```sh
 docker create --name work-network-approval --network pc-services nginx:alpine
@@ -362,8 +363,10 @@ docker rm work-network-approval
 ```
 
 Set a prefixed Compose project name in `compose.yaml` or pass
-`-p work-project`. Keep the environment's own network in the service's
-network list if its services should resolve each other by plain name.
+`-p work-project`. Use hyphens in service names because underscores in
+the generated container name fail the hostname rule. Keep the
+environment's own network in the service's network list if its services
+should resolve each other by plain name.
 
 ```yaml
 name: work-project
@@ -379,20 +382,24 @@ networks:
 
 Luna adds the `work-` prefix to aliases on the joined network that lack
 it. Services can still reach each other by plain service name over the
-environment's own network. Choose environment and service names that
-avoid overlapping prefixes on the same bridge. For example, names
-starting `work-api-` also start `work-`. If you plan to use
+environment's own network. Luna refuses the join if the name, hostname or
+rewritten aliases clash with an existing container on the shared bridge.
+A This PC container that takes a conflicting name later can still shadow
+those DNS records. If you plan to use
 `docker network connect` after create, set a prefixed hostname and drop
 `NET_RAW` at create. Recreate containers configured to join before Luna
-enforced these checks if Luna refuses their start.
+enforced these checks if Luna refuses their start. Luna also refuses a
+start or restart request if a recorded network ID changed or disappeared.
+Docker-managed restarts bypass that check.
 
 **Approved network joins** in **Settings → Environments** lists the
 grants. A grant belongs to one environment and one Docker network ID.
 If This PC removes and recreates the network under the same name, the
 next join requires approval. Granted networks appear in Docker list and
 inspect with their configuration and only the environment's own endpoints.
-**Revoke** hides the network again and blocks future create and connect
-requests for it. Containers already configured to use the network keep
+**Revoke** blocks future create and connect requests for it and hides it
+once the discovery snapshot refreshes or expires within a few seconds.
+Containers already configured to use the network keep
 that configuration, including stopped containers. Use `docker network
 disconnect` to detach a container the environment owns.
 

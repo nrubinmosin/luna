@@ -1,9 +1,38 @@
 //! Network eligibility is checked by both the proxy and the native core.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub const LIMIT: usize = 16;
 pub const MAX_GRANTS: usize = 128;
+pub const DNS_CONFLICT: &str = "A requested DNS name is already in use on the This PC network.";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Join {
+    pub container: Option<String>,
+    pub name: String,
+    pub hostname: String,
+    pub aliases: BTreeMap<String, Vec<String>>,
+}
+
+impl Join {
+    pub fn valid(&self, ids: &[String]) -> bool {
+        self.container.as_deref().is_none_or(valid_id)
+            && valid_name(&self.name)
+            && valid_name(&self.hostname)
+            && self.aliases.keys().eq(ids)
+            && self.aliases.values().flatten().all(|alias| valid_name(alias))
+    }
+
+    pub fn claims(&self, id: &str, name: &str) -> bool {
+        let name = name.trim_start_matches('/').trim_end_matches('.');
+        [&self.name, &self.hostname]
+            .into_iter()
+            .chain(self.aliases[id].iter())
+            .any(|candidate| candidate.trim_end_matches('.').eq_ignore_ascii_case(name))
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +49,10 @@ pub struct Network {
 
 pub fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn valid_grants(ids: &[String]) -> bool {
+    ids.len() <= MAX_GRANTS && ids.iter().all(|id| valid_id(id))
 }
 
 pub fn valid_name(name: &str) -> bool {

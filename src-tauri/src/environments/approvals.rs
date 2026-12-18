@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{corelink::transport::Relay, coreproc};
 use luna_docker_proxy::host_bind::{Action, Probe, Resolved};
-use luna_docker_proxy::net_join::{valid_id, Network, LIMIT as NETWORK_LIMIT};
+use luna_docker_proxy::net_join::{valid_id, Network, DNS_CONFLICT, LIMIT as NETWORK_LIMIT};
 use luna_window::dialogs::held::{NetworkJoin, Question};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -224,9 +224,12 @@ fn read(reader: &mut impl BufRead, env: &EnvironmentId) -> Result<Reply, String>
                         !probe.binds.is_empty()
                             || !(1..=NETWORK_LIMIT).contains(&probe.network_ids.len())
                             || probe.network_ids.iter().any(|id| !valid_id(id))
+                            || !probe.network_join.as_ref().is_some_and(|join| join.valid(&probe.network_ids))
                     }
-                    Action::Commit | Action::Release | Action::NetworkGrants => !probe.binds.is_empty() || !probe.network_ids.is_empty(),
-                    _ => !(1..=32).contains(&probe.binds.len()) || !probe.network_ids.is_empty(),
+                    Action::Commit | Action::Release => {
+                        !probe.binds.is_empty() || !probe.network_ids.is_empty() || probe.network_join.is_some()
+                    }
+                    _ => !(1..=32).contains(&probe.binds.len()) || !probe.network_ids.is_empty() || probe.network_join.is_some(),
                 }
         })
     {
@@ -314,12 +317,22 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
         };
         let mut offers = HashMap::new();
         let mut network_offers = HashMap::new();
+        let mut grant_refresh: Option<Instant> = None;
         #[cfg(windows)]
         let mut last_reconcile = Instant::now();
         serve(
             rx,
             down,
             |command| {
+                if command["op"] == "list" && grant_refresh.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
+                    let started = Instant::now();
+                    let ids =
+                        if current_receipt().unwrap_or(false) { super::net_join::visible_ids(e).unwrap_or_default() } else { Vec::new() };
+                    // A slow registry read should not extend the life of an old snapshot.
+                    let ids = if started.elapsed() < Duration::from_secs(1) { ids } else { Vec::new() };
+                    exchange(json!({"op":"set_network_grants","ids":ids}))?;
+                    grant_refresh = Some(Instant::now());
+                }
                 if command["op"] == "bind_probe" {
                     let worked = service_bind(
                         &mut exchange,
@@ -327,13 +340,10 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                             if !current_receipt()? {
                                 return Ok(ProbeResolution::default());
                             }
-                            if matches!(probe.action, Action::NetworkCheck | Action::NetworkVerify) {
-                                let networks = super::net_join::check(e, &probe.network_ids, probe.action == Action::NetworkCheck).ok();
-                                return Ok(ProbeResolution { networks, ..Default::default() });
-                            }
-                            if probe.action == Action::NetworkGrants {
-                                let network_grants = super::net_join::visible_ids(e).ok();
-                                return Ok(ProbeResolution { network_grants, ..Default::default() });
+                            if let Some(join) = &probe.network_join {
+                                let checked = super::net_join::check(e, &probe.network_ids, join, probe.action == Action::NetworkVerify);
+                                let dns_conflict = matches!(&checked, Err(why) if why == DNS_CONFLICT);
+                                return Ok(ProbeResolution { networks: checked.ok(), dns_conflict, ..Default::default() });
                             }
                             #[cfg(windows)]
                             return Ok(match super::host_read::probe(e, probe) {
@@ -395,7 +405,7 @@ struct ProbeResolution {
     resolved: Option<Vec<Resolved>>,
     blocked_by: Option<String>,
     networks: Option<Vec<Network>>,
-    network_grants: Option<Vec<String>>,
+    dns_conflict: bool,
 }
 
 fn cache_offer<T>(offers: &mut Offers<T>, id: String, values: Vec<T>) {
@@ -436,13 +446,12 @@ fn service_bind(
     offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     network_offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     let Some(probe) = exchange(json!({"op":"bind_probe"}))?.probe else { return Ok(false) };
-    let ProbeResolution { resolved, blocked_by, networks, network_grants } = resolve(&probe)?;
+    let ProbeResolution { resolved, blocked_by, networks, dns_conflict } = resolve(&probe)?;
     let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved,"blocked_by":blocked_by,"networks":networks,
-        "network_grants":network_grants});
+        "dns_conflict":dns_conflict});
     if reply.to_string().len() > 16000 {
         reply["resolved"] = Value::Null;
         reply["networks"] = Value::Null;
-        reply["network_grants"] = Value::Null;
     } else if probe.action == Action::NetworkCheck {
         if let Some(networks) = networks {
             let joins = networks
@@ -536,6 +545,7 @@ mod tests {
                 binds: vec![luna_docker_proxy::host_bind::Bind { source: r"E:\work".into(), read_only: i != 15 }],
                 action: Action::Check,
                 network_ids: vec![],
+                network_join: None,
             })
             .collect::<std::collections::VecDeque<_>>();
         let mut answered = Vec::new();

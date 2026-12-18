@@ -91,16 +91,27 @@ container. The container's name and hostname must start with the
 registered environment name followed by a hyphen. The proxy applies the
 same prefix to aliases on the joined network, refuses static IPAM and
 MAC settings, and drops `NET_RAW` on create. Connect requires an eligible
-container that already drops `NET_RAW`. Attached containers cannot be
-renamed, borrow or lend a namespace through the proxy, or run privileged
-exec. The proxy refuses to start or restart an older joined container
-without an eligibility receipt and asks the operator to recreate it.
+container that already drops `NET_RAW`. Once a grant exists, the native
+core checks the proposed name, hostname and rewritten aliases against
+the names, hostnames and aliases of containers already configured on the
+bridge, including stopped containers. Comparisons fold ASCII case and
+ignore the trailing DNS dot. The check is a snapshot. Concurrent joins
+outside the same proxy, and a This PC container that later takes a
+conflicting name or alias, can still create a clash.
+Attached containers cannot be renamed, borrow or lend a namespace through
+the proxy, or run privileged
+exec. On start and restart requests, the proxy verifies that every
+recorded foreign network ID still resolves to that exact ID. Containers
+with older attachments that lack an eligibility receipt or endpoint ID
+must be recreated. Daemon-managed starts, including restart policies and
+Docker Desktop restarts, bypass the proxy's recheck.
 An environment can detach its own container from an eligible This PC
 bridge. Network list and inspect use the host's current full-ID grants
 for discovery, including Compose's name filter. A granted bridge exposes
 its Docker configuration, with only owned containers in its endpoint
 map. The proxy drops other endpoint listings, including Services and
-Peers. Grants give no authority to delete or prune a network or change
+Peers, and refuses the `dangling` filter while a network grant can affect
+discovery. Grants give no authority to delete or prune a network or change
 another owner's attachments.
 Container network sharing resolves `NetworkMode: container:<name-or-id>`
 against the environment's receipts and inventory. An exact owned name
@@ -525,11 +536,12 @@ one link and answers on that same link.
 The private probe queue also carries full network IDs for join checks.
 The native core keeps the verified network candidates for the matching
 held request. Approval saves those IDs in the environment's grants.
-The proxy checks the grant again before issuing a join and reads the
-engine-scoped grant IDs on demand for list and inspect. Concurrent
-discovery requests can share a lookup while it is unclaimed. If the host
-cannot supply the grants within eight seconds, discovery shows owned
-networks only.
+The proxy checks the grant again before issuing a join. The native worker
+publishes current engine-scoped grant IDs in the background about once a
+second. List and inspect use the same local snapshot for hits and misses.
+It expires after three seconds or when the publishing link closes.
+Revocation takes effect for discovery on refresh or expiry. Join requests
+always check the host's current grants.
 A failed save prevents the join. The window shows a bounded snapshot of
 container names and images from the native engine, with a count when
 members cannot be shown. Network access works both ways and includes
