@@ -271,8 +271,13 @@ The native core checks pending and existing binds across its environments
 on the same engine, including stopped containers. An uncertain create
 keeps its reservation until receipt reconciliation recovers the container
 or expires the unused creation stamp. A release checks engine inventory
-for the stamp. When an environment has been removed, the core retires
-its expired reservations only if the corresponding workloads are absent.
+for the stamp. The core can retire an old unconfirmed reservation after
+the current sidecar confirms it has no receipt for the stamp and engine
+inventory confirms the stamped container is absent. After environment
+removal, the core uses the same inventory check. A create still running
+after the 600-second grace can complete after its unused stamp expires.
+If an existing bind cannot be verified, the proxy refuses the new bind
+and identifies the container to remove or recreate.
 
 The canonical source removes the original alias from the engine
 request. Docker still opens the path by name. A guest with an overlapping
@@ -284,9 +289,10 @@ source or a legacy host bind without an identity receipt. A Windows
 process or an independent Docker client with write access can still race
 the time between the check and the engine's open. Separate Luna cores
 that share an engine see existing workloads but do not share pending
-reservations. Docker-managed restarts bypass the proxy. Revoking a grant
-applies to future creates. Existing containers keep their mount
-configuration.
+reservations. Docker-managed restarts skip the proxy's start recheck,
+including restarts triggered by a restart policy or by restarting the
+daemon or Docker Desktop. Revoking a grant applies to future creates.
+Existing containers keep their mount configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
@@ -468,8 +474,9 @@ after five seconds on stream loss. Notices during gaps can be lost.
 The native core starts `docker exec -i` on the verified sidecar ID as
 UID 1001. Mode `--docker-proxy-control` connects to the private socket
 and relays one bounded request and reply at a time. Adoption negotiates
-the control revision before polling and replaces an incompatible sidecar
-through verified installation. The native worker waits 400 ms when idle
+the control revision before polling or checking the guest listener.
+It retires a verified incompatible sidecar before attempting verified
+installation. The native worker waits 400 ms when idle
 and drains queued bind checks without idle waits, checking for held
 answers between probes. It closes a stalled relay after seven seconds.
 The exec helper also exits after ten seconds without progress.
@@ -497,11 +504,17 @@ one link and answers on that same link.
 {"version":1,"command":{"op":"list"}}
 {"version":1,"command":{"op":"bind_probe"}}
 {"version":1,"command":{"op":"bind_result","id":"<id>","resolved":null}}
+{"version":1,"command":{"op":"bind_missing","ids":["<stamp>"]}}
 {"version":1,"command":{"op":"approve","id":"<id>"}}
 {"version":1,"command":{"op":"deny","id":"<id>"}}
 {"version":1,"command":{"op":"notices"}}
 {"version":1,"command":{"op":"drain"}}
 ```
+
+The idle worker can ask about up to 64 creation stamps with
+`bind_missing`. A busy sidecar returns `missing: null` for retry. A list
+of absent stamps is only evidence about sidecar receipts. Before the
+core releases a reservation it also checks engine inventory.
 
 Before stopping or replacing a proxy the driver sends drain through a
 separate verified exec. It rejects new holds and answers a pending hold

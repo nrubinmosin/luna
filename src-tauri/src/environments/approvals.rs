@@ -177,6 +177,8 @@ struct Reply {
     accepted: bool,
     held: Option<Question>,
     probe: Option<Probe>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    missing: Option<Vec<String>>,
 }
 
 fn read(reader: &mut impl BufRead, env: &EnvironmentId) -> Result<Reply, String> {
@@ -284,6 +286,8 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
             }))
         };
         let mut offers = HashMap::new();
+        #[cfg(windows)]
+        let mut last_reconcile = Instant::now();
         serve(
             rx,
             down,
@@ -293,13 +297,26 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                         &mut exchange,
                         |_probe| {
                             #[cfg(windows)]
-                            let resolved = if current_receipt()? { super::host_read::probe(e, _probe).ok() } else { None };
-                            #[cfg(not(windows))]
-                            let resolved = None;
-                            Ok(resolved)
+                            if current_receipt()? {
+                                return Ok(match super::host_read::probe(e, _probe) {
+                                    Ok(resolved) => (Some(resolved), None),
+                                    Err(failure) => (None, failure.blocked_by),
+                                });
+                            }
+                            Ok((None, None))
                         },
                         &mut offers,
                     )?;
+                    #[cfg(windows)]
+                    if !worked && command["idle"] == true && last_reconcile.elapsed() >= Duration::from_secs(60) {
+                        last_reconcile = Instant::now();
+                        // Housekeeping may retry on a subsequent idle pass.
+                        let _ = super::host_read::reconcile(
+                            e,
+                            |ids| exchange(json!({"op":"bind_missing","ids":ids}))?.missing.ok_or_else(|| INVALID.into()),
+                            current_receipt,
+                        );
+                    }
                     return Ok((None, worked));
                 }
                 let mut held = exchange(command)?.held;
@@ -319,6 +336,7 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
 }
 
 type Offers = HashMap<String, (Instant, Vec<String>)>;
+type BindResolution = (Option<Vec<Resolved>>, Option<String>);
 
 fn offer_remember(question: &mut Question, offers: &Offers) {
     question.remember_folders = offers.get(&question.id).map(|(_, folders)| folders.clone()).unwrap_or_default();
@@ -329,13 +347,13 @@ fn offer_remember(question: &mut Question, offers: &Offers) {
 
 fn service_bind(
     exchange: &mut impl FnMut(Value) -> Result<Reply, String>,
-    resolve: impl FnOnce(&Probe) -> Result<Option<Vec<Resolved>>, String>,
+    resolve: impl FnOnce(&Probe) -> Result<BindResolution, String>,
     offers: &mut Offers,
 ) -> Result<bool, String> {
     offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
     let Some(probe) = exchange(json!({"op":"bind_probe"}))?.probe else { return Ok(false) };
-    let resolved = resolve(&probe)?;
-    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved});
+    let (resolved, blocked_by) = resolve(&probe)?;
+    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved,"blocked_by":blocked_by});
     if reply.to_string().len() > 16000 {
         reply["resolved"] = Value::Null;
     } else if probe.action == Action::Check && probe.binds.iter().all(|bind| bind.read_only) {
@@ -405,7 +423,7 @@ fn serve(
             return Ok(());
         }
         // Drain queued probes without idle delays, yielding to held answers between probes.
-        if exchange(json!({"op":"bind_probe"}))?.1 {
+        if exchange(json!({"op":"bind_probe","idle":pending.is_none()}))?.1 {
             continue;
         }
         if !matches!(rx.recv_timeout(Duration::from_millis(400)), Err(mpsc::RecvTimeoutError::Timeout)) {
@@ -438,19 +456,22 @@ mod tests {
                 answered.push(command["id"].as_str().unwrap().to_owned());
                 None
             };
-            Ok(Reply { version: 1, accepted: true, held: None, probe })
+            Ok(Reply { version: 1, accepted: true, held: None, probe, missing: None })
         };
         let resolve = |probe: &Probe| {
-            Ok(Some(vec![Resolved {
-                source: luna_docker_proxy::host_bind::Source {
-                    path: r"E:\real".into(),
-                    identity: "directory".into(),
-                    parents: vec![],
-                    read_only: probe.binds[0].read_only,
-                },
-                granted: false,
-                remember_folder: Some(r"E:\real".into()),
-            }]))
+            Ok((
+                Some(vec![Resolved {
+                    source: luna_docker_proxy::host_bind::Source {
+                        path: r"E:\real".into(),
+                        identity: "directory".into(),
+                        parents: vec![],
+                        read_only: probe.binds[0].read_only,
+                    },
+                    granted: false,
+                    remember_folder: Some(r"E:\real".into()),
+                }]),
+                None,
+            ))
         };
         let (stop, rx) = mpsc::channel();
         let mut polls = 0;

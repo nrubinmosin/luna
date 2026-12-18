@@ -24,7 +24,8 @@ enum Command {
     Hello {},
     List {},
     BindProbe {},
-    BindResult { id: String, resolved: Option<Vec<host_bind::Resolved>> },
+    BindResult { id: String, resolved: Option<Vec<host_bind::Resolved>>, blocked_by: Option<String> },
+    BindMissing { ids: Vec<String> },
     Notices {},
     Drain {},
     Approve { id: String },
@@ -81,7 +82,7 @@ struct Hold {
 }
 struct BindProbe {
     question: host_bind::Probe,
-    answer: SyncSender<Option<Vec<host_bind::Resolved>>>,
+    answer: SyncSender<Result<Option<Vec<host_bind::Resolved>>>>,
     link: Option<u128>,
 }
 
@@ -239,7 +240,7 @@ impl Control {
         };
         let result = rx.recv_timeout(Duration::from_secs(8 + ahead * 7));
         self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
-        result.ok().flatten().filter(|resolved| resolved.len() == count).ok_or(unavailable)
+        result.unwrap_or(Ok(None))?.filter(|resolved| resolved.len() == count).ok_or(unavailable)
     }
 
     #[cfg(test)]
@@ -415,14 +416,29 @@ impl Control {
                 line.push(b'\n');
                 return Ok(line);
             }
-            Command::BindResult { id, resolved } => {
+            Command::BindResult { id, resolved, blocked_by } => {
                 if let Some(i) = state.binds.iter().position(|p| p.link == Some(link) && p.question.id == id) {
                     let probe = state.binds.remove(i).unwrap();
-                    let _ = probe.answer.try_send(resolved);
+                    let result = if let Some(container) = blocked_by {
+                        if probe.question.action != host_bind::Action::Reserve
+                            || resolved.is_some()
+                            || container.len() != 64
+                            || !container.bytes().all(|c| c.is_ascii_hexdigit())
+                        {
+                            return deny("invalid bind refusal");
+                        }
+                        Err(Error::Refusal(format!(
+                            "Luna could not verify an existing host bind on container {container}. Remove or recreate that container."
+                        )))
+                    } else {
+                        Ok(resolved)
+                    };
+                    let _ = probe.answer.try_send(result);
                 }
                 // A request can time out while the host is resolving it.
                 answer.accepted = true;
             }
+            Command::BindMissing { .. } => return deny("bind receipt lookup unavailable"),
             Command::Approve { ref id } | Command::Deny { ref id } => {
                 if state.held.as_ref().is_some_and(|h| h.link == Some(link) && h.question.id == *id && now < h.deadline) {
                     let hold = state.held.take().unwrap();
@@ -444,7 +460,12 @@ impl Control {
         encode(&answer)
     }
 
+    #[cfg(test)]
     pub fn serve(&self, stream: UnixStream, uid: u32) -> Result<()> {
+        self.serve_with_receipts(stream, uid, |_| Some(Vec::new()))
+    }
+
+    pub fn serve_with_receipts(&self, stream: UnixStream, uid: u32, missing: impl Fn(Vec<String>) -> Option<Vec<String>>) -> Result<()> {
         let mut cred = libc::ucred { uid: 0, gid: 0, pid: 0 };
         let mut len = std::mem::size_of_val(&cred) as libc::socklen_t;
         // SAFETY: both output buffers have their stated size and remain
@@ -467,7 +488,19 @@ impl Control {
             if frame.version != 1 {
                 return deny("invalid control version");
             }
-            reader.get_mut().write_all(&self.handle(link, frame.command)?)?;
+            let reply = match frame.command {
+                Command::BindMissing { ids } => {
+                    if ids.is_empty() || ids.len() > 64 || ids.iter().any(|id| id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()))
+                    {
+                        return deny("invalid bind receipt lookup");
+                    }
+                    let mut line = serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"missing":missing(ids)}))?;
+                    line.push(b'\n');
+                    line
+                }
+                command => self.handle(link, command)?,
+            };
+            reader.get_mut().write_all(&reply)?;
         })();
         let mut state = self.0.lock().unwrap();
         if state.held.as_ref().is_some_and(|h| h.link == Some(link)) {

@@ -283,7 +283,7 @@ fn remove_or_retry_after_each_interrupted_create() {
             } else if retry {
                 prepare(&engine, &mut store);
                 launch_fixture(&engine, &mut store).unwrap();
-                live(&engine, &store.entry).unwrap();
+                assert_eq!(health(&engine, &store.entry), Health::Ready);
             }
             remove(&engine, &mut store).unwrap();
             let r = shared.lock().unwrap();
@@ -306,9 +306,9 @@ fn adoption_replaces_a_proxy_left_draining_after_interruption() {
     drain(&engine, store.entry.sidecar.as_ref().unwrap().process.as_ref().unwrap());
     drop(store);
     let mut store = Target::open(dir.path(), &id).unwrap();
-    assert!(!healthy(|| live(&engine, &store.entry)));
+    assert_ne!(health(&engine, &store.entry), Health::Ready);
     launch_fixture(&engine, &mut store).unwrap();
-    live(&engine, &store.entry).unwrap();
+    assert_eq!(health(&engine, &store.entry), Health::Ready);
     assert!(shared.lock().unwrap().removed.contains(&"2".repeat(64)));
 }
 
@@ -322,12 +322,33 @@ fn host_bind_adoption_replaces_a_running_proxy_with_the_legacy_control_protocol(
     let mut store = Target::insert(dir.path(), e).unwrap();
     prepare(&engine, &mut store);
     launch_fixture(&engine, &mut store).unwrap();
-    shared.lock().unwrap().legacy_protocol = true;
+    {
+        let mut proxy = shared.lock().unwrap();
+        proxy.legacy_protocol = true;
+        proxy.draining = true;
+    }
     drop(store);
     let mut store = Target::open(dir.path(), &id).unwrap();
-    assert!(!healthy(|| live(&engine, &store.entry)));
-    launch_fixture(&engine, &mut store).unwrap();
-    live(&engine, &store.entry).unwrap();
+    let e = store.entry.clone();
+    let incompatible = health(&engine, &e);
+    assert_eq!(incompatible, Health::Incompatible);
+    let why = replace(
+        &engine,
+        &mut store,
+        &e,
+        incompatible,
+        || Ok(()),
+        |_| {
+            assert!(shared.lock().unwrap().process.is_none());
+            Err("asset unavailable".into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(why, "asset unavailable");
+    assert!(store.entry.sidecar.as_ref().unwrap().process.is_none());
+    let e = store.entry.clone();
+    replace(&engine, &mut store, &e, Health::Unavailable, || Ok(()), |_| Ok(b"core".to_vec())).unwrap();
+    assert_eq!(health(&engine, &store.entry), Health::Ready);
     assert!(shared.lock().unwrap().removed.contains(&"2".repeat(64)));
 }
 
@@ -344,9 +365,9 @@ fn changed_confinement_blocks_use_but_allows_retirement_by_identity() {
         shared.lock().unwrap().process.as_mut().unwrap()["HostConfig"]["RestartPolicy"]["Name"] = json!("always");
     };
     change();
-    assert!(live(&engine, &store.entry).is_err());
+    assert_ne!(health(&engine, &store.entry), Health::Ready);
     launch_fixture(&engine, &mut store).unwrap();
-    live(&engine, &store.entry).unwrap();
+    assert_eq!(health(&engine, &store.entry), Health::Ready);
     change();
     stop(&engine, &mut store).unwrap();
     launch_fixture(&engine, &mut store).unwrap();

@@ -81,6 +81,8 @@ pub struct Receipts {
     _legacy_writable: BTreeSet<String>,
     #[serde(default)]
     pending_binds: BTreeMap<String, Vec<host_bind::Source>>,
+    #[serde(skip)]
+    inspecting: BTreeSet<String>,
     #[serde(default)]
     host_binds: BTreeMap<String, Vec<host_bind::Source>>,
     #[serde(default)]
@@ -546,16 +548,8 @@ impl Proxy {
                 if self.container(key, &r)? != *key {
                     return not_found();
                 }
-            } else {
-                let mut fresh: model::Create = parse(&req.body)?;
-                let mut risks = fresh.prepare(self, &r)?;
-                if let Some(backend) = backend {
-                    fresh.rewrite_host_binds(backend, &resolved, &mut risks)?;
-                }
-                fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
-                if serde_json::to_value(fresh)? != body {
-                    return deny("request changed during approval");
-                }
+            } else if serde_json::to_value(self.reprepare_create(req, &r, backend, &resolved, &stamp)?)? != body {
+                return deny("request changed during approval");
             }
         }
         // Persist a single-use creation stamp before sending. A timeout
@@ -567,7 +561,9 @@ impl Proxy {
             }
             let mut prepared: model::Create = serde_json::from_value(body)?;
             prepared.publish_all_ports(image_ports)?;
-            prepared.materialize(self)?;
+            if sources.is_empty() {
+                prepared.materialize(self)?;
+            }
             body = serde_json::to_value(prepared)?;
             r.check_binds(&sources)?;
             r.pending_images.insert(stamp.clone(), image.clone());
@@ -582,13 +578,30 @@ impl Proxy {
             return deny("too many pending execs");
         }
         if !sources.is_empty() {
+            drop(r);
             let fresh = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Reserve, binds);
-            if !fresh.as_ref().is_ok_and(|fresh| same_binds(&resolved, fresh)) {
+            r = self.receipts.lock().unwrap();
+            let ready = fresh.and_then(|fresh| {
+                if !r.pending.contains(&stamp) || r.pending_binds.get(&stamp) != Some(&sources) || !same_binds(&resolved, &fresh) {
+                    return deny("host bind changed or overlaps writable host access");
+                }
+                // Volume names and network ownership can change while
+                // Reserve runs. Check them again before sending to Docker.
+                let mut prepared = self.reprepare_create(req, &r, backend, &resolved, &stamp)?;
+                let (_, ports) = expected_image.as_ref().ok_or(Error::Engine)?;
+                prepared.publish_all_ports(ports)?;
+                if serde_json::to_value(&prepared)? != body {
+                    return deny("request changed during host bind reservation");
+                }
+                prepared.materialize(self)
+            });
+            if let Err(why) = ready {
                 r.cancel_pending(&stamp);
+                r.release_binds.insert(stamp.clone());
                 self.save(&r)?;
                 drop(r);
                 self.release_bind(&stamp)?;
-                return deny("host bind changed or overlaps writable host access");
+                return Err(why);
             }
         }
         let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
@@ -603,30 +616,33 @@ impl Proxy {
                     self.release_bind(&stamp)?;
                 }
                 return Ok(result);
-            } else {
-                let key = id(&result.1)?;
-                r.forget_pending(&stamp);
-                if !sources.is_empty() {
-                    let _ = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Commit, Vec::new());
-                }
-                // Preserve Config.Image for ps and Compose. No list or event
-                // can claim the new ID while the check is outstanding.
-                drop(r);
-                let actual = self.get(&format!("/containers/{key}/json"));
-                if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
-                    let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
-                    let mut r = self.receipts.lock().unwrap();
-                    if !sources.is_empty() {
-                        r.release_binds.insert(stamp);
-                    }
-                    self.save(&r)?;
-                    if !matches!(cleanup, Ok((204 | 404, _))) {
-                        return Err(Error::Engine);
-                    }
-                    return deny("container image changed during creation");
-                }
-                r = self.receipts.lock().unwrap();
             }
+            let key = id(&result.1)?;
+            // Withhold ownership until inspection finishes, while keeping
+            // the creation stamp recoverable if this process exits.
+            r.inspecting.insert(stamp.clone());
+            drop(r);
+            let actual = self.get(&format!("/containers/{key}/json"));
+            if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
+                let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
+                let mut r = self.receipts.lock().unwrap();
+                r.inspecting.remove(&stamp);
+                r.cancel_pending(&stamp);
+                self.save(&r)?;
+                if !matches!(cleanup, Ok((204 | 404, _))) {
+                    return Err(Error::Engine);
+                }
+                return deny("container image changed during creation");
+            }
+            let mut r = self.receipts.lock().unwrap();
+            r.inspecting.remove(&stamp);
+            r.promote_pending(&stamp, &key);
+            self.save(&r)?;
+            drop(r);
+            if !sources.is_empty() {
+                let _ = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Commit, Vec::new());
+            }
+            return Ok(result);
         }
         if result.0 == 201 {
             if let Some((key, stamp)) = volume {
@@ -640,17 +656,27 @@ impl Proxy {
                 r.execs.insert(exec_id, key);
             } else if path == "/networks/create" {
                 r.networks.insert(id(&result.1)?);
-            } else {
-                let id = id(&result.1)?;
-                if !sources.is_empty() {
-                    r.host_binds.insert(id.clone(), sources);
-                    r.host_bind_stamps.insert(id.clone(), stamp);
-                }
-                r.containers.insert(id);
             }
             self.save(&r)?;
         }
         Ok(result)
+    }
+
+    fn reprepare_create(
+        &self,
+        req: &Request,
+        r: &Receipts,
+        backend: Option<host_bind::Backend>,
+        resolved: &[host_bind::Resolved],
+        stamp: &str,
+    ) -> Result<model::Create> {
+        let mut fresh: model::Create = parse(&req.body)?;
+        let mut risks = fresh.prepare(self, r)?;
+        if let Some(backend) = backend {
+            fresh.rewrite_host_binds(backend, resolved, &mut risks)?;
+        }
+        fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.into());
+        Ok(fresh)
     }
 
     fn release_bind(&self, stamp: &str) -> Result<bool> {
@@ -671,6 +697,12 @@ impl Proxy {
                 break;
             }
         }
+    }
+
+    pub(crate) fn missing_bind_receipts(&self, mut ids: Vec<String>) -> Option<Vec<String>> {
+        let r = self.receipts.try_lock().ok()?;
+        ids.retain(|id| !r.pending.contains(id) && !r.host_bind_stamps.values().any(|stamp| stamp == id));
+        Some(ids)
     }
 
     fn verify_binds(&self, sources: &[host_bind::Source]) -> Result<()> {
@@ -956,6 +988,15 @@ impl Receipts {
         }
         self.forget_pending(stamp);
     }
+
+    fn promote_pending(&mut self, stamp: &str, key: &str) {
+        if let Some(binds) = self.pending_binds.remove(stamp) {
+            self.host_binds.insert(key.into(), binds);
+            self.host_bind_stamps.insert(key.into(), stamp.into());
+        }
+        self.forget_pending(stamp);
+        self.containers.insert(key.into());
+    }
     // Only run after a complete, successful list and stamp recovery.
     fn expire(&mut self, time: u64) -> bool {
         let mut changed = false;
@@ -965,7 +1006,7 @@ impl Receipts {
                 changed = true;
                 time
             });
-            time.saturating_sub(*at) < GRACE
+            self.inspecting.contains(key) || time.saturating_sub(*at) < GRACE
         });
         self.pending_at.retain(|key, _| self.pending.contains(key));
         self.pending_images.retain(|key, _| self.pending.contains(key));
@@ -1008,15 +1049,10 @@ impl Receipts {
             && labels[OWNER] == self.environment
             && let Some(stamp) = labels[STAMP].as_str()
             && self.pending_images.get(stamp).is_none_or(|expected| Some(expected.as_str()) == image)
-            && self.pending.remove(stamp)
+            && self.pending.contains(stamp)
+            && !self.inspecting.contains(stamp)
         {
-            self.pending_at.remove(stamp);
-            self.pending_images.remove(stamp);
-            if let Some(binds) = self.pending_binds.remove(stamp) {
-                self.host_binds.insert(key.into(), binds);
-                self.host_bind_stamps.insert(key.into(), stamp.into());
-            }
-            self.containers.insert(key.to_owned());
+            self.promote_pending(stamp, key);
             return true;
         }
         false
@@ -1249,8 +1285,10 @@ mod tests {
         let image = format!("sha256:{}", "a".repeat(64));
         std::thread::scope(|s| {
             s.spawn(|| {
-                for (status, reply) in
+                for (i, (status, reply)) in
                     [(200, json!({"Id":image,"Config":null})), (201, json!({"Id":key})), (200, json!({"Id":key,"Image":image}))]
+                        .into_iter()
+                        .enumerate()
                 {
                     let mut reader = Reader::new(listener.accept().unwrap().0);
                     let mut head = String::new();
@@ -1259,8 +1297,18 @@ mod tests {
                     }
                     if status == 200 {
                         assert!(head.starts_with("GET "));
-                        let state = proxy.receipts.try_lock().unwrap();
-                        assert!(state.pending.is_empty() && state.containers.is_empty());
+                        let mut state = proxy.receipts.try_lock().unwrap();
+                        assert!(state.containers.is_empty());
+                        if i == 2 {
+                            let stamp = state.pending.first().unwrap().clone();
+                            assert!(!state.recover(&key, &json!({OWNER:"guest",STAMP:stamp}), Some(&image)));
+                            proxy.save(&state).unwrap();
+                            let mut after_exit: Receipts = strict(&fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
+                            assert!(after_exit.containers.is_empty());
+                            assert!(after_exit.recover(&key, &json!({OWNER:"guest",STAMP:stamp}), Some(&image)));
+                        } else {
+                            assert!(state.pending.is_empty());
+                        }
                     } else {
                         let size = head.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap().parse::<usize>().unwrap();
                         reader.read_exact(&mut vec![0; size]).unwrap();

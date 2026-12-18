@@ -1162,7 +1162,7 @@ fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
         control.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
         let serve = scope.spawn(|| {
             // SAFETY: geteuid has no preconditions or side effects.
-            p.control.serve(sidecar, unsafe { libc::geteuid() }).unwrap();
+            p.control.serve_with_receipts(sidecar, unsafe { libc::geteuid() }, |ids| p.missing_bind_receipts(ids)).unwrap();
         });
         let client =
             scope.spawn(|| run(&p, "POST", "/containers/create", br#"{"Image":"i","HostConfig":{"Binds":["E:/junction:/fixtures:ro"]}}"#));
@@ -1187,6 +1187,10 @@ fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
             assert_eq!(probe["environment"], "guest");
             assert_eq!(probe["action"], action);
             assert_eq!(&probe["id"], check_id.get_or_insert_with(|| probe["id"].clone()));
+            let absent = "0".repeat(32);
+            let lookup = call(json!({"op":"bind_missing","ids":[probe["id"],absent]}));
+            let expected = if action == "check" { json!([probe["id"], absent]) } else { json!([absent]) };
+            assert_eq!(lookup["missing"], expected);
             let resolved = if action == "commit" {
                 assert_eq!(probe["binds"], json!([]));
                 json!([])

@@ -11,3 +11,5 @@
 - Writable Windows binds cannot overlap other host binds in Luna's
   environments. Docker start and restart requests recheck the original
   sources. Recreate containers whose host binds lack identity receipts.
+- An incompatible sidecar stops serving Docker requests even when Luna
+  cannot load its replacement.

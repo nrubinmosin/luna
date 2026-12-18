@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const DESCRIPTION_PREFIX: &str = "Windows path ";
-pub const CONTROL_REVISION: u32 = 2;
+pub const CONTROL_REVISION: u32 = 3;
 pub const WORKLOAD: &str = "io.github.nrubinmosin.luna.workload";
 pub const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
 pub const RESERVATION_GRACE_SECS: u64 = 600;

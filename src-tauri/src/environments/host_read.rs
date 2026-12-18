@@ -1,11 +1,14 @@
 use super::{
-    driver::lifecycle::fingerprint,
+    driver::{
+        lifecycle::fingerprint,
+        sidecar::{bind_inventory, BindContainer},
+    },
     store::{BindReservation, BindReservations, Entry, Grants, Store},
     EnvironmentId,
 };
 use crate::{desktop::volume, held::Dir};
 use luna_docker_proxy::host_bind::{self, Action, Bind, Probe, Resolved, Source};
-use serde_json::Value;
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -25,13 +28,24 @@ const TOO_LARGE: &str = "Luna could not check all entries in the Windows folder.
 
 static ADMISSION: Mutex<()> = Mutex::new(());
 
-pub(super) fn probe(entry: &Entry, probe: &Probe) -> Result<Vec<Resolved>, String> {
+#[derive(Debug)]
+pub(super) struct ProbeFailure {
+    pub blocked_by: Option<String>,
+}
+
+impl From<String> for ProbeFailure {
+    fn from(_: String) -> Self {
+        Self { blocked_by: None }
+    }
+}
+
+pub(super) fn probe(entry: &Entry, probe: &Probe) -> Result<Vec<Resolved>, ProbeFailure> {
     let root = crate::paths::data_dir();
     if matches!(probe.action, Action::Commit | Action::Release) {
         let _admission = ADMISSION.lock().unwrap();
         let mut rows = Store::bind_reservations(&root)?;
         if let Some(row) = rows.get_mut(&probe.id).filter(|row| owns_reservation(entry, row)) {
-            if probe.action == Action::Commit || in_inventory(&probe.id, row, &super::driver::sidecar::bind_inventory(entry)?) {
+            if probe.action == Action::Commit || in_inventory(&probe.id, row, &bind_inventory(entry)?) {
                 row.observed = true;
             } else {
                 rows.remove(&probe.id);
@@ -51,7 +65,7 @@ pub(super) fn probe(entry: &Entry, probe: &Probe) -> Result<Vec<Resolved>, Strin
     let result = probe.binds.iter().map(|bind| policy.resolve(bind, &identities)).collect::<Result<Vec<_>, _>>()?;
     if probe.action == Action::Reserve {
         let _admission = ADMISSION.lock().unwrap();
-        let inventory = super::driver::sidecar::bind_inventory(entry)?;
+        let inventory = bind_inventory(entry)?;
         let sources = result.iter().map(|bind| bind.source.clone()).collect::<Vec<_>>();
         let mut rows = Store::bind_reservations(&root)?;
         let entries = Store::snapshot(&root)?;
@@ -70,8 +84,54 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn in_inventory(id: &str, row: &BindReservation, inventory: &[(Value, Value)]) -> bool {
-    inventory.iter().any(|(labels, _)| labels[host_bind::STAMP] == id && labels[host_bind::WORKLOAD] == row.environment)
+fn in_inventory(id: &str, row: &BindReservation, inventory: &[BindContainer]) -> bool {
+    inventory.iter().any(|c| c.labels[host_bind::STAMP] == id && c.labels[host_bind::WORKLOAD] == row.environment)
+}
+
+fn expired(row: &BindReservation, time: u64) -> bool {
+    time.saturating_sub(row.created) >= host_bind::RESERVATION_GRACE_SECS
+}
+
+pub(super) fn reconcile(
+    entry: &Entry,
+    mut missing: impl FnMut(&[String]) -> Result<Vec<String>, String>,
+    current: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    let root = crate::paths::data_dir();
+    let time = now();
+    let candidates = Store::bind_reservations(&root)?
+        .into_iter()
+        .filter_map(|(id, row)| (owns_reservation(entry, &row) && expired(&row, time) && !row.observed).then_some(id))
+        .collect::<Vec<_>>();
+    let mut absent = BTreeSet::new();
+    for batch in candidates.chunks(64) {
+        let ids = missing(batch)?;
+        if ids.len() > batch.len() || ids.iter().any(|id| !batch.contains(id)) {
+            return Err(UNVERIFIED.into());
+        }
+        absent.extend(ids);
+    }
+    if absent.is_empty() {
+        return Ok(());
+    }
+    let _admission = ADMISSION.lock().unwrap();
+    if !current()? {
+        return Ok(());
+    }
+    let inventory = bind_inventory(entry)?;
+    let mut rows = Store::bind_reservations(&root)?;
+    if retire_missing(&mut rows, entry, time, &absent, &inventory) {
+        Store::write_bind_reservations(&root, rows)?;
+    }
+    Ok(())
+}
+
+fn retire_missing(rows: &mut BindReservations, entry: &Entry, time: u64, absent: &BTreeSet<String>, inventory: &[BindContainer]) -> bool {
+    let before = rows.len();
+    rows.retain(|id, row| {
+        !absent.contains(id) || !owns_reservation(entry, row) || !expired(row, time) || row.observed || in_inventory(id, row, inventory)
+    });
+    rows.len() != before
 }
 
 fn reserve(
@@ -79,16 +139,16 @@ fn reserve(
     entry: &Entry,
     id: &str,
     sources: Vec<Source>,
-    inventory: &[(Value, Value)],
+    inventory: &[BindContainer],
     removed: impl Fn(&str) -> bool,
     time: u64,
-) -> Result<(), String> {
+) -> Result<(), ProbeFailure> {
     let engine = &entry.record.engine_id;
     rows.retain(|id, row| {
         if &row.engine == engine {
             let present = in_inventory(id, row, inventory);
             // Removing the environment can destroy the sidecar's release queue.
-            let expired = time.saturating_sub(row.created) >= host_bind::RESERVATION_GRACE_SECS && removed(&row.environment);
+            let expired = expired(row, time) && removed(&row.environment);
             if !present && (row.observed || expired) {
                 return false;
             }
@@ -96,36 +156,38 @@ fn reserve(
         }
         true
     });
-    let refused = "The host bind overlaps writable host access.";
+    let refused = || ProbeFailure { blocked_by: None };
     for (i, source) in sources.iter().enumerate() {
         let existing = rows.values().filter(|row| &row.engine == engine).flat_map(|row| &row.sources);
         if sources[..i].iter().chain(existing).any(|old| host_bind::overlaps(source, old)) {
-            return Err(refused.into());
+            return Err(refused());
         }
     }
-    for (labels, mounts) in inventory {
-        if labels[host_bind::STAMP]
+    for container in inventory {
+        if container.labels[host_bind::STAMP]
             .as_str()
             .and_then(|id| rows.get(id))
-            .is_some_and(|row| &row.engine == engine && labels[host_bind::WORKLOAD] == row.environment)
+            .is_some_and(|row| &row.engine == engine && container.labels[host_bind::WORKLOAD] == row.environment)
         {
             continue;
         }
-        for mount in mounts.as_array().ok_or(UNVERIFIED)?.iter().filter(|mount| mount["Type"] == "bind") {
-            let read_only = !mount["RW"].as_bool().ok_or(UNVERIFIED)?;
+        let blocked = || ProbeFailure { blocked_by: Some(container.id.clone()) };
+        for mount in container.mounts.as_array().ok_or_else(blocked)?.iter().filter(|mount| mount["Type"] == "bind") {
+            let read_only = !mount["RW"].as_bool().ok_or_else(blocked)?;
             if read_only && sources.iter().all(|source| source.read_only) {
                 continue;
             }
-            let text = mount["Source"].as_str().and_then(host_bind::windows_source).ok_or(UNVERIFIED)?;
-            let file = open(Path::new(&text)).map_err(|_| UNVERIFIED)?;
-            let old = identity(&final_path(&file.file)?, &file, read_only)?;
+            let text = mount["Source"].as_str().and_then(host_bind::windows_source).ok_or_else(blocked)?;
+            let file = open(Path::new(&text)).map_err(|_| blocked())?;
+            let path = final_path(&file.file).map_err(|_| blocked())?;
+            let old = identity(&path, &file, read_only).map_err(|_| blocked())?;
             if sources.iter().any(|source| host_bind::overlaps(source, &old)) {
-                return Err(refused.into());
+                return Err(refused());
             }
         }
     }
     if rows.contains_key(id) {
-        return Err(UNVERIFIED.into());
+        return Err(refused());
     }
     rows.insert(
         id.into(),
@@ -630,9 +692,49 @@ mod tests {
         let removed = |id: &str| id == a.record.id.as_str();
         let grace = host_bind::RESERVATION_GRACE_SECS;
         assert!(reserve(&mut rows, &b, "second", vec![source.clone()], &[], removed, grace).is_err());
-        let started = [(serde_json::json!({(host_bind::STAMP):"first",(host_bind::WORKLOAD):a.record.id}), serde_json::json!([]))];
+        let started = [BindContainer {
+            id: "c".repeat(64),
+            labels: serde_json::json!({(host_bind::STAMP):"first",(host_bind::WORKLOAD):a.record.id}),
+            mounts: serde_json::json!([]),
+        }];
         assert!(reserve(&mut rows, &b, "second", vec![source.clone()], &started, removed, grace + 1).is_err());
         reserve(&mut rows, &b, "second", vec![source], &[], removed, grace + 1).unwrap();
         assert!(!rows.contains_key("first"));
+    }
+
+    #[test]
+    fn host_read_reconciles_old_missing_receipts_for_only_the_current_sidecar() {
+        let a = super::super::driver::test_creation_entry("first");
+        let mut b = super::super::driver::test_creation_entry("second");
+        b.record.engine_id = a.record.engine_id.clone();
+        let mut rows = BindReservations::new();
+        for (i, id, entry, created) in
+            [(1, "missing", &a, 1), (2, "present", &a, 1), (3, "pending", &a, 1), (4, "young", &a, 2), (5, "foreign", &b, 1)]
+        {
+            let source = Source { path: format!(r"E:\folder{i}"), identity: i.to_string(), parents: vec![], read_only: true };
+            reserve(&mut rows, entry, id, vec![source], &[], |_| false, created).unwrap();
+        }
+        let present = [BindContainer {
+            id: "c".repeat(64),
+            labels: serde_json::json!({(host_bind::STAMP):"present",(host_bind::WORKLOAD):a.record.id}),
+            mounts: serde_json::json!([]),
+        }];
+        let absent = ["missing", "present", "young", "foreign"].into_iter().map(str::to_owned).collect();
+        assert!(retire_missing(&mut rows, &a, host_bind::RESERVATION_GRACE_SECS + 1, &absent, &present));
+        assert_eq!(rows.keys().map(String::as_str).collect::<Vec<_>>(), ["foreign", "pending", "present", "young"]);
+    }
+
+    #[test]
+    fn host_read_names_the_container_with_an_unverifiable_existing_bind() {
+        let entry = super::super::driver::test_creation_entry("test");
+        let id = "c".repeat(64);
+        let inventory = [BindContainer {
+            id: id.clone(),
+            labels: serde_json::json!({}),
+            mounts: serde_json::json!([{"Type":"bind","Source":"/unmapped","RW":true}]),
+        }];
+        let source = Source { path: r"E:\test".into(), identity: "fixture".into(), parents: vec![], read_only: true };
+        let failure = reserve(&mut BindReservations::new(), &entry, "new", vec![source], &inventory, |_| false, 1).unwrap_err();
+        assert_eq!(failure.blocked_by, Some(id));
     }
 }
