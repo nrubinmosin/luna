@@ -1510,9 +1510,12 @@ policy. Review local grants after the recovery warning.
 the planned ADR-0040 controls, residual risks include operator-approved
 exceptions, engine or kernel bugs, services at `host.docker.internal`,
 engine denial of service, shared image-cache poisoning, BuildKit
-`type=cache` mounts shared across workloads, ports published on all
-interfaces and workloads
-returning under restart policies. The driver checks for a listener on
+`type=cache` mounts shared across workloads, ports a workload published
+on all interfaces before ADR-0043 (new ones go to loopback, and other
+addresses are held), workloads returning under restart policies, a
+container sharing an owned container's network that the daemon restarts
+without the proxy rechecking the target, and foreign names that stay
+taken, so a create under one shows that it exists. The driver checks for a listener on
 TCP 2375 at startup. Independent engine clients
 still control the resources and can race management operations (B8).
 BuildKit access to the default bridge is an accepted risk pending

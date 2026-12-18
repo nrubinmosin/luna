@@ -146,6 +146,12 @@ and Settings for the host-read list and the path resolution.
   on it can reach the environment's container.
 - **Reads can leave the machine.** A granted folder is readable by every
   session in that environment, and the environment has internet access.
+- **Foreign names stay taken.** Creating a volume or container under a
+  name another client holds fails, which shows that the name exists.
+- **Older bindings and daemon restarts.** Containers created before this
+  decision keep their port bindings until they are recreated. A container
+  that shares an owned container's network and is restarted by the daemon
+  under a restart policy is not rechecked by the proxy.
 - **Loopback inside the guest.** `127.0.0.1` in the guest is the guest's
   own loopback, so tooling that dials it needs `host.docker.internal`. A
   forwarder inside the guest would be separate work.
