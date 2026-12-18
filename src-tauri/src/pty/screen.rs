@@ -1661,9 +1661,18 @@ mod tests {
 
     #[test]
     fn codex_0178_reads_the_padded_composer_through_blank_lines() {
-        let padding = format!("\x1b[48;5;237m{}\x1b[m", " ".repeat(72));
+        // The fill as 256-color and as 24-bit, which Codex may paint once
+        // COLORTERM says the terminal has it: the reader compares cells.
+        for bg in ["48;5;237", "48;2;58;58;58"] {
+            padded_composer_through_blank_lines(bg);
+        }
+    }
+
+    fn padded_composer_through_blank_lines(bg: &str) {
+        let padding = format!("\x1b[{bg}m{}\x1b[m", " ".repeat(72));
+        let second = format!("\x1b[{bg}m  second\x1b[m");
         let read = |input: &str, cursor| {
-            let prompt = format!("\x1b[48;5;237;1m›\x1b[22m {input}\x1b[m");
+            let prompt = format!("\x1b[{bg};1m›\x1b[22m {input}\x1b[m");
             let bytes = drawn(
                 &[
                     (1, 1, "\x1b[?1049h"),
@@ -1671,7 +1680,7 @@ mod tests {
                     (15, 1, &padding),
                     (16, 1, &prompt),
                     (17, 1, &padding),
-                    (18, 1, "\x1b[48;5;237m  second\x1b[m"),
+                    (18, 1, &second),
                     (19, 1, &padding),
                     (20, 3, "GPT-6.3-Astra low · C:\\src"),
                     (21, 3, "← for agents · ? for shortcuts"),
