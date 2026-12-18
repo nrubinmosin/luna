@@ -491,12 +491,15 @@ fn container_network_forwards_owned_target_as_full_id() {
         assert!(reply.starts_with("HTTP/1.1 201"), "{reply}");
     }
     let requests = engine.join().unwrap();
-    for (key, requests) in keys.into_iter().zip(requests[3..].chunks_exact(5)) {
+    let (creates, remainder) = requests[3..].as_chunks::<5>();
+    assert!(remainder.is_empty());
+    assert_eq!(creates.len(), keys.len());
+    for (key, [initial, _, recheck, create, _]) in keys.into_iter().zip(creates) {
         let lookup = format!("GET /v1.45/containers/{key}/json ");
-        assert!(requests[0].starts_with(&lookup));
-        assert!(requests[2].starts_with(&lookup));
-        assert!(requests[3].starts_with("POST /v1.45/containers/create "));
-        let (_, body) = requests[3].split_once("\r\n\r\n").unwrap();
+        assert!(initial.starts_with(&lookup));
+        assert!(recheck.starts_with(&lookup));
+        assert!(create.starts_with("POST /v1.45/containers/create "));
+        let (_, body) = create.split_once("\r\n\r\n").unwrap();
         let body: Value = serde_json::from_str(body).unwrap();
         assert_eq!(body["HostConfig"]["NetworkMode"], format!("container:{donor}"));
     }
