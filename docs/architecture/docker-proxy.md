@@ -188,6 +188,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Work bind, filtered socket bind | Rewrite |
 | Root, engine socket ancestors, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, Docker and Desktop containerd storage, `/mnt` root, `/mnt/wsl` subtree, `/mnt/host`, `/host_mnt` and drive roots, other docker.sock paths | Refuse. Noncanonical paths also fail closed |
 | Other absolute host bind | Hold with Windows folder or Docker VM path, destination and read-only or read-write access |
+| Port binding with a missing, empty or wildcard host address | Rewrite to `127.0.0.1`. Preserve explicit loopback addresses and host port choices |
+| Port binding on any remaining host address | Hold with the host address, host port and container port |
 | Privileged create or exec, added capabilities, devices, device requests or cgroup rules, custom runtime, host namespaces, security options beyond no-new-privileges | Hold |
 | Classic tags, image exporter names, pull and tag destinations | Allow free names and matching receipts only |
 | Image tag source, untag or delete | Require ownership. Refuse force and disable parent pruning |
@@ -220,9 +222,21 @@ or defeat read-only mounts. The proxy refuses unknown
 options and foreign targets. Layout 2 installs no Docker guard hook for
 either CLI, including chat, helper and login paths. Only the proxy asks in
 Luna. Provider permissions and This PC behavior are unchanged. Docker
-errors name the refused operation, reason and a safer alternative. As in ordinary Docker Desktop use, a
-PortBindings entry on `0.0.0.0` may expose a service on all interfaces.
+errors name the refused operation, reason and a safer alternative.
 Restart policies can bring workloads back without another approval.
+
+`PublishAllPorts` becomes explicit loopback bindings with ephemeral host
+ports. The proxy uses both the request's `ExposedPorts` and the inspected
+image's exposed ports, preserving explicit mappings. From inside the
+environment, use `host.docker.internal:<port>` to reach a published port.
+
+Luna 0.29.0 forwarded `0.0.0.0` unchanged. The issue #211 report contains
+only the masked engine error. On Docker Desktop Engine 29.10.2 using API
+v1.45, a wildcard binding on a free port succeeded. A second container on
+the same fixed wildcard port was created, then failed at start with
+`port is already allocated`. The proxy masks that engine error as
+`engine request failed`. The original request's host port and raw engine
+error were unavailable, so the cause of that specific failure is unknown.
 
 ## Builds and images
 

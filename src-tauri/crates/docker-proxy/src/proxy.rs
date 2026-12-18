@@ -311,7 +311,7 @@ impl Proxy {
         let mut path = req.path.clone();
         let mut details = Details::default();
         let stamp = format!("{:032x}", super::control::random()?);
-        let body = match req.path.as_str() {
+        let mut body = match req.path.as_str() {
             "/containers/create" => {
                 req.check(&["name", "platform"], true, false)?;
                 if let Some(key) = req.param("name") {
@@ -419,12 +419,14 @@ impl Proxy {
         }
         // Persist a single-use creation stamp before sending. A timeout
         // can lose the response even though the engine created the object.
-        if let Some(image) = &expected_image {
+        if let Some((image, image_ports)) = &expected_image {
             if r.pending.len() >= MAX_PENDING {
                 return deny("too many pending creates");
             }
-            let prepared: model::Create = serde_json::from_value(body.clone())?;
+            let mut prepared: model::Create = serde_json::from_value(body)?;
+            prepared.publish_all_ports(image_ports)?;
             prepared.materialize(self, &mut r)?;
+            body = serde_json::to_value(prepared)?;
             r.pending_images.insert(stamp.clone(), image.clone());
             r.pending.insert(stamp.clone());
             r.pending_at.insert(stamp.clone(), now());
@@ -434,7 +436,7 @@ impl Proxy {
             return deny("too many pending execs");
         }
         let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
-        if let Some(expected) = expected_image
+        if let Some((expected, _)) = expected_image
             && result.0 < 500
         {
             r.pending.remove(&stamp);

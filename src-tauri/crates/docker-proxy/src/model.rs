@@ -8,7 +8,8 @@ use super::{
 use rustix::fs::{FileType, Mode, OFlags, fstat, mkdirat, open, openat};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::path::Path;
 
 type Map<T> = BTreeMap<String, T>;
@@ -84,6 +85,7 @@ object!(Log {
     Config: Map<String>
 });
 object!(Port { HostIp: String, HostPort: String });
+const LOOPBACK: &str = "127.0.0.1";
 object!(Limit { Name: String, Soft: i64, Hard: i64 });
 object!(Device { PathOnHost: String, PathInContainer: String, CgroupPermissions: String });
 object!(Request {
@@ -454,6 +456,19 @@ impl Mount {
 }
 
 impl Host {
+    fn prepare_ports(&mut self, risks: &mut Strings) {
+        for (port, bindings) in self.PortBindings.iter_mut().flatten() {
+            for binding in bindings.iter_mut().flatten() {
+                let ip = text(&binding.HostIp);
+                match ip {
+                    "" | "0.0.0.0" | "::" => binding.HostIp = Some(LOOPBACK.into()),
+                    ip if ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) => (),
+                    ip => risks.push(format!("Publish container port {port:?} on host address {ip:?}, port {:?}", text(&binding.HostPort))),
+                }
+            }
+        }
+    }
+
     fn risks(&self) -> Result<Strings> {
         if self.OomScoreAdj.unwrap_or(0) < 0
             || self.Ulimits.iter().flatten().any(|limit| {
@@ -557,6 +572,38 @@ impl Host {
 }
 
 impl Create {
+    pub fn publish_all_ports(&mut self, image_ports: &Value) -> Result<()> {
+        let host = self.HostConfig.get_or_insert_default();
+        if host.PublishAllPorts != Some(true) {
+            return Ok(());
+        }
+        host.PublishAllPorts = Some(false);
+        let image_ports = if image_ports.is_null() { None } else { Some(image_ports.as_object().ok_or(Error::Engine)?) };
+        let bindings = host.PortBindings.get_or_insert_default();
+        // Moby treats bare ports and case variants of the same protocol as
+        // aliases. Preserve existing mappings for those ports.
+        let key = |port: &str| {
+            let (number, protocol) = port.split_once('/').unwrap_or((port, ""));
+            let protocol = if protocol.is_empty() { "tcp" } else { protocol };
+            (number.trim_start_matches('0').to_owned(), protocol.to_lowercase())
+        };
+        let mut mapped: BTreeSet<_> = bindings.keys().map(|port| key(port)).collect();
+        let exposed = self.ExposedPorts.iter().flat_map(|ports| ports.keys()).chain(image_ports.into_iter().flat_map(|ports| ports.keys()));
+        for port in exposed {
+            if mapped.insert(key(port)) {
+                bindings.insert(port.clone(), None);
+            }
+        }
+        // With PublishAllPorts set, Moby also auto-publishes empty bindings.
+        for binding in bindings.values_mut() {
+            let entries = binding.get_or_insert_default();
+            if entries.is_empty() {
+                entries.push(Port { HostIp: Some(LOOPBACK.into()), HostPort: Some(String::new()) });
+            }
+        }
+        Ok(())
+    }
+
     // Only the final, approved request may alter work. At this point
     // subpaths can only have come from our work bind rewrite.
     pub fn materialize(&self, proxy: &Proxy, receipts: &mut Receipts) -> Result<()> {
@@ -586,6 +633,7 @@ impl Create {
             }
         }
         let mut risks = host.risks()?;
+        host.prepare_ports(&mut risks);
         let mut mounts = host.Mounts.take().unwrap_or_default();
         for bind in host.Binds.take().unwrap_or_default() {
             mounts.push(Mount::short(&bind)?)

@@ -307,6 +307,12 @@ Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
+Docker publishes ports on host loopback by default. An empty host address,
+`0.0.0.0`, `::`, and automatic publication with `-P` use `127.0.0.1`.
+Publishing on a non-loopback address opens **Review held Docker request**.
+From inside the environment, reach published services at
+`host.docker.internal:<port>`. The guest's `127.0.0.1` belongs to the guest.
+
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
 under that folder. The rest of /home/agent is private. Other host paths
