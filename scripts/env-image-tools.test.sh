@@ -99,6 +99,13 @@ go version
 cargo clippy --version
 docker buildx version
 docker compose version
+git lfs version
+test "$(git config --system filter.lfs.required)" = true
+test "$(git config --system filter.lfs.process)" = "git-lfs filter-process"
+test "$(git config --system init.defaultBranch)" = master
+for host in github.com gist.github.com; do
+    test "$(git config --get-urlmatch credential.helper "https://$host")" = "!/usr/local/bin/gh auth git-credential"
+done
 
 work=$(mktemp -d "$PWD/tools.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
