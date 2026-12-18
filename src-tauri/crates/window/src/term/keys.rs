@@ -39,6 +39,10 @@ pub struct Modes {
     pub app_keypad: bool,
     /// LNM (CSI 20 h): Enter sends CR LF.
     pub newline: bool,
+    /// The program reads keys through a Windows console (ConPTY), which
+    /// turns BS into a Ctrl+Backspace key event; a Unix program sees BS as
+    /// a plain Backspace or Ctrl+H.
+    pub windows_console: bool,
 }
 
 /// One key press as gpui reports it: `key` is gpui's key name ("a", "enter",
@@ -170,8 +174,11 @@ fn named(key: &str, m: Mods, modes: Modes) -> Option<Vec<u8>> {
         "enter" => with_alt(m, if modes.newline { b"\r\n" } else { b"\r" }),
         "tab" if m.shift => csi("", 'Z'),
         "tab" => with_alt(m, b"\t"),
-        // DEL, as xterm and every modern terminal send; Ctrl+Backspace is BS.
-        "backspace" if m.ctrl => with_alt(m, b"\x08"),
+        // DEL, as xterm and every modern terminal send. Ctrl+Backspace is BS
+        // to a Windows console, which makes it the key again; elsewhere it
+        // is Alt+Backspace's ESC DEL, the word deletion a Unix CLI knows.
+        "backspace" if m.ctrl && modes.windows_console => with_alt(m, b"\x08"),
+        "backspace" if m.ctrl => b"\x1b\x7f".to_vec(),
         "backspace" => with_alt(m, b"\x7f"),
         "escape" => with_alt(m, b"\x1b"),
         "space" if m.ctrl => with_alt(m, b"\x00"),
@@ -302,8 +309,14 @@ mod tests {
         assert_eq!(key("tab", Mods::NONE), s(b"\t"));
         assert_eq!(key("tab", SHIFT), s(b"\x1b[Z"));
         assert_eq!(key("backspace", Mods::NONE), s(b"\x7f"));
-        assert_eq!(key("backspace", CTRL), s(b"\x08"));
         assert_eq!(key("backspace", ALT), s(b"\x1b\x7f"));
+        // Ctrl+Backspace deletes a word: BS to a Windows console, ESC DEL
+        // to a Unix program (a Docker environment, a Linux or macOS host).
+        let console = Modes { windows_console: true, ..Default::default() };
+        assert_eq!(enc("backspace", None, CTRL, console), s(b"\x08"));
+        assert_eq!(enc("backspace", None, CTRL_ALT, console), s(b"\x1b\x08"));
+        assert_eq!(key("backspace", CTRL), s(b"\x1b\x7f"));
+        assert_eq!(key("backspace", CTRL_ALT), s(b"\x1b\x7f"));
         assert_eq!(key("escape", Mods::NONE), s(b"\x1b"));
         assert_eq!(key("space", CTRL), s(b"\x00"));
         assert_eq!(key("space", ALT), s(b"\x1b "));
