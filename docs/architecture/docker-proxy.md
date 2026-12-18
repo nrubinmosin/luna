@@ -141,6 +141,14 @@ and engine labels and acts by full ID. Targeted calls release the lock after res
 so even a long stop can overlap unrelated operations. Volume calls
 stay serialized because Docker volumes have only a name. They must match a random creation stamp in addition to the
 owner. The private file `/private/receipts.json` is replaced atomically.
+
+Forced volume removal returns HTTP 204 for a missing or foreign volume.
+A name without a receipt is handled locally. A name with a receipt still
+requires an engine inspection to verify the creation stamp before a
+delete can be forwarded. The engine's error status for an owned volume,
+such as 409 when it is in use, is preserved. Removal without force returns
+404 for a missing or foreign volume.
+
 Before each container create, persist the expected image ID and a random
 pending stamp. Include the stamp in the labels. If the reply is lost, a
 matching list or event can consume the stamp once and recover the full

@@ -613,7 +613,16 @@ impl Proxy {
             }
             ("volumes", "GET" | "DELETE", []) => {
                 req.check(&["force"], false, false)?;
-                self.volume(key, &r)?;
+                // Docker's form booleans treat any other nonempty value as true.
+                let force = req.param("force").unwrap_or_default().trim().to_ascii_lowercase();
+                match self.volume(key, &r) {
+                    // Keep missing and foreign volumes indistinguishable.
+                    Err(Error::Missing) if method == "DELETE" && !matches!(force.as_str(), "" | "0" | "no" | "false" | "none") => {
+                        drop(r);
+                        return output(client, (204, Value::Null));
+                    }
+                    result => result?,
+                };
                 key.to_string()
             }
             ("networks", "GET" | "DELETE", []) => {

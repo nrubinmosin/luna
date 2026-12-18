@@ -307,6 +307,9 @@ Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
+`docker volume rm -f` succeeds if the volume is missing or outside the
+environment. Removing an environment volume that is in use still fails.
+
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
 under that folder. The rest of /home/agent is private. Other host paths
