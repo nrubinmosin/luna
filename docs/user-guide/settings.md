@@ -309,6 +309,8 @@ classic build can silently replace a shared base tag another client uses.
 
 `docker volume rm -f` succeeds if the volume is missing or outside the
 environment. Removing an environment volume that is in use still fails.
+On a Swarm manager, the filtered socket refuses to delete owned volumes
+or prune volumes.
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths

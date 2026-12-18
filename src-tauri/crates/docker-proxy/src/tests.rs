@@ -76,6 +76,7 @@ fn info_includes_the_compose_event_clock_but_no_host_details() {
     engine["DockerRootDir"] = json!("/var/lib/docker");
     engine["HTTPProxy"] = json!("http://private.example");
     engine["Containers"] = json!(17);
+    engine["Swarm"] = json!({"ControlAvailable":true});
     let server = fake(root.path(), vec![(200, engine)]);
     let reply = run(&p, "GET", "/info", &[]);
     let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
@@ -133,14 +134,18 @@ fn volume_remove_force_keeps_owned_volume_conflicts() {
     std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
     let p = proxy(root.path());
     let owned = json!({"Name":"owned","Driver":"local","Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"stamp"}});
+    let inactive = json!({"Swarm":{"LocalNodeState":"inactive","ControlAvailable":false}});
     let server = fake(
         root.path(),
         vec![
             (200, owned.clone()),
+            (200, inactive.clone()),
             (409, json!({"message":"volume is in use"})),
             (200, owned.clone()),
+            (200, inactive.clone()),
             (502, Value::Null),
             (200, owned),
+            (200, inactive),
             (204, Value::Null),
         ],
     );
@@ -149,10 +154,11 @@ fn volume_remove_force_keeps_owned_volume_conflicts() {
     assert!(run(&p, "DELETE", "/volumes/owned?force=1", &[]).starts_with("HTTP/1.1 502 "));
     assert!(run(&p, "DELETE", "/volumes/owned?force=1", &[]).starts_with("HTTP/1.1 204 "));
     let requests = server.join().unwrap();
-    let (pairs, remainder) = requests.as_chunks::<2>();
+    let (removals, remainder) = requests.as_chunks::<3>();
     assert!(remainder.is_empty());
-    for [inspect, delete] in pairs {
+    for [inspect, info, delete] in removals {
         assert!(inspect.starts_with("GET /v1.45/volumes/owned "));
+        assert!(info.starts_with("GET /v1.45/info "));
         assert!(delete.starts_with("DELETE /v1.45/volumes/owned "));
     }
     assert!(run(&p, "DELETE", "/volumes/owned", &[]).starts_with("HTTP/1.1 404 "));
@@ -165,11 +171,53 @@ fn volume_remove_force_retires_receipt_when_delete_reports_missing() {
     std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
     let p = proxy(root.path());
     let owned = json!({"Name":"gone","Driver":"local","Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"stamp"}});
-    let server = fake(root.path(), vec![(200, owned), (404, Value::Null)]);
+    let inactive = json!({"Swarm":{"LocalNodeState":"inactive","ControlAvailable":false}});
+    let server = fake(root.path(), vec![(200, owned), (200, inactive), (404, Value::Null)]);
     assert!(run(&p, "DELETE", "/volumes/gone?force=1", &[]).starts_with("HTTP/1.1 204 "));
-    assert!(server.join().unwrap()[1].starts_with("DELETE /v1.45/volumes/gone "));
+    assert!(server.join().unwrap()[2].starts_with("DELETE /v1.45/volumes/gone "));
     let p = proxy(root.path());
     assert!(run(&p, "DELETE", "/volumes/gone", &[]).starts_with("HTTP/1.1 404 "));
+}
+
+#[test]
+fn volume_remove_and_prune_refuse_swarm_managers() {
+    let root = tempfile::tempdir().unwrap();
+    let receipts = json!({"environment":"guest","containers":[],"networks":[],"volumes":{"owned":"stamp"},"execs":{}});
+    std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+    let p = proxy(root.path());
+    let owned = json!({"Name":"owned","Driver":"local","Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"stamp"}});
+    let manager = json!({"Swarm":{"LocalNodeState":"active","ControlAvailable":true}});
+    let server =
+        fake(root.path(), vec![(200, owned.clone()), (200, manager.clone()), (200, owned), (200, manager.clone()), (200, manager)]);
+    for (method, path) in [
+        ("DELETE", "/volumes/owned"),
+        ("DELETE", "/volumes/owned?force=1"),
+        ("POST", "/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D"),
+    ] {
+        let reply = run(&p, method, path, &[]);
+        assert!(reply.starts_with("HTTP/1.1 403 ") && reply.contains("volume removal is unavailable on a Swarm manager"), "{reply}");
+    }
+    let requests = server.join().unwrap();
+    for (request, expected) in requests.iter().zip(["/volumes/owned", "/info", "/volumes/owned", "/info", "/info"]) {
+        assert!(request.starts_with(&format!("GET /v1.45{expected} ")), "{request}");
+    }
+}
+
+#[test]
+fn volume_prune_requires_current_swarm_status() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let inactive = json!({"Swarm":{"LocalNodeState":"inactive","ControlAvailable":false}});
+    let server = fake(root.path(), vec![(500, Value::Null), (200, json!({"Swarm":{}})), (200, inactive), (200, json!({"Volumes":[]}))]);
+    let prune = "/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D";
+    for _ in 0..2 {
+        assert!(run(&p, "POST", prune, &[]).starts_with("HTTP/1.1 502 "));
+    }
+    let reply = run(&p, "POST", prune, &[]);
+    assert!(reply.starts_with("HTTP/1.1 200 ") && reply.contains(r#""VolumesDeleted":[]"#), "{reply}");
+    let requests = server.join().unwrap();
+    assert!(requests[..3].iter().all(|request| request.starts_with("GET /v1.45/info ")));
+    assert!(requests[3].starts_with("GET /v1.45/volumes?"));
 }
 
 #[test]
@@ -192,6 +240,8 @@ fn refusal_before_engine() {
     for path in [
         "/plugins",
         "/swarm",
+        "/swarm/init",
+        "/swarm/join",
         "/services",
         "/secrets",
         "/configs",

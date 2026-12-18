@@ -152,6 +152,14 @@ removal or its ownership check retires the receipt. Other engine errors
 after ownership is verified, such as 409 when a volume is in use, still
 fail. Removal without force returns 404 for a missing or foreign volume.
 
+Before a verified volume delete or volume prune, read the engine's `/info`.
+Refuse with 403 if `Swarm.ControlAvailable` is true. On a manager, even an
+unforced volume delete can fall back to a cluster volume after a local miss.
+An unavailable or incomplete status returns 502. An independent host client
+can still change the engine's Swarm role after the check. The proxy refuses
+Swarm API routes, including `/swarm/init` and `/swarm/join`, through its
+route allowlist.
+
 Before each container create, persist the expected image ID and a random
 pending stamp. Include the stamp in the labels. If the reply is lost, a
 matching list or event can consume the stamp once and recover the full

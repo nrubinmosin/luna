@@ -232,6 +232,15 @@ impl Proxy {
     pub fn volume(&self, key: &str, r: &Receipts) -> Result<()> {
         if self.check_volume(key, r)? { Ok(()) } else { not_found() }
     }
+    fn check_volume_removal(&self) -> Result<()> {
+        // On a manager, even an unforced delete can fall back to a Swarm volume after a local miss.
+        let info = self.get("/info").map_err(|_| Error::Engine)?;
+        match info["Swarm"]["ControlAvailable"].as_bool() {
+            Some(false) => Ok(()),
+            Some(true) => deny("volume removal is unavailable on a Swarm manager"),
+            None => Err(Error::Engine),
+        }
+    }
     fn remove_volume(&self, req: &Request, key: &str, r: &mut Receipts) -> Result<(u16, Value)> {
         req.check(&["force"], false, false)?;
         // Docker's form booleans accept any other nonempty value as true.
@@ -239,6 +248,7 @@ impl Proxy {
         let force = !matches!(force.as_str(), "" | "0" | "no" | "false" | "none");
         let mut result = match self.check_volume(key, r) {
             Ok(true) => {
+                self.check_volume_removal()?;
                 // Force makes Moby try a same-named Swarm volume even after local removal succeeds.
                 Response::json(&self.engine, "DELETE", &format!("/volumes/{key}"), &Value::Null)?
             }
@@ -912,6 +922,9 @@ impl Proxy {
             _upload: None,
         };
         let mut r = self.receipts.lock().unwrap();
+        if kind == "volumes" {
+            self.check_volume_removal()?;
+        }
         let data = self.list(&list, &mut r)?;
         let values = if kind == "volumes" { &data["Volumes"] } else { &data };
         let mut removed = Vec::new();
