@@ -515,7 +515,7 @@ proxy's masked `engine request failed` message. On Docker
 VMM with Docker Desktop Engine 29.10.2 and API v1.45, a wildcard binding on a
 free port succeeded. A second container using the same fixed wildcard port
 was created and then failed at start with `port is already allocated`. A port
-collision is the probable cause of the report. The original host port and
+collision is a plausible cause of the report. The original host port and
 raw engine error were unavailable. A separate probe reached a loopback-bound
 port from a sibling container at `host.docker.internal:<port>`. WSL 2 was
 outside the scope of the probes.
