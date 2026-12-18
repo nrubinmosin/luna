@@ -458,14 +458,28 @@ impl Mount {
 impl Host {
     fn prepare_ports(&mut self, risks: &mut Strings) {
         for (port, bindings) in self.PortBindings.iter_mut().flatten() {
-            for binding in bindings.iter_mut().flatten() {
-                let ip = text(&binding.HostIp);
-                match ip {
-                    "" | "0.0.0.0" | "::" => binding.HostIp = Some(LOOPBACK.into()),
-                    ip if ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) => (),
-                    ip => risks.push(format!("Publish container port {port:?} on host address {ip:?}, port {:?}", text(&binding.HostPort))),
+            let Some(bindings) = bindings else { continue };
+            let mut seen = BTreeSet::new();
+            bindings.retain_mut(|binding| {
+                let address = text(&binding.HostIp);
+                let literal = address.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(address);
+                let ip = literal.parse::<IpAddr>().map(|ip| ip.to_canonical());
+                let (address, held) = match ip {
+                    Ok(ip) if ip.is_unspecified() => (LOOPBACK.to_owned(), false),
+                    Ok(ip) if ip.is_loopback() => (ip.to_string(), false),
+                    _ if address.is_empty() => (LOOPBACK.to_owned(), false),
+                    _ => (address.to_owned(), true),
+                };
+                let host_port = text(&binding.HostPort);
+                if !seen.insert((address.clone(), host_port.to_owned())) {
+                    return false;
                 }
-            }
+                if held {
+                    risks.push(format!("Publish container port {port:?} on host address {address:?}, port {host_port:?}"));
+                }
+                binding.HostIp = Some(address);
+                true
+            });
         }
     }
 

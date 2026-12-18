@@ -510,6 +510,17 @@ On Docker Engine 29.10.2, `docker exec --user 1000:1000` inherited group
 `--group-add 1000` kept group 0 on the proxy while the same exec reported
 only group 1000 in `id` and `/proc/self/status`.
 
+Luna 0.29.0 forwarded `0.0.0.0` unchanged. The report contains only the
+proxy's masked `engine request failed` message. On Docker
+VMM with Docker Desktop Engine 29.10.2 and API v1.45, a wildcard binding on a
+free port succeeded. A second container using the same fixed wildcard port
+was created and then failed at start with `port is already allocated`. A port
+collision is the probable cause of the report. The original host port and
+raw engine error were unavailable. A separate probe reached a loopback-bound
+port from a sibling container at `host.docker.internal:<port>`. WSL 2 was
+outside the scope of the probes.
+[#211](https://github.com/nrubinmosin/luna/issues/211)
+
 ### Docker guard hook probe (Windows)
 
 Layout 2 omits the Docker pre-tool hook from both providers. Ordinary

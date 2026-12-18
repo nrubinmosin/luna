@@ -307,11 +307,20 @@ Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
-Docker publishes ports on host loopback by default. An empty host address,
-`0.0.0.0`, `::`, and automatic publication with `-P` use `127.0.0.1`.
+Docker publishes ports on host loopback by default. An empty or unspecified
+host address such as `0.0.0.0` or `::` uses `127.0.0.1`, as does `-P`.
 Publishing on a non-loopback address opens **Review held Docker request**.
-From inside the environment, reach published services at
+Containers created before this policy keep their configured bindings on
+restart. Recreate them to apply the new policy.
+
+On Docker VMM, reach published services from the environment at
 `host.docker.internal:<port>`. The guest's `127.0.0.1` belongs to the guest.
+Access through `host.docker.internal` has yet to be verified on WSL 2.
+For Testcontainers clients that default to the container's gateway for
+mapped ports, set `TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal` in
+the environment running the tests. The override follows the upstream
+guidance and has yet to be verified live in Luna.
+[Testcontainers documentation](https://java.testcontainers.org/supported_docker_environment/continuous_integration/dind_patterns/)
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
