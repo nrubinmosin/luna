@@ -1100,6 +1100,16 @@ at the engine boundary. No guest Docker hook runs. B11 limits a late
 approval to one identical retry from the same Unix identity for ten
 minutes. External engine clients retain the management races above.
 
+**Planned under [ADR-0043](../adr/0043-environments-share-images-not-objects.md).**
+
+| Change | What it adds |
+| --- | --- |
+| Images shared, objects not | An environment runs any image but writes only free or owned names. Requests aimed at objects it did not create are refused, This PC's included: exec, attach, archive, stop, removal, `volumes-from`, `container:` and volume mounts. Exec into a This PC container that binds host files would otherwise write to the host without any bind crossing the proxy. Objects with Luna's labels are refused by label. |
+| Host reads by grant | Read-only binds of folders on the environment's host-read list need no question. Any other host bind is held, and only read-only approvals can be remembered. The Windows host core resolves junctions and links before matching. Drive roots, the profile, Luna's data folder and account folders are refused even inside a granted folder. |
+| Accepted risks | A granted folder's other files, such as `.env`, are readable by every session in that environment, and the environment can send them out over its internet access. |
+| Ports | Publishing goes to loopback by default. A non-loopback address is held. |
+| Clean-up semantics | `volume rm -f` of a missing or foreign volume returns success without reaching the engine. A foreign volume's existence was already hidden. |
+
 The [acceptance case](../testing.md#docker-environment-acceptance) uses one
 throwaway test window, signed test fixtures on a loopback registry, and a
 networkless Compose service. It matches run labels and immutable Docker

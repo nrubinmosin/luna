@@ -330,6 +330,8 @@ deletion.
 - **B15.** Environment sessions reach the engine only through the proxy
   under the refusal and hold rules above. Ordinary Docker, Compose,
   Testcontainers, exec and logs must work.
+  [ADR-0043](0043-environments-share-images-not-objects.md) amends the
+  rules for images, foreign objects, ports and host reads.
 
 ## Consequences
 
