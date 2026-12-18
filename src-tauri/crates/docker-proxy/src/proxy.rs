@@ -41,6 +41,7 @@ fn now() -> u64 {
 }
 const MAX_PENDING: usize = 1024;
 const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
+const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -95,6 +96,9 @@ fn owned(value: &Value, env: &str) -> bool {
 }
 fn id(value: &Value) -> Result<String> {
     value["Id"].as_str().filter(|s| hex_id(s)).map(str::to_owned).ok_or(Error::Engine)
+}
+fn network_mode(value: &Value) -> Result<&str> {
+    value["HostConfig"]["NetworkMode"].as_str().ok_or(Error::Engine)
 }
 fn output(client: &mut Reader, (status, body): (u16, Value)) -> Result<Option<Response>> {
     if status >= 400 {
@@ -255,17 +259,69 @@ impl Proxy {
     fn container(&self, key: &str, r: &Receipts) -> Result<String> {
         self.resource("containers", key, r).map(|(id, _)| id)
     }
-    pub fn network_container(&self, key: &str, r: &Receipts) -> Result<String> {
-        let (id, inspected) = match self.resource("containers", key, r) {
-            Err(Error::Missing) => return deny("container network target is missing or not owned by this environment"),
-            result => result?,
-        };
-        let mode = inspected["HostConfig"]["NetworkMode"].as_str().ok_or(Error::Engine)?;
-        // An owned container can only inherit a namespace through this check.
-        // Creation fixes that mode and pins its dependency to a full ID.
-        if mode == "host" || inspected["NetworkSettings"]["Networks"].get("host").is_some() {
-            return deny("container network target uses the host network");
+    fn container_inventory(&self, environment: &str) -> Result<Value> {
+        let filters = json!({"label":[format!("{OWNER}={environment}")]}).to_string();
+        let query = form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters).finish();
+        self.get(&format!("/containers/json?all=1&{query}"))
+    }
+
+    fn network_container_id(&self, key: &str, r: &Receipts) -> Result<String> {
+        if !identifier(key) {
+            return deny(NETWORK_TARGET_MISSING);
         }
+        if hex_id(key) {
+            return Ok(key.into());
+        }
+        // A daemon prefix lookup would report ambiguity with foreign IDs.
+        let inventory = self.container_inventory(&r.environment)?;
+        let candidates = inventory.as_array().ok_or(Error::Engine)?.iter().filter_map(|row| {
+            let id = row["Id"].as_str()?;
+            (r.containers.contains(id) && owned(row, &r.environment)).then_some((id, &row["Names"]))
+        });
+        if let Some((id, _)) = candidates.clone().find(|(_, names)| {
+            names.as_array().into_iter().flatten().filter_map(Value::as_str).any(|name| name.strip_prefix('/') == Some(key))
+        }) {
+            return Ok(id.into());
+        }
+        let mut prefixes = candidates.map(|(id, _)| id).filter(|id| id.starts_with(key));
+        let id = prefixes.next().ok_or(Error::Denied(NETWORK_TARGET_MISSING))?;
+        if prefixes.next().is_some() {
+            return deny("container network target matches multiple owned container IDs");
+        }
+        Ok(id.into())
+    }
+
+    fn check_network_container(&self, key: &str, r: &Receipts) -> Result<()> {
+        let mut key = key.to_owned();
+        let mut visited = BTreeSet::new();
+        loop {
+            if !hex_id(&key) || !r.containers.contains(&key) {
+                return deny(NETWORK_TARGET_MISSING);
+            }
+            if !visited.insert(key.clone()) {
+                return deny("container network targets form a cycle");
+            }
+            let inspected = match self.get(&format!("/containers/{key}/json")) {
+                Err(Error::Missing) => return deny(NETWORK_TARGET_MISSING),
+                result => result?,
+            };
+            // Docker can interpret a vanished ID as another container's name.
+            if inspected["Id"] != key || !owned(&inspected["Config"], &r.environment) {
+                return deny(NETWORK_TARGET_MISSING);
+            }
+            let mode = network_mode(&inspected)?;
+            if mode == "host" || inspected["NetworkSettings"]["Networks"].get("host").is_some() {
+                return deny("container network target uses the host network");
+            }
+            let Some(donor) = mode.strip_prefix("container:") else { return Ok(()) };
+            // The immediate donor can itself have inherited a namespace.
+            key = donor.to_owned();
+        }
+    }
+
+    pub fn network_container(&self, key: &str, r: &Receipts) -> Result<String> {
+        let id = self.network_container_id(key, r)?;
+        self.check_network_container(&id, r)?;
         Ok(id)
     }
 
@@ -617,7 +673,13 @@ impl Proxy {
                 };
                 stream = matches!(tail, ["attach" | "logs" | "stats" | "wait"]);
                 req.check(keys, false, tail == ["attach"])?;
-                self.container(key, &r)?
+                let (id, inspected) = self.resource("containers", key, &r)?;
+                if matches!(tail, ["start" | "restart"])
+                    && let Some(donor) = network_mode(&inspected)?.strip_prefix("container:")
+                {
+                    self.check_network_container(donor, &r)?;
+                }
+                id
             }
             ("containers", "GET" | "HEAD", ["archive"]) => {
                 req.check(&["path"], false, false)?;
@@ -816,9 +878,7 @@ impl Proxy {
     pub fn reconcile(&self) -> Result<()> {
         let execs = {
             let mut r = self.receipts.lock().unwrap();
-            let filters = json!({"label":[format!("{OWNER}={}",r.environment)]}).to_string();
-            let query = form_urlencoded::Serializer::new(String::new()).append_pair("filters", &filters).finish();
-            let body = self.get(&format!("/containers/json?all=1&{query}"))?;
+            let body = self.container_inventory(&r.environment)?;
             let rows = body.as_array().ok_or(Error::Engine)?;
             let live = rows.iter().filter(|v| owned(v, &r.environment)).map(id).collect::<Result<BTreeSet<_>>>()?;
             let changed = r.recover_list(rows);

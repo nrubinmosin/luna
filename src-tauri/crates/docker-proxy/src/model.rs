@@ -613,6 +613,8 @@ impl Create {
                 return deny("container network mode cannot specify network endpoints");
             }
             host.NetworkMode = Some(format!("container:{}", proxy.network_container(target, receipts)?));
+            // Sharing supplies the network namespace. The endpoint rewrite
+            // below applies only to containers that attach their own endpoints.
             return Ok(risks);
         }
         let resolve = |key: &str| match key {

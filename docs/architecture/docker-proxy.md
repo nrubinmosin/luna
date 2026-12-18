@@ -80,10 +80,12 @@ Empty, default and bridge network modes and endpoint keys use this bridge.
 Explicit host networking needs approval. The none network stays isolated.
 Other networks must have a workload receipt.
 Container network sharing resolves `NetworkMode: container:<name-or-id>`
-through the environment's container receipts and the inspected owner label.
-The proxy refuses host-networked targets and rewrites the reference to the
-full container ID. Sharing supplies the network namespace, so the create
-request cannot also specify network endpoints.
+against the environment's receipts and inventory. An exact owned name
+takes precedence over a unique owned ID prefix. The proxy inspects the full
+ID, checks the owner label and refuses host networking along the donor
+chain. It writes the immediate donor's full ID into the create request.
+Sharing supplies the network namespace, so the create request cannot also
+specify network endpoints.
 
 The proxy binds `/shared/docker.sock` with mode 0660. The guest must resolve
 its Docker socket through this directory. Replacing the socket refreshes the directory
@@ -159,6 +161,10 @@ create stamps and never-started execs at ten minutes from issuance.
 A container appearing after its stamp expires remains hidden.
 Limit outstanding exec receipts to 256. An independent
 engine client still controls all resources and can race these operations.
+For container network sharing, the proxy verifies the donor chain again
+before forwarding a start or restart. Docker can fall back to a name when
+a donor's full ID is gone. Daemon-initiated starts, including restart
+policies, bypass this recheck.
 
 Compose resolves relative binds against the project directory before
 sending the absolute source to the engine API. Rewrite both bind syntaxes
