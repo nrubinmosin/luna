@@ -517,13 +517,13 @@ impl SettingsPanel {
         &self,
         p: &Palette,
         tips: bool,
-        id: &str,
+        row: &super::Environment,
         index: usize,
-        folders: &[String],
         enabled: bool,
         cx: &Context<Self>,
-    ) -> Div {
-        let add_id = id.to_owned();
+    ) -> Option<Div> {
+        let folders = row.host_read.as_ref()?;
+        let add_id = row.id.clone();
         let mut rows = div().flex().flex_col().child(ui::setting_row(
             &format!("environment-host-read-{index}"),
             p,
@@ -539,7 +539,7 @@ impl SettingsPanel {
             ),
         ));
         for (i, folder) in folders.iter().enumerate() {
-            let id = id.to_owned();
+            let id = row.id.clone();
             let path = folder.clone();
             rows = rows.child(
                 div()
@@ -569,7 +569,7 @@ impl SettingsPanel {
                     )),
             );
         }
-        rows
+        Some(rows)
     }
 
     fn update_environment(&mut self, id: &str, revision: u64, command: &'static str, args: Value, cx: &mut Context<Self>) {
@@ -1787,10 +1787,7 @@ impl SettingsPanel {
                     });
                 group_rows =
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
-                if let Some(folders) = &row.host_read {
-                    group_rows =
-                        group_rows.child(self.host_read_rows(p, tips, &row.id, i, folders, disabled.is_none() && !row.removing, cx));
-                }
+                group_rows = group_rows.children(self.host_read_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 if pending.is_some() {
                     continue;
                 }

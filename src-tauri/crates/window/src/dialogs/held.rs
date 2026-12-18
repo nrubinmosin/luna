@@ -118,7 +118,7 @@ impl View {
         cx.notify();
         cx.spawn_in(window, async move |this, cx| match result.await {
             Ok(_) => {
-                let _ = core.update(cx, |_, cx| cx.emit(HostReadChanged));
+                core.update(cx, |_, cx| cx.emit(HostReadChanged));
                 let _ = cx.update(|window, cx| {
                     let _ = layer.update(cx, |l, cx| {
                         if matches!(&l.open, Some(Dialog::Held(v)) if v.entity_id() == id) {
