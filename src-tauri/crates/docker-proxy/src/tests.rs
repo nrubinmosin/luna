@@ -110,15 +110,20 @@ fn volume_remove_force_checks_stale_receipts_without_deleting() {
     std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
     let p = proxy(root.path());
     let foreign = json!({"Name":"reused","Driver":"local","Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"other"}});
-    let server = fake(root.path(), vec![(404, Value::Null), (200, foreign.clone()), (200, foreign), (500, Value::Null)]);
+    let server =
+        fake(root.path(), vec![(404, Value::Null), (200, foreign.clone()), (200, foreign), (500, Value::Null), (500, Value::Null)]);
     let gone = run(&p, "DELETE", "/volumes/gone?force=1", &[]);
     assert!(gone.starts_with("HTTP/1.1 204 "));
     assert_eq!(run(&p, "DELETE", "/volumes/reused?force=1", &[]), gone);
     assert!(run(&p, "DELETE", "/volumes/reused", &[]).starts_with("HTTP/1.1 404 "));
-    assert!(run(&p, "DELETE", "/volumes/reused?force=1", &[]).starts_with("HTTP/1.1 502 "));
+    assert_eq!(run(&p, "DELETE", "/volumes/reused?force=1", &[]), gone);
+    assert!(run(&p, "DELETE", "/volumes/reused", &[]).starts_with("HTTP/1.1 502 "));
     let requests = server.join().unwrap();
     assert!(requests[0].starts_with("GET /v1.45/volumes/gone "));
     assert!(requests[1..].iter().all(|request| request.starts_with("GET /v1.45/volumes/reused ")));
+    assert!(run(&p, "DELETE", "/volumes/gone", &[]).starts_with("HTTP/1.1 404 "));
+    let receipts: Value = serde_json::from_slice(&std::fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
+    assert_eq!(receipts["volumes"], json!({"reused":"old"}));
 }
 
 #[test]
@@ -128,19 +133,43 @@ fn volume_remove_force_keeps_owned_volume_conflicts() {
     std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
     let p = proxy(root.path());
     let owned = json!({"Name":"owned","Driver":"local","Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"stamp"}});
-    let server =
-        fake(root.path(), vec![(200, owned.clone()), (409, json!({"message":"volume is in use"})), (200, owned), (204, Value::Null)]);
+    let server = fake(
+        root.path(),
+        vec![
+            (200, owned.clone()),
+            (409, json!({"message":"volume is in use"})),
+            (200, owned.clone()),
+            (502, Value::Null),
+            (200, owned),
+            (204, Value::Null),
+        ],
+    );
     let reply = run(&p, "DELETE", "/volumes/owned?force=1", &[]);
     assert!(reply.starts_with("HTTP/1.1 409 ") && reply.contains("resource conflict"), "{reply}");
+    assert!(run(&p, "DELETE", "/volumes/owned?force=1", &[]).starts_with("HTTP/1.1 502 "));
     assert!(run(&p, "DELETE", "/volumes/owned?force=1", &[]).starts_with("HTTP/1.1 204 "));
     let requests = server.join().unwrap();
     let (pairs, remainder) = requests.as_chunks::<2>();
     assert!(remainder.is_empty());
     for [inspect, delete] in pairs {
         assert!(inspect.starts_with("GET /v1.45/volumes/owned "));
-        assert!(delete.starts_with("DELETE /v1.45/volumes/owned?force=1 "));
+        assert!(delete.starts_with("DELETE /v1.45/volumes/owned "));
     }
     assert!(run(&p, "DELETE", "/volumes/owned", &[]).starts_with("HTTP/1.1 404 "));
+}
+
+#[test]
+fn volume_remove_force_retires_receipt_when_delete_reports_missing() {
+    let root = tempfile::tempdir().unwrap();
+    let receipts = json!({"environment":"guest","containers":[],"networks":[],"volumes":{"gone":"stamp"},"execs":{}});
+    std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+    let p = proxy(root.path());
+    let owned = json!({"Name":"gone","Driver":"local","Labels":{OWNER:"guest","io.github.nrubinmosin.luna.receipt":"stamp"}});
+    let server = fake(root.path(), vec![(200, owned), (404, Value::Null)]);
+    assert!(run(&p, "DELETE", "/volumes/gone?force=1", &[]).starts_with("HTTP/1.1 204 "));
+    assert!(server.join().unwrap()[1].starts_with("DELETE /v1.45/volumes/gone "));
+    let p = proxy(root.path());
+    assert!(run(&p, "DELETE", "/volumes/gone", &[]).starts_with("HTTP/1.1 404 "));
 }
 
 #[test]

@@ -143,11 +143,14 @@ stay serialized because Docker volumes have only a name. They must match a rando
 owner. The private file `/private/receipts.json` is replaced atomically.
 
 Forced volume removal returns HTTP 204 for a missing or foreign volume.
-A name without a receipt is handled locally. A name with a receipt still
-requires an engine inspection to verify the creation stamp before a
-delete can be forwarded. The engine's error status for an owned volume,
-such as 409 when it is in use, is preserved. Removal without force returns
-404 for a missing or foreign volume.
+A name without a receipt is handled locally. A name with a receipt requires
+a successful engine inspection that matches the creation stamp before the
+proxy forwards a delete. If inspection fails, forced removal returns 204.
+The proxy omits `force` upstream so a successful local deletion does not
+also request deletion of a same-named Swarm volume. An engine 404 during
+removal or its ownership check retires the receipt. Other engine errors
+after ownership is verified, such as 409 when a volume is in use, still
+fail. Removal without force returns 404 for a missing or foreign volume.
 
 Before each container create, persist the expected image ID and a random
 pending stamp. Include the stamp in the labels. If the reply is lost, a
@@ -188,7 +191,7 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Request | Action |
 | --- | --- |
 | Unknown route, method, field, query option or API version, 64-hex name or reserved `luna-env-` or `luna-seed-` prefix at create or rename, client or inherited Luna label | Refuse |
-| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. Refuse reserved volume creation |
+| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. Forced volume removal answers 204. Refuse reserved volume creation |
 | Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, container namespace reference | Refuse |
 | Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
 | `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
