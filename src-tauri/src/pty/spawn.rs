@@ -1275,8 +1275,12 @@ pub(crate) fn removed_env() -> Vec<&'static str> {
 pub(crate) fn finish_spec(envs: &mut Vec<(&'static str, String)>, applied: &mut Vec<crate::applied::Applied>, cwd: &str, terminal: bool) {
     use crate::applied::Item;
     if terminal {
+        // The pane draws 24-bit color. Without COLORTERM, Claude Code on
+        // Linux and Codex everywhere fall back to the 256-color palette,
+        // so the same CLI looks different in an environment.
         envs.push(("TERM", "xterm-256color".to_string()));
-        applied.push(Item::Terminal.with("TERM=xterm-256color"));
+        envs.push(("COLORTERM", "truecolor".to_string()));
+        applied.push(Item::Terminal.with("TERM=xterm-256color, COLORTERM=truecolor"));
     }
     applied.push(Item::Cwd.with(format!("cwd {cwd}")));
     applied.push(Item::InheritedCleared.with(format!("unset {}", removed_env().join(", "))));
