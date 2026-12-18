@@ -1157,6 +1157,7 @@ impl TermPane {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
             app_keypad: mode.contains(TermMode::APP_KEYPAD),
             newline: mode.contains(TermMode::LINE_FEED_NEW_LINE),
+            windows_console: self.scope.session_paths().windows(),
         }
     }
 

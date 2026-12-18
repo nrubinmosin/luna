@@ -1613,7 +1613,9 @@ Tab and Shift+Tab for the same PTY input path as the other terminal keys.
   every layout), so Ctrl+C and Ctrl+V work on a Cyrillic layout as the page's
   physical-key match does. The keypad half of DECKPAM is in the encoder, but
   gpui-pre 0.3.12 does not tell keypad keys from the main ones, so nothing
-  reaches it.
+  reaches it. Ctrl+Backspace is BS to a Windows console, which ConPTY turns
+  back into the key, and ESC DEL (Alt+Backspace) to a Unix program: a Docker
+  environment, or a Linux or macOS host.
 - The pane's own keys, as bindings in its key context: Ctrl+C copies a
   selection and clears it, and goes to the session as ^C without one;
   Ctrl+Shift+C and Ctrl+Insert copy; Ctrl+V, Ctrl+Shift+V and Shift+Insert

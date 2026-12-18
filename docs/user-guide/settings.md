@@ -259,10 +259,22 @@ They keep their original permissions and may remain exposed.
 
 ## Developer tools in an environment
 
-A new environment includes Git, GitHub CLI (`gh`), Node.js LTS with npm
-and pnpm, Python with pip, venv and uv, Go, Rust with Cargo, rustfmt and
-Clippy, GCC, G++, make, unzip, xz, OpenSSH and mise. Chats, helpers and
-shells run as `agent` in the environment.
+A new environment includes Git with Git LFS, GitHub CLI (`gh`), Node.js LTS
+with npm and pnpm, Python with pip, venv and uv, Go, Rust with Cargo,
+rustfmt and Clippy, GCC, G++, make, unzip, xz, OpenSSH and mise. Chats,
+helpers and shells run as `agent` in the environment.
+
+The environment does not share Git or GitHub sign-ins with This PC. Run
+`gh auth login` once in an environment shell. Git then uses gh's token for
+`https://github.com` remotes, so `git clone`, `git fetch` and `git push`
+need no separate sign-in. A remote such as `git@github.com:...` uses SSH
+instead and needs an SSH key in the environment. Set the commit author
+once with `git config --global user.name` and
+`git config --global user.email`. Settings from your Git configuration on
+This PC, such as commit signing, do not carry over. New repositories start
+on `master`, and symbolic links in a checkout work without extra settings.
+gh keeps its token in a file in the home volume, readable by every chat,
+helper and shell in that environment.
 
 Use the package manager as usual. `npm install -g`, `pnpm add -g`,
 `pip install --user`, `uv tool install`, `cargo install` and `go install`
