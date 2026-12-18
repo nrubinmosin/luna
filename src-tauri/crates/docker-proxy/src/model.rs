@@ -1,7 +1,7 @@
 //! The modeled subset of the v1.45 create, connect and exec bodies.
 //! Keep spelling exact, including Moby's mixed CPU, ID and IP casing.
 use super::{
-    Error, Result, deny,
+    Error, Result, deny, host_bind,
     proxy::{Proxy, Receipts},
     strict,
 };
@@ -14,7 +14,7 @@ use std::path::Path;
 
 type Map<T> = BTreeMap<String, T>;
 type Strings = Vec<String>;
-pub const OWNER: &str = "io.github.nrubinmosin.luna.workload";
+pub const OWNER: &str = host_bind::WORKLOAD;
 
 macro_rules! object {
     ($name:ident {$($field:ident:$type:ty),* $(,)?})=>{
@@ -316,43 +316,6 @@ fn clean(path: &str) -> bool {
     path.starts_with('/') && !path.contains(['\0', '\\']) && !path[1..].split('/').any(|p| matches!(p, "" | ".." | "."))
 }
 
-// Paths with dot segments or repeated separators have already failed
-// clean(). Never offer an exception for engine storage or socket parents.
-fn outside(source: &str, target: &str, ro: bool) -> Result<String> {
-    let path = Path::new(source);
-    if matches!(source, "/" | "/var" | "/var/lib" | "/host_mnt" | "/mnt" | "/mnt/host")
-        || ["/mnt/wsl", "/proc", "/sys", "/dev", "/run", "/var/run", "/var/lib/docker", "/var/lib/desktop-containerd"]
-            .iter()
-            .any(|root| path.starts_with(root))
-        || source.split('/').any(|p| p.eq_ignore_ascii_case("docker.sock"))
-        || source.chars().any(char::is_control)
-        || target.chars().any(char::is_control)
-    {
-        return deny("engine and runtime paths are private");
-    }
-    let location = if let Some(tail) = windows_path(source) {
-        let Some((drive, relative)) = tail.split_once('/') else { return deny("drive roots are private") };
-        if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
-            return deny("invalid drive");
-        }
-        format!("Windows folder {}:\\{}", drive.to_ascii_uppercase(), relative.replace('/', "\\"))
-    } else {
-        format!("Docker VM path {source}")
-    };
-    let mode = if ro { "read-only" } else { "read-write" };
-    Ok(format!("{location} mounted at {target} ({mode}). Path shown as given. The engine follows symlinks."))
-}
-
-fn windows_path(source: &str) -> Option<&str> {
-    source.strip_prefix("/host_mnt/").or_else(|| source.strip_prefix("/mnt/host/"))
-}
-
-// Windows paths can have either Desktop spelling, and drive and folder
-// names may differ only by case. Compare whole directory components.
-fn bind_key(source: &str) -> String {
-    windows_path(source).map_or_else(|| source.to_owned(), |s| format!("/host_mnt/{}", s.to_lowercase()))
-}
-
 pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let invalid = |_| Error::Denied("work source unavailable");
@@ -380,13 +343,18 @@ pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
 
 impl Mount {
     fn short(spec: &str) -> Result<Self> {
-        let fields = spec.split(':').collect::<Vec<_>>();
+        let short_volume = matches!(spec.split(':').collect::<Vec<_>>().as_slice(),
+            [_, dest] | [_, dest, "ro" | "rw"] if clean(dest));
+        let drive = !short_volume && matches!(spec.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+        let drive_prefix = if drive { 2 } else { 0 };
+        let fields = spec[drive_prefix..].split(':').collect::<Vec<_>>();
         let (source, target, ro) = match fields.as_slice() {
             [from, to] | [from, to, "rw"] => (*from, *to, false),
             [from, to, "ro"] => (*from, *to, true),
             _ => return deny("invalid volume syntax"),
         };
-        let kind = if source.starts_with('/') { "bind" } else { "volume" };
+        let source = &spec[..drive_prefix + source.len()];
+        let kind = if drive || source.starts_with('/') { "bind" } else { "volume" };
         Ok(Self {
             Type: Some(kind.into()),
             Source: Some(source.into()),
@@ -396,10 +364,7 @@ impl Mount {
         })
     }
 
-    fn writable(&self) -> Option<String> {
-        (text(&self.Type) == "bind" && !self.ReadOnly.unwrap_or(false)).then(|| bind_key(text(&self.Source)))
-    }
-    fn rewrite(&mut self, proxy: &Proxy, receipts: &Receipts, risks: &mut Strings) -> Result<()> {
+    fn rewrite(&mut self, proxy: &Proxy, receipts: &Receipts) -> Result<()> {
         let source = text(&self.Source);
         let target = text(&self.Target);
         if !clean(target) || !matches!(text(&self.Consistency), "" | "default" | "consistent") {
@@ -412,12 +377,12 @@ impl Mount {
                 }
                 proxy.volume(source, receipts)?;
             }
-            "bind" if clean(source) && self.VolumeOptions.is_none() => {
+            "bind" if self.VolumeOptions.is_none() => {
                 if self.BindOptions.take().is_some_and(|b| {
                     !matches!(text(&b.Propagation), "" | "rprivate")
                         || b.NonRecursive == Some(true)
                         || b.ReadOnlyNonRecursive == Some(true)
-                        || b.ReadOnlyForceRecursive == Some(true)
+                        || (b.ReadOnlyForceRecursive == Some(true) && self.ReadOnly != Some(true))
                 }) {
                     return deny("unsupported bind options");
                 }
@@ -434,7 +399,8 @@ impl Mount {
                     (&cfg.socket_volume, None)
                 } else if source == cfg.guest_work {
                     (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, None)
-                } else if let Some(part) = source.strip_prefix(&cfg.guest_work).and_then(|s| s.strip_prefix('/')) {
+                } else if let Some(part) = source.strip_prefix(&cfg.guest_work).and_then(|s| s.strip_prefix('/')).filter(|_| clean(source))
+                {
                     (cfg.work_volume.as_ref().ok_or(Error::Denied("work binds require an isolated work volume"))?, Some(part.to_owned()))
                 } else {
                     // The guest home is an alias for a private data volume.
@@ -442,7 +408,9 @@ impl Mount {
                     if Path::new(source).starts_with("/home/agent") || Path::new("/home/agent").starts_with(source) {
                         return deny("the environment home is private");
                     }
-                    risks.push(outside(source, target, self.ReadOnly.unwrap_or(false))?);
+                    if host_bind::windows_source(source).is_none() || target.chars().any(char::is_control) {
+                        return deny("bind source is not a supported Windows host path");
+                    }
                     return Ok(());
                 };
                 self.Type = Some("volume".into());
@@ -453,6 +421,20 @@ impl Mount {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn host_bind_short_syntax_preserves_single_letter_volumes() {
+    for spec in ["c:/data", "c:/data:ro", "c:/data:rw"] {
+        let mount = Mount::short(spec).unwrap();
+        assert_eq!(text(&mount.Type), "volume");
+        assert_eq!(text(&mount.Source), "c");
+        assert_eq!(text(&mount.Target), "/data");
+    }
+    let bind = Mount::short("c:/project:/data:ro").unwrap();
+    assert_eq!(text(&bind.Type), "bind");
+    assert_eq!(text(&bind.Source), "c:/project");
 }
 
 impl Host {
@@ -620,11 +602,10 @@ impl Create {
 
     // Only the final, approved request may alter work. At this point
     // subpaths can only have come from our work bind rewrite.
-    pub fn materialize(&self, proxy: &Proxy, receipts: &mut Receipts) -> Result<()> {
+    pub fn materialize(&self, proxy: &Proxy) -> Result<()> {
         if let Some(mounts) = self.HostConfig.as_ref().and_then(|h| h.Mounts.as_ref()) {
             let paths = mounts.iter().filter_map(|m| m.VolumeOptions.as_ref()?.Subpath.as_deref()).collect::<Vec<_>>();
             proxy.prepare_sources(&paths)?;
-            receipts.writable.extend(mounts.iter().filter_map(Mount::writable));
         }
         Ok(())
     }
@@ -653,19 +634,7 @@ impl Create {
             mounts.push(Mount::short(&bind)?)
         }
         for mount in &mut mounts {
-            mount.rewrite(proxy, receipts, &mut risks)?
-        }
-        let writable = mounts.iter().filter_map(Mount::writable).collect::<std::collections::BTreeSet<_>>();
-        for mount in &mounts {
-            if text(&mount.Type) == "bind"
-                && Path::new(&bind_key(text(&mount.Source)))
-                    .ancestors()
-                    .skip(1)
-                    .filter_map(Path::to_str)
-                    .any(|p| receipts.writable.contains(p) || writable.contains(p))
-            {
-                return deny("bind below writable host directory");
-            }
+            mount.rewrite(proxy, receipts)?
         }
         if !mounts.is_empty() {
             host.Mounts = Some(mounts)
@@ -700,5 +669,45 @@ impl Create {
             }
         }
         Ok(risks)
+    }
+
+    pub fn host_binds(&self) -> Vec<host_bind::Bind> {
+        self.HostConfig
+            .iter()
+            .flat_map(|host| host.Mounts.iter().flatten())
+            .filter(|mount| text(&mount.Type) == "bind")
+            .map(|mount| host_bind::Bind { source: text(&mount.Source).into(), read_only: mount.ReadOnly == Some(true) })
+            .collect()
+    }
+
+    pub fn rewrite_host_binds(&mut self, backend: host_bind::Backend, resolved: &[host_bind::Resolved], risks: &mut Strings) -> Result<()> {
+        let Some(mounts) = self.HostConfig.as_mut().and_then(|h| h.Mounts.as_mut()) else { return Ok(()) };
+        let mut descriptions = Vec::new();
+        let mut needs_approval = false;
+        for (mount, result) in mounts.iter_mut().filter(|mount| text(&mount.Type) == "bind").zip(resolved) {
+            let read_only = mount.ReadOnly == Some(true);
+            let source = backend.source(&result.source.path).ok_or(Error::Engine)?;
+            mount.Source = Some(source);
+            mount.ReadOnly = Some(read_only);
+            // Docker must fail the bind if the checked source disappears.
+            mount.BindOptions = Some(Bind {
+                Propagation: Some("rprivate".into()),
+                CreateMountpoint: Some(false),
+                ReadOnlyForceRecursive: read_only.then_some(true),
+                ..Default::default()
+            });
+            let mode = if read_only { "read-only" } else { "read-write" };
+            descriptions.push(format!(
+                "{}{} mounted at {} ({mode})",
+                host_bind::DESCRIPTION_PREFIX,
+                result.source.path,
+                text(&mount.Target)
+            ));
+            needs_approval |= !read_only || !result.granted;
+        }
+        if needs_approval || !risks.is_empty() {
+            risks.extend(descriptions);
+        }
+        Ok(())
     }
 }

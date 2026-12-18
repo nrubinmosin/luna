@@ -127,7 +127,7 @@ fn accept(listener: UnixListener, proxy: Arc<Proxy>, private: bool) {
             .spawn(move || {
                 let _slot = slot;
                 if private {
-                    let _ = proxy.control.serve(stream, proxy.config.control_uid);
+                    let _ = proxy.control.serve_with_receipts(stream, proxy.config.control_uid, |ids| proxy.missing_bind_receipts(ids));
                 } else {
                     exchange(stream, &proxy);
                 }
@@ -212,6 +212,7 @@ pub fn run() -> io::Result<()> {
         loop {
             std::thread::sleep(Duration::from_secs(60));
             let _ = worker.reconcile();
+            worker.release_expired_binds();
         }
     })?;
     accept(socket, proxy, false);

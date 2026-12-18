@@ -1,8 +1,8 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
 use super::{
-    COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentSettled, EnvironmentWork, Environments, HelperSettings, Page, RolledBack,
-    UpdateProgress,
+    COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentSettled, EnvironmentWork, Environments, HelperSettings, HostReadChanged,
+    Page, RolledBack, UpdateProgress,
 };
 use crate::desktop::{Pick, PickKind};
 use crate::dto::LinkState;
@@ -132,6 +132,11 @@ impl SettingsPanel {
             cx.subscribe(&models.core, |v, _, change: &DeliveryChanged, cx| {
                 v.delivery.insert(change.id.clone(), change.clone());
                 cx.notify();
+            }),
+            cx.subscribe(&models.core, |v, _, _: &HostReadChanged, cx| {
+                if !v.changing_environment {
+                    v.refresh_environments(cx);
+                }
             }),
             cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| {
                 v.delivery.clear();
@@ -484,6 +489,87 @@ impl SettingsPanel {
         if !name.is_empty() && self.environments.as_ref().is_some_and(|rows| rows.can_create) {
             self.change_environment(cmd::ENVIRONMENT_CREATE, json!({"name":name}), cx);
         }
+    }
+
+    fn pick_host_read(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let scope = Attachment::capture(&self.models.host);
+        let pick =
+            Pick { kind: PickKind::Folder, title: Some("Grant read access to a Windows folder".into()), start: None, filters: Vec::new() };
+        let picked = self.models.host.pick(pick, Some(window));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picked.await.and_then(|path| {
+                scope.ensure_current()?;
+                path.map(|path| path.into_os_string().into_string().map_err(|_| "The folder path is not Unicode.".to_string())).transpose()
+            });
+            let _ = this.update(cx, |v, cx| match result {
+                Ok(Some(path)) => v.change_environment(cmd::ENVIRONMENT_HOST_READ, json!({"id":id,"path":path,"add":true}), cx),
+                Ok(None) => {}
+                Err(why) => {
+                    v.error = Some((Page::General, why));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn host_read_rows(
+        &self,
+        p: &Palette,
+        tips: bool,
+        row: &super::Environment,
+        index: usize,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let folders = row.host_read.as_ref()?;
+        let add_id = row.id.clone();
+        let mut rows = div().flex().flex_col().child(ui::setting_row(
+            &format!("environment-host-read-{index}"),
+            p,
+            tips,
+            "Host-read folders",
+            if folders.is_empty() { "No folders granted" } else { "Read-only access without approval" },
+            ui::button(
+                &format!("environment-host-read-add-{index}"),
+                p,
+                "Add folder...",
+                enabled,
+                self.act(cx, move |v, window, cx| v.pick_host_read(add_id.clone(), window, cx)),
+            ),
+        ));
+        for (i, folder) in folders.iter().enumerate() {
+            let id = row.id.clone();
+            let path = folder.clone();
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(u(8.))
+                    .px(u(10.))
+                    .py(u(2.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("environment-host-read-path-{index}-{i}")))
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_color(p.settings_text())
+                            .child(folder.clone())
+                            .tip(tips, p, vec![folder.clone().into()]),
+                    )
+                    .child(ui::button(
+                        &format!("environment-host-read-remove-{index}-{i}"),
+                        p,
+                        "Remove",
+                        enabled,
+                        self.act(cx, move |v, _, cx| {
+                            v.change_environment(cmd::ENVIRONMENT_HOST_READ, json!({"id":id,"path":path,"add":false}), cx)
+                        }),
+                    )),
+            );
+        }
+        Some(rows)
     }
 
     fn update_environment(&mut self, id: &str, revision: u64, command: &'static str, args: Value, cx: &mut Context<Self>) {
@@ -1701,6 +1787,7 @@ impl SettingsPanel {
                     });
                 group_rows =
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
+                group_rows = group_rows.children(self.host_read_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 if pending.is_some() {
                     continue;
                 }

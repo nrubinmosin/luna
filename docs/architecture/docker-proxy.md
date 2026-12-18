@@ -217,8 +217,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |
 | Work bind, filtered socket bind | Rewrite |
-| Root, engine socket ancestors, `/proc`, `/sys`, `/dev`, `/run`, `/var/run`, Docker and Desktop containerd storage, `/mnt` root, `/mnt/wsl` subtree, `/mnt/host`, `/host_mnt` and drive roots, other docker.sock paths | Refuse. Noncanonical paths also fail closed |
-| Other absolute host bind | Hold with Windows folder or Docker VM path, destination and read-only or read-write access |
+| Engine and runtime paths, unmapped bind sources, protected Windows folders and drive roots | Refuse |
+| Bind of a Windows file or folder | Verify on the Windows host. Allow a granted read-only source. Hold other verified sources with their real path, destination and access mode |
 | Port binding with a missing, empty or unspecified host address | Rewrite to `127.0.0.1` |
 | Port binding with an explicit loopback address | Normalize the address |
 | Port binding with a non-loopback or unparseable host address | Hold with the host address, host port and container port |
@@ -242,12 +242,57 @@ inspect `Id` and container `Image` matched for both forms of
 multi-platform index digest. A reference pinned to the amd64 manifest
 resolved to that manifest digest.
 
-The approval prompt shows the path as given, rendering both
-`/mnt/host/<drive>/...` and `/host_mnt/<drive>/...` as Windows folders.
-The engine follows symlinks. The sidecar cannot resolve host paths itself.
-Persist approved read-write sources in the environment receipts and refuse
-new outside binds below them, even through the other drive spelling or in
-the same request. This component comparison cannot detect other aliases.
+Both mount syntaxes accept absolute Windows drive paths and Docker
+Desktop's `/run/desktop/mnt/host/<drive>/...`, `/host_mnt/<drive>/...`
+and `/mnt/host/<drive>/...` spellings. The Windows core opens the source
+and resolves local junctions, symbolic links and 8.3 names. The core
+opens each component relative to a held parent and reads link targets
+before following them. It refuses drive
+roots, the user profile, Luna's data directory and known CLI account
+folders, including `test-build/accounts`. It also refuses a directory
+bind that contains protected folders or has a link out of its tree.
+A direct file bind must have exactly one hard link. A directory can
+contain pre-existing hard links whose contents are visible inside the
+mount. Luna does not check the link count of every file in a directory
+tree. Unverifiable paths fail closed.
+
+The host registry keeps each environment's host-read folders. Settings
+can edit the list. When the sidecar accepts **Remember for this
+environment**, the core saves the eligible folders from its own Windows
+check for that request ID. The host matches grants by directory identity
+(volume serial and file ID).
+The proxy forwards the resolved path in the backend's mount layout and
+sets `ReadOnly: true` with recursive read-only protection for each
+read-only bind. Docker cannot create a missing host source. Read-write
+approvals apply once. The proxy records every resolved host source and
+its identity. A writable host bind may not equal, contain or be contained
+by another host bind in the same request or in an existing receipt.
+The native core checks pending and existing binds across its environments
+on the same engine, including stopped containers. An uncertain create
+keeps its reservation until receipt reconciliation recovers the container
+or expires the unused creation stamp. A release checks engine inventory
+for the stamp. The core can retire an old unconfirmed reservation after
+the current sidecar confirms it has no receipt for the stamp and engine
+inventory confirms the stamped container is absent. After environment
+removal, the core uses the same inventory check. A create still running
+after the 600-second grace can complete after its unused stamp expires.
+If an existing bind cannot be verified, the proxy refuses the new bind
+and identifies the container to remove or recreate.
+
+The canonical source removes the original alias from the engine
+request. Docker still opens the path by name. A guest with an overlapping
+writable bind could swap a path component between create and start.
+The overlap rule blocks that combination in either order. The proxy
+rechecks the resolved path and identity on the Windows host before every
+start or restart it forwards. Recreate any container with a changed
+source or a legacy host bind without an identity receipt. A Windows
+process or an independent Docker client with write access can still race
+the time between the check and the engine's open. Separate Luna cores
+that share an engine see existing workloads but do not share pending
+reservations. Docker-managed restarts skip the proxy's start recheck,
+including restarts triggered by a restart policy or by restarting the
+daemon or Docker Desktop. Revoking a grant applies to future creates.
+Existing containers keep their mount configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
@@ -428,10 +473,14 @@ after five seconds on stream loss. Notices during gaps can be lost.
 
 The native core starts `docker exec -i` on the verified sidecar ID as
 UID 1001. Mode `--docker-proxy-control` connects to the private socket
-and relays one bounded request and reply at a time. The native worker
-polls every 400 ms and closes a stalled relay after seven seconds. The
-exec helper also exits after ten seconds without progress. Reconnects
-back off to 30 seconds.
+and relays one bounded request and reply at a time. Adoption negotiates
+the control revision before polling or checking the guest listener.
+It retires a verified incompatible sidecar before attempting verified
+installation. The native worker waits 400 ms when idle
+and drains queued bind checks without idle waits, checking for held
+answers between probes. It closes a stalled relay after seven seconds.
+The exec helper also exits after ten seconds without progress.
+Reconnects back off to 30 seconds.
 
 One same-build This PC UI connection receives the question, including
 the registered name and the checked environment ID. The window keeps
@@ -445,18 +494,27 @@ carry neither these questions nor answers.
 
 The private `/control/control.sock` checks Linux SO_PEERCRED against
 `control_uid`. Use the sidecar UID for the native exec client. Send
-newline-delimited JSON. Requests are limited to 1,024 bytes and replies
-to 16,384 bytes, including JSON escaping and the newline. Oversized
+newline-delimited JSON. Requests and replies are limited to 16,384 bytes,
+including JSON escaping and the newline. Oversized
 questions fail closed before admission. A client polls on
 one link and answers on that same link.
 
 ```json
+{"version":1,"command":{"op":"hello"}}
 {"version":1,"command":{"op":"list"}}
+{"version":1,"command":{"op":"bind_probe"}}
+{"version":1,"command":{"op":"bind_result","id":"<id>","resolved":null}}
+{"version":1,"command":{"op":"bind_missing","ids":["<stamp>"]}}
 {"version":1,"command":{"op":"approve","id":"<id>"}}
 {"version":1,"command":{"op":"deny","id":"<id>"}}
 {"version":1,"command":{"op":"notices"}}
 {"version":1,"command":{"op":"drain"}}
 ```
+
+The idle worker can ask about up to 64 creation stamps with
+`bind_missing`. A busy sidecar returns `missing: null` for retry. A list
+of absent stamps is only evidence about sidecar receipts. Before the
+core releases a reservation it also checks engine inventory.
 
 Before stopping or replacing a proxy the driver sends drain through a
 separate verified exec. It rejects new holds and answers a pending hold
@@ -497,6 +555,14 @@ Changing the request requires another decision. Consume the retry under
 the hold lock and recheck policy before forwarding. Processes sharing
 the same Unix identity and exact request can consume that retry.
 The cache holds 128 approvals, evicting the oldest first. Restart clears it.
+
+The same verified link checks a bind batch before admitting a held
+request. A bind result belongs to the link and probe ID that requested it.
+A missing or rejected result stops the request. The proxy checks again
+after a hold, including for a one-time retry. A remembered approval writes
+only the folders offered by the host for that claim after the sidecar
+accepts the answer. Pre-approval errors sent back to the guest do not
+name the resolved Windows path.
 
 ## Verification and limits
 

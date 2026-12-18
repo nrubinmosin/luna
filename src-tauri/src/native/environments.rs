@@ -518,6 +518,17 @@ pub(super) const COMMANDS: &[(&str, Command)] = &[
         let answer = serde_json::from_value(args).map_err(|_| "Invalid held request answer.")?;
         coordinate(Operation::HeldAnswer { answer })
     }),
+    ("environment_host_read", |_, args| {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Edit {
+            id: EnvironmentId,
+            path: String,
+            add: bool,
+        }
+        let Edit { id, path, add } = serde_json::from_value(args).map_err(|_| "Invalid host-read folder edit.")?;
+        coordinate(Operation::HostRead { id, path, add })
+    }),
     ("environment_attach", attach_for),
     ("environment_start", |g, args| lifecycle_for(g, args, Action::Start)),
     ("environment_stop", |g, args| lifecycle_for(g, args, Action::Stop)),

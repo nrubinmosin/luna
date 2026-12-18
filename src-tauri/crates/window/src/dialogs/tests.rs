@@ -3281,3 +3281,20 @@ fn held_requests_expire_and_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
     d.click("held-allow");
     assert!(d.calls(cmd::HELD_ANSWER).is_empty());
 }
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn host_read_remember_uses_the_held_id_and_host_connection(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELD_ANSWER, Value::Null));
+    d.mailbox.event(crate::event::DOCKER_HELD, super::held::sample());
+    d.settle();
+    d.click("held-remember");
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::HELD_ANSWER), vec![json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true,"remember":true})]);
+
+    let mut sample = super::held::sample();
+    sample["question"].as_object_mut().unwrap().remove("remember_folders");
+    d.mailbox.event(crate::event::DOCKER_HELD, sample);
+    d.settle();
+    assert!(!d.drawn("held-remember"));
+}

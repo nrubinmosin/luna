@@ -524,9 +524,13 @@ pub(super) fn preflight(sidecar: bool) -> Result<(), String> {
 
 pub(super) fn start(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), String> {
     e.require_current()?;
-    preflight(e.sidecar.is_some())?;
-    if e.sidecar.is_some() && (engine.existing(e)? == State::Stopped || !healthy(|| live(engine, &store.entry))) {
-        launch(engine, store, e)?;
+    if e.sidecar.is_some() {
+        let health = health(engine, &store.entry);
+        if engine.existing(e)? == State::Stopped || health != Health::Ready {
+            replace(engine, store, e, health, || preflight(true), asset)?;
+        } else {
+            preflight(true)?;
+        }
     }
     engine.start(e)
 }
@@ -537,12 +541,15 @@ pub(in crate::environments) fn recorded(e: &Entry) -> bool {
 
 pub(super) fn resume(engine: &Engine<'_>, store: &mut Target) -> Result<bool, String> {
     let e = &store.entry;
-    if e.sidecar.is_none() || healthy(|| live(engine, e)) {
+    if e.sidecar.is_none() {
         return Ok(false);
     }
-    preflight(true)?;
+    let health = health(engine, e);
+    if health == Health::Ready {
+        return Ok(false);
+    }
     let entry = e.clone();
-    launch(engine, store, &entry)?;
+    replace(engine, store, &entry, health, || preflight(true), asset)?;
     Ok(true)
 }
 
@@ -558,20 +565,58 @@ pub(in crate::environments) fn shutdown(root: &std::path::Path, e: &Entry) -> Re
     stop(&Engine::new(&driver.docker)?, &mut store)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Ready,
+    Unavailable,
+    Incompatible,
+}
+
+fn health(engine: &Engine<'_>, e: &Entry) -> Health {
+    let Ok(p) = verified_listener(engine, e).or_else(|_| verified_listener(engine, e)) else {
+        return Health::Unavailable;
+    };
+    if compatible(engine, p).is_err() {
+        return Health::Incompatible;
+    }
+    if healthy(|| listener_ready(engine, e, p)) {
+        Health::Ready
+    } else {
+        Health::Unavailable
+    }
+}
+
 fn healthy(mut check: impl FnMut() -> Result<(), String>) -> bool {
     check().is_ok() || check().is_ok()
 }
 
-fn launch(engine: &Engine<'_>, store: &mut Target, e: &Entry) -> Result<(), String> {
+fn replace(
+    engine: &Engine<'_>,
+    store: &mut Target,
+    e: &Entry,
+    health: Health,
+    preflight: impl FnOnce() -> Result<(), String>,
+    bytes: impl FnOnce(&Engine<'_>) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    if health == Health::Incompatible {
+        // A verified old listener must stop serving even if installation fails.
+        stop(engine, store)?;
+    }
+    preflight()?;
     let checked =
         verify_resources(engine, e, false).and_then(|()| verify_work(engine, e, false)).and_then(|_| cleanup_process(engine, &store.entry));
     journal(store, checked)?;
 
-    let bytes = || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy();
-    #[cfg(test)]
-    let bytes = || if engine.docker.is_scripted() { Ok(b"core".to_vec()) } else { bytes() };
-    let result = install(engine, store, e, bytes()?);
+    let result = bytes(engine).and_then(|bytes| install(engine, store, e, bytes));
     journal(store, result)
+}
+
+fn asset(_engine: &Engine<'_>) -> Result<Vec<u8>, String> {
+    #[cfg(test)]
+    if _engine.docker.is_scripted() {
+        return Ok(b"core".to_vec());
+    }
+    artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()
 }
 
 fn install(engine: &Engine<'_>, store: &mut Target, e: &Entry, bytes: Vec<u8>) -> Result<(), String> {
@@ -592,22 +637,52 @@ fn install(engine: &Engine<'_>, store: &mut Target, e: &Entry, bytes: Vec<u8>) -
     let id = create(engine, store, e, &hash, false)?;
     engine.run(&["container", "start", &id])?;
 
-    live(engine, &store.entry)
+    let p = verified_listener(engine, &store.entry)?;
+    let mut negotiated = compatible(engine, p);
+    for _ in 0..3 {
+        if negotiated.is_ok() {
+            break;
+        }
+        // Startup reconciles receipts before accepting private connections.
+        std::thread::sleep(Duration::from_secs(1));
+        negotiated = compatible(engine, p);
+    }
+    if let Err(why) = negotiated {
+        retire(engine, store)?;
+        return Err(why);
+    }
+    listener_ready(engine, &store.entry, p)
 }
 
 fn hash_matches(engine: &Engine<'_>, p: &Process) -> Result<bool, String> {
     Ok(engine.run(&["exec", "-u", USER, &p.id, "/usr/bin/sha256sum", "--", EXE])? == format!("{}  {EXE}\n", p.hash).as_bytes())
 }
 
-fn live(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
+fn verified_listener<'a>(engine: &Engine<'_>, e: &'a Entry) -> Result<&'a Process, String> {
     let p = e.sidecar.as_ref().and_then(|s| s.process.as_ref()).filter(|p| !p.installer).ok_or(RECOVERY)?;
-    if present(engine, e)? != Some(State::Running)
-        || !hash_matches(engine, p)?
-        // A restart clears the private tmpfs. Supply only our verified
-        // full ID for the narrow work-owner operation inside this sidecar.
-        || (e.separate_projects() && !engine.run(&["exec","-u",USER,&p.id,"/bin/sh","-euc",
-            r#"umask 077; printf '%s' "$1" > /control/self.new; mv -fT /control/self.new /control/self"#,
-            "work-owner",&p.id])?.is_empty())
+    if present(engine, e)? != Some(State::Running) || !hash_matches(engine, p)? {
+        return Err("The Docker proxy is unavailable. Stop and start the environment.".into());
+    }
+    Ok(p)
+}
+
+fn listener_ready(engine: &Engine<'_>, e: &Entry, p: &Process) -> Result<(), String> {
+    // A restart clears the private tmpfs. Supply only our verified
+    // full ID for the narrow work-owner operation inside this sidecar.
+    if (e.separate_projects()
+        && !engine
+            .run(&[
+                "exec",
+                "-u",
+                USER,
+                &p.id,
+                "/bin/sh",
+                "-euc",
+                r#"umask 077; printf '%s' "$1" > /control/self.new; mv -fT /control/self.new /control/self"#,
+                "work-owner",
+                &p.id,
+            ])?
+            .is_empty())
         || engine.run(&[
             "exec",
             "-u",
@@ -738,21 +813,76 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
     if engine.existing(e)? != State::Running {
         return Err(RECOVERY.into());
     }
-    if !healthy(|| live(&engine, e)) {
+    let health = health(&engine, e);
+    if health != Health::Ready {
         // Adoption can repair a dead listener, never start a guest.
         let _work = crate::environments::coordinator::starting()?;
         let mut target = Target::open(&driver.root, &e.record.id)?;
         if lifecycle::fingerprint(&target.entry) != lifecycle::fingerprint(e) || engine.existing(e)? != State::Running {
             return Err(RECOVERY.into());
         }
-        preflight(true)?;
-        launch(&engine, &mut target, e)?;
+        replace(&engine, &mut target, e, health, || preflight(true), asset)?;
         // A new receipt must get a fresh worker on the next scan.
         return Err("The sidecar was replaced.".into());
     }
     let p = e.sidecar.as_ref().unwrap().process.as_ref().unwrap();
     engine.check_current()?;
     driver.docker.command(&["exec", "-i", "-u", USER, &p.id, EXE, "--docker-proxy-control"])
+}
+
+fn compatible(engine: &Engine<'_>, p: &Process) -> Result<(), String> {
+    let request = b"{\"version\":1,\"command\":{\"op\":\"hello\"}}\n".to_vec();
+    let output = engine.call(&["exec", "--interactive", "-u", USER, &p.id, EXE, "--docker-proxy-control"], Input::Copy(request), SHORT)?;
+    let reply: Value = serde_json::from_slice(&output).map_err(|_| RECOVERY)?;
+    if reply == json!({"version":1,"accepted":true,"protocol":luna_docker_proxy::host_bind::CONTROL_REVISION}) {
+        Ok(())
+    } else {
+        Err("The Docker sidecar control protocol is incompatible.".into())
+    }
+}
+
+#[cfg(windows)]
+pub(in crate::environments) struct BindContainer {
+    pub id: String,
+    pub labels: Value,
+    pub mounts: Value,
+}
+
+#[cfg(windows)]
+pub(in crate::environments) fn bind_inventory(entry: &Entry) -> Result<Vec<BindContainer>, String> {
+    use luna_docker_proxy::host_bind::WORKLOAD;
+    let driver = Driver::without_registry()?;
+    let engine = Engine::new(&driver.docker)?;
+    if engine.id != entry.record.engine_id {
+        return Err(RECOVERY.into());
+    }
+    let filter = format!("label={WORKLOAD}");
+    let ids = engine.run(&["container", "ls", "--all", "--quiet", "--no-trunc", "--filter", &filter])?;
+    let ids = std::str::from_utf8(&ids).map_err(|_| RECOVERY)?.split_whitespace().collect::<Vec<_>>();
+    if ids.iter().any(|id| !hex(id, 64)) {
+        return Err(RECOVERY.into());
+    }
+    let mut result = Vec::new();
+    for batch in ids.chunks(32) {
+        let mut args = vec!["container", "inspect", "--format", "{{json .Id}} {{json .Config.Labels}} {{json .Mounts}}"];
+        args.extend_from_slice(batch);
+        let inspected = engine.run(&args)?;
+        let lines = std::str::from_utf8(&inspected).map_err(|_| RECOVERY)?.lines().collect::<Vec<_>>();
+        if lines.len() != batch.len() {
+            return Err(RECOVERY.into());
+        }
+        for (line, id) in lines.into_iter().zip(batch) {
+            // Docker's JSON map can contain whitespace inside a label value.
+            let mut values = serde_json::Deserializer::from_str(line).into_iter::<Value>();
+            if values.next().and_then(Result::ok).as_ref().and_then(Value::as_str) != Some(*id) {
+                return Err(RECOVERY.into());
+            }
+            let labels = values.next().and_then(Result::ok).ok_or(RECOVERY)?;
+            let mounts = values.next().and_then(Result::ok).ok_or(RECOVERY)?;
+            result.push(BindContainer { id: (*id).into(), labels, mounts });
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -867,7 +997,7 @@ mod tests {
         let e = sample();
         let docker = Docker::scripted(|_| panic!("missing proxy must not be accessed"));
         let engine = Engine { docker: &docker, id: e.record.engine_id.clone() };
-        assert!(live(&engine, &e).is_err());
+        assert_ne!(health(&engine, &e), Health::Ready);
         let cfg: Value = serde_json::from_str(&config(&e)).unwrap();
         assert!(cfg["work_volume"].is_null());
         for v in [e.record.volume.clone(), name(&e, "bin"), name(&e, "state")] {
