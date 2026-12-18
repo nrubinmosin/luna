@@ -14,6 +14,7 @@ pub(in crate::environments::driver) struct Resources {
     timeout: bool,
     drains: usize,
     draining: bool,
+    legacy_protocol: bool,
     disappear: bool,
     removed: Vec<String>,
 }
@@ -177,6 +178,7 @@ impl Resources {
                 let p = Process { installer, id: if installer { "1" } else { "2" }.repeat(64), hash: hash.clone(), image: (*image).into() };
                 assert!(args.contains(&p.hash.as_str()));
                 r.process = Some(process(e, &p, false));
+                r.legacy_protocol = false;
                 if r.timeout {
                     return Err("timeout".into());
                 }
@@ -186,6 +188,12 @@ impl Resources {
             ["container", "start", "-ai", _] if r.bad_hash => reply("wrong"),
             ["container", "start", "-ai", _] | ["exec", .., "--", EXE] => reply(&format!("{hash}  {EXE}\n")),
             ["exec", .., "work-owner", _] => reply(""),
+            ["exec", "--interactive", .., "--docker-proxy-control"] => {
+                if r.legacy_protocol {
+                    return Err("unsupported control command".into());
+                }
+                data(&json!({"version":1,"accepted":true,"protocol":luna_docker_proxy::host_bind::CONTROL_REVISION}))
+            }
             ["exec", .., "--docker-proxy-control"] => {
                 r.drains += 1;
                 r.draining = true;
@@ -296,6 +304,25 @@ fn adoption_replaces_a_proxy_left_draining_after_interruption() {
     prepare(&engine, &mut store);
     launch_fixture(&engine, &mut store).unwrap();
     drain(&engine, store.entry.sidecar.as_ref().unwrap().process.as_ref().unwrap());
+    drop(store);
+    let mut store = Target::open(dir.path(), &id).unwrap();
+    assert!(!healthy(|| live(&engine, &store.entry)));
+    launch_fixture(&engine, &mut store).unwrap();
+    live(&engine, &store.entry).unwrap();
+    assert!(shared.lock().unwrap().removed.contains(&"2".repeat(64)));
+}
+
+#[test]
+fn host_bind_adoption_replaces_a_running_proxy_with_the_legacy_control_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = empty();
+    let (docker, shared) = fixture(&e);
+    let engine = Engine::new(&docker).unwrap();
+    let id = e.record.id.clone();
+    let mut store = Target::insert(dir.path(), e).unwrap();
+    prepare(&engine, &mut store);
+    launch_fixture(&engine, &mut store).unwrap();
+    shared.lock().unwrap().legacy_protocol = true;
     drop(store);
     let mut store = Target::open(dir.path(), &id).unwrap();
     assert!(!healthy(|| live(&engine, &store.entry)));

@@ -212,6 +212,7 @@ pub fn run() -> io::Result<()> {
         loop {
             std::thread::sleep(Duration::from_secs(60));
             let _ = worker.reconcile();
+            worker.release_expired_binds();
         }
     })?;
     accept(socket, proxy, false);

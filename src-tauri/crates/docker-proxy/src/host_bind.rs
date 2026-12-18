@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 pub const DESCRIPTION_PREFIX: &str = "Windows path ";
+pub const CONTROL_REVISION: u32 = 2;
+pub const WORKLOAD: &str = "io.github.nrubinmosin.luna.workload";
+pub const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
+pub const RESERVATION_GRACE_SECS: u64 = 600;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -17,12 +21,45 @@ pub struct Probe {
     pub id: String,
     pub environment: String,
     pub binds: Vec<Bind>,
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Check,
+    Reserve,
+    Verify,
+    Commit,
+    Release,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub path: String,
+    pub read_only: bool,
+    pub identity: String,
+    pub parents: Vec<String>,
+}
+
+pub fn overlaps(a: &Source, b: &Source) -> bool {
+    if a.read_only && b.read_only {
+        return false;
+    }
+    let path_a = Backend::Vmm.source(&a.path).map(|p| p.to_lowercase());
+    let path_b = Backend::Vmm.source(&b.path).map(|p| p.to_lowercase());
+    let related = path_a.zip(path_b).is_some_and(|(a, b)| {
+        let (a, b) = (std::path::Path::new(&a), std::path::Path::new(&b));
+        a.starts_with(b) || b.starts_with(a)
+    });
+    related || a.identity == b.identity || a.parents.contains(&b.identity) || b.parents.contains(&a.identity)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Resolved {
-    pub path: String,
+    pub source: Source,
     pub granted: bool,
     pub remember_folder: Option<String>,
 }

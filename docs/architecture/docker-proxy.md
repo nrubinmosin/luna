@@ -251,23 +251,42 @@ before following them. It refuses drive
 roots, the user profile, Luna's data directory and known CLI account
 folders, including `test-build/accounts`. It also refuses a directory
 bind that contains protected folders or has a link out of its tree.
-Unverifiable paths fail closed.
+A direct file bind must have exactly one hard link. A directory can
+contain pre-existing hard links whose contents are visible inside the
+mount. Luna does not check the link count of every file in a directory
+tree. Unverifiable paths fail closed.
 
 The host registry keeps each environment's host-read folders. Settings
-and an accepted **Remember for this environment** decision can add a
-folder. The host checks whole path components when matching a grant.
+can edit the list. When the sidecar accepts **Remember for this
+environment**, the core saves the eligible folders from its own Windows
+check for that request ID. The host matches grants by directory identity
+(volume serial and file ID).
 The proxy forwards the resolved path in the backend's mount layout and
 sets `ReadOnly: true` with recursive read-only protection for each
 read-only bind. Docker cannot create a missing host source. Read-write
-approvals apply once, and the proxy records the resolved writable source
-in its existing receipts so a later bind below it is refused.
+approvals apply once. The proxy records every resolved host source and
+its identity. A writable host bind may not equal, contain or be contained
+by another host bind in the same request or in an existing receipt.
+The native core checks pending and existing binds across its environments
+on the same engine, including stopped containers. An uncertain create
+keeps its reservation until receipt reconciliation recovers the container
+or expires the unused creation stamp. A release checks engine inventory
+for the stamp. When an environment has been removed, the core retires
+its expired reservations only if the corresponding workloads are absent.
 
 The canonical source removes the original alias from the engine
-request. Docker still opens the path by name. A host process able to
-replace a resolved path component or change the contents of a directory
-after inspection can race the engine, which may reopen paths on start or
-restart. Revoking a grant applies to future creates. Existing containers
-keep their mount configuration.
+request. Docker still opens the path by name. A guest with an overlapping
+writable bind could swap a path component between create and start.
+The overlap rule blocks that combination in either order. The proxy
+rechecks the resolved path and identity on the Windows host before every
+start or restart it forwards. Recreate any container with a changed
+source or a legacy host bind without an identity receipt. A Windows
+process or an independent Docker client with write access can still race
+the time between the check and the engine's open. Separate Luna cores
+that share an engine see existing workloads but do not share pending
+reservations. Docker-managed restarts bypass the proxy. Revoking a grant
+applies to future creates. Existing containers keep their mount
+configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
@@ -448,10 +467,13 @@ after five seconds on stream loss. Notices during gaps can be lost.
 
 The native core starts `docker exec -i` on the verified sidecar ID as
 UID 1001. Mode `--docker-proxy-control` connects to the private socket
-and relays one bounded request and reply at a time. The native worker
-polls every 400 ms and closes a stalled relay after seven seconds. The
-exec helper also exits after ten seconds without progress. Reconnects
-back off to 30 seconds.
+and relays one bounded request and reply at a time. Adoption negotiates
+the control revision before polling and replaces an incompatible sidecar
+through verified installation. The native worker waits 400 ms when idle
+and drains queued bind checks without idle waits, checking for held
+answers between probes. It closes a stalled relay after seven seconds.
+The exec helper also exits after ten seconds without progress.
+Reconnects back off to 30 seconds.
 
 One same-build This PC UI connection receives the question, including
 the registered name and the checked environment ID. The window keeps
@@ -471,6 +493,7 @@ questions fail closed before admission. A client polls on
 one link and answers on that same link.
 
 ```json
+{"version":1,"command":{"op":"hello"}}
 {"version":1,"command":{"op":"list"}}
 {"version":1,"command":{"op":"bind_probe"}}
 {"version":1,"command":{"op":"bind_result","id":"<id>","resolved":null}}

@@ -21,6 +21,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Command {
+    Hello {},
     List {},
     BindProbe {},
     BindResult { id: String, resolved: Option<Vec<host_bind::Resolved>> },
@@ -42,8 +43,8 @@ pub struct Details {
     pub target: String,
     pub command: Vec<String>,
     pub entrypoint: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub remember_folders: Vec<String>,
+    #[serde(skip)]
+    pub checked_request: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -213,13 +214,18 @@ fn approval_error(fields: &[String], cause: &str) -> String {
 }
 
 impl Control {
-    pub fn resolve_binds(&self, environment: &str, binds: Vec<host_bind::Bind>) -> Result<Vec<host_bind::Resolved>> {
-        let id = format!("{:032x}", random()?);
-        let question = host_bind::Probe { id: id.clone(), environment: environment.into(), binds };
+    pub fn resolve_binds(
+        &self,
+        environment: &str,
+        id: &str,
+        action: host_bind::Action,
+        binds: Vec<host_bind::Bind>,
+    ) -> Result<Vec<host_bind::Resolved>> {
+        let question = host_bind::Probe { id: id.into(), environment: environment.into(), binds, action };
         let count = question.binds.len();
         let unavailable = Error::Denied("Windows host bind could not be verified");
         let (answer, rx) = mpsc::sync_channel(1);
-        {
+        let ahead = {
             let mut state = self.0.lock().unwrap();
             if state.draining || state.binds.len() >= 16 || count > 32 {
                 return deny("host bind checks are busy or too large");
@@ -227,9 +233,11 @@ impl Control {
             if serde_json::to_vec(&serde_json::json!({"version":1,"accepted":true,"probe":question}))?.len() >= REPLY_LIMIT {
                 return deny("host bind check is too large");
             }
+            let ahead = state.binds.len() as u64;
             state.binds.push_back(BindProbe { question, answer, link: None });
-        }
-        let result = rx.recv_timeout(Duration::from_secs(8));
+            ahead
+        };
+        let result = rx.recv_timeout(Duration::from_secs(8 + ahead * 7));
         self.0.lock().unwrap().binds.retain(|probe| probe.question.id != id);
         result.ok().flatten().filter(|resolved| resolved.len() == count).ok_or(unavailable)
     }
@@ -265,7 +273,10 @@ impl Control {
     fn wait(&self, client: &UnixStream, key: Key, fields: Vec<String>, details: Details, short: Option<Duration>) -> Result<()> {
         let uid = key.peer.0;
         let (answer, rx) = mpsc::sync_channel(1);
-        let id = format!("{:032x}", random()?);
+        let id = match &details.checked_request {
+            Some(id) => id.clone(),
+            None => format!("{:032x}", random()?),
+        };
         let question = Question { id: id.clone(), environment: key.environment.clone(), fields, details, age: 600, waiting: false };
         // Check the largest representation including the future age.
         encode(&Answer { version: 1, held: Some(&question), accepted: true })?;
@@ -357,6 +368,9 @@ impl Control {
         state.expire(now);
         let mut answer = Answer { version: 1, held: None, accepted: false };
         match command {
+            Command::Hello {} => {
+                return Ok(format!("{{\"version\":1,\"accepted\":true,\"protocol\":{}}}\n", host_bind::CONTROL_REVISION).into_bytes());
+            }
             Command::Drain {} => {
                 // A different control connection may own the question. Only
                 // shutdown can revoke that claim, and it can only deny.

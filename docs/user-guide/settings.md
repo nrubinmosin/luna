@@ -313,9 +313,14 @@ Read-write binds require a one-time approval each time.
 Drive roots, your Windows profile, Luna's data directory, and known CLI
 account folders, including the test build's accounts, are always refused.
 A mount also fails if it would expose any of those locations or if Luna
-cannot verify the source. A granted project folder can contain readable
-credentials such as a project's `.env` file. Removing a folder from the
-list affects new requests. Remove existing containers to end their access.
+cannot verify the source. A writable bind cannot overlap another host bind
+in this Luna installation's environments on the same engine. Luna rechecks
+host bind sources on Docker start and restart requests. If a source changed
+or the container predates host bind identity checks, recreate it. A direct file
+bind is refused if the file has multiple hard links. A granted project
+folder can still expose credentials such as its `.env` file and the
+contents of existing hard links inside it. Removing a folder from the list
+affects new requests. Remove existing containers to end their access.
 
 The proxy handles Docker approvals. Luna adds no Docker hook
 to Claude Code or Codex. Both CLIs keep their ordinary permissions.

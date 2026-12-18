@@ -248,18 +248,30 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
 
 fn show(s: &str) -> String {
     if s.starts_with("Windows path ") {
-        return s
-            .chars()
-            .flat_map(|c| {
-                if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
-                    c.escape_default().collect()
-                } else {
-                    vec![c]
-                }
-            })
-            .collect();
+        return show_path(s);
     }
     s.chars().flat_map(|c| if c.is_ascii_graphic() && c != '\\' || c == ' ' { vec![c] } else { c.escape_default().collect() }).collect()
+}
+
+fn show_path(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| {
+            if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn host_read_remembered_paths_escape_control_and_bidi_characters() {
+    let path = "E:\\Fólder\\file\n\u{202e}";
+    let description = format!("Windows path {path} mounted at /fixture (read-only)");
+    assert_eq!(show_path(path), r"E:\Fólder\file\n\u{202e}");
+    assert!(show(&description).contains(&show_path(path)));
 }
 
 impl Render for View {
@@ -331,7 +343,7 @@ impl Render for View {
             }).child("Closing this dialog denies the request.");
         let body = body.when(!q.remember_folders.is_empty(), |body| {
             body.child("Remembering allows this request once and grants future read-only access to these folders for this environment.")
-                .children(q.remember_folders.iter().cloned())
+                .children(q.remember_folders.iter().map(|folder| show_path(folder)))
         });
         let remember: OnClick = Rc::new({
             let view = cx.weak_entity();

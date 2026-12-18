@@ -8,3 +8,6 @@
 
 - Luna resolves Windows host bind paths before approval and blocks mounts
   that expose the user profile, Luna's data directory or CLI account folders.
+- Writable Windows binds cannot overlap other host binds in Luna's
+  environments. Docker start and restart requests recheck the original
+  sources. Recreate containers whose host binds lack identity receipts.

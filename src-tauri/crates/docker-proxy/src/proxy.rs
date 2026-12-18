@@ -35,12 +35,12 @@ impl<'a> Permit<'a> {
 
 const MAX_EXECS: usize = 256;
 // Reconcile against a complete engine inventory before expiring an unresolved stamp.
-const GRACE: u64 = 600;
+const GRACE: u64 = host_bind::RESERVATION_GRACE_SECS;
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 const MAX_PENDING: usize = 1024;
-const STAMP: &str = "io.github.nrubinmosin.luna.receipt";
+const STAMP: &str = host_bind::STAMP;
 const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,8 +77,16 @@ pub struct Receipts {
     pending_images: BTreeMap<String, String>,
     #[serde(default)]
     exec_at: BTreeMap<String, u64>,
+    #[serde(default, rename = "writable", skip_serializing)]
+    _legacy_writable: BTreeSet<String>,
     #[serde(default)]
-    pub writable: BTreeSet<String>,
+    pending_binds: BTreeMap<String, Vec<host_bind::Source>>,
+    #[serde(default)]
+    host_binds: BTreeMap<String, Vec<host_bind::Source>>,
+    #[serde(default)]
+    host_bind_stamps: BTreeMap<String, String>,
+    #[serde(default)]
+    release_binds: BTreeSet<String>,
 }
 pub struct Proxy {
     pub config: Config,
@@ -502,14 +510,11 @@ impl Proxy {
                     .flatten()
                     .ok_or(Error::Denied("unknown Docker Desktop Windows mount layout"))?;
                 backend = Some(current);
-                resolved = self.control.resolve_binds(&self.config.environment, binds.clone())?;
+                resolved = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Check, binds.clone())?;
                 let mut create: model::Create = serde_json::from_value(body)?;
-                create.rewrite_host_binds(current, &resolved, &self.receipts.lock().unwrap(), &mut risks)?;
+                create.rewrite_host_binds(current, &resolved, &mut risks)?;
                 body = serde_json::to_value(create)?;
-                if binds.iter().all(|bind| bind.read_only) {
-                    details.remember_folders =
-                        resolved.iter().filter_map(|path| path.remember_folder.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-                }
+                details.checked_request = Some(stamp.clone());
             }
             if !risks.is_empty() {
                 use sha2::{Digest, Sha256};
@@ -526,14 +531,10 @@ impl Proxy {
                 prepared.sort_all_objects();
                 let mut query = req.query.clone();
                 query.sort_unstable();
-                let digest = Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared))?).into();
+                let identities = resolved.iter().map(|bind| &bind.source).collect::<Vec<_>>();
+                let digest =
+                    Sha256::digest(serde_json::to_vec(&(&req.method, &req.path, query, &path, original, prepared, identities))?).into();
                 self.control.hold(client, &self.config.environment, risks, details, digest, req.short_wait)?;
-                if !binds.is_empty() {
-                    let fresh = self.control.resolve_binds(&self.config.environment, binds)?;
-                    if !same_binds(&resolved, &fresh) {
-                        return deny("host bind changed during approval");
-                    }
-                }
             }
             if path == "/containers/create" {
                 let source = body["Image"].as_str().ok_or(Error::Denied("missing image"))?;
@@ -549,7 +550,7 @@ impl Proxy {
                 let mut fresh: model::Create = parse(&req.body)?;
                 let mut risks = fresh.prepare(self, &r)?;
                 if let Some(backend) = backend {
-                    fresh.rewrite_host_binds(backend, &resolved, &r, &mut risks)?;
+                    fresh.rewrite_host_binds(backend, &resolved, &mut risks)?;
                 }
                 fresh.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
                 if serde_json::to_value(fresh)? != body {
@@ -559,40 +560,66 @@ impl Proxy {
         }
         // Persist a single-use creation stamp before sending. A timeout
         // can lose the response even though the engine created the object.
+        let sources = resolved.iter().map(|bind| bind.source.clone()).collect::<Vec<_>>();
         if let Some((image, image_ports)) = &expected_image {
-            if r.pending.len() >= MAX_PENDING {
+            if r.pending.len() + r.release_binds.len() >= MAX_PENDING {
                 return deny("too many pending creates");
             }
             let mut prepared: model::Create = serde_json::from_value(body)?;
             prepared.publish_all_ports(image_ports)?;
-            prepared.materialize(self, &mut r)?;
+            prepared.materialize(self)?;
             body = serde_json::to_value(prepared)?;
+            r.check_binds(&sources)?;
             r.pending_images.insert(stamp.clone(), image.clone());
             r.pending.insert(stamp.clone());
             r.pending_at.insert(stamp.clone(), now());
+            if !sources.is_empty() {
+                r.pending_binds.insert(stamp.clone(), sources.clone());
+            }
             self.save(&r)?;
         }
         if exec.is_some() && r.execs.len() >= MAX_EXECS {
             return deny("too many pending execs");
         }
+        if !sources.is_empty() {
+            let fresh = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Reserve, binds);
+            if !fresh.as_ref().is_ok_and(|fresh| same_binds(&resolved, fresh)) {
+                r.cancel_pending(&stamp);
+                self.save(&r)?;
+                drop(r);
+                self.release_bind(&stamp)?;
+                return deny("host bind changed or overlaps writable host access");
+            }
+        }
         let result = Response::json(&self.engine, "POST", &req.target(&path), &body)?;
         if let Some((expected, _)) = expected_image
             && result.0 < 500
         {
-            r.pending.remove(&stamp);
-            r.pending_at.remove(&stamp);
-            r.pending_images.remove(&stamp);
             if result.0 != 201 {
-                self.save(&r)?
+                r.cancel_pending(&stamp);
+                self.save(&r)?;
+                drop(r);
+                if !sources.is_empty() {
+                    self.release_bind(&stamp)?;
+                }
+                return Ok(result);
             } else {
+                let key = id(&result.1)?;
+                r.forget_pending(&stamp);
+                if !sources.is_empty() {
+                    let _ = self.control.resolve_binds(&self.config.environment, &stamp, host_bind::Action::Commit, Vec::new());
+                }
                 // Preserve Config.Image for ps and Compose. No list or event
                 // can claim the new ID while the check is outstanding.
-                let key = id(&result.1)?;
                 drop(r);
                 let actual = self.get(&format!("/containers/{key}/json"));
                 if !matches!(actual,Ok(ref v) if v["Id"]==key && v["Image"]==expected) {
                     let cleanup = Response::json(&self.engine, "DELETE", &format!("/containers/{key}?force=1&v=1"), &Value::Null);
-                    self.save(&self.receipts.lock().unwrap())?;
+                    let mut r = self.receipts.lock().unwrap();
+                    if !sources.is_empty() {
+                        r.release_binds.insert(stamp);
+                    }
+                    self.save(&r)?;
                     if !matches!(cleanup, Ok((204 | 404, _))) {
                         return Err(Error::Engine);
                     }
@@ -614,11 +641,52 @@ impl Proxy {
             } else if path == "/networks/create" {
                 r.networks.insert(id(&result.1)?);
             } else {
-                r.containers.insert(id(&result.1)?);
+                let id = id(&result.1)?;
+                if !sources.is_empty() {
+                    r.host_binds.insert(id.clone(), sources);
+                    r.host_bind_stamps.insert(id.clone(), stamp);
+                }
+                r.containers.insert(id);
             }
             self.save(&r)?;
         }
         Ok(result)
+    }
+
+    fn release_bind(&self, stamp: &str) -> Result<bool> {
+        if self.control.resolve_binds(&self.config.environment, stamp, host_bind::Action::Release, Vec::new()).is_err() {
+            return Ok(false);
+        }
+        let mut r = self.receipts.lock().unwrap();
+        if r.release_binds.remove(stamp) {
+            self.save(&r)?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn release_expired_binds(&self) {
+        let releases = self.receipts.lock().unwrap().release_binds.iter().take(16).cloned().collect::<Vec<_>>();
+        for stamp in releases {
+            if !matches!(self.release_bind(&stamp), Ok(true)) {
+                break;
+            }
+        }
+    }
+
+    fn verify_binds(&self, sources: &[host_bind::Source]) -> Result<()> {
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let id = format!("{:032x}", super::control::random()?);
+        let binds = sources.iter().map(|s| host_bind::Bind { source: s.path.clone(), read_only: s.read_only }).collect();
+        let checked = self
+            .control
+            .resolve_binds(&self.config.environment, &id, host_bind::Action::Verify, binds)
+            .map_err(|_| Error::Denied("host bind could not be rechecked; recreate the container"))?;
+        if !checked.iter().map(|bind| &bind.source).eq(sources) {
+            return deny("host bind changed since creation; recreate the container");
+        }
+        Ok(())
     }
 
     pub fn dispatch(&self, client: &mut Reader, req: Request) -> Result<Option<Response>> {
@@ -716,6 +784,7 @@ impl Proxy {
         let mut r = self.receipts.lock().unwrap();
         let mut body = Vec::new();
         let mut stream = false;
+        let mut start_binds = Vec::new();
         let id = match (*kind, method, tail) {
             ("containers", "GET", ["json" | "logs" | "stats" | "top" | "changes"])
             | (
@@ -747,6 +816,12 @@ impl Proxy {
                 stream = matches!(tail, ["attach" | "logs" | "stats" | "wait"]);
                 req.check(keys, false, tail == ["attach"])?;
                 let (id, inspected) = self.resource("containers", key, &r)?;
+                if matches!(tail, ["start" | "restart"]) {
+                    start_binds = r.host_binds.get(&id).cloned().unwrap_or_default();
+                    if start_binds.is_empty() && has_host_binds(&inspected) {
+                        return deny("host bind has no identity receipt; recreate the container");
+                    }
+                }
                 if matches!(tail, ["start" | "restart"])
                     && let Some(donor) = network_mode(&inspected)?.strip_prefix("container:")
                 {
@@ -819,6 +894,7 @@ impl Proxy {
             return Ok(Some(Response::open(&self.engine, method, &target, &body, req.upgrade)?));
         }
         let data = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body)? };
+        self.verify_binds(&start_binds)?;
         let mut result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
             let mut r = volume_guard.unwrap_or_else(|| self.receipts.lock().unwrap());
@@ -841,10 +917,45 @@ impl Proxy {
 }
 
 fn same_binds(before: &[host_bind::Resolved], after: &[host_bind::Resolved]) -> bool {
-    before.iter().zip(after).all(|(old, new)| old.path == new.path && (!old.granted || new.granted))
+    before.iter().zip(after).all(|(old, new)| old.source == new.source && (!old.granted || new.granted))
+}
+
+fn has_host_binds(container: &Value) -> bool {
+    [&container["Mounts"], &container["HostConfig"]["Mounts"]]
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|m| m["Type"] == "bind")
+        || container["HostConfig"]["Binds"].as_array().is_some_and(|binds| !binds.is_empty())
 }
 
 impl Receipts {
+    pub(crate) fn check_binds(&self, sources: &[host_bind::Source]) -> Result<()> {
+        for (i, source) in sources.iter().enumerate() {
+            if sources[..i]
+                .iter()
+                .chain(self.host_binds.values().chain(self.pending_binds.values()).flatten())
+                .any(|old| host_bind::overlaps(source, old))
+            {
+                return deny("host bind overlaps writable host access");
+            }
+        }
+        Ok(())
+    }
+
+    fn forget_pending(&mut self, stamp: &str) {
+        self.pending.remove(stamp);
+        self.pending_at.remove(stamp);
+        self.pending_images.remove(stamp);
+        self.pending_binds.remove(stamp);
+    }
+
+    fn cancel_pending(&mut self, stamp: &str) {
+        if self.pending_binds.contains_key(stamp) {
+            self.release_binds.insert(stamp.into());
+        }
+        self.forget_pending(stamp);
+    }
     // Only run after a complete, successful list and stamp recovery.
     fn expire(&mut self, time: u64) -> bool {
         let mut changed = false;
@@ -858,6 +969,14 @@ impl Receipts {
         });
         self.pending_at.retain(|key, _| self.pending.contains(key));
         self.pending_images.retain(|key, _| self.pending.contains(key));
+        self.pending_binds.retain(|key, _| {
+            if self.pending.contains(key) {
+                true
+            } else {
+                self.release_binds.insert(key.clone());
+                false
+            }
+        });
         self.execs.retain(|key, _| {
             let at = self.exec_at.entry(key.clone()).or_insert_with(|| {
                 changed = true;
@@ -870,6 +989,10 @@ impl Receipts {
     }
     fn retire(&mut self, key: &str) {
         if self.containers.remove(key) {
+            self.host_binds.remove(key);
+            if let Some(stamp) = self.host_bind_stamps.remove(key) {
+                self.release_binds.insert(stamp);
+            }
             self.removed.push_back(key.into());
             if self.removed.len() > 1024 {
                 self.removed.pop_front();
@@ -889,6 +1012,10 @@ impl Receipts {
         {
             self.pending_at.remove(stamp);
             self.pending_images.remove(stamp);
+            if let Some(binds) = self.pending_binds.remove(stamp) {
+                self.host_binds.insert(key.into(), binds);
+                self.host_bind_stamps.insert(key.into(), stamp.into());
+            }
             self.containers.insert(key.to_owned());
             return true;
         }
@@ -1151,19 +1278,42 @@ mod tests {
     }
 
     #[test]
-    fn pending_and_never_started_receipts_expire() {
+    fn pending_and_never_started_receipts_expire_and_queue_host_bind_release() {
         let mut r = Receipts::default();
         r.pending.insert("lost".into());
+        r.pending_binds.insert(
+            "lost".into(),
+            vec![host_bind::Source { path: r"E:\test".into(), read_only: true, identity: "file".into(), parents: vec![] }],
+        );
         r.execs.insert("unstarted".into(), "c".into());
         r.execs.insert("running".into(), "c".into());
         r.started.insert("running".into());
         assert!(r.expire(100));
         assert!(!r.expire(100 + GRACE - 1));
+        assert!(r.release_binds.is_empty());
         assert!(r.expire(100 + GRACE));
         assert!(r.pending.is_empty() && r.pending_at.is_empty());
+        assert!(r.pending_binds.is_empty() && r.release_binds.contains("lost"));
         assert_eq!(r.execs.len(), 1);
         assert!(r.exec_at.contains_key("running"));
     }
+
+    #[test]
+    fn host_bind_release_survives_lost_create_reply_and_container_removal() {
+        let mut r = Receipts { environment: "guest".into(), ..Default::default() };
+        let id = "a".repeat(64);
+        let stamp = "b".repeat(32);
+        r.pending.insert(stamp.clone());
+        r.pending_binds.insert(
+            stamp.clone(),
+            vec![host_bind::Source { path: r"E:\test".into(), read_only: true, identity: "file".into(), parents: vec![] }],
+        );
+        assert!(r.recover(&id, &json!({OWNER:"guest",STAMP:stamp}), None));
+        assert!(r.host_binds.contains_key(&id) && r.release_binds.is_empty());
+        r.retire(&id);
+        assert!(!r.host_binds.contains_key(&id) && r.release_binds.contains(&stamp));
+    }
+
     #[test]
     fn visibility_requires_receipts_and_checks_available_labels() {
         let mut r = Receipts { environment: "guest".into(), ..Default::default() };

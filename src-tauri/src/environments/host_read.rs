@@ -1,16 +1,18 @@
 use super::{
     driver::lifecycle::fingerprint,
-    store::{Entry, Grants, Store},
+    store::{BindReservation, BindReservations, Entry, Grants, Store},
     EnvironmentId,
 };
 use crate::{desktop::volume, held::Dir};
-use luna_docker_proxy::host_bind::{self, Bind, Resolved};
+use luna_docker_proxy::host_bind::{self, Action, Bind, Probe, Resolved, Source};
+use serde_json::Value;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
@@ -21,11 +23,126 @@ const PRIVATE: &str = "The bind would expose a private Windows folder.";
 const UNVERIFIED: &str = "Luna could not verify the Windows path.";
 const TOO_LARGE: &str = "Luna could not check all entries in the Windows folder.";
 
-pub(super) fn probe(id: &EnvironmentId, binds: &[Bind]) -> Result<Vec<Resolved>, String> {
-    let mut grants = Store::grants(&crate::paths::data_dir())?;
-    let folders = grants.remove(id.as_str()).unwrap_or_default().host_read;
+static ADMISSION: Mutex<()> = Mutex::new(());
+
+pub(super) fn probe(entry: &Entry, probe: &Probe) -> Result<Vec<Resolved>, String> {
+    let root = crate::paths::data_dir();
+    if matches!(probe.action, Action::Commit | Action::Release) {
+        let _admission = ADMISSION.lock().unwrap();
+        let mut rows = Store::bind_reservations(&root)?;
+        if let Some(row) = rows.get_mut(&probe.id).filter(|row| owns_reservation(entry, row)) {
+            if probe.action == Action::Commit || in_inventory(&probe.id, row, &super::driver::sidecar::bind_inventory(entry)?) {
+                row.observed = true;
+            } else {
+                rows.remove(&probe.id);
+            }
+            Store::write_bind_reservations(&root, rows)?;
+        }
+        return Ok(Vec::new());
+    }
+
+    let identities = if probe.action == Action::Verify {
+        Vec::new()
+    } else {
+        let mut grants = Store::grants(&root)?;
+        folder_ids(&grants.remove(entry.record.id.as_str()).unwrap_or_default().host_read)
+    };
     let mut policy = Policy::current()?;
-    binds.iter().map(|bind| policy.resolve(bind, &folders)).collect()
+    let result = probe.binds.iter().map(|bind| policy.resolve(bind, &identities)).collect::<Result<Vec<_>, _>>()?;
+    if probe.action == Action::Reserve {
+        let _admission = ADMISSION.lock().unwrap();
+        let inventory = super::driver::sidecar::bind_inventory(entry)?;
+        let sources = result.iter().map(|bind| bind.source.clone()).collect::<Vec<_>>();
+        let mut rows = Store::bind_reservations(&root)?;
+        let entries = Store::snapshot(&root)?;
+        let removed = |id: &str| !entries.iter().any(|entry| entry.record.id.as_str() == id);
+        reserve(&mut rows, entry, &probe.id, sources, &inventory, removed, now())?;
+        Store::write_bind_reservations(&root, rows)?;
+    }
+    Ok(result)
+}
+
+fn owns_reservation(entry: &Entry, row: &BindReservation) -> bool {
+    row.engine == entry.record.engine_id && row.environment == entry.record.id.as_str()
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn in_inventory(id: &str, row: &BindReservation, inventory: &[(Value, Value)]) -> bool {
+    inventory.iter().any(|(labels, _)| labels[host_bind::STAMP] == id && labels[host_bind::WORKLOAD] == row.environment)
+}
+
+fn reserve(
+    rows: &mut BindReservations,
+    entry: &Entry,
+    id: &str,
+    sources: Vec<Source>,
+    inventory: &[(Value, Value)],
+    removed: impl Fn(&str) -> bool,
+    time: u64,
+) -> Result<(), String> {
+    let engine = &entry.record.engine_id;
+    rows.retain(|id, row| {
+        if &row.engine == engine {
+            let present = in_inventory(id, row, inventory);
+            // Removing the environment can destroy the sidecar's release queue.
+            let expired = time.saturating_sub(row.created) >= host_bind::RESERVATION_GRACE_SECS && removed(&row.environment);
+            if !present && (row.observed || expired) {
+                return false;
+            }
+            row.observed |= present;
+        }
+        true
+    });
+    let refused = "The host bind overlaps writable host access.";
+    for (i, source) in sources.iter().enumerate() {
+        let existing = rows.values().filter(|row| &row.engine == engine).flat_map(|row| &row.sources);
+        if sources[..i].iter().chain(existing).any(|old| host_bind::overlaps(source, old)) {
+            return Err(refused.into());
+        }
+    }
+    for (labels, mounts) in inventory {
+        if labels[host_bind::STAMP]
+            .as_str()
+            .and_then(|id| rows.get(id))
+            .is_some_and(|row| &row.engine == engine && labels[host_bind::WORKLOAD] == row.environment)
+        {
+            continue;
+        }
+        for mount in mounts.as_array().ok_or(UNVERIFIED)?.iter().filter(|mount| mount["Type"] == "bind") {
+            let read_only = !mount["RW"].as_bool().ok_or(UNVERIFIED)?;
+            if read_only && sources.iter().all(|source| source.read_only) {
+                continue;
+            }
+            let text = mount["Source"].as_str().and_then(host_bind::windows_source).ok_or(UNVERIFIED)?;
+            let file = open(Path::new(&text)).map_err(|_| UNVERIFIED)?;
+            let old = identity(&final_path(&file.file)?, &file, read_only)?;
+            if sources.iter().any(|source| host_bind::overlaps(source, &old)) {
+                return Err(refused.into());
+            }
+        }
+    }
+    if rows.contains_key(id) {
+        return Err(UNVERIFIED.into());
+    }
+    rows.insert(
+        id.into(),
+        BindReservation { engine: engine.clone(), environment: entry.record.id.as_str().into(), observed: false, created: time, sources },
+    );
+    Ok(())
+}
+
+fn folder_ids(folders: &[String]) -> Vec<String> {
+    folders
+        .iter()
+        .filter_map(|folder| {
+            let file = open(Path::new(folder)).ok()?;
+            // A saved real path that has become a link cannot grant its target.
+            (!file.redirected && file.file.metadata().ok()?.is_dir()).then(|| Dir::file_id(&file.file).ok()).flatten()
+        })
+        .collect()
 }
 
 pub(super) fn edit(id: &EnvironmentId, path: String, add: bool) -> Result<(), String> {
@@ -139,15 +256,18 @@ impl Policy {
     pub fn resolve(&mut self, bind: &Bind, folders: &[String]) -> Result<Resolved, String> {
         let (path, file) = self.source(&bind.source)?;
         let directory = file.file.metadata().map_err(|_| UNVERIFIED)?.is_dir();
+        let source = identity(&path, &file, bind.read_only)?;
         if directory {
             self.check_tree(&path, file)?;
+        } else if !Dir::single_link(&file.file).map_err(|_| UNVERIFIED)? {
+            return Err("A host file bind must have only one hard link.".into());
         }
-        let granted = bind.read_only && folders.iter().any(|folder| path.starts_with(folder));
+        let granted = bind.read_only && folders.iter().any(|id| id == &source.identity || source.parents.contains(id));
         let remember = if directory { Some(path.as_path()) } else { path.parent() };
         let remember_folder = (bind.read_only && !granted)
             .then(|| remember.and_then(Path::to_str).and_then(|folder| self.grant_folder(folder).ok()))
             .flatten();
-        Ok(Resolved { path: path.into_os_string().into_string().map_err(|_| UNVERIFIED)?, granted, remember_folder })
+        Ok(Resolved { source, granted, remember_folder })
     }
 
     fn source(&self, source: &str) -> Result<(PathBuf, OpenPath), String> {
@@ -225,14 +345,25 @@ impl Policy {
 
 struct OpenPath {
     file: File,
-    _parents: Vec<File>,
+    parents: Vec<File>,
+    redirected: bool,
+}
+
+fn identity(path: &Path, file: &OpenPath, read_only: bool) -> Result<Source, String> {
+    let id = |file: &File| Dir::file_id(file).map_err(|_| UNVERIFIED.to_owned());
+    Ok(Source {
+        path: path.to_str().ok_or(UNVERIFIED)?.into(),
+        read_only,
+        identity: id(&file.file)?,
+        parents: file.parents.iter().map(id).collect::<Result<_, _>>()?,
+    })
 }
 
 fn open(path: &Path) -> io::Result<OpenPath> {
     let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
     let path = path.to_str().ok_or_else(invalid)?;
     let mut path = PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path));
-    for _ in 0..=16 {
+    for hop in 0..=16 {
         if !volume::local_drive(&path) {
             return Err(invalid());
         }
@@ -275,7 +406,7 @@ fn open(path: &Path) -> io::Result<OpenPath> {
         }
         match redirected {
             Some(target) => path = target,
-            None if walked == path => return Ok(OpenPath { file: parents.pop().unwrap(), _parents: parents }),
+            None if walked == path => return Ok(OpenPath { file: parents.pop().unwrap(), parents, redirected: hop != 0 }),
             None => return Err(invalid()),
         }
     }
@@ -404,14 +535,15 @@ mod tests {
         fs::write(&fixture, "test").unwrap();
         let private = protection_path(&private).unwrap();
         let work = protection_path(&work).unwrap();
-        let saved = vec![work.to_str().unwrap().to_owned()];
+        let saved = folder_ids(&[work.to_str().unwrap().to_ascii_uppercase()]);
+        assert_eq!(saved.len(), 1);
         let mut policy = Policy::new(vec![private.clone()]);
 
         let alias = base.join("alias");
         junction(&alias, &work);
         let public = policy.resolve(&bind(&alias.join("fixture.txt"), true), &saved).unwrap();
         assert!(public.granted);
-        assert_eq!(public.path, work.join("fixture.txt").to_str().unwrap());
+        assert_eq!(public.source.path, work.join("fixture.txt").to_str().unwrap());
         assert!(public.remember_folder.is_none());
         if let Some(short) = crate::checkout::short_alias(&work) {
             assert!(policy.resolve(&bind(&short, true), &saved).unwrap().granted);
@@ -419,7 +551,7 @@ mod tests {
         assert!(!policy.resolve(&bind(&sibling, true), &saved).unwrap().granted);
         assert!(!policy.resolve(&bind(&fixture, false), &saved).unwrap().granted);
         assert!(policy.resolve(&bind(&fixture, false), &saved).unwrap().remember_folder.is_none());
-        assert_eq!(policy.resolve(&bind(&fixture, true), &[]).unwrap().remember_folder, Some(saved[0].clone()));
+        assert_eq!(policy.resolve(&bind(&fixture, true), &[]).unwrap().remember_folder.as_deref(), work.to_str());
 
         fs::remove_dir(&alias).unwrap();
         junction(&alias, &private);
@@ -436,5 +568,71 @@ mod tests {
         assert!(policy.resolve(&bind(&work, true), &saved).is_err());
         fs::remove_dir(&nested).unwrap();
         assert!(policy.resolve(&bind(&work, true), &saved).unwrap().granted);
+    }
+
+    #[test]
+    fn host_read_refuses_direct_hard_links_but_does_not_scan_for_them_in_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        fs::write(&first, "fixture").unwrap();
+        let mut policy = Policy::new(Vec::new());
+        assert!(policy.resolve(&bind(&first, true), &[]).is_ok());
+        let alias = dir.path().join("alias.txt");
+        fs::hard_link(&first, &alias).unwrap();
+        assert!(policy.resolve(&bind(&first, true), &[]).is_err());
+        assert!(policy.resolve(&bind(&alias, false), &[]).is_err());
+        assert!(policy.resolve(&bind(dir.path(), true), &[]).is_ok());
+    }
+
+    #[test]
+    fn host_read_recheck_detects_a_replaced_file_at_its_original_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("fixture.txt");
+        fs::write(&fixture, "original").unwrap();
+        let bind = bind(&fixture, true);
+        let check = || Policy::new(Vec::new()).resolve(&bind, &[]).unwrap().source;
+        let original = check();
+        assert_eq!(check(), original);
+        fs::rename(&fixture, dir.path().join("original.txt")).unwrap();
+        fs::write(&fixture, "replacement").unwrap();
+        let replaced = check();
+        assert_eq!(replaced.path, original.path);
+        assert_ne!(replaced.identity, original.identity);
+    }
+
+    #[test]
+    fn host_read_reservations_prevent_overlapping_creates_in_other_environments() {
+        let a = super::super::driver::test_creation_entry("first");
+        let mut b = super::super::driver::test_creation_entry("second");
+        b.record.engine_id = a.record.engine_id.clone();
+        let src = |path: &str, id: &str, read_only| Source { path: path.into(), identity: id.into(), parents: vec![], read_only };
+        let read = src(r"E:\project\data", "data", true);
+        let write = src(r"E:\project", "work", false);
+        for (first, second) in [(read.clone(), write.clone()), (write, read)] {
+            let mut rows = BindReservations::new();
+            reserve(&mut rows, &a, "first", vec![first], &[], |_| false, 1).unwrap();
+            assert!(reserve(&mut rows, &b, "second", vec![second.clone()], &[], |_| false, 2).is_err());
+            rows.get_mut("first").unwrap().observed = true;
+            reserve(&mut rows, &b, "second", vec![second], &[], |_| false, 3).unwrap();
+            assert!(!rows.contains_key("first"));
+        }
+    }
+
+    #[test]
+    fn host_read_retires_an_uncertain_bind_from_a_removed_environment_only_if_absent() {
+        let a = super::super::driver::test_creation_entry("first");
+        let mut b = super::super::driver::test_creation_entry("second");
+        b.record.engine_id = a.record.engine_id.clone();
+        let mut rows = BindReservations::new();
+        let source = Source { path: r"E:\test".into(), identity: "folder".into(), parents: vec![], read_only: false };
+        let active = |_: &str| false;
+        reserve(&mut rows, &a, "first", vec![source.clone()], &[], active, 1).unwrap();
+        let removed = |id: &str| id == a.record.id.as_str();
+        let grace = host_bind::RESERVATION_GRACE_SECS;
+        assert!(reserve(&mut rows, &b, "second", vec![source.clone()], &[], removed, grace).is_err());
+        let started = [(serde_json::json!({(host_bind::STAMP):"first",(host_bind::WORKLOAD):a.record.id}), serde_json::json!([]))];
+        assert!(reserve(&mut rows, &b, "second", vec![source.clone()], &started, removed, grace + 1).is_err());
+        reserve(&mut rows, &b, "second", vec![source], &[], removed, grace + 1).unwrap();
+        assert!(!rows.contains_key("first"));
     }
 }

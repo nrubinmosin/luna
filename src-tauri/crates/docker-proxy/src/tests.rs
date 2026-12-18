@@ -305,7 +305,7 @@ fn prepare(p: &Proxy, host: Value) -> super::Result<(Value, Vec<String>)> {
     let mut c: model::Create = parse(json!({"Image":"i","HostConfig":host}).to_string().as_bytes())?;
     let risks = c.prepare(p, &Default::default())?;
     if risks.is_empty() {
-        c.materialize(p, &mut Default::default())?;
+        c.materialize(p)?;
     }
     Ok((serde_json::to_value(c)?, risks))
 }
@@ -1082,22 +1082,33 @@ fn lost_create_reply_leaves_durable_one_shot_receipt() {
 }
 
 #[test]
-fn no_nested_binds_under_writable_roots_or_early_directories() {
+fn host_bind_refuses_writable_overlap_in_both_orders() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
     std::fs::create_dir(&p.work).unwrap();
-    let mut r = super::proxy::Receipts::default();
-    let create = |bind: &str| parse::<model::Create>(json!({"Image":"i","HostConfig":{"Binds":[bind]}}).to_string().as_bytes()).unwrap();
-    let mut c = create("/mnt/host/d/Projects:/a");
-    c.prepare(&p, &r).unwrap();
-    c.materialize(&p, &mut r).unwrap();
-    for bind in ["/host_mnt/D/projects/sub:/a:ro", "/run/desktop/mnt/host/d/projectS/sub:/b", r"D:\Projects\sub:/c"] {
-        assert!(create(bind).prepare(&p, &r).is_err());
+    let write = bind_source(r"D:\Projects", "dir", false);
+    for read in [
+        bind_source(r"D:\Projects", "dir", true),
+        bind_source(r"D:\Projects\sub", "child", true),
+        bind_source(r"D:\Parent", "parent", true),
+    ] {
+        let mut write = write.clone();
+        write.parents.push("parent".into());
+        for (first, second) in [(write.clone(), read.clone()), (read, write)] {
+            assert!(super::proxy::Receipts::default().check_binds(&[first.clone(), second.clone()]).is_err());
+            let state = json!({"environment":"guest","containers":[],"networks":[],"volumes":{},"execs":{},
+                "pending_binds":{"claimed":[first]}});
+            let receipts = serde_json::from_value::<super::proxy::Receipts>(state).unwrap();
+            assert!(receipts.check_binds(&[second]).is_err());
+        }
     }
-    assert!(create("D:/Projects2/sub:/b").prepare(&p, &r).is_ok());
-    assert!(prepare(&p, json!({"Binds":["D:/Fixture:/x","D:/Fixture/sub:/y"]})).is_err());
+    assert!(super::proxy::Receipts::default().check_binds(&[write, bind_source(r"D:\Projects2", "sibling", true)]).is_ok());
     assert!(prepare(&p, json!({"NetworkMode":"unowned","Binds":["/guest/work/x:/mnt"]})).is_err());
     assert!(!p.work.join("x").exists())
+}
+
+fn bind_source(path: &str, identity: &str, read_only: bool) -> super::host_bind::Source {
+    super::host_bind::Source { path: path.into(), identity: identity.into(), read_only, parents: vec![] }
 }
 
 #[test]
@@ -1109,7 +1120,7 @@ fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
     let options = [
         json!({"Binds":[r"E:\alias:/fixtures:ro"]}),
         json!({"Mounts":[{"Type":"bind","Source":"/run/desktop/mnt/host/e/alias","Target":"/fixtures",
-            "ReadOnly":true,"BindOptions":{"CreateMountpoint":true}}]}),
+            "ReadOnly":true,"BindOptions":{"CreateMountpoint":true,"ReadOnlyForceRecursive":true}}]}),
         json!({"Binds":["/host_mnt/e/alias:/fixtures"]}),
     ];
     for (i, options) in options.into_iter().enumerate() {
@@ -1117,8 +1128,8 @@ fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
         let mut risks = create.prepare(&p, &receipts).unwrap();
         let read_only = i < 2;
         assert_eq!(create.host_binds()[0].read_only, read_only);
-        let resolved = Resolved { path: r"D:\real location".into(), granted: true, remember_folder: None };
-        create.rewrite_host_binds(Backend::Vmm, &[resolved], &receipts, &mut risks).unwrap();
+        let resolved = Resolved { source: bind_source(r"D:\real location", "file", read_only), granted: true, remember_folder: None };
+        create.rewrite_host_binds(Backend::Vmm, &[resolved], &mut risks).unwrap();
         assert_eq!(risks.is_empty(), read_only);
         let config = serde_json::to_value(create).unwrap();
         assert!(config["HostConfig"]["Binds"].is_null());
@@ -1138,7 +1149,12 @@ fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
     let p = proxy(root.path());
     let engine = fake(
         root.path(),
-        vec![(200, json!({"OperatingSystem":"Docker Desktop","KernelVersion":"7.0.14-linuxkit"})), clean_image(), created(&"f".repeat(64))],
+        vec![
+            (200, json!({"OperatingSystem":"Docker Desktop","KernelVersion":"7.0.14-linuxkit"})),
+            clean_image(),
+            (201, json!({"Id":"f".repeat(64)})),
+            created(&"f".repeat(64)),
+        ],
     );
     use std::time::{Duration, Instant};
     let reply = thread::scope(|scope| {
@@ -1158,33 +1174,113 @@ fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
             serde_json::from_str::<Value>(&line).unwrap()
         };
         let end = Instant::now() + Duration::from_secs(6);
-        let probe = loop {
-            let value = call(json!({"op":"bind_probe"}));
-            if !value["probe"].is_null() {
-                break value["probe"].clone();
-            }
-            assert!(!client.is_finished() && Instant::now() < end);
-            thread::sleep(Duration::from_millis(5));
-        };
-        assert_eq!(probe["environment"], "guest");
-        assert_eq!(probe["binds"][0], json!({"source":"E:/junction","read_only":true}));
-        assert_eq!(
-            call(json!({"op":"bind_result","id":probe["id"],"resolved":[
-                {"path":r"D:\Real Fixtures","granted":true,"remember_folder":null}
-            ]}))["accepted"],
-            true
-        );
+        let mut check_id = None;
+        for action in ["check", "reserve", "commit"] {
+            let probe = loop {
+                let value = call(json!({"op":"bind_probe"}));
+                if !value["probe"].is_null() {
+                    break value["probe"].clone();
+                }
+                assert!(!client.is_finished() && Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(probe["environment"], "guest");
+            assert_eq!(probe["action"], action);
+            assert_eq!(&probe["id"], check_id.get_or_insert_with(|| probe["id"].clone()));
+            let resolved = if action == "commit" {
+                assert_eq!(probe["binds"], json!([]));
+                json!([])
+            } else {
+                assert_eq!(probe["binds"][0], json!({"source":"E:/junction","read_only":true}));
+                json!([{"source":bind_source(r"D:\Real Fixtures","fixture",true),"granted":true,"remember_folder":null}])
+            };
+            assert_eq!(call(json!({"op":"bind_result","id":probe["id"],"resolved":resolved}))["accepted"], true);
+        }
         drop(control);
         serve.join().unwrap();
         client.join().unwrap()
     });
-    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.starts_with("HTTP/1.1 201"), "{reply}");
     let calls = engine.join().unwrap();
     let (_, body) = calls[2].split_once("\r\n\r\n").unwrap();
     let create: Value = serde_json::from_str(body).unwrap();
     assert_eq!(create["HostConfig"]["Mounts"][0]["Source"], "/host_mnt/d/Real Fixtures");
     assert_eq!(create["HostConfig"]["Mounts"][0]["ReadOnly"], true);
     assert!(!body.contains("junction"));
+}
+
+#[test]
+fn host_bind_start_and_restart_recheck_path_and_identity_and_reject_legacy_mounts() {
+    use std::time::{Duration, Instant};
+    let old = bind_source(r"D:\fixture", "original", true);
+    for route in ["start", "restart"] {
+        for checked in [
+            None,
+            Some(old.clone()),
+            Some(bind_source(r"D:\fixture", "different", true)),
+            Some(bind_source(r"D:\elsewhere", "original", true)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let key = "a".repeat(64);
+            let mut state = json!({"environment":"guest","containers":[key],"networks":[],"volumes":{},"execs":{}});
+            if checked.is_some() {
+                state["host_binds"] = json!({(&key):[old.clone()]});
+            }
+            std::fs::write(root.join("receipts.json"), state.to_string()).unwrap();
+            let p = proxy(root);
+            let inspected = json!({"Id":key,"Config":{"Labels":{OWNER:"guest"}},"HostConfig":{"NetworkMode":"guest-net"},
+                "Mounts":[{"Type":"bind","Source":"/host_mnt/d/fixture","RW":false}]});
+            let allowed = checked.as_ref() == Some(&old);
+            let mut replies = vec![(200, inspected)];
+            if allowed {
+                replies.push((204, Value::Null));
+            }
+            let engine = fake(root, replies);
+            let target = format!("/containers/{key}/{route}");
+            let response = thread::scope(|scope| {
+                let Some(checked) = checked else { return run(&p, "POST", &target, &[]) };
+                let (link, sidecar) = UnixStream::pair().unwrap();
+                link.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+                let server = scope.spawn(|| {
+                    // SAFETY: geteuid has no preconditions or side effects.
+                    p.control.serve(sidecar, unsafe { libc::geteuid() }).unwrap();
+                });
+                let client = scope.spawn(|| run(&p, "POST", &target, &[]));
+                let mut control = BufReader::new(link);
+                let mut exchange = |command: Value| {
+                    writeln!(control.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
+                    let mut line = String::new();
+                    control.read_line(&mut line).unwrap();
+                    serde_json::from_str::<Value>(&line).unwrap()
+                };
+                let deadline = Instant::now() + Duration::from_secs(6);
+                let probe = loop {
+                    let value = exchange(json!({"op":"bind_probe"}));
+                    if !value["probe"].is_null() {
+                        break value["probe"].clone();
+                    }
+                    assert!(!client.is_finished() && Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(5));
+                };
+                assert_eq!(probe["action"], "verify");
+                assert_eq!(probe["binds"][0]["source"], old.path);
+                exchange(json!({"op":"bind_result","id":probe["id"],"resolved":[
+                    {"source":checked,"granted":false,"remember_folder":null}
+                ]}));
+                drop(control);
+                server.join().unwrap();
+                client.join().unwrap()
+            });
+            let calls = engine.join().unwrap();
+            assert_eq!(calls.len(), if allowed { 2 } else { 1 });
+            if allowed {
+                assert!(response.starts_with("HTTP/1.1 204"), "{response}");
+            } else {
+                assert!(response.starts_with("HTTP/1.1 403") && response.contains("recreate the container"), "{response}");
+            }
+        }
+    }
 }
 
 #[test]

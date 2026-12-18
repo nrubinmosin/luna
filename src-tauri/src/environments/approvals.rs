@@ -6,7 +6,7 @@ use super::{
     EnvironmentId,
 };
 use crate::{corelink::transport::Relay, coreproc};
-use luna_docker_proxy::host_bind::Probe;
+use luna_docker_proxy::host_bind::{Action, Probe, Resolved};
 use luna_window::dialogs::held::Question;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -44,6 +44,7 @@ struct Pending {
     id: String,
     at: Instant,
     response: Option<Decision>,
+    dispatched: bool,
     remember_folders: Vec<String>,
     saved: Option<mpsc::SyncSender<Result<(), String>>>,
 }
@@ -54,7 +55,7 @@ fn register(map: &mut PendingMap, env: EnvironmentId, owner: u64, id: String, re
     if map.len() >= LIMIT || map.contains_key(&env) {
         return Err(INVALID.into());
     }
-    map.insert(env, Pending { owner, id, at: Instant::now(), response: None, remember_folders, saved: None });
+    map.insert(env, Pending { owner, id, at: Instant::now(), response: None, dispatched: false, remember_folders, saved: None });
     Ok(())
 }
 
@@ -78,9 +79,27 @@ fn decide(map: &mut PendingMap, owner: u64, a: Answer) -> Result<Option<mpsc::Re
 }
 
 pub(super) fn answer(owner: u64, a: Answer) -> Result<(), String> {
+    let (env, id) = (a.environment.clone(), a.id.clone());
     let result = decide(&mut PENDING.lock().unwrap(), owner, a)?;
     if let Some(result) = result {
-        result.recv_timeout(Duration::from_secs(8)).map_err(|_| INVALID)?
+        match result.recv_timeout(Duration::from_secs(8)) {
+            Ok(saved) => saved,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(INVALID.into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut pending = PENDING.lock().unwrap();
+                if let Ok(saved) = result.try_recv() {
+                    return saved;
+                }
+                if let Some(p) = pending.get_mut(&env).filter(|p| p.owner == owner && p.id == id) {
+                    if p.dispatched {
+                        return Err("Approval delivery already began. Check Settings to see whether it was saved.".into());
+                    }
+                    p.response = Some(Decision::Deny);
+                    p.saved = None;
+                }
+                Err(INVALID.into())
+            }
+        }
     } else {
         Ok(())
     }
@@ -111,6 +130,15 @@ impl Claim {
         let map = PENDING.lock().unwrap();
         let p = map.get(&self.env).filter(|p| p.at.elapsed() < DEADLINE && self.id == p.id).ok_or(INVALID)?;
         Ok(p.response)
+    }
+
+    fn begin_remember(&self) -> bool {
+        let mut map = PENDING.lock().unwrap();
+        let Some(p) = map.get_mut(&self.env).filter(|p| p.id == self.id && p.response == Some(Decision::Remember)) else {
+            return false;
+        };
+        p.dispatched = true;
+        true
     }
 
     fn remember(&self, entry: &Entry) -> Result<(), String> {
@@ -165,7 +193,10 @@ fn read(reader: &mut impl BufRead, env: &EnvironmentId) -> Result<Reply, String>
             probe.environment != env.as_str()
                 || probe.id.len() != 32
                 || !probe.id.bytes().all(|c| c.is_ascii_hexdigit())
-                || !(1..=32).contains(&probe.binds.len())
+                || match probe.action {
+                    Action::Commit | Action::Release => !probe.binds.is_empty(),
+                    _ => !(1..=32).contains(&probe.binds.len()),
+                }
         })
     {
         return Err(INVALID.into());
@@ -252,23 +283,32 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
                 r.record.id == e.record.id && super::driver::lifecycle::fingerprint(r) == super::driver::lifecycle::fingerprint(e)
             }))
         };
+        let mut offers = HashMap::new();
         serve(
             rx,
             down,
             |command| {
-                let probe = if command["op"] == "list" { exchange(json!({"op":"bind_probe"}))?.probe } else { None };
-                if let Some(probe) = probe {
-                    #[cfg(windows)]
-                    let resolved = if current_receipt()? { super::host_read::probe(&e.record.id, &probe.binds).ok() } else { None };
-                    #[cfg(not(windows))]
-                    let resolved: Option<Vec<luna_docker_proxy::host_bind::Resolved>> = None;
-                    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved});
-                    if reply.to_string().len() > 16000 {
-                        reply["resolved"] = Value::Null;
-                    }
-                    exchange(reply)?;
+                if command["op"] == "bind_probe" {
+                    let worked = service_bind(
+                        &mut exchange,
+                        |_probe| {
+                            #[cfg(windows)]
+                            let resolved = if current_receipt()? { super::host_read::probe(e, _probe).ok() } else { None };
+                            #[cfg(not(windows))]
+                            let resolved = None;
+                            Ok(resolved)
+                        },
+                        &mut offers,
+                    )?;
+                    return Ok((None, worked));
                 }
-                Ok(exchange(command)?.held)
+                let mut held = exchange(command)?.held;
+                if let Some(q) = &mut held {
+                    // The sidecar supplies only the claim ID. Keep the
+                    // Windows result on this same verified control link.
+                    offer_remember(q, &offers);
+                }
+                Ok((held, false))
             },
             |q| Claim::take(e, q),
             Claim::result,
@@ -278,10 +318,48 @@ fn listen(e: &Entry, rx: &mpsc::Receiver<()>, down: &AtomicBool) -> Result<(), S
     })
 }
 
+type Offers = HashMap<String, (Instant, Vec<String>)>;
+
+fn offer_remember(question: &mut Question, offers: &Offers) {
+    question.remember_folders = offers.get(&question.id).map(|(_, folders)| folders.clone()).unwrap_or_default();
+    if !question.valid() {
+        question.remember_folders.clear();
+    }
+}
+
+fn service_bind(
+    exchange: &mut impl FnMut(Value) -> Result<Reply, String>,
+    resolve: impl FnOnce(&Probe) -> Result<Option<Vec<Resolved>>, String>,
+    offers: &mut Offers,
+) -> Result<bool, String> {
+    offers.retain(|_, (at, _)| at.elapsed() < DEADLINE);
+    let Some(probe) = exchange(json!({"op":"bind_probe"}))?.probe else { return Ok(false) };
+    let resolved = resolve(&probe)?;
+    let mut reply = json!({"op":"bind_result","id":probe.id,"resolved":resolved});
+    if reply.to_string().len() > 16000 {
+        reply["resolved"] = Value::Null;
+    } else if probe.action == Action::Check && probe.binds.iter().all(|bind| bind.read_only) {
+        if let Some(result) = resolved {
+            let mut folders = result.into_iter().filter_map(|bind| bind.remember_folder).collect::<Vec<_>>();
+            folders.sort_unstable();
+            folders.dedup();
+            if !folders.is_empty() {
+                if offers.len() >= 128 {
+                    if let Some(oldest) = offers.iter().min_by_key(|(_, (at, _))| *at).map(|(key, _)| key.clone()) {
+                        offers.remove(&oldest);
+                    }
+                }
+                offers.insert(probe.id, (Instant::now(), folders));
+            }
+        }
+    }
+    exchange(reply)?;
+    Ok(true)
+}
 fn serve(
     rx: &mpsc::Receiver<()>,
     down: &AtomicBool,
-    mut exchange: impl FnMut(Value) -> Result<Option<Question>, String>,
+    mut exchange: impl FnMut(Value) -> Result<(Option<Question>, bool), String>,
     take: impl Fn(&Question) -> Result<Claim, String>,
     result: impl Fn(&Claim) -> Result<Option<Decision>, String>,
     current_receipt: impl Fn() -> Result<bool, String>,
@@ -293,7 +371,7 @@ fn serve(
         if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
             return Ok(());
         }
-        let current = exchange(json!({"op":"list"}))?;
+        let (current, _) = exchange(json!({"op":"list"}))?;
         down.store(false, Ordering::Release);
         if pending.as_ref().map(|p| &p.id) != current.as_ref().map(|q| &q.id) {
             pending = None;
@@ -313,12 +391,22 @@ fn serve(
                 if !current_receipt()? || !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) || result(claim)? != Some(decision) {
                     return Err(INVALID.into());
                 }
+                if decision == Decision::Remember && !claim.begin_remember() {
+                    continue;
+                }
                 exchange(json!({"op":if decision == Decision::Deny {"deny"} else {"approve"},"id":claim.id}))?;
                 if decision == Decision::Remember {
                     remember(claim)?;
                 }
                 pending = None;
             }
+        }
+        if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Ok(());
+        }
+        // Drain queued probes without idle delays, yielding to held answers between probes.
+        if exchange(json!({"op":"bind_probe"}))?.1 {
+            continue;
         }
         if !matches!(rx.recv_timeout(Duration::from_millis(400)), Err(mpsc::RecvTimeoutError::Timeout)) {
             return Ok(());
@@ -329,6 +417,84 @@ fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_bind_poll_drains_the_queue_and_remembers_only_host_verified_read_requests() {
+        let env = super::super::fresh_id();
+        let mut queued = (0..16)
+            .map(|i| Probe {
+                id: format!("{i:032x}"),
+                environment: env.as_str().into(),
+                binds: vec![luna_docker_proxy::host_bind::Bind { source: r"E:\work".into(), read_only: i != 15 }],
+                action: Action::Check,
+            })
+            .collect::<std::collections::VecDeque<_>>();
+        let mut answered = Vec::new();
+        let mut offers = Offers::new();
+        let mut exchange = |command: Value| {
+            let probe = if command["op"] == "bind_probe" {
+                queued.pop_front()
+            } else {
+                answered.push(command["id"].as_str().unwrap().to_owned());
+                None
+            };
+            Ok(Reply { version: 1, accepted: true, held: None, probe })
+        };
+        let resolve = |probe: &Probe| {
+            Ok(Some(vec![Resolved {
+                source: luna_docker_proxy::host_bind::Source {
+                    path: r"E:\real".into(),
+                    identity: "directory".into(),
+                    parents: vec![],
+                    read_only: probe.binds[0].read_only,
+                },
+                granted: false,
+                remember_folder: Some(r"E:\real".into()),
+            }]))
+        };
+        let (stop, rx) = mpsc::channel();
+        let mut polls = 0;
+        let started = Instant::now();
+        serve(
+            &rx,
+            &AtomicBool::new(true),
+            |command| {
+                if command["op"] == "list" {
+                    return Ok((None, false));
+                }
+                assert_eq!(command["op"], "bind_probe");
+                polls += 1;
+                let worked = service_bind(&mut exchange, resolve, &mut offers)?;
+                if !worked {
+                    stop.send(()).unwrap();
+                }
+                Ok((None, worked))
+            },
+            |_| panic!("no holds queued"),
+            |_| panic!("no active claim"),
+            || Ok(true),
+            |_| panic!("no decision to remember"),
+        )
+        .unwrap();
+        assert_eq!(polls, 17);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(queued.is_empty());
+        assert_eq!(answered.len(), 16);
+        assert_eq!(offers.len(), 15);
+        assert_eq!(offers[&answered[0]].1, [r"E:\real"]);
+        assert!(!offers.contains_key(&answered[15]));
+
+        let mut q: Question = serde_json::from_value(json!({
+            "id":answered[0],"environment":env,"fields":["host-read"],"image":"img","command":[],
+            "entrypoint":[],"target":"test","remember_folders":[r"E:\sidecar-spelling"]
+        }))
+        .unwrap();
+        offer_remember(&mut q, &offers);
+        assert_eq!(q.remember_folders, [r"E:\real"]);
+        offers.get_mut(&answered[0]).unwrap().1 = vec!["x".repeat(16500)];
+        offer_remember(&mut q, &offers);
+        assert!(q.remember_folders.is_empty());
+    }
     #[test]
     fn listening_drops_claim_on_disconnect_replacement_and_reply() {
         for mode in ["approve", "deny", "replaced", "disconnect"] {
@@ -345,11 +511,11 @@ mod tests {
                 |command| {
                     sent.push(command["op"].as_str().unwrap().to_string());
                     if sent.len() == 1 {
-                        Ok(Some(serde_json::from_value(question.clone()).unwrap()))
+                        Ok((Some(serde_json::from_value(question.clone()).unwrap()), false))
                     } else {
                         assert_eq!(command["id"], id);
                         tx.send(()).unwrap();
-                        Ok(None)
+                        Ok((None, false))
                     }
                 },
                 |q| {

@@ -14,7 +14,7 @@ use std::path::Path;
 
 type Map<T> = BTreeMap<String, T>;
 type Strings = Vec<String>;
-pub const OWNER: &str = "io.github.nrubinmosin.luna.workload";
+pub const OWNER: &str = host_bind::WORKLOAD;
 
 macro_rules! object {
     ($name:ident {$($field:ident:$type:ty),* $(,)?})=>{
@@ -316,11 +316,6 @@ fn clean(path: &str) -> bool {
     path.starts_with('/') && !path.contains(['\0', '\\']) && !path[1..].split('/').any(|p| matches!(p, "" | ".." | "."))
 }
 
-fn bind_key(source: &str) -> String {
-    // Keep the receipt key used by earlier builds for these two spellings.
-    host_bind::Backend::Vmm.source(source).map_or_else(|| source.to_owned(), |path| path.to_lowercase())
-}
-
 pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let invalid = |_| Error::Denied("work source unavailable");
@@ -348,7 +343,9 @@ pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
 
 impl Mount {
     fn short(spec: &str) -> Result<Self> {
-        let drive = matches!(spec.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
+        let short_volume = matches!(spec.split(':').collect::<Vec<_>>().as_slice(),
+            [_, dest] | [_, dest, "ro" | "rw"] if clean(dest));
+        let drive = !short_volume && matches!(spec.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic());
         let drive_prefix = if drive { 2 } else { 0 };
         let fields = spec[drive_prefix..].split(':').collect::<Vec<_>>();
         let (source, target, ro) = match fields.as_slice() {
@@ -367,9 +364,6 @@ impl Mount {
         })
     }
 
-    fn writable(&self) -> Option<String> {
-        (text(&self.Type) == "bind" && !self.ReadOnly.unwrap_or(false)).then(|| bind_key(text(&self.Source)))
-    }
     fn rewrite(&mut self, proxy: &Proxy, receipts: &Receipts) -> Result<()> {
         let source = text(&self.Source);
         let target = text(&self.Target);
@@ -388,7 +382,7 @@ impl Mount {
                     !matches!(text(&b.Propagation), "" | "rprivate")
                         || b.NonRecursive == Some(true)
                         || b.ReadOnlyNonRecursive == Some(true)
-                        || b.ReadOnlyForceRecursive == Some(true)
+                        || (b.ReadOnlyForceRecursive == Some(true) && self.ReadOnly != Some(true))
                 }) {
                     return deny("unsupported bind options");
                 }
@@ -427,6 +421,20 @@ impl Mount {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn host_bind_short_syntax_preserves_single_letter_volumes() {
+    for spec in ["c:/data", "c:/data:ro", "c:/data:rw"] {
+        let mount = Mount::short(spec).unwrap();
+        assert_eq!(text(&mount.Type), "volume");
+        assert_eq!(text(&mount.Source), "c");
+        assert_eq!(text(&mount.Target), "/data");
+    }
+    let bind = Mount::short("c:/project:/data:ro").unwrap();
+    assert_eq!(text(&bind.Type), "bind");
+    assert_eq!(text(&bind.Source), "c:/project");
 }
 
 impl Host {
@@ -594,11 +602,10 @@ impl Create {
 
     // Only the final, approved request may alter work. At this point
     // subpaths can only have come from our work bind rewrite.
-    pub fn materialize(&self, proxy: &Proxy, receipts: &mut Receipts) -> Result<()> {
+    pub fn materialize(&self, proxy: &Proxy) -> Result<()> {
         if let Some(mounts) = self.HostConfig.as_ref().and_then(|h| h.Mounts.as_ref()) {
             let paths = mounts.iter().filter_map(|m| m.VolumeOptions.as_ref()?.Subpath.as_deref()).collect::<Vec<_>>();
             proxy.prepare_sources(&paths)?;
-            receipts.writable.extend(mounts.iter().filter_map(Mount::writable));
         }
         Ok(())
     }
@@ -629,7 +636,6 @@ impl Create {
         for mount in &mut mounts {
             mount.rewrite(proxy, receipts)?
         }
-        check_writable(&mounts, receipts)?;
         if !mounts.is_empty() {
             host.Mounts = Some(mounts)
         }
@@ -674,19 +680,13 @@ impl Create {
             .collect()
     }
 
-    pub fn rewrite_host_binds(
-        &mut self,
-        backend: host_bind::Backend,
-        resolved: &[host_bind::Resolved],
-        receipts: &Receipts,
-        risks: &mut Strings,
-    ) -> Result<()> {
+    pub fn rewrite_host_binds(&mut self, backend: host_bind::Backend, resolved: &[host_bind::Resolved], risks: &mut Strings) -> Result<()> {
         let Some(mounts) = self.HostConfig.as_mut().and_then(|h| h.Mounts.as_mut()) else { return Ok(()) };
         let mut descriptions = Vec::new();
         let mut needs_approval = false;
         for (mount, result) in mounts.iter_mut().filter(|mount| text(&mount.Type) == "bind").zip(resolved) {
             let read_only = mount.ReadOnly == Some(true);
-            let source = backend.source(&result.path).ok_or(Error::Engine)?;
+            let source = backend.source(&result.source.path).ok_or(Error::Engine)?;
             mount.Source = Some(source);
             mount.ReadOnly = Some(read_only);
             // Docker must fail the bind if the checked source disappears.
@@ -697,27 +697,17 @@ impl Create {
                 ..Default::default()
             });
             let mode = if read_only { "read-only" } else { "read-write" };
-            descriptions.push(format!("{}{} mounted at {} ({mode})", host_bind::DESCRIPTION_PREFIX, result.path, text(&mount.Target)));
+            descriptions.push(format!(
+                "{}{} mounted at {} ({mode})",
+                host_bind::DESCRIPTION_PREFIX,
+                result.source.path,
+                text(&mount.Target)
+            ));
             needs_approval |= !read_only || !result.granted;
         }
         if needs_approval || !risks.is_empty() {
             risks.extend(descriptions);
         }
-        check_writable(mounts, receipts)
+        Ok(())
     }
-}
-
-fn check_writable(mounts: &[Mount], receipts: &Receipts) -> Result<()> {
-    let writable = mounts.iter().filter_map(Mount::writable).collect::<BTreeSet<_>>();
-    for mount in mounts.iter().filter(|mount| text(&mount.Type) == "bind") {
-        if Path::new(&bind_key(text(&mount.Source)))
-            .ancestors()
-            .skip(1)
-            .filter_map(Path::to_str)
-            .any(|path| receipts.writable.contains(path) || writable.contains(path))
-        {
-            return deny("bind below writable host directory");
-        }
-    }
-    Ok(())
 }

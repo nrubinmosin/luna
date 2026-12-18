@@ -631,7 +631,7 @@ fn live(engine: &Engine<'_>, e: &Entry) -> Result<(), String> {
     {
         return Err("The Docker proxy is unavailable. Stop and start the environment.".into());
     }
-    Ok(())
+    compatible(engine, p)
 }
 
 pub(super) fn stop(engine: &Engine<'_>, store: &mut Target) -> Result<(), String> {
@@ -753,6 +753,51 @@ pub(in crate::environments) fn control(e: &Entry) -> Result<Command, String> {
     let p = e.sidecar.as_ref().unwrap().process.as_ref().unwrap();
     engine.check_current()?;
     driver.docker.command(&["exec", "-i", "-u", USER, &p.id, EXE, "--docker-proxy-control"])
+}
+
+fn compatible(engine: &Engine<'_>, p: &Process) -> Result<(), String> {
+    let request = b"{\"version\":1,\"command\":{\"op\":\"hello\"}}\n".to_vec();
+    let output = engine.call(&["exec", "--interactive", "-u", USER, &p.id, EXE, "--docker-proxy-control"], Input::Copy(request), SHORT)?;
+    let reply: Value = serde_json::from_slice(&output).map_err(|_| RECOVERY)?;
+    if reply == json!({"version":1,"accepted":true,"protocol":luna_docker_proxy::host_bind::CONTROL_REVISION}) {
+        Ok(())
+    } else {
+        Err("The Docker sidecar control protocol is incompatible.".into())
+    }
+}
+
+#[cfg(windows)]
+pub(in crate::environments) fn bind_inventory(entry: &Entry) -> Result<Vec<(Value, Value)>, String> {
+    use luna_docker_proxy::host_bind::WORKLOAD;
+    let driver = Driver::without_registry()?;
+    let engine = Engine::new(&driver.docker)?;
+    if engine.id != entry.record.engine_id {
+        return Err(RECOVERY.into());
+    }
+    let filter = format!("label={WORKLOAD}");
+    let ids = engine.run(&["container", "ls", "--all", "--quiet", "--no-trunc", "--filter", &filter])?;
+    let ids = std::str::from_utf8(&ids).map_err(|_| RECOVERY)?.split_whitespace().collect::<Vec<_>>();
+    if ids.iter().any(|id| !hex(id, 64)) {
+        return Err(RECOVERY.into());
+    }
+    let mut result = Vec::new();
+    for batch in ids.chunks(32) {
+        let mut args = vec!["container", "inspect", "--format", "{{json .Config.Labels}} {{json .Mounts}}"];
+        args.extend_from_slice(batch);
+        let inspected = engine.run(&args)?;
+        let lines = std::str::from_utf8(&inspected).map_err(|_| RECOVERY)?.lines().collect::<Vec<_>>();
+        if lines.len() != batch.len() {
+            return Err(RECOVERY.into());
+        }
+        for line in lines {
+            // Docker's JSON map can contain whitespace inside a label value.
+            let mut values = serde_json::Deserializer::from_str(line).into_iter::<Value>();
+            let labels = values.next().and_then(Result::ok).ok_or(RECOVERY)?;
+            let mounts = values.next().and_then(Result::ok).filter(Value::is_array).ok_or(RECOVERY)?;
+            result.push((labels, mounts));
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
