@@ -540,9 +540,10 @@ replace the container, but the guest comes back by itself. The coordinator
 waits up to 30 seconds for the target lock of such a request, retrying the
 whole `Target::open` on the `store::BUSY` refusal alone so no lock is held
 between tries, and stops for a Quit or when the requesting window's
-connection has closed. Stop, Remove and Start still refuse at once, and the request is
-checked against the record read after the wait. While a replacement runs,
-the native window publishes no guest state but `up` for that target (the
+connection has closed. Stop, Remove and Start still refuse at once, and the
+request is checked against the record read after the wait. A Start is
+muted the same way, since the guest's core takes a moment to answer. While
+a replacement or a Start runs, the native window publishes no guest state but `up` for that target (the
 `replacing` flag of the busy entry). After it succeeds the target shows
 as starting with no error, and for 60 seconds the new link's failed
 attempts (`down`) are withheld; `up` and a core mismatch pass at once, and

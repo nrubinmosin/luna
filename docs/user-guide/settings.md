@@ -142,8 +142,9 @@ Replacing the container ends the guest's connection on purpose. While
 **Update**, **Refresh**, or **Recover** runs, the row shows its progress
 and the sidebar says **Updating…**, **Refreshing…**, or **Recovering…**
 instead of an error. Afterwards the environment shows **Connecting…** for
-up to a minute while its core starts. If it is still not connected then, its
-real state and error appear without further action. A failed operation
+up to a minute while its core starts, as it does after **Start**. If it is
+still not connected then, its real state and error appear without further
+action. A failed operation
 shows its own error at once, and a core of another build found afterwards
 is still reported as a mismatch. When a guest turns out to run another core
 after Settings has listed its rows, Settings asks for the matching

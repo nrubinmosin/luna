@@ -43,7 +43,8 @@ impl Workspace {
 
 enum Maintenance {
     /// A replacement (Update, Refresh, Recover) breaks the link on purpose,
-    /// as a shutdown does, but the guest comes back by itself.
+    /// as a shutdown does, but the guest comes back by itself. A Start
+    /// counts as one: its first attempts to connect may fail too.
     Running {
         expected_shutdown: bool,
         replacing: bool,
@@ -167,12 +168,13 @@ fn expected_shutdown_mutes_only_its_target_until_the_outcome() {
     let target = Target::Docker(id.clone());
     let other = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
     let down = json!({"state":"down","error":"Unable to verify guest control"});
-    for action in [Action::Stop, Action::Remove, Action::Start] {
+    for (action, muted) in [(Action::Stop, true), (Action::Remove, true), (Action::Start, true), (Action::Forget, false)] {
         let mut all = Links::default();
         assert!(publish_guest_state(&all, &target, &down));
-        let shutdown = matches!(action, Action::Stop | Action::Remove);
-        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown: shutdown, replacing: false });
-        assert_eq!(publish_guest_state(&all, &target, &down), !shutdown);
+        let (expected_shutdown, replacing) = expected(action);
+        assert!(!(expected_shutdown && replacing), "a guest shut down does not come back by itself");
+        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown, replacing });
+        assert_eq!(publish_guest_state(&all, &target, &down), !muted);
         assert!(publish_guest_state(&all, &other, &down));
         assert!(publish_guest_state(&all, &target, &json!({"state":"up"})));
         all.busy.remove(&id);
@@ -1103,8 +1105,14 @@ fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     maintain(generation, request.expected_revision, request.id.clone(), false, false, true, || coordinate(Operation::Recover { request }))
 }
 
+/// What an action does to the guest's link on purpose, as
+/// `Maintenance::Running` says it.
+fn expected(action: Action) -> (bool, bool) {
+    (matches!(action, Action::Stop | Action::Remove), action == Action::Start)
+}
+
 fn lifecycle_for(generation: u64, mut args: Value, action: Action) -> Result<Value, String> {
-    let shutdown = matches!(action, Action::Stop | Action::Remove);
+    let (shutdown, returning) = expected(action);
     let workspace_error: Option<String> = if shutdown {
         serde_json::from_value(args.as_object_mut().and_then(|args| args.remove("workspaceError")).unwrap_or_default())
             .map_err(|_| "Invalid workspace save error.")?
@@ -1123,7 +1131,7 @@ fn lifecycle_for(generation: u64, mut args: Value, action: Action) -> Result<Val
             id.clone(),
             matches!(action, Action::Remove | Action::Forget),
             shutdown,
-            false,
+            returning,
             || coordinate(Operation::Lifecycle { action, request }),
         )
     })

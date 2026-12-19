@@ -316,12 +316,13 @@ pub(super) fn row_status(id: &EnvironmentId) -> (Option<String>, Option<&'static
     (summary, error.filter(|_| !hushed(id)))
 }
 
-/// How long after a replacement the control error stays hidden: the guest
-/// restarts its core, so the first minute of failed contact is expected.
+/// How long after a replacement or a Start the control error stays hidden:
+/// the guest starts its core, so the first minute of failed contact is
+/// expected.
 const SETTLE: Duration = Duration::from_secs(60);
 
 enum Hush {
-    Replacing,
+    Running,
     Until(Instant),
 }
 
@@ -331,21 +332,22 @@ static HUSHED: LazyLock<Mutex<HashMap<EnvironmentId, Hush>>> = LazyLock::new(Def
 
 pub(super) fn hushed(id: &EnvironmentId) -> bool {
     match HUSHED.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
-        Some(Hush::Replacing) => true,
+        Some(Hush::Running) => true,
         Some(Hush::Until(end)) => Instant::now() < *end,
         None => false,
     }
 }
 
-/// A replacement (Update, Refresh, Recover) of this environment begins. Its
-/// control error is not shown until `replaced` and the settling time pass.
-pub(super) fn replacing(id: &EnvironmentId) {
-    HUSHED.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Hush::Replacing);
+/// An operation the guest comes back from by itself (Update, Refresh,
+/// Recover, Start) begins. Its control error is not shown until `returned`
+/// and the settling time pass.
+pub(super) fn returning(id: &EnvironmentId) {
+    HUSHED.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Hush::Running);
 }
 
-/// The replacement ended. A failure shows the error at once; after a success
+/// The operation ended. A failure shows the error at once; after a success
 /// it appears by itself once the guest has had time to come back.
-pub(super) fn replaced(id: &EnvironmentId, succeeded: bool) {
+pub(super) fn returned(id: &EnvironmentId, succeeded: bool) {
     settle(id, succeeded.then_some(SETTLE));
 }
 
@@ -367,7 +369,7 @@ fn settle(id: &EnvironmentId, grace: Option<Duration>) {
     std::thread::spawn(move || {
         std::thread::sleep(end.saturating_duration_since(Instant::now()));
         let mut hushed = HUSHED.lock().unwrap_or_else(|e| e.into_inner());
-        // A newer replacement owns the entry and its own timer.
+        // A newer operation owns the entry and its own timer.
         if matches!(hushed.get(&id), Some(Hush::Until(newer)) if *newer == end) {
             hushed.remove(&id);
             drop(hushed);
@@ -1094,7 +1096,7 @@ mod tests {
         let fleet = |targets| *FLEET.lock().unwrap() = Some(Fleet { targets, ..Default::default() });
         fleet(HashMap::from([(id.clone(), failing()), (other.clone(), failing())]));
         assert_eq!(row_status(&id).1, Some(UNKNOWN));
-        replacing(&id);
+        returning(&id);
         assert_eq!(row_status(&id).1, None);
         assert_eq!(row_status(&other).1, Some(UNKNOWN));
         // The update changes the receipt, so the fleet makes a new observation.
@@ -1108,11 +1110,11 @@ mod tests {
                 .count()
         };
         let before = shown(&id);
-        replaced(&id, false);
+        returned(&id, false);
         assert_eq!(row_status(&id).1, Some(UNKNOWN));
         assert_eq!(shown(&id), before + 1);
         // After a success it stays hidden, then appears without anyone asking.
-        replacing(&id);
+        returning(&id);
         settle(&id, Some(Duration::from_millis(150)));
         assert_eq!(row_status(&id).1, None);
         assert!(hushed(&id));
