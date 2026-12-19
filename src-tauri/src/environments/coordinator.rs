@@ -466,7 +466,7 @@ impl Connection {
             }
             Operation::Lifecycle { action, request } => {
                 let notice =
-                    maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, Kind::Immediate, |target, progress| {
+                    maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, Kind::of(action), |target, progress| {
                         // A queued request cannot begin after its window has
                         // disconnected. Once begun, List sees the busy target.
                         if self.closed.load(Ordering::Acquire) {
@@ -529,12 +529,25 @@ const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
 enum Kind<'a> {
-    /// Stop, Remove, Start: a busy target refuses at once.
+    /// Stop, Remove, Forget: a busy target refuses at once.
     Immediate,
+    /// Refused at once as well, but the guest's core needs a moment to
+    /// answer, so failed contact is expected as after a replacement.
+    Start,
     /// The container is replaced, so the guest link breaks as expected
-    /// (monitor.rs `replacing`). A busy target is waited for, until the
+    /// (monitor.rs `returning`). A busy target is waited for, until the
     /// request is abandoned or the wait ends.
     Replacement { wait: std::time::Duration, abandoned: &'a dyn Fn() -> bool },
+}
+
+impl Kind<'_> {
+    fn of(action: Action) -> Self {
+        if action == Action::Start {
+            Self::Start
+        } else {
+            Self::Immediate
+        }
+    }
 }
 
 /// Retries the whole open, so no target lock is held between tries. Once
@@ -579,7 +592,7 @@ fn maintain<T>(
     drop(targets);
     struct Clear<'a> {
         id: &'a EnvironmentId,
-        replacing: bool,
+        returning: bool,
         succeeded: std::cell::Cell<bool>,
     }
     impl Drop for Clear<'_> {
@@ -589,14 +602,15 @@ fn maintain<T>(
                 state.busy = false;
                 state.progress = None;
             }
-            if self.replacing {
-                super::monitor::replaced(self.id, self.succeeded.get());
+            // A failure also ends the quiet an earlier operation left.
+            if self.returning || !self.succeeded.get() {
+                super::monitor::returned(self.id, self.succeeded.get());
             }
         }
     }
-    let clear = Clear { id, replacing: matches!(kind, Kind::Replacement { .. }), succeeded: false.into() };
-    if clear.replacing {
-        super::monitor::replacing(id);
+    let clear = Clear { id, returning: !matches!(kind, Kind::Immediate), succeeded: false.into() };
+    if clear.returning {
+        super::monitor::returning(id);
     }
     super::monitor::invalidate(id);
     let result = run(target, &|phase| {
@@ -1060,32 +1074,40 @@ mod tests {
         assert_eq!(wait(std::time::Duration::from_secs(20), &left).unwrap_err(), CHANGED);
         drop(Target::open(root.path(), &id).unwrap());
         // Stop, Remove and Start never wait.
+        super::super::monitor::returned(&id, false);
         let held = Target::open(root.path(), &id).unwrap();
-        let started = std::time::Instant::now();
-        assert_eq!(maintain(root.path(), &id, 1, Kind::Immediate, |_, _| Ok(())).unwrap_err(), BUSY);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        for kind in [Kind::Immediate, Kind::Start] {
+            let started = std::time::Instant::now();
+            assert_eq!(maintain(root.path(), &id, 1, kind, |_, _| Ok(())).unwrap_err(), BUSY);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        }
+        assert!(!super::super::monitor::hushed(&id), "a refused Start hides nothing");
         drop(held);
     }
 
     #[test]
-    fn only_a_replacement_hides_the_control_error_and_a_failure_shows_it_at_once() {
+    fn a_replacement_and_a_start_hide_the_control_error_and_a_failure_shows_it_at_once() {
         let _alone = crate::agents::stops_for_test();
         let root = tempfile::tempdir().unwrap();
         let entry = super::super::driver::test_creation_entry("work");
         let id = entry.record.id.clone();
         drop(Target::insert(root.path(), entry).unwrap());
-        let replace = |outcome: Result<(), String>| {
-            let kind = Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
-            maintain(root.path(), &id, 1, kind, |_, _| {
-                assert!(super::super::monitor::hushed(&id));
-                outcome
-            })
-        };
-        assert_eq!(replace(Err("failed".into())).unwrap_err(), "failed");
-        assert!(!super::super::monitor::hushed(&id));
-        replace(Ok(())).unwrap();
-        assert!(super::super::monitor::hushed(&id));
-        super::super::monitor::replaced(&id, false);
+        let replacement = || Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
+        for kind in [replacement as fn() -> Kind<'static>, || Kind::of(Action::Start)] {
+            let run = |outcome: Result<(), String>| {
+                maintain(root.path(), &id, 1, kind(), |_, _| {
+                    assert!(super::super::monitor::hushed(&id));
+                    outcome
+                })
+            };
+            assert_eq!(run(Err("failed".into())).unwrap_err(), "failed");
+            assert!(!super::super::monitor::hushed(&id));
+            run(Ok(())).unwrap();
+            assert!(super::super::monitor::hushed(&id));
+            // A Stop that fails in that minute leaves nothing hidden.
+            maintain(root.path(), &id, 1, Kind::of(Action::Stop), |_, _| Err::<(), _>("failed".into())).unwrap_err();
+            assert!(!super::super::monitor::hushed(&id));
+        }
         maintain(root.path(), &id, 1, Kind::Immediate, |_, _| {
             assert!(!super::super::monitor::hushed(&id));
             Ok(())
