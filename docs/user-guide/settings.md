@@ -454,7 +454,8 @@ guest; on WSL 2 it has yet to be.
 
 Create a named volume with `docker volume create` before the first
 `docker run -v <name>:/path` that uses it. The proxy does not create one
-by itself, and Docker then reports the image as not found locally.
+by itself. Volume names are shared with This PC and other environments,
+so choose one that is free.
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
