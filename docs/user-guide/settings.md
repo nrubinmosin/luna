@@ -39,8 +39,8 @@ verified baseline for the production image channel.
 the core inside it. If that link drops, Luna retries automatically. You
 can keep working elsewhere. Choose **Attach** to try again or to start a
 missing core in a running container. For a version mismatch, finish the
-guest's work and choose **Refresh** when offered. Attach never upgrades
-a core. Settings can list saved environments even with Docker Desktop down.
+guest's work and choose the button the row names, **Update** or
+**Refresh**. Attach never upgrades a core. Settings can list saved environments even with Docker Desktop down.
 Control errors and recovery steps appear under the affected environment.
 
 After you confirm **Stop** or **Remove**, Settings shows **Stopping...**
@@ -75,7 +75,7 @@ Before resuming work, each guest checks the settings it receives from
 accounts, copy-on-select and shared library choices also reach running
 guests. Account locations, trust, folder paths and power settings stay
 local. If **Attach** reports that the guest needs **Refresh**, choose
-**Refresh** for that environment. Luna can check an older crashed guest
+**Refresh** for that environment, or **Update** if the row offers that. Luna can check an older crashed guest
 without starting helpers. Signs of unfinished sessions or unexpected
 processes still prevent maintenance.
 

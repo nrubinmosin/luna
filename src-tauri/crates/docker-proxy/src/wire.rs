@@ -520,6 +520,9 @@ impl Response {
 pub fn explain(reason: &str) -> String {
     let advice = match reason {
         "resource not found" => "Only resources created in this environment are visible. Check the name or create a new resource here.",
+        crate::proxy::VOLUME_MISSING => {
+            "Create it with docker volume create before docker run. Volume names are shared with This PC, so choose a free one."
+        }
         "resource conflict" => "The resource is in use or the name is taken. Check this environment's workloads or choose a free name.",
         "engine request failed" => {
             "Docker could not complete the request. Check Docker Desktop and the environment status in Luna before retrying."

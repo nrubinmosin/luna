@@ -41,6 +41,7 @@ fn now() -> u64 {
 }
 const MAX_PENDING: usize = 1024;
 const STAMP: &str = host_bind::STAMP;
+pub const VOLUME_MISSING: &str = "named volume is missing or not owned by this environment";
 const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

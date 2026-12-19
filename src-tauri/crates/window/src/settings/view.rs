@@ -1697,7 +1697,10 @@ impl SettingsPanel {
                 let attachment = if row.status == "Stopped" || legacy {
                     ""
                 } else {
-                    guest.as_ref().map_or("Not attached", |g| crate::link_label(g, cx))
+                    guest.as_ref().map_or("Not attached", |g| match g.core.read(cx).link().state {
+                        crate::dto::LinkState::Mismatch => row.mismatch_label(),
+                        _ => crate::link_label(g, cx),
+                    })
                 };
                 let (summary, control_error) =
                     self.delivery.get(&row.id).map_or((&row.settings_delivery, &row.control_error), |d| (&d.summary, &d.error));

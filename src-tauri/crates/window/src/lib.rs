@@ -455,7 +455,7 @@ pub(crate) fn link_label(models: &Models, cx: &App) -> &'static str {
         dto::LinkState::Starting => "Connecting…",
         dto::LinkState::Up => "Connected",
         dto::LinkState::Stopped => "Stopped",
-        dto::LinkState::Mismatch => "Mismatch · Refresh required",
+        dto::LinkState::Mismatch => "Core mismatch",
         _ => "Unavailable",
     }
 }

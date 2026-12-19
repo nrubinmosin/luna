@@ -124,11 +124,7 @@ impl Sidebar {
                         let id = key(target, "group-starting".into());
                         d.selector(move || id)
                     })
-                    .child(if core.expected_shutdown.is_none() && !pending && link.state == LinkState::Mismatch {
-                        "Refresh required"
-                    } else {
-                        status
-                    }),
+                    .child(status),
             )
             .when(
                 core.expected_shutdown.is_none() && !pending && link.state == LinkState::Stopped && matches!(target, Target::Docker(_)),

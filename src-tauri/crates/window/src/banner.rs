@@ -123,9 +123,10 @@ impl Render for Banner {
                 (_, LinkState::Up) => return div().id("core-banner"),
                 (_, LinkState::Starting) => (Tone::Waiting, "Connecting to the environment's Luna core."),
                 (_, LinkState::Stopped) => (Tone::Waiting, "This environment is stopped. Use Start in the sidebar."),
-                (_, LinkState::Mismatch) => {
-                    (Tone::Decide, "This environment needs Refresh. Finish its sessions before refreshing in Settings.")
-                }
+                (_, LinkState::Mismatch) => (
+                    Tone::Decide,
+                    "This environment runs another Luna core. Finish its sessions, then choose Update or Refresh in Settings.",
+                ),
                 _ => (Tone::Trouble, "The environment is unavailable. Check its connection in Settings."),
             };
             let text = if tone == Tone::Trouble { core.link().error.as_deref().unwrap_or(text) } else { text };

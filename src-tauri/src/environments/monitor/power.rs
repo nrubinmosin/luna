@@ -15,10 +15,10 @@ impl Observation {
             return if self.fresh_idle() { Ok(None) } else { Err("Waiting for guest inspection") };
         }
         if self.incompatible {
-            return Err("Guest power protocol unavailable. Refresh required.");
+            return Err("Guest power protocol unavailable. Update or Refresh required.");
         }
         if self.mismatch {
-            return Err("Guest build differs. Refresh required.");
+            return Err("Guest build differs. Update or Refresh required.");
         }
         let (seen, p) = self.pulse.as_ref().ok_or("Guest activity unavailable")?;
         if seen.elapsed() >= FRESH {
