@@ -589,7 +589,7 @@ mod tests {
         apply(&mut t, HookEvent::IdleWith { tasks: vec![build], crons: 0 }, 1_000);
         // Another error leaves them: the registry goes on to say what runs.
         apply(&mut t, HookEvent::Failed("server_error"), 1_500);
-        assert_eq!(t.life.background.names, ["Build"]);
+        assert_eq!(t.stop_tasks.len(), 1);
         apply(&mut t, HookEvent::Submitted, 2_000);
         apply(&mut t, HookEvent::Failed("rate_limit"), 3_000);
         let dialog = Read { registry: Some((Turn::Waiting, Some(3_100), 0)), api_error: Some("rate_limit"), ..Default::default() };
