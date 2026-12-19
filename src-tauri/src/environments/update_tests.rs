@@ -519,8 +519,8 @@ fn old_crashed_stop_and_remove_use_a_disposable_inspector() {
 #[test]
 fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
     let f = Fixture::new(Fault::LostCore);
-    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs Refresh")));
-    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs Refresh")));
+    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs Update or Refresh")));
+    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs Update or Refresh")));
     assert!(f.actions().is_empty());
     f.driver
         .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})

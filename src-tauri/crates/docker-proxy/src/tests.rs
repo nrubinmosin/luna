@@ -349,7 +349,8 @@ fn host_policy() {
     }
     for source in ["management", "exe", "state", "work", "ipc", "other", "", &"a".repeat(64)] {
         for host in [json!({"Binds":[format!("{source}:/t")]}), json!({"Mounts":[{"Type":"volume","Source":source,"Target":"/t"}]})] {
-            assert!(matches!(prepare(&p, host), Err(Error::Missing)));
+            let refused = prepare(&p, host);
+            assert!(matches!(refused, Err(Error::Denied(crate::proxy::VOLUME_MISSING))), "{source:?}");
         }
     }
     assert!(prepare(&p, json!({"SecurityOpt":["no-new-privileges"]})).unwrap().1.is_empty())

@@ -604,7 +604,7 @@ fn reason_for(error: &str) -> &'static str {
     match error {
         LOST => LOST,
         super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
-        "Guest control needs Refresh." => "Guest control needs Refresh.",
+        "Guest control needs Update or Refresh." => "Guest control needs Update or Refresh.",
         "Docker Desktop is unavailable." => "Docker Desktop is unavailable.",
         _ => "Unable to verify guest control. Check Docker Desktop and the environment in Settings.",
     }
@@ -881,8 +881,8 @@ mod tests {
 
     #[test]
     fn hard_refusals_survive_disconnect_and_back_off_until_an_edit() {
-        assert_eq!(Failure::reported("Guest control needs Refresh."), None);
-        assert_eq!(reason_for("Guest control needs Refresh."), "Guest control needs Refresh.");
+        assert_eq!(Failure::reported("Guest control needs Update or Refresh."), None);
+        assert_eq!(reason_for("Guest control needs Update or Refresh."), "Guest control needs Update or Refresh.");
         let mut settings = crate::settings::Settings::default();
         let mut seq = None;
         let doc = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();

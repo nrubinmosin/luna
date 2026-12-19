@@ -21,7 +21,7 @@ const NAMED_REFUSAL: u16 = 4;
 const VERSION: u16 = NAMED_REFUSAL;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
-const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Refresh.";
+const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Update or Refresh.";
 const INVALID: &str = "Invalid guest control response.";
 const REFUSED: &str = "luna relay: maintenance refused: ";
 

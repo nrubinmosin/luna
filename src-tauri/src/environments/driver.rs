@@ -506,7 +506,7 @@ impl Driver {
         *active = true;
         let legacy = !entry.layout3();
         if !running.control && !legacy {
-            return Err(ObserveError::Control("Guest control needs Refresh.".into()));
+            return Err(ObserveError::Control("Guest control needs Update or Refresh.".into()));
         }
         if engine.existing(&running)? != State::Running {
             return Ok(None);
@@ -540,7 +540,7 @@ impl Driver {
             // inspector still participates in shutdown and maintenance.
             if seed_supported(&running).is_err() {
                 return if state == GuestState::Lost {
-                    Err(ObserveError::Control("Guest control needs Refresh.".into()))
+                    Err(ObserveError::Control("Guest control needs Update or Refresh.".into()))
                 } else {
                     Ok(None)
                 };
@@ -1730,7 +1730,7 @@ mod tests {
         assert!(driver.observe_entry(&e, true).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         save(&legacy);
-        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs Refresh")));
+        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs Update or Refresh")));
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 

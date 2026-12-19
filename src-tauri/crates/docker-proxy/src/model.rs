@@ -469,7 +469,12 @@ impl Mount {
                 if self.VolumeOptions.as_ref().is_some_and(|v| v.Subpath.is_some() || v.Labels.is_some() || v.DriverConfig.is_some()) {
                     return deny("volume options are restricted");
                 }
-                proxy.volume(source, receipts)?;
+                // A 404 here reads as a missing image to the Docker CLI,
+                // which then pulls it and reports that failure instead.
+                proxy.volume(source, receipts).map_err(|e| match e {
+                    Error::Missing => Error::Denied(crate::proxy::VOLUME_MISSING),
+                    e => e,
+                })?;
             }
             "bind" if self.VolumeOptions.is_none() => {
                 if self.BindOptions.take().is_some_and(|b| {

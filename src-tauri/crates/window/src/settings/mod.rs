@@ -175,6 +175,16 @@ impl Environment {
         Some(args)
     }
 
+    /// What a core from another build needs, by the button this row offers.
+    /// A new image brings the new core with it, so the button is Update then.
+    fn mismatch_label(&self) -> &'static str {
+        match (&self.recovery, &self.offered_digest) {
+            (Some(_), _) | (_, None) => "Core mismatch",
+            (None, offered) if *offered == self.digest => "Core mismatch · Refresh required",
+            _ => "Core mismatch · Update required",
+        }
+    }
+
     fn intent(&self, revision: u64) -> Option<(&'static str, serde_json::Value)> {
         use crate::panels::cmd;
         use serde_json::json;
@@ -291,7 +301,11 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
     assert!(row.intent(3).is_none());
     row.removing = false;
     let (shown_update, captured) = row.intent(3).unwrap();
+    assert_eq!(row.mismatch_label(), "Core mismatch · Update required");
+    row.offered_digest = row.digest.clone();
+    assert_eq!(row.mismatch_label(), "Core mismatch · Refresh required");
     row.offered_digest = None;
+    assert_eq!(row.mismatch_label(), "Core mismatch");
     row.recovery = Some(RecoveryOffer { nonce: "different attempt".into(), candidate_digest: "C".into() });
     let (shown_recover, current) = row.intent(4).unwrap();
     assert_eq!(shown_update, cmd::ENVIRONMENT_UPDATE);
