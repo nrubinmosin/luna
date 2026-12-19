@@ -275,7 +275,7 @@ if test "$5" = capability; then
 else
     yaml="volumes: [\"$5:/fixture:ro\"]"
     set -- "$1" "$2" "$3" "$4" -v "$5:/fixture:ro"
-    check='test -e /fixture/marker'
+    check="grep -q $2 /fixture/marker"
 fi
 if test "$4" = compose; then
     cat > "$3.yml" <<YML
@@ -687,6 +687,9 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
         $success = "drive: environment_$action succeeded"
         $busy = "environment_${action}: another Docker environment operation is in progress"
         $before = @(Select-String -LiteralPath $log -SimpleMatch $success).Count
+        # What the window logs when the operation itself fails.
+        $failure = "environment_${action}: (?!another Docker environment operation is in progress)"
+        $failures = @(Select-String -LiteralPath $log -Pattern $failure).Count
         $observed = @{ busy = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count }
         $steps = @("environment $action $name")
         if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
@@ -698,6 +701,8 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
         }
         Until "$action to complete successfully" {
             if (@(Select-String -LiteralPath $log -SimpleMatch $success).Count -gt $before) { return $true }
+            $failed = @(Select-String -LiteralPath $log -Pattern $failure)
+            if ($failed.Count -gt $failures) { throw "The environment did not ${action}: $($failed[-1].Line)" }
             $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
             if ($now -gt $observed.busy -and !$CloseSettings) {
                 # The guest monitor can briefly own the operation lock after
@@ -708,8 +713,9 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
                 Drive $steps
                 $sent.Restart()
             } elseif (!$CloseSettings -and $sent.Elapsed.TotalSeconds -gt 15) {
-                # The row drops an action sent while it is being read again,
-                # and one sent twice while the first still runs.
+                # The row drops an action sent while it is being read again
+                # and logs nothing. It also drops one sent again while the
+                # first still runs.
                 Drive $steps
                 $sent.Restart()
             }

@@ -20,6 +20,10 @@ if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
 if ($BackgroundProbe -and $Case -cne 'ProviderProbe') { throw '-BackgroundProbe requires ProviderProbe' }
 if ($SkipApprovalTiming -and $Case -cne 'EndToEnd') { throw '-SkipApprovalTiming requires EndToEnd' }
 if ($ProxyAnswers -and !$SkipApprovalTiming) { throw '-ProxyAnswers requires -SkipApprovalTiming' }
+if ($Case -ceq 'EndToEnd' -and !$ProxyAnswers -and
+    "$RepoRoot\".StartsWith([Environment]::GetFolderPath('UserProfile') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'EndToEnd binds a folder of this checkout, and Luna refuses any under the user profile. Use a checkout elsewhere.'
+}
 $Sidecar = $true
 $version = 4
 if ($Build) {
@@ -1096,13 +1100,15 @@ http:
     }
     throw
 } finally {
-    if (Test-Path -LiteralPath $bindFolder) { Remove-Item -LiteralPath $bindFolder -Recurse }
     if ($builderCreated) {
         try {
             Assert-Engine
             Docker-Checked @('buildx', 'rm', $builder) | Out-Null
         } catch { $cleanup.Add("Buildx fixture ${builder}: $_") }
     }
+    try {
+        if (Test-Path -LiteralPath $bindFolder) { Remove-Item -LiteralPath $bindFolder -Recurse }
+    } catch { $cleanup.Add("Bind fixture ${bindFolder}: $_") }
     try { Invoke-FixtureCleanup } catch {
         if (!$probeFailed) { throw }
         Write-Warning "Fixture cleanup also failed: $_"

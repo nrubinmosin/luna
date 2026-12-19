@@ -176,8 +176,9 @@ decision path without driving the window's approval dialog.
 Both Update cases also replace the executable on the same signed image,
 check that projects and private data survive, and confirm Remove.
 
-Each run builds `docker/env-luna` from an empty cache and gives that build 20
-minutes. Every other Docker command keeps a limit of 6 minutes or less.
+The checkout has to be outside the user profile, whose folders Luna refuses
+to mount. Each run builds `docker/env-luna` from an empty cache and gives that
+build 20 minutes. Every other Docker command keeps a limit of 6 minutes or less.
 
 Run on the Docker Desktop backend already in use. The evidence records
 whether it was Docker VMM or WSL 2. Omit `-Build` to reuse a matching pair

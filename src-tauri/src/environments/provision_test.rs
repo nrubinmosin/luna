@@ -237,8 +237,13 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
         }
         _ => return Err("unsupported fixture process".into()),
     };
-    let (status, out, err) = capture(&mut command, Input::None, Duration::from_secs(timeout))
-        .map_err(|e| if build { format!("image build, {timeout} s allowed: {e}") } else { e })?;
+    let (status, out, err) = capture(&mut command, Input::None, Duration::from_secs(timeout)).map_err(|e| {
+        if build {
+            format!("image build of {}, {timeout} s allowed: {e}", args.last().map_or("", String::as_str))
+        } else {
+            e
+        }
+    })?;
     Ok(serde_json::json!({
         "Code": status.code().unwrap_or(-1), "Out": String::from_utf8_lossy(&out).trim(), "Err": String::from_utf8_lossy(&err).trim(),
     }))
