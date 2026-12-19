@@ -448,9 +448,14 @@ screenshot the server. Mount a folder under /home/agent/projects into it,
 for example `-v "$PWD":/work`, and save screenshots under that mount's
 path in the container; the scratchpad under /tmp cannot be mounted. Pass
 `--shm-size=1g` to `docker run` for Chromium instead of `--ipc=host`,
-which is held for approval. Docker's own name resolution on a shared
-bridge was checked on Docker VMM; the route through an environment has
-yet to be verified live.
+which is held for approval. This route was checked in an environment on
+Docker VMM on 2026-12-19, with Playwright's screenshot of a server in the
+guest; on WSL 2 it has yet to be.
+
+Create a named volume with `docker volume create` before the first
+`docker run -v <name>:/path` that uses it. The proxy does not create one
+by itself. Volume names are shared with This PC and other environments,
+so choose one that is free.
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths
