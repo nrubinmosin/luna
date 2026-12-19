@@ -45,7 +45,9 @@ A session is active while any of these holds, as its CLI itself says:
 - **Luna cannot tell**: a session just started; a Codex chat before its first
   turn (Codex writes nothing Luna reads until then), or one whose conversation
   file cannot be found or read; a Claude Code chat whose session file cannot
-  be told from another chat's in the same folder. Not known counts
+  be told from another chat's in the same folder, or one that calls itself busy
+  after its turn ended; a background helper whose turn may have outlived a
+  crash of Luna's core, until its CLI is gone or you stop it. Not known counts
   as active: a Codex chat opened and never used keeps the PC awake until it is
   closed or has had a turn.
 

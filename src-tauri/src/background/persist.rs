@@ -1326,7 +1326,7 @@ mod tests {
         let in_doubt = || lives_on(&Default::default()).into_iter().find(|(id, _, _)| id == "unsure-across").unwrap().2;
         assert!(in_doubt(), "a turn that may run on holds the PC");
         // Its CLI known, and seen gone (a pid no process has): let go.
-        let unknown = std::mem::replace(&mut lock().entries.get_mut("unsure-across").unwrap().cli, Some((3_999_999_555, 1)));
+        let unknown = lock().entries.get_mut("unsure-across").unwrap().cli.replace((3_999_999_555, 1));
         assert!(!in_doubt());
         {
             let mut r = lock();

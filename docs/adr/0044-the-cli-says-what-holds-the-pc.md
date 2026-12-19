@@ -59,8 +59,11 @@ rest of it stands.
   shells would let the PC go under them: `docs/cli-compatibility.md` records
   both signals, and a CLI upgrade checks them.
 - Claude Code's registry gives no count of shells, and may have no word for a
-  background task that is not one. Such a task stands from the `Stop` that named
-  it to the next, so one ended by hand holds the PC until then.
+  monitor, an MCP task or a cloud session. Such a task stands from the `Stop`
+  that named it to the next, so one ended by hand holds the PC until then.
+- A chat stopped on a usage limit holds nothing, even with a build of its still
+  running: the limit's dialog hides the registry's word, and keeping the old
+  list would hold the PC all night for tasks long over.
 - A command a Codex subagent leaves running past its own turn is not counted:
   only the chat's own rollout is read for shells. Whether one outlives that turn
   has not been seen live.

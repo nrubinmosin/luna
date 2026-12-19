@@ -142,13 +142,12 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
         settle_asked(t);
         settle_exit(t, now);
     }
-    // A shell `Stop` named goes once the registry, set since, says idle: one
+    // A task `Stop` named goes once the registry, set since, says idle: one
     // ended by hand starts no turn, and so no `Stop` without it. A registry
     // that does not read, or with no time of its own, says nothing, and
-    // leaves it to the next `Stop`, as any other kind of task is: idle may be
-    // all the registry has to say of one that runs.
+    // leaves it to the next `Stop`, as a kind it does not speak for is.
     if !t.codex && matches!(r.registry, Some((Turn::Idle, Some(at), 0)) if at > t.hook_at_ms) {
-        t.stop_tasks.retain(|task| !task.shell);
+        t.stop_tasks.retain(|task| !task.in_registry);
     }
     // Codex: the rollout's count is the truth.
     count_on(t, p.spawned_at_ms, completed);
@@ -560,7 +559,7 @@ mod tests {
         assert_eq!((l.phase, l.background.shells, l.active()), (Phase::Ended, 1, true), "a `dev` server on");
         assert!(!fold(&mut t, &p, says(0, Some(2_500)), 3_000).active(), "ended: let go");
         // `Stop` named two.
-        let task = |name: &str, shell| Task { name: name.into(), shell };
+        let task = |name: &str, in_registry| Task { name: name.into(), in_registry };
         apply(&mut t, HookEvent::IdleWith { tasks: vec![task("Dev server", true), task("Build", true)], crons: 0 }, 4_000);
         for word in [says(0, Some(3_900)), says(0, None), says(1, Some(4_100)), Read::default()] {
             let l = fold(&mut t, &p, word, 5_000);
@@ -568,7 +567,7 @@ mod tests {
         }
         let l = fold(&mut t, &p, says(0, Some(6_000)), 6_100);
         assert!(!l.active() && l.background.names.is_empty(), "{l:?}");
-        // A cron, or a task that is no shell, the registry may have no word for.
+        // A cron, or a monitor, the registry may have no word for.
         apply(&mut t, HookEvent::IdleWith { tasks: vec![task("Build", true)], crons: 1 }, 7_000);
         let l = fold(&mut t, &p, says(0, Some(7_100)), 7_200);
         assert_eq!((l.background.shells, l.background.crons, l.active()), (0, 1, true));
@@ -586,8 +585,11 @@ mod tests {
     fn a_turn_stopped_on_a_limit_drops_the_tasks_named_before_it() {
         let p = probe("rc-limit-task", Provider::Claude);
         let mut t = Track::default();
-        let build = Task { name: "Build".into(), shell: true };
+        let build = Task { name: "Build".into(), in_registry: true };
         apply(&mut t, HookEvent::IdleWith { tasks: vec![build], crons: 0 }, 1_000);
+        // Another error leaves them: the registry goes on to say what runs.
+        apply(&mut t, HookEvent::Failed("server_error"), 1_500);
+        assert_eq!(t.life.background.names, ["Build"]);
         apply(&mut t, HookEvent::Submitted, 2_000);
         apply(&mut t, HookEvent::Failed("rate_limit"), 3_000);
         let dialog = Read { registry: Some((Turn::Waiting, Some(3_100), 0)), api_error: Some("rate_limit"), ..Default::default() };

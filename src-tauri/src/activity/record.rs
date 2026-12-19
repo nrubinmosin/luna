@@ -107,7 +107,7 @@ impl Background {
             parts.push(self.names.join(", "));
         }
         if self.unlisted {
-            parts.push("what else runs is not known".to_string());
+            parts.push("something Luna cannot name".to_string());
         }
         parts.join(", ")
     }

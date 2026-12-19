@@ -11,9 +11,10 @@ pub struct Task {
     /// The model's own description of it, else its kind. Never its command,
     /// which may hold a secret and would go to the log.
     pub name: String,
-    /// A shell, which the registry has a word for as long as it runs; the
-    /// other kinds (a monitor, an agent) it may have none for.
-    pub shell: bool,
+    /// Of a kind the registry speaks for: `shell` or busy while one works, so
+    /// its idle says none does. Not so a monitor, an MCP task or a cloud
+    /// session, nor a kind not known here.
+    pub in_registry: bool,
 }
 
 /// What a hook told us.
@@ -95,7 +96,14 @@ fn tasks(v: &serde_json::Value) -> Vec<Task> {
             (!plain.is_empty()).then(|| plain.chars().take(80).collect::<String>())
         };
         let name = word("description").or_else(|| word("type")).unwrap_or_else(|| "background task".into());
-        Task { name, shell: t["type"] == "shell" }
+        // Its words for its task types, off the 2.1.325 binary. Those after
+        // `teammate` are its own housekeeping, and an idle teammate is listed
+        // as running.
+        let in_registry = matches!(
+            t["type"].as_str(),
+            Some("shell" | "subagent" | "workflow" | "teammate" | "dream" | "auto-mode scan" | "memory import" | "memory save")
+        );
+        Task { name, in_registry }
     };
     v.as_array().map(|all| all.iter().take(32).map(task).collect()).unwrap_or_default()
 }
@@ -269,11 +277,12 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
         HookEvent::Failed(error) => {
             t.hook = Some(Turn::Idle);
             // It lists no tasks, and the turn may be the one a task's end
-            // started: what the last `Stop` named is no word on now. Up on a
-            // limit's dialog the registry has none either, and the old list
-            // would hold the PC until someone came. A shell still running
-            // reads off the registry once it says so.
-            t.stop_tasks.clear();
+            // started. After a limit its dialog stays up, and the registry has
+            // no word on tasks behind it: the old list would hold the PC until
+            // someone came, so it goes, and a task still running with it.
+            if Outcome::of_error(Some(error)) == Outcome::UsageLimit {
+                t.stop_tasks.clear();
+            }
             count_stop(t);
             t.was_busy = false;
             t.ended_by_hook = true;
@@ -333,9 +342,16 @@ mod tests {
         // As 2.1.353 sends them: named by description, never by command, on one
         // plain line.
         let listed = r#","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Sleep  25\u001b[2J\n seconds","command":"sleep 25"},{"id":"a2","type":"monitor"},{"id":"x"}],"session_crons":[{"id":"c1"}]"#;
-        let task = |name: &str, shell| Task { name: name.into(), shell };
+        let task = |name: &str, in_registry| Task { name: name.into(), in_registry };
         let tasks = vec![task("Sleep 25 [2J seconds", true), task("monitor", false), task("background task", false)];
         assert_eq!(ev("Stop", listed), Some(HookEvent::IdleWith { tasks, crons: 1 }));
+        // Which of its kinds the registry's idle ends.
+        let in_registry = |kind: &str| match ev("Stop", &format!(r#","background_tasks":[{{"type":"{kind}"}}]"#)) {
+            Some(HookEvent::IdleWith { tasks, .. }) => tasks[0].in_registry,
+            other => panic!("{other:?}"),
+        };
+        assert!(["shell", "subagent", "workflow", "teammate", "dream", "memory save"].into_iter().all(in_registry));
+        assert!(!["monitor", "MCP task", "cloud session", "something new"].into_iter().any(in_registry));
         assert_eq!(ev("SessionEnd", ""), Some(HookEvent::Gone));
         assert_eq!(ev("Notification", r#","notification_type":"permission_prompt""#), Some(HookEvent::Waiting));
         assert_eq!(ev("Notification", r#","notification_type":"idle_prompt""#), None);

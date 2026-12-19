@@ -45,7 +45,8 @@ One `activity::Life` per session ([ADR-0031](../adr/0031-one-lifecycle-record-pe
 
 `Life::active` is the one liveness test: any phase but `ended`, or anything in
 `background`. **Unknown is active.** A chat that is active holds the PC; a
-helper does only while its phase is not `ended` (`SessionLife::of_helper`).
+helper does only while its phase is not `ended`, or its last turn is in doubt
+(`SessionLife::of_helper`, `Entry::in_doubt`).
 Nothing is measured: no CPU, no I/O, no output, and no process is looked at for
 a chat ([ADR-0044](../adr/0044-the-cli-says-what-holds-the-pc.md)). The one screen Luna reads is Codex's approval dialog, while the
 rollout says a turn runs (below). What a CLI does not say is not seen.
@@ -65,7 +66,7 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   its own makes the record `asking`; each is the session's latest word, as a
   turn's hook is (`hook_at_ms`). Every 5 s the registry
   `sessions/<pid>.json` is read (`claude::session::status`): its status word
-  (`turn_of`; `shell` is idle with a background shell running, 2.1.327 on) and
+  (`turn_of`; `shell` is idle with a background shell running, seen on 2.1.352) and
   when it was set (`statusUpdatedAt`). It settles a hook
   missed: the registry beats an "idle" from a hook; a hook's "waiting" beats
   the registry's "busy" (a permission prompt is inside a turn); the registry's
@@ -95,11 +96,12 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   Its shells are what its last `Stop` and its registry say: the registry's
   status is `shell`, in place of `idle`, while a background shell runs between
   turns. A background task that ends starts a turn, whose `Stop` lists what is
-  left; one ended by hand starts none, so a `Stop`'s shells also go once the
+  left; one ended by hand starts none, so a `Stop`'s tasks also go once the
   registry, set after that `Stop`, says `idle`. A registry that does not read,
-  or gives no time, leaves them. A task of another kind (a monitor, an MCP
-  task) the registry may have no word for, and it stands until the next `Stop`
-  or `StopFailure`. Tasks are named by the model's description,
+  or gives no time, leaves them. A monitor, an MCP task, a cloud session or a
+  kind Luna does not know the registry may have no word for
+  (`Task::in_registry`), and it stands until the next `Stop`. A usage limit
+  clears them all: its dialog hides what the registry would say. Tasks are named by the model's description,
   never by their command, as the names go to the log.
 - **Codex, a chat.** Luna's status hooks and its rollout. The hooks
   (`codex/hooks.rs`), given at launch as `-c hooks.<Event>` and trusted one by
@@ -222,7 +224,8 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   records could not account for still reads as unknown and active.
   A helper whose last turn an earlier core left with no tie (`Entry::unsure`)
   may still be in it, so it does hold the PC until that turn's CLI is seen gone
-  (`settle_unsure`, at every read).
+  (`settle_unsure`, at every read), or, with no process of it on record, until
+  a stop.
 
 ### Views
 
@@ -230,7 +233,7 @@ Every consumer reads the record, and none keeps a verdict of its own:
 
 | Consumer | Its view |
 | --- | --- |
-| The power rule and keep-awake | `Summary.busy`: chats active and helpers in a turn (`SessionLife::busy`); `last_activity`: the one monotonic activity stamp (below) |
+| The power rule and keep-awake | `Summary.busy`: chats active and helpers in a turn, or whose last one is in doubt (`SessionLife::busy`); `last_activity`: the one monotonic activity stamp (below) |
 | `luna_session_wait`, `read`, the notices ("NOT done yet", "[idle; send to resume]") | `TurnState::of`: `turn` (`Life::turn`; unknown reads busy), `busy` (turn not over), `turns_ended`, `children_busy` (`Background::any`) |
 | The rows' status (`sessions_meta`) | `Life::status` as the power board reads it: `busy`, `waiting`, `background` (turn over, work of its own beside it), `idle`; the disk's own word until a record exists; a live session with nothing on disk yet answers the record's word alone (unknown reads `busy`), not no meta |
 | `luna_session_get` diagnostics' `leftRunning` | the background's names, else its counts |

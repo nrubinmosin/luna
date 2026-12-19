@@ -94,8 +94,8 @@ struct Track {
     api_error: Option<&'static str>,
     /// What `Stop` said runs beside the turn it ended: background tasks and
     /// session crons. Stands until the next `Stop`, `SessionEnd` or respawn; a
-    /// task also until a `StopFailure`, and a shell until the registry says
-    /// none runs (`take`).
+    /// task also until a usage limit, and one the registry speaks for until it
+    /// says idle (`take`).
     stop_tasks: Vec<Task>,
     stop_crons: u32,
     /// Background shells the registry says run (its status `shell`), as last

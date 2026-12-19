@@ -632,7 +632,7 @@ pub(super) fn life_of(e: &Entry) -> crate::activity::Life {
             // looked at by name, is there all the same.
             shells: names.len().max(usize::from(left)) as u32,
             names,
-            unlisted: e.run.is_none() && (e.left_unlisted || e.unsure || !e.outside.is_empty()),
+            unlisted: e.run.is_none() && (e.left_unlisted || e.in_doubt() || !e.outside.is_empty()),
             ..Default::default()
         },
         turns_ended: e.turns_ended,
@@ -682,7 +682,7 @@ pub fn lives() -> Vec<(String, crate::activity::Life)> {
 /// its turns left is read afresh from its job first, to be shown: it is no
 /// activity, so a leftover that keeps starting others does not hold a
 /// power-off's quiet window open. With each, whether a turn an earlier core
-/// left may still be running (`Entry::unsure`), looked at afresh. Each read
+/// left may still be running (`Entry::in_doubt`), looked at afresh. Each read
 /// lapses the openings the window never settled too.
 pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::activity::Life, bool)> {
     lapse_openings(std::time::Instant::now());
@@ -748,8 +748,8 @@ pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::a
     }
     let mut r = lock();
     let read = |(id, e): (&String, &mut Entry)| {
-        let unsure = e.settle_unsure();
-        (id.clone(), life_of(e), unsure)
+        e.settle_unsure();
+        (id.clone(), life_of(e), e.in_doubt())
     };
     r.entries.iter_mut().map(read).collect()
 }
