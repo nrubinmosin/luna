@@ -1698,7 +1698,7 @@ impl SettingsPanel {
                     ""
                 } else {
                     guest.as_ref().map_or("Not attached", |g| match g.core.read(cx).link().state {
-                        crate::dto::LinkState::Mismatch => row.mismatch_label(),
+                        LinkState::Mismatch => row.mismatch_label(),
                         _ => crate::link_label(g, cx),
                     })
                 };
