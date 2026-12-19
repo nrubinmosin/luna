@@ -61,9 +61,9 @@ fn walk_files(dir: &Path, with_tmp: bool) -> Result<Files, String> {
 /// a write beside it, and one left by a write that died taken for the skill's.
 pub(super) const TMP_SUFFIX: &str = ".luna-tmp";
 
-/// One of Luna's own files (the library, its blobs and backups), through a
-/// temp file beside it, so a reader never sees half, made private as it is
-/// made under a random name nobody can have ready
+/// One of Luna's own files that it can make again (`back_up` flushes its
+/// own), through a temp file beside it, so a reader never sees half, made
+/// private as it is made under a random name nobody can have ready
 /// (`secret::write_private_as`): they sit in the data dir, which may be open
 /// to others.
 pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -399,7 +399,10 @@ pub(super) fn back_up(dirs: &Dirs, from: &Path, files: &Files) -> Result<PathBuf
         path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(at)?;
         crate::secret::write_private_synced_as(&path, bytes, TMP_SUFFIX).map_err(at)?;
     }
-    write_file(&dir.join("from.txt"), from.to_string_lossy().as_bytes())?;
+    let note = dir.join("from.txt");
+    crate::secret::write_private_synced_as(&note, from.to_string_lossy().as_bytes(), TMP_SUFFIX)
+        .and_then(|()| crate::secret::sync_dir(&dirs.backups()))
+        .map_err(|e| format!("{}: {e}", note.display()))?;
     Ok(dir)
 }
 

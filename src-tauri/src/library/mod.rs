@@ -458,7 +458,7 @@ impl Ledger {
     /// ledger: an earlier Luna, which keeps none, or a person wrote it since,
     /// and the copy could claim a file that is the person's by now.
     fn kept_since(dirs: &Dirs, saved: std::time::SystemTime) -> Option<(Option<Vec<u8>>, Ledger)> {
-        let (bytes, kept) = Self::bytes_at(dirs, KEPT_LEDGER_FILE).ok().filter(|(_, kept)| *kept >= saved)?;
+        let (bytes, _) = Self::bytes_at(dirs, KEPT_LEDGER_FILE).ok().filter(|(_, kept)| *kept >= saved)?;
         let ledger = Self::parse(&bytes).ok()?;
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -547,9 +547,11 @@ impl Ledger {
             }
         }
         crate::secret::write_private_synced(&dirs.ledger(), bytes)?;
-        // Not kept, the copy there is older than the ledger, so never used.
         let kept = dirs.kept_ledger();
         if let Err(e) = crate::secret::write_private_synced(&kept, bytes) {
+            // The one there is of an earlier save: its time says so too,
+            // unless the clock was set back since.
+            let _ = std::fs::remove_file(&kept);
             crate::log::warn("library", &format!("no copy of the library ledger is kept at {}: {e}", kept.display()));
         }
         Ok(())
