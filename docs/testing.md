@@ -155,7 +155,9 @@ Stage `alpine:3` locally. The run exercises layout 3. Compose uses a
 relative and an absolute projects bind in one workload. The proxy also
 creates a missing projects subdirectory for a bind. Attached Compose must
 print the probe's marker and return exit code 23 with the requested
-service's exit code. The run checks private home paths and link handling.
+service's exit code. A project with two networks, a published port, a
+healthcheck and ten volumes (`scripts/env-compose.test.sh`) is brought up,
+recreated, stopped, started and removed. The run checks private home paths and link handling.
 BuildKit builds a scratch image, and Ryuk 0.12.0 removes a disposable target
 through the filtered socket. Ryuk is pulled by digest when absent and removed
 afterward. The registry and lifecycle unit tests cover legacy removal and

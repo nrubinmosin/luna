@@ -103,11 +103,12 @@ the proxy, or run privileged
 exec. On start and restart requests, the proxy verifies that every
 recorded foreign network ID still resolves to that exact ID. Containers
 with older attachments that lack an eligibility receipt or endpoint ID
-must be recreated. Until a container first starts, the engine reports an
-empty ID for this environment's own networks and finds them by name at the
-start. The proxy looks the name up then and goes on only if it leads to a
-network in the receipts. A This PC network that takes the name between that
-check and the engine's own lookup would not be noticed. Daemon-managed
+must be recreated. The proxy pins the environment's own networks the same
+way on create and connect. Left without an ID, the engine would look for the
+name at the container's first start, and the environment could delete its
+network by then and let a This PC network take the name. A container whose
+endpoint has an empty ID, made before the pinning, is refused at start and has
+to be recreated. Daemon-managed
 starts, including restart policies and Docker Desktop restarts, bypass the
 proxy's recheck.
 An environment can detach its own container from an eligible This PC
@@ -150,7 +151,10 @@ response. Limits are 64 active guest connections, 64 KiB of headers, 4 MiB
 per ordinary request and 32 MiB per buffered engine response. At most four guest
 exchanges can buffer engine replies at once. Another waits up to 30 seconds
 for a slot before it is refused as busy, since Compose creates a project's
-volumes side by side. Relays release their slots after the response headers.
+volumes side by side, and a request whose client has left by then is dropped.
+Relays release their slots after the response headers. Start, stop, restart
+and kill release theirs before the engine acts, since they return no body and
+a stop can take the container's whole grace period.
 A single 30-second budget covers the guest
 headers and body. Ordinary engine responses have 30 seconds. Create,
 start, build, load and wait have five minutes to respond. Stop, restart and kill get

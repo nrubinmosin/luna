@@ -324,6 +324,15 @@ impl Endpoint {
         Ok(())
     }
 
+    /// The engine keeps an endpoint's network ID from the start. Without one
+    /// it finds the network by name at the container's first start, and the
+    /// environment could have let another network take that name.
+    pub fn own(mut self, id: &str) -> Result<Self> {
+        self.check()?;
+        self.NetworkID = Some(id.into());
+        Ok(self)
+    }
+
     pub fn foreign(mut self, id: &str, prefix: &str) -> Result<Self> {
         self.drop_gateway_priority()?;
         let Self {
@@ -806,7 +815,9 @@ impl Create {
             for (key, mut value) in std::mem::take(endpoints) {
                 let key = resolve(&key, foreign)?;
                 // Foreign endpoints are checked and pinned after resolving the primary network too.
-                if !foreign.contains(&key)
+                if receipts.networks.contains(&key) {
+                    value = Some(value.unwrap_or_default().own(&key)?);
+                } else if !foreign.contains(&key)
                     && let Some(endpoint) = &mut value
                 {
                     endpoint.check()?;
@@ -817,6 +828,13 @@ impl Create {
                 if endpoints.insert(key, value).is_some() {
                     return deny("duplicate network");
                 }
+            }
+        }
+        let primary = text(&host.NetworkMode);
+        if receipts.networks.contains(primary) {
+            let endpoints = self.NetworkingConfig.get_or_insert_default().EndpointsConfig.get_or_insert_default();
+            if !endpoints.contains_key(primary) {
+                endpoints.insert(primary.into(), Some(Endpoint::default().own(primary)?));
             }
         }
         Ok(risks)

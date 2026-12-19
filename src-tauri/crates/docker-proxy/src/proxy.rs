@@ -56,7 +56,7 @@ const MAX_PENDING: usize = 1024;
 const STAMP: &str = host_bind::STAMP;
 pub const VOLUME_MISSING: &str = "named volume is missing or not owned by this environment";
 pub const NETWORK_MISSING: &str = "network is missing or not available to this environment";
-pub const NETWORK_GONE: &str = "the container's network no longer exists";
+pub const NETWORK_UNPINNED: &str = "the container has no recorded ID for one of its networks; recreate the container";
 const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,7 +84,7 @@ pub struct Receipts {
     pending: BTreeSet<String>,
     #[serde(skip)]
     removed: VecDeque<String>,
-    networks: BTreeSet<String>,
+    pub(crate) networks: BTreeSet<String>,
     volumes: BTreeMap<String, String>,
     execs: BTreeMap<String, String>,
     #[serde(default)]
@@ -404,33 +404,21 @@ impl Proxy {
         Ok(id)
     }
 
-    fn has_foreign_network(&self, inspected: &Value, r: &Receipts) -> Result<bool> {
-        Ok(!self.foreign_endpoints(inspected, r)?.is_empty())
+    fn has_foreign_network(&self, inspected: &Value, r: &Receipts) -> bool {
+        self.foreign_endpoints(inspected, r).next().is_some()
     }
 
-    fn foreign_endpoints<'a>(&self, inspected: &'a Value, r: &Receipts) -> Result<Vec<&'a Value>> {
-        let mut foreign = Vec::new();
-        for (name, endpoint) in inspected["NetworkSettings"]["Networks"].as_object().into_iter().flatten() {
-            if name == &self.config.default_network || matches!(name.as_str(), "none" | "host" | "bridge") {
-                continue;
-            }
-            let own = match endpoint["NetworkID"].as_str() {
-                // Until a container first starts, the engine reports only the
-                // name and looks the network up by it at the start. A This PC
-                // endpoint always carries the ID the proxy recorded, so an
-                // empty one has to lead to a network of this environment.
-                Some("") if identifier(name) => match self.get(&format!("/networks/{name}")) {
-                    Ok(network) => network_owned(&network, r),
-                    Err(Error::Missing) => return deny(NETWORK_GONE),
-                    Err(e) => return Err(e),
-                },
-                id => id.is_some_and(|id| r.networks.contains(id)),
-            };
-            if !own {
-                foreign.push(endpoint);
-            }
-        }
-        Ok(foreign)
+    fn foreign_endpoints<'a>(&'a self, inspected: &'a Value, r: &'a Receipts) -> impl Iterator<Item = &'a Value> {
+        inspected["NetworkSettings"]["Networks"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, endpoint)| {
+                *name != &self.config.default_network
+                    && !matches!(name.as_str(), "none" | "host" | "bridge")
+                    && !endpoint["NetworkID"].as_str().is_some_and(|id| r.networks.contains(id))
+            })
+            .map(|(_, endpoint)| endpoint)
     }
 
     fn check_joinable(&self, inspected: &Value, container: &str, r: &Receipts, prefix: &str) -> Result<()> {
@@ -508,7 +496,7 @@ impl Proxy {
             if mode == "host" || inspected["NetworkSettings"]["Networks"].get("host").is_some() {
                 return deny("container network target uses the host network");
             }
-            if self.has_foreign_network(&inspected, r)? {
+            if self.has_foreign_network(&inspected, r) {
                 return deny("container network target is attached to a This PC network");
             }
             let Some(donor) = mode.strip_prefix("container:") else { return Ok(()) };
@@ -641,7 +629,7 @@ impl Proxy {
                     if id(&inspected)? != key || !owned(&inspected["Config"], &r.environment) {
                         return not_found();
                     }
-                    if self.has_foreign_network(&inspected, &r)? {
+                    if self.has_foreign_network(&inspected, &r) {
                         return deny("privileged exec is unavailable on a This PC network");
                     }
                     privileged_exec = true;
@@ -716,7 +704,7 @@ impl Proxy {
                     return not_found();
                 }
                 if privileged_exec {
-                    if self.has_foreign_network(&inspected, &r)? {
+                    if self.has_foreign_network(&inspected, &r) {
                         return deny("privileged exec is unavailable on a This PC network");
                     }
                     // Exec can leave processes in the container after its receipt expires.
@@ -921,9 +909,7 @@ impl Proxy {
         let (container, inspected) = self.resource("containers", connect.Container.as_deref().unwrap_or_default(), &r)?;
         let network = self.network_for_join(key, &r, &mut foreign)?;
         let prefix = if foreign.is_empty() {
-            if let Some(endpoint) = &mut connect.EndpointConfig {
-                endpoint.check()?;
-            }
+            connect.EndpointConfig = Some(connect.EndpointConfig.take().unwrap_or_default().own(&network)?);
             None
         } else {
             let prefix = model::network_prefix(&self.config.environment_name)?;
@@ -1021,6 +1007,9 @@ impl Proxy {
 
     pub fn dispatch(&self, client: &mut Reader, req: Request) -> Result<Option<Response>> {
         let permit = self.buffered.take(PERMIT_PATIENCE)?;
+        if super::control::gone(client.get_ref()) {
+            return deny("client left before its turn");
+        }
         let parts = req.path[1..].split('/').collect::<Vec<_>>();
         let method = req.method.as_str();
         let route = (method, parts.as_slice());
@@ -1106,12 +1095,12 @@ impl Proxy {
                 return output(client, result);
             }
             ("POST", ["networks", key, "connect"]) => return output(client, self.connect_network(client, &req, key)?),
-            _ => return self.target(client, &req, &parts),
+            _ => return self.target(client, &req, &parts, permit),
         }
         Ok(Some(Response::open(&self.engine, method, &req.target(&req.path), &[], false)?))
     }
 
-    fn target(&self, client: &mut Reader, req: &Request, parts: &[&str]) -> Result<Option<Response>> {
+    fn target(&self, client: &mut Reader, req: &Request, parts: &[&str], permit: Permit) -> Result<Option<Response>> {
         let [kind, key, tail @ ..] = parts else { return deny("unsupported Docker endpoint") };
         let method = req.method.as_str();
         let mut r = self.receipts.lock().unwrap();
@@ -1150,7 +1139,7 @@ impl Proxy {
                 stream = matches!(tail, ["attach" | "logs" | "stats" | "wait"]);
                 req.check(keys, false, tail == ["attach"])?;
                 let (id, inspected) = self.resource("containers", key, &r)?;
-                if tail == ["rename"] && self.has_foreign_network(&inspected, &r)? {
+                if tail == ["rename"] && self.has_foreign_network(&inspected, &r) {
                     return deny("disconnect from the This PC network before renaming this container");
                 }
                 if matches!(tail, ["start" | "restart"]) {
@@ -1166,7 +1155,12 @@ impl Proxy {
                     {
                         return deny("container network attachments could not be verified; recreate the container");
                     }
-                    for endpoint in self.foreign_endpoints(&inspected, &r)? {
+                    for endpoint in self.foreign_endpoints(&inspected, &r) {
+                        // By name alone the engine would take whatever network
+                        // has the name at the start.
+                        if endpoint["NetworkID"] == "" {
+                            return deny(NETWORK_UNPINNED);
+                        }
                         if !r.joinable.contains(&id) {
                             return deny("This PC network attachment predates the shared-network checks; recreate the container");
                         }
@@ -1278,6 +1272,9 @@ impl Proxy {
                 return deny("This PC network attachment no longer resolves to its recorded ID; recreate the container");
             }
         }
+        // These answer with no body, and a stop can take as long as the
+        // container's grace period.
+        let _permit = (*kind != "containers" || !matches!(tail, ["start" | "stop" | "restart" | "kill"])).then_some(permit);
         let result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
             let mut r = guard.unwrap_or_else(|| self.receipts.lock().unwrap());
@@ -1614,11 +1611,13 @@ mod tests {
         let mut permits = (0..4).map(|_| all.take(Duration::ZERO).unwrap()).collect::<Vec<_>>();
         assert!(matches!(all.take(Duration::from_millis(1)), Err(Error::Denied("proxy busy"))));
         // Twelve more, as Compose sends them, each get a turn.
+        let began = std::time::Instant::now();
         std::thread::scope(|s| {
             let waiting = (0..12).map(|_| s.spawn(|| all.take(Duration::from_secs(20)).is_ok())).collect::<Vec<_>>();
             permits.pop();
             assert!(waiting.into_iter().all(|turn| turn.join().unwrap()));
         });
+        assert!(began.elapsed() < Duration::from_secs(10), "a freed slot woke nobody");
         drop(permits);
         assert_eq!(*all.active.lock().unwrap(), 0);
     }
@@ -1646,6 +1645,7 @@ mod tests {
                     if i == 1 {
                         assert!(head.contains(&format!("/{id}/stop?t=600 ")));
                         assert!(proxy.receipts.try_lock().is_ok());
+                        assert_eq!(*proxy.buffered.active.lock().unwrap(), 0);
                     }
                     wire::reply(reader.get_mut(), 200, reply.to_string().as_bytes()).unwrap();
                 }

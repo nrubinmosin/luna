@@ -1062,54 +1062,70 @@ fn net_join_start_and_restart_recheck_each_recorded_foreign_id() {
     }
 }
 
-/// The engine reports no network ID for a container that has never started.
 #[test]
-fn a_first_start_looks_its_networks_up_by_name_and_takes_only_this_environments() {
+fn a_start_takes_an_own_network_by_its_recorded_id_and_never_by_name() {
     let (own, container) = ("a".repeat(64), "c".repeat(64));
-    let network = |id: &str, owner: Value| {
-        let mut network = pc_network(id);
-        network.1["Labels"] = owner;
-        network
-    };
-    let mine = || network(&own, json!({OWNER:"guest"}));
-    let cases = [
-        ("start", mine(), None),
-        ("restart", mine(), None),
-        ("rename?name=web", mine(), None),
-        // A This PC network that took the name, another environment's, and
-        // one that only claims this environment's label.
-        ("start", network(&"b".repeat(64), json!({})), Some("This PC network attachment")),
-        ("start", network(&"b".repeat(64), json!({OWNER:"other"})), Some("This PC network attachment")),
-        ("start", network(&"b".repeat(64), json!({OWNER:"guest"})), Some("This PC network attachment")),
-        ("rename?name=web", network(&"b".repeat(64), json!({})), Some("disconnect from the This PC network")),
-        ("start", (404, Value::Null), Some(crate::proxy::NETWORK_GONE)),
-        ("start", (500, Value::Null), Some("engine request failed")),
-    ];
     for joinable in [false, true] {
-        for (operation, found, refusal) in cases.clone() {
-            let root = tempfile::tempdir().unwrap();
-            let mut receipts = json!({"environment":"guest","containers":[container],"networks":[own],"volumes":{},"execs":{}});
-            if joinable {
-                receipts["joinable"] = json!([container]);
-            }
-            std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
-            let p = proxy(root.path());
-            let mut unstarted = joinable_container(&container);
-            unstarted.1["HostConfig"]["NetworkMode"] = json!(own);
-            unstarted.1["NetworkSettings"] = json!({"Networks":{"app_default":{"NetworkID":""}}});
-            let mut replies = vec![unstarted, found];
-            if refusal.is_none() {
-                replies.push((204, Value::Null));
-            }
-            let engine = fake(root.path(), replies);
-            let reply = run(&p, "POST", &format!("/containers/{container}/{operation}"), &[]);
-            let calls = engine.join().unwrap();
-            assert!(calls[1].starts_with("GET /v1.45/networks/app_default "), "{}", calls[1]);
-            match refusal {
-                None => assert!(reply.starts_with("HTTP/1.1 204") && calls.len() == 3, "{operation}: {reply}"),
-                Some(text) => assert!(reply.contains(text) && calls.len() == 2, "{operation}: {reply}"),
+        for operation in ["start", "restart"] {
+            for recorded in [own.as_str(), ""] {
+                let root = tempfile::tempdir().unwrap();
+                let mut receipts = json!({"environment":"guest","containers":[container],"networks":[own],"volumes":{},"execs":{}});
+                if joinable {
+                    receipts["joinable"] = json!([container]);
+                }
+                std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+                let p = proxy(root.path());
+                let mut unstarted = joinable_container(&container);
+                unstarted.1["HostConfig"]["NetworkMode"] = json!(own);
+                unstarted.1["NetworkSettings"] = json!({"Networks":{"app_default":{"NetworkID":recorded}}});
+                let mut replies = vec![unstarted];
+                if !recorded.is_empty() {
+                    replies.push((204, Value::Null));
+                }
+                let engine = fake(root.path(), replies);
+                let reply = run(&p, "POST", &format!("/containers/{container}/{operation}"), &[]);
+                engine.join().unwrap();
+                if recorded.is_empty() {
+                    assert!(reply.contains(crate::proxy::NETWORK_UNPINNED), "{reply}");
+                } else {
+                    assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+                }
             }
         }
+    }
+}
+
+#[test]
+fn own_networks_are_pinned_by_id_on_create_and_connect() {
+    let (own, container) = ("a".repeat(64), "c".repeat(64));
+    let mut network = pc_network(&own);
+    network.1["Labels"] = json!({OWNER:"guest"});
+    for config in [json!(null), json!({"EndpointsConfig":{}}), json!({"EndpointsConfig":{"app":null}})] {
+        let root = tempfile::tempdir().unwrap();
+        let receipts = json!({"environment":"guest","containers":[container],"networks":[own],"volumes":{},"execs":{}});
+        std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+        let p = proxy(root.path());
+        let lookups = if config["EndpointsConfig"].get("app").is_some() { 2 } else { 1 };
+        let mut replies = vec![network.clone(); lookups];
+        replies.extend([clean_image()]);
+        replies.extend(vec![network.clone(); lookups]);
+        replies.extend([(201, json!({"Id":"d".repeat(64)})), created(&"d".repeat(64))]);
+        replies.extend([network_inspect(&container, "guest", &own), network.clone(), (200, Value::Null)]);
+        let engine = fake(root.path(), replies);
+        let create = json!({"Image":"i","HostConfig":{"NetworkMode":"app"},"NetworkingConfig":config});
+        let reply = run(&p, "POST", "/containers/create", create.to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 201"), "{reply}");
+        let reply = run(&p, "POST", "/networks/app/connect", json!({"Container":container}).to_string().as_bytes());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        let sent = engine
+            .join()
+            .unwrap()
+            .into_iter()
+            .filter(|call| call.starts_with("POST "))
+            .map(|call| serde_json::from_str::<Value>(call.split_once("\r\n\r\n").unwrap().1).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(sent[0]["NetworkingConfig"]["EndpointsConfig"], json!({(&own):{"NetworkID":own}}));
+        assert_eq!(sent[1]["EndpointConfig"], json!({"NetworkID":own}));
     }
 }
 
@@ -1154,6 +1170,10 @@ fn a_default_gateway_priority_goes_no_further_and_another_is_refused() {
         } else {
             assert!(created.contains(crate::model::GATEWAY_PRIORITY) && connected.contains(crate::model::GATEWAY_PRIORITY));
             assert!(sent.is_empty());
+            let endpoint = || parse::<crate::model::Endpoint>(endpoint.to_string().as_bytes()).unwrap();
+            assert!(endpoint().foreign(&own, "work-").is_err());
+            let disconnected = run(&p, "POST", "/networks/app/disconnect", connect.to_string().as_bytes());
+            assert!(disconnected.contains(crate::model::GATEWAY_PRIORITY), "{disconnected}");
         }
     }
 }

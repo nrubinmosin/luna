@@ -205,6 +205,14 @@ fn connected(stream: &UnixStream) -> bool {
     unsafe { libc::poll(&mut fd, 1, 0) == 0 }
 }
 
+/// Whether the client has closed its end. One that only finished sending
+/// still reads the answer.
+pub(crate) fn gone(stream: &UnixStream) -> bool {
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: fd is a single live pollfd for the duration of this call.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR) != 0 }
+}
+
 fn visible(input: &str) -> String {
     input
         .chars()

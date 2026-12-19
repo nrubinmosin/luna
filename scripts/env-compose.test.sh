@@ -63,7 +63,9 @@ compose stop --timeout 1
 compose start
 test "$(docker inspect -f '{{.State.Running}}' "$second")" = true
 compose down -v --timeout 1
-test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")"
-test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")"
-test -z "$(docker network ls -q --filter "label=com.docker.compose.project=$PROJECT")"
+for list in 'ps -aq' 'volume ls -q' 'network ls -q'; do
+    # shellcheck disable=SC2086
+    left=$(docker $list --filter "label=com.docker.compose.project=$PROJECT")
+    test -z "$left"
+done
 echo 'Compose project passed'
