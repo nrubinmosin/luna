@@ -8,6 +8,25 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-19
+
+"Shut down when done" now goes by what each chat's CLI says is running, so
+a process Claude Code keeps for itself no longer leaves the PC on all night.
+Work you want the PC to wait for must run in the CLI's background, not
+detached from it.
+
+### Changed
+
+- Only what a chat's CLI itself reports keeps the PC awake and an armed
+  shutdown waiting: a turn, a background command, a subagent or a scheduled
+  `/loop`. A process a command detached, such as `nohup npm run dev &`, no
+  longer does, and neither does what a background helper's turns left behind.
+
+### Fixed
+
+- An armed shutdown no longer waits forever on a process Claude Code starts
+  for its own use, such as its search server.
+
 ## [0.30.0] - 2026-12-18
 
 Docker environments reach This PC only as far as you allow: they read the
@@ -2727,7 +2746,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.1...HEAD
+[0.30.1]: https://github.com/nrubinmosin/luna/compare/v0.30.0...v0.30.1
 [0.30.0]: https://github.com/nrubinmosin/luna/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/nrubinmosin/luna/compare/v0.28.1...v0.29.0
 [0.28.1]: https://github.com/nrubinmosin/luna/compare/v0.28.0...v0.28.1
