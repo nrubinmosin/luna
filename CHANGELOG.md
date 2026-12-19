@@ -8,6 +8,33 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.30.3] - 2026-12-20
+
+Containers in an environment can use tmpfs and named volumes nobody created
+first, and refreshing an environment no longer flashes errors while all goes
+well. After the update, press **Update** or **Refresh** on each environment in
+Settings: the container changes reach it only then.
+
+### Added
+
+- Containers started in a Docker environment can keep folders in memory with
+  `--tmpfs`, Compose's `tmpfs:` or `--mount type=tmpfs`.
+- `docker run -v <name>:/path` in a Docker environment creates the named
+  volume if it does not exist, as Docker does elsewhere.
+
+### Fixed
+
+- After Luna updates, a Docker environment whose core needs a Refresh now shows
+  the Refresh or Update button by itself, without reopening Settings.
+- Update, Refresh and Recover on a Docker environment wait up to 30 seconds
+  for another operation on it instead of failing at once.
+- Update, Refresh and Recover no longer show red errors for the connection
+  they break on purpose. The environment says Updating, Refreshing or
+  Recovering, then Connecting for up to a minute, and shows a real problem
+  after that or when the operation fails.
+- The message about a container setting refused in a Docker environment no
+  longer names `LogConfig` beside the real one.
+
 ## [0.30.2] - 2026-12-19
 
 Docker Compose projects come up in environments again, and a power cut no
@@ -2773,7 +2800,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.2...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.3...HEAD
+[0.30.3]: https://github.com/nrubinmosin/luna/compare/v0.30.2...v0.30.3
 [0.30.2]: https://github.com/nrubinmosin/luna/compare/v0.30.1...v0.30.2
 [0.30.1]: https://github.com/nrubinmosin/luna/compare/v0.30.0...v0.30.1
 [0.30.0]: https://github.com/nrubinmosin/luna/compare/v0.29.0...v0.30.0
