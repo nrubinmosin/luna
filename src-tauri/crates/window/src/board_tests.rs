@@ -2695,6 +2695,95 @@ mod clicks {
         assert!(w.cx.debug_bounds(start).is_none());
     }
 
+    fn guest_rows(extra: Value) -> Value {
+        let mut row =
+            json!({"id":"b".repeat(32),"name":"guest","fingerprint":"fp","status":"Running","containerId":"container","digest":"old"});
+        row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"revision":7,"available":true,"canCreate":true,"environments":[row]})
+    }
+
+    fn mismatch(revision: u64) -> Value {
+        serde_json::to_value(CoreState { state: LinkState::Mismatch, core: None, error: Some("another core".into()), revision }).unwrap()
+    }
+
+    #[gpui::test]
+    fn settings_asks_again_for_the_offer_when_a_guest_link_turns_into_a_mismatch(cx: &mut TestAppContext) {
+        let rows = guest_rows(json!({}));
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
+        });
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+        let target = guest.host.binding().target;
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.run_until_parked();
+        let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
+        assert_eq!(asked(&w), 1, "the offers are asked once, with the rows");
+        // The link was connecting then: no offer came for the mismatch it turns into.
+        w.mailbox.local(target.clone(), event::CORE_STATE, mismatch(2));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2);
+        w.mailbox.local(target.clone(), event::CORE_STATE, mismatch(3));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "one question per link state, never a loop");
+        // Another mismatch, after the link was up between, asks again.
+        w.mailbox.local(target.clone(), event::CORE_STATE, replaced(4));
+        w.mailbox.local(target, event::CORE_STATE, mismatch(5));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 3);
+    }
+
+    #[gpui::test]
+    fn settings_asks_for_the_offer_of_a_mismatch_that_arrives_while_the_offers_are_still_out(cx: &mut TestAppContext) {
+        let rows = guest_rows(json!({}));
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
+        });
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+        w.host.defer(panels_cmd::ENVIRONMENT_LIST);
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.run_until_parked();
+        let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
+        while asked(&w) == 0 {
+            assert!(w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(rows.clone())));
+            w.cx.run_until_parked();
+        }
+        // The first offers were worked out before the core saw the mismatch.
+        w.mailbox.local(guest.host.binding().target, event::CORE_STATE, mismatch(2));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2);
+        assert!(w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(rows.clone())));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "the answer to the first question does not ask again");
+        assert!(w.host.resolve(panels_cmd::ENVIRONMENT_LIST, Ok(guest_rows(json!({"offeredDigest":"new"})))));
+        w.cx.run_until_parked();
+        assert_eq!(asked(&w), 2, "an offer that arrived ends the asking");
+    }
+
+    #[gpui::test]
+    fn a_replacement_shows_a_calm_label_until_its_reply(cx: &mut TestAppContext) {
+        let rows = guest_rows(json!({"recovery":{"nonce":"n","candidateDigest":"new"}}));
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
+            host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
+            host.defer(panels_cmd::ENVIRONMENT_RECOVER);
+        });
+        let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+        let label = |w: &W<'_>| guest.core.read_with(w.cx, |core, _| core.expected_shutdown);
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.run_until_parked();
+        for reply in [Ok(rows.clone()), Err("Recovery failed.".to_owned())] {
+            assert_eq!(label(&w), None);
+            w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "recover guest", window, cx)));
+            w.cx.run_until_parked();
+            assert_eq!(label(&w), Some("Recovering…"));
+            assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_RECOVER).len(), 1 + usize::from(reply.is_err()));
+            assert!(w.host.resolve(panels_cmd::ENVIRONMENT_RECOVER, reply.clone()));
+            w.cx.run_until_parked();
+            // A failure leaves nothing hidden: the link and the operation's error show.
+            assert_eq!(label(&w), None);
+            w.host.defer(panels_cmd::ENVIRONMENT_RECOVER);
+        }
+    }
+
     #[gpui::test]
     fn the_pane_menu_requests_properties_of_the_picked_session(cx: &mut TestAppContext) {
         let mut w = chats(cx, 2);

@@ -131,10 +131,23 @@ helpers, and pending removals finish first. An update does not close them
 for you. If an interruption leaves **Update needs recovery** on the row,
 choose **Recover** before attaching again.
 
-If an image check or **Update** reports another operation in progress
-while Luna is creating or updating a different environment, wait for that
-operation to finish and check again. Luna can save a new image offer
-once the other operation has finished using the previous one.
+If an image check reports another operation in progress while Luna is
+creating or updating a different environment, wait for that operation to
+finish and check again. Luna can save a new image offer once the other
+operation has finished using the previous one. **Update**, **Refresh**,
+and **Recover** wait up to 30 seconds for an environment that another
+operation is still using, then report it as busy.
+
+Replacing the container ends the guest's connection on purpose. While
+**Update**, **Refresh**, or **Recover** runs, the row shows its progress
+and the sidebar says **Updating…**, **Refreshing…**, or **Recovering…**
+instead of an error. Afterwards the environment shows **Connecting…** for
+up to a minute while its core starts. If it is still not connected then, its
+real state and error appear without further action. A failed operation
+shows its own error at once, and a core of another build found afterwards
+is still reported as a mismatch. When a guest turns out to run another core
+after Settings has listed its rows, Settings asks for the matching
+**Update** or **Refresh** offer by itself.
 
 Use **This PC** to install an app update or use the PC's power
 controls. The guest's own Claude Code and Codex updates remain separate.

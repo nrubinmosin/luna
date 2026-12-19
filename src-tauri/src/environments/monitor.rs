@@ -307,10 +307,78 @@ pub(crate) fn diagnostic_connected() -> Option<u64> {
 }
 
 pub(super) fn row_status(id: &EnvironmentId) -> (Option<String>, Option<&'static str>) {
-    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)) else { return (None, None) };
-    let report = target.report();
-    report.row_status(target.proxy.as_ref().is_some_and(|p| p.offline()))
+    let (summary, error) = {
+        let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)) else { return (None, None) };
+        let report = target.report();
+        report.row_status(target.proxy.as_ref().is_some_and(|p| p.offline()))
+    };
+    (summary, error.filter(|_| !hushed(id)))
+}
+
+/// How long after a replacement the control error stays hidden: the guest
+/// restarts its core, so the first minute of failed contact is expected.
+const SETTLE: Duration = Duration::from_secs(60);
+
+enum Hush {
+    Replacing,
+    Until(Instant),
+}
+
+// Keyed by environment: an update changes the receipt, so the fleet
+// replaces the target and its observation under the same ID. A leaf lock.
+static HUSHED: LazyLock<Mutex<HashMap<EnvironmentId, Hush>>> = LazyLock::new(Default::default);
+
+pub(super) fn hushed(id: &EnvironmentId) -> bool {
+    match HUSHED.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        Some(Hush::Replacing) => true,
+        Some(Hush::Until(end)) => Instant::now() < *end,
+        None => false,
+    }
+}
+
+/// A replacement (Update, Refresh, Recover) of this environment begins. Its
+/// control error is not shown until `replaced` and the settling time pass.
+pub(super) fn replacing(id: &EnvironmentId) {
+    HUSHED.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Hush::Replacing);
+}
+
+/// The replacement ended. A failure shows the error at once; after a success
+/// it appears by itself once the guest has had time to come back.
+pub(super) fn replaced(id: &EnvironmentId, succeeded: bool) {
+    settle(id, succeeded.then_some(SETTLE));
+}
+
+fn settle(id: &EnvironmentId, grace: Option<Duration>) {
+    let end = grace.map(|grace| Instant::now() + grace);
+    {
+        let mut hushed = HUSHED.lock().unwrap_or_else(|e| e.into_inner());
+        match end {
+            Some(end) => hushed.insert(id.clone(), Hush::Until(end)),
+            None => hushed.remove(id),
+        };
+    }
+    let Some(end) = end else {
+        publish(id);
+        return;
+    };
+    let id = id.clone();
+    // The observer may sit in a long backoff and say nothing by then.
+    std::thread::spawn(move || {
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        let mut hushed = HUSHED.lock().unwrap_or_else(|e| e.into_inner());
+        // A newer replacement owns the entry and its own timer.
+        if matches!(hushed.get(&id), Some(Hush::Until(newer)) if *newer == end) {
+            hushed.remove(&id);
+            drop(hushed);
+            publish(&id);
+        }
+    });
+}
+
+fn publish(id: &EnvironmentId) {
+    let (summary, error) = row_status(id);
+    crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":summary,"error":error}));
 }
 
 pub(super) fn wind_down(id: &EnvironmentId) -> Result<(), String> {
@@ -1005,6 +1073,52 @@ mod tests {
             assert!(!fleet.holds());
             assert!(decide(fleet.checks().unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn a_replacement_hides_only_its_own_control_error_until_its_grace_ends_by_itself() {
+        let _alone = crate::agents::stops_for_test();
+        let (id, other) = (super::super::fresh_id(), super::super::fresh_id());
+        let failing = || {
+            let target = Target::default();
+            target.report().connected = true;
+            target.report().reason = Some(UNKNOWN);
+            target
+        };
+        let fleet = |targets| *FLEET.lock().unwrap() = Some(Fleet { targets, ..Default::default() });
+        fleet(HashMap::from([(id.clone(), failing()), (other.clone(), failing())]));
+        assert_eq!(row_status(&id).1, Some(UNKNOWN));
+        replacing(&id);
+        assert_eq!(row_status(&id).1, None);
+        assert_eq!(row_status(&other).1, Some(UNKNOWN));
+        // The update changes the receipt, so the fleet makes a new observation.
+        fleet(HashMap::from([(id.clone(), failing()), (other.clone(), failing())]));
+        assert_eq!(row_status(&id).1, None);
+        // A failed replacement shows its error at once.
+        let shown = |id: &EnvironmentId| {
+            crate::emit::sent_for_test("environment://delivery")
+                .into_iter()
+                .filter(|sent| sent["id"] == id.as_str() && sent["error"] == UNKNOWN)
+                .count()
+        };
+        let before = shown(&id);
+        replaced(&id, false);
+        assert_eq!(row_status(&id).1, Some(UNKNOWN));
+        assert_eq!(shown(&id), before + 1);
+        // After a success it stays hidden, then appears without anyone asking.
+        replacing(&id);
+        settle(&id, Some(Duration::from_millis(150)));
+        assert_eq!(row_status(&id).1, None);
+        assert!(hushed(&id));
+        let until = Instant::now() + Duration::from_secs(10);
+        while shown(&id) == before + 1 {
+            assert!(Instant::now() < until, "the error never appeared");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(row_status(&id).1, Some(UNKNOWN));
+        assert!(!hushed(&id));
+        assert_eq!(row_status(&other).1, Some(UNKNOWN));
+        *FLEET.lock().unwrap() = None;
     }
 
     #[test]
