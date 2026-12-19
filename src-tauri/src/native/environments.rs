@@ -126,13 +126,18 @@ fn settle_replacement(all: &mut Links, id: &EnvironmentId, old: Option<&Arc<Gues
 }
 
 /// The settling time is over. Returns the state to tell again, if the guest
-/// is still not up and no newer replacement took over.
+/// is still not up and no newer replacement took over. With no status from
+/// Docker there is no new link either, and connecting is no longer true.
 fn expire_settling(all: &mut Links, id: &EnvironmentId, end: Instant) -> Option<LinkState> {
     if all.settling.get(id) != Some(&end) {
         return None;
     }
     all.settling.remove(id);
-    all.workspaces.get(id).map(Workspace::state).filter(|state| state.state != "up")
+    let w = all.workspaces.get_mut(id)?;
+    if w.link.is_none() && w.offline.state == "starting" {
+        w.disconnect("down", "The environment has not come back yet. Luna keeps checking.");
+    }
+    Some(w.state()).filter(|state| state.state != "up")
 }
 
 fn settle_later(id: EnvironmentId, end: Instant) {
@@ -218,6 +223,11 @@ fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_ove
     let told = expire_settling(&mut all, &id, end).unwrap();
     assert_eq!((told.state, told.error.as_deref()), ("down", Some("lost")));
     assert!(publish_guest_state(&all, &target, &state("down")));
+    // Docker says nothing of the guest all that time, so no new link starts.
+    let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
+    assert_eq!((all.workspaces[&id].state().state, all.workspaces[&id].state().revision), ("starting", 10));
+    let told = expire_settling(&mut all, &id, end).unwrap();
+    assert_eq!((told.state, told.error.is_some(), told.revision), ("down", true, 11));
     let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
     all.workspaces.get_mut(&id).unwrap().offline = LinkState { state: "up", ..Default::default() };
     assert!(expire_settling(&mut all, &id, end).is_none());
@@ -245,11 +255,9 @@ fn a_successful_replacement_says_connecting_over_whatever_the_window_showed() {
         w.link = link.then(|| linked(&id));
         w.offline = offline;
         links().workspaces.insert(id.clone(), w);
-        // Without the core the listing after it fails; the state is told before.
-        let _ = maintain(revision, revision, id.clone(), false, false, true, || {
-            native_link.lose();
-            Ok(Value::Null)
-        });
+        // The listing after it is refused at once by a core of another
+        // release; the state is told before.
+        let _ = maintain(revision, revision, id.clone(), false, false, true, || Ok(Value::Null));
         let mut all = links();
         let now = all.workspaces.remove(&id).unwrap().state();
         assert_eq!((now.state, now.revision), expected);

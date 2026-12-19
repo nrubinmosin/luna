@@ -548,7 +548,8 @@ as starting with no error, and for 60 seconds the new link's failed
 attempts (`down`) are withheld; `up` and a core mismatch pass at once, and
 an `up` ends the grace. What the registry read finds meanwhile, such as an
 unavailable engine, is told at once. When it lapses, or the operation fails, the link's
-real state is published again. `guest_state` applies the same hiding
+real state is published again; a guest Docker has said nothing of by then
+is down. `guest_state` applies the same hiding
 for a window that asks. The monitor withholds that target's `controlError`
 for the same period, keyed by environment ID because an update changes the
 receipt and so replaces the observation, and publishes

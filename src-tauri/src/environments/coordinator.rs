@@ -375,6 +375,11 @@ impl Connection {
         self.run(op)
     }
 
+    /// Nobody waits for the answer any more: the window left, or Luna quits.
+    fn gone(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || frozen()
+    }
+
     fn run(&self, op: Operation) -> Result<Value, String> {
         match op {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
@@ -475,14 +480,14 @@ impl Connection {
                 Ok(json!({"cleanupNotice":notice}))
             }
             Operation::Update { request } => {
-                let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.closed.load(Ordering::Acquire) };
+                let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.gone() };
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
                     Driver::new()?.update(target, &request, progress)
                 })
                 .map(|_| Value::Null)
             }
             Operation::Recover { request } => {
-                let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.closed.load(Ordering::Acquire) };
+                let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.gone() };
                 maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
                     Driver::new()?.recover_update(target, &request, progress)
                 })
@@ -528,19 +533,19 @@ enum Kind<'a> {
     Immediate,
     /// The container is replaced, so the guest link breaks as expected
     /// (monitor.rs `replacing`). A busy target is waited for, until the
-    /// requesting window's connection closes or the wait ends.
+    /// request is abandoned or the wait ends.
     Replacement { wait: std::time::Duration, abandoned: &'a dyn Fn() -> bool },
 }
 
-/// Retries the whole open, so no target lock is held between tries. A Quit
-/// ends the wait, and a window that left in it gets nothing replaced.
+/// Retries the whole open, so no target lock is held between tries. Once
+/// abandoned during the wait, nothing is replaced.
 fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Result<Target, String> {
     let Kind::Replacement { wait, abandoned } = kind else { return Target::open(root, id) };
     let deadline = std::time::Instant::now() + *wait;
     let mut waited = false;
     loop {
         match Target::open(root, id) {
-            Err(why) if why == BUSY && std::time::Instant::now() < deadline && !abandoned() && !frozen() => {
+            Err(why) if why == BUSY && std::time::Instant::now() < deadline && !abandoned() => {
                 waited = true;
                 std::thread::sleep(BUSY_POLL.min(deadline.saturating_duration_since(std::time::Instant::now())));
             }
