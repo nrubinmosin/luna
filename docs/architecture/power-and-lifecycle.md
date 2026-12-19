@@ -502,7 +502,8 @@ first. Only on consent does Luna ask guests to wind down in parallel
   (`power::enter`); arming waits up to 120 s for those in flight (`settle`),
   and one still running then holds the rule until it ends.
 - The test build and unit tests dry-run shutdown, restart, sleep and
-  hibernate (`power::dry`); a Windows test build still holds the PC awake, and
+  hibernate (`power::dry`), and the countdown's notification says the PC stays
+  on (`countdown_notice`); a Windows test build still holds the PC awake, and
   the ignored Windows shutdown rehearsal calls the OS.
 - An armed rule that does not fire logs `armed, not firing: <chat> <why>` on
   change (at most once a minute) and every 10 minutes; the hold logs
