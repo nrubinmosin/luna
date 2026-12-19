@@ -1062,6 +1062,102 @@ fn net_join_start_and_restart_recheck_each_recorded_foreign_id() {
     }
 }
 
+/// The engine reports no network ID for a container that has never started.
+#[test]
+fn a_first_start_looks_its_networks_up_by_name_and_takes_only_this_environments() {
+    let (own, container) = ("a".repeat(64), "c".repeat(64));
+    let network = |id: &str, owner: Value| {
+        let mut network = pc_network(id);
+        network.1["Labels"] = owner;
+        network
+    };
+    let mine = || network(&own, json!({OWNER:"guest"}));
+    let cases = [
+        ("start", mine(), None),
+        ("restart", mine(), None),
+        ("rename?name=web", mine(), None),
+        // A This PC network that took the name, another environment's, and
+        // one that only claims this environment's label.
+        ("start", network(&"b".repeat(64), json!({})), Some("This PC network attachment")),
+        ("start", network(&"b".repeat(64), json!({OWNER:"other"})), Some("This PC network attachment")),
+        ("start", network(&"b".repeat(64), json!({OWNER:"guest"})), Some("This PC network attachment")),
+        ("rename?name=web", network(&"b".repeat(64), json!({})), Some("disconnect from the This PC network")),
+        ("start", (404, Value::Null), Some(crate::proxy::NETWORK_GONE)),
+        ("start", (500, Value::Null), Some("engine request failed")),
+    ];
+    for joinable in [false, true] {
+        for (operation, found, refusal) in cases.clone() {
+            let root = tempfile::tempdir().unwrap();
+            let mut receipts = json!({"environment":"guest","containers":[container],"networks":[own],"volumes":{},"execs":{}});
+            if joinable {
+                receipts["joinable"] = json!([container]);
+            }
+            std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+            let p = proxy(root.path());
+            let mut unstarted = joinable_container(&container);
+            unstarted.1["HostConfig"]["NetworkMode"] = json!(own);
+            unstarted.1["NetworkSettings"] = json!({"Networks":{"app_default":{"NetworkID":""}}});
+            let mut replies = vec![unstarted, found];
+            if refusal.is_none() {
+                replies.push((204, Value::Null));
+            }
+            let engine = fake(root.path(), replies);
+            let reply = run(&p, "POST", &format!("/containers/{container}/{operation}"), &[]);
+            let calls = engine.join().unwrap();
+            assert!(calls[1].starts_with("GET /v1.45/networks/app_default "), "{}", calls[1]);
+            match refusal {
+                None => assert!(reply.starts_with("HTTP/1.1 204") && calls.len() == 3, "{operation}: {reply}"),
+                Some(text) => assert!(reply.contains(text) && calls.len() == 2, "{operation}: {reply}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_default_gateway_priority_goes_no_further_and_another_is_refused() {
+    let (own, container) = ("a".repeat(64), "c".repeat(64));
+    let mut network = pc_network(&own);
+    network.1["Labels"] = json!({OWNER:"guest"});
+    for priority in [0, 1, -1] {
+        let root = tempfile::tempdir().unwrap();
+        let receipts = json!({"environment":"guest","containers":[container],"networks":[own],"volumes":{},"execs":{}});
+        std::fs::write(root.path().join("receipts.json"), receipts.to_string()).unwrap();
+        let p = proxy(root.path());
+        let endpoint = json!({"Aliases":["db"],"GwPriority":priority});
+        let create = json!({"Image":"i","HostConfig":{"NetworkMode":"app"},"NetworkingConfig":{"EndpointsConfig":{"app":endpoint}}});
+        let connect = json!({"Container":container,"EndpointConfig":endpoint});
+        let member = || network_inspect(&container, "guest", &own);
+        let mut replies = vec![network.clone(), network.clone()];
+        if priority == 0 {
+            // The networks are resolved again before the create is sent.
+            replies.extend([
+                clean_image(),
+                network.clone(),
+                network.clone(),
+                (201, json!({"Id":"d".repeat(64)})),
+                created(&"d".repeat(64)),
+            ]);
+        }
+        replies.extend([member(), network.clone()]);
+        if priority == 0 {
+            replies.push((200, Value::Null));
+        }
+        let engine = fake(root.path(), replies);
+        let created = run(&p, "POST", "/containers/create", create.to_string().as_bytes());
+        let connected = run(&p, "POST", "/networks/app/connect", connect.to_string().as_bytes());
+        let calls = engine.join().unwrap();
+        let sent = calls.iter().filter(|call| call.starts_with("POST ")).collect::<Vec<_>>();
+        assert!(sent.iter().all(|call| !call.contains("GwPriority") && call.contains("db")));
+        if priority == 0 {
+            assert!(created.starts_with("HTTP/1.1 201") && connected.starts_with("HTTP/1.1 200"), "{created} {connected}");
+            assert_eq!(sent.len(), 2);
+        } else {
+            assert!(created.contains(crate::model::GATEWAY_PRIORITY) && connected.contains(crate::model::GATEWAY_PRIORITY));
+            assert!(sent.is_empty());
+        }
+    }
+}
+
 #[test]
 fn net_join_start_rechecks_primary_mode_and_refuses_a_malformed_attachment_map() {
     let net = "a".repeat(64);
@@ -1239,7 +1335,8 @@ fn net_join_routes_refuse_ineligible_networks_even_by_id() {
         for body in
             [json!({"Image":"i","HostConfig":{"NetworkMode":net}}), json!({"Image":"i","NetworkingConfig":{"EndpointsConfig":{(&net):{}}}})]
         {
-            assert!(run(&p, "POST", "/containers/create?name=work-client", body.to_string().as_bytes()).starts_with("HTTP/1.1 404"));
+            let reply = run(&p, "POST", "/containers/create?name=work-client", body.to_string().as_bytes());
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains(crate::proxy::NETWORK_MISSING), "{reply}");
         }
         assert!(run(&p, "POST", &format!("/networks/{net}/connect"), br#"{"Container":"work-client"}"#).starts_with("HTTP/1.1 404"));
         assert_eq!(engine.join().unwrap().iter().filter(|call| call.starts_with("POST ")).count(), 1);

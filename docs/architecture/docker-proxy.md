@@ -103,8 +103,13 @@ the proxy, or run privileged
 exec. On start and restart requests, the proxy verifies that every
 recorded foreign network ID still resolves to that exact ID. Containers
 with older attachments that lack an eligibility receipt or endpoint ID
-must be recreated. Daemon-managed starts, including restart policies and
-Docker Desktop restarts, bypass the proxy's recheck.
+must be recreated. Until a container first starts, the engine reports an
+empty ID for this environment's own networks and finds them by name at the
+start. The proxy looks the name up then and goes on only if it leads to a
+network in the receipts. A This PC network that takes the name between that
+check and the engine's own lookup would not be noticed. Daemon-managed
+starts, including restart policies and Docker Desktop restarts, bypass the
+proxy's recheck.
 An environment can detach its own container from an eligible This PC
 bridge. Network list and inspect use the host's current full-ID grants
 for discovery, including Compose's name filter. A granted bridge exposes
@@ -143,8 +148,10 @@ headers and serialize typed bodies. Use a fresh upstream socket per
 request. The proxy closes each ordinary downstream connection after one
 response. Limits are 64 active guest connections, 64 KiB of headers, 4 MiB
 per ordinary request and 32 MiB per buffered engine response. At most four guest
-exchanges can buffer engine replies at once. Relays release their slots
-after the response headers. A single 30-second budget covers the guest
+exchanges can buffer engine replies at once. Another waits up to 30 seconds
+for a slot before it is refused as busy, since Compose creates a project's
+volumes side by side. Relays release their slots after the response headers.
+A single 30-second budget covers the guest
 headers and body. Ordinary engine responses have 30 seconds. Create,
 start, build, load and wait have five minutes to respond. Stop, restart and kill get
 the requested timeout (0 to 600 seconds) plus 30 seconds, or five minutes by default.
@@ -617,8 +624,10 @@ name the resolved Windows path.
 
 Run `./scripts/docker-proxy-test.ps1` from PowerShell against Docker Desktop.
 The harness mounts the standalone test executable, uses the pinned local
-guest image and scopes cleanup to this run. It does not change the Desktop
-backend. Run `./scripts/docker-proxy-build-test.ps1` for the pinned
+guest image and scopes cleanup to this run. It also takes a Compose project
+with two networks, a published port, a healthcheck and ten volumes through
+its life (`scripts/env-compose.test.sh`), as the environment acceptance run
+does. It does not change the Desktop backend. Run `./scripts/docker-proxy-build-test.ps1` for the pinned
 Docker CLI 29.10.2 image with buildx 0.39.1 and Compose 5.8.1. It
 builds scratch images, exports files locally, pulls from a temporary
 registry on VM loopback, refuses foreign load and import targets, checks tag ownership,
