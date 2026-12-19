@@ -62,6 +62,7 @@ $flavor = 'io.github.nrubinmosin.luna.flavor'
 $roleLabel = 'io.github.nrubinmosin.luna.role'
 $stage = Join-Path $RepoRoot "test-build/provision-$nonce"
 Assert-PlainReleasePath $stage -AllowMissing
+$bindFolder = Join-Path $RepoRoot "test-build/bind-$nonce"
 $assetDir = Join-Path $stage 'environment-test'
 $config = Join-Path $stage 'docker-config'
 New-Item -ItemType Directory -Path $assetDir, $config | Out-Null
@@ -392,10 +393,17 @@ function Invoke-Switch {
                     }
                 } 60
             }
+            function Send-IdleUpdate {
+                Wait-IdleUpdateFixture
+                # The row takes an Update only once its status and offer
+                # have been read again after the last operation.
+                Drive @('panel close', 'panel settings')
+                Expect-Drive 'environment state' 'offered_digest: Some.*status: "Running".*\) Up error' 90
+                Drive @("environment update $name", 'environment-confirm yes')
+            }
             foreach ($point in $failurePoints) {
                 [IO.File]::WriteAllText($interrupt, $point)
-                Wait-IdleUpdateFixture
-                Drive @("environment update $name", 'environment-confirm yes')
+                Send-IdleUpdate
                 Expect-Drive 'environment state' "Interrupted at the $point checkpoint" 120
                 $rolledBack = Checkpoint
                 if ($rolledBack.record.containerId -cne $id -or $rolledBack.volume_created -cne $entry.volume_created -or $rolledBack.Contains('update')) {
@@ -407,13 +415,12 @@ function Invoke-Switch {
                 }
             }
             [IO.File]::WriteAllText($interrupt, '')
-            Wait-IdleUpdateFixture
             $lastRefusal = 0
             $refusedUpdate = 'environment_update: .*maintenance refused:'
             if ($Case -ceq 'EndToEnd') {
                 $lastRefusal = (Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1).LineNumber
             }
-            Drive @("environment update $name", 'environment-confirm yes')
+            Send-IdleUpdate
             Until 'verified replacement' {
                 if ($Case -ceq 'EndToEnd') {
                     $refusal = Select-String -LiteralPath $log -Pattern $refusedUpdate | Select-Object -Last 1
@@ -894,7 +901,7 @@ http:
             # A cold recipe prints more APT progress than the bounded fixture
             # supervisor's stderr can hold. The metadata file carries the digest.
             Docker-Checked ($buildArgs + @('--metadata-file', $metadata, '--tag', $fixtureTag,
-                (Join-Path $RepoRoot 'docker/env-luna'))) 360 | Out-Host
+                (Join-Path $RepoRoot 'docker/env-luna'))) 1200 | Out-Host
         }
         $imageId = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', $fixtureTag)
         Assert-EnvImageDigest $imageId
@@ -1089,6 +1096,7 @@ http:
     }
     throw
 } finally {
+    if (Test-Path -LiteralPath $bindFolder) { Remove-Item -LiteralPath $bindFolder -Recurse }
     if ($builderCreated) {
         try {
             Assert-Engine

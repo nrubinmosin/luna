@@ -252,6 +252,10 @@ function Assert-Sidecar($Receipt, [string]$Container, [string]$Image) {
         'test -S /var/run/docker.sock; if id -G | grep -qw 0; then exit 1; fi; docker ps; curl -fsS --unix-socket /var/run/docker.sock http://docker/_ping | grep -Fx OK') | Out-Null
 }
 
+function Get-DesktopPath([string]$Path) {
+    "/run/desktop/mnt/host/$($Path.Substring(0, 1).ToLowerInvariant())/$($Path.Substring(3).Replace('\', '/'))"
+}
+
 function Invoke-SidecarRequests {
     # Use an existing local image by immutable ID without modifying the tag.
     $client = Docker-Checked @('image', 'inspect', '--format', '{{.Id}}', 'alpine:3')
@@ -260,9 +264,19 @@ function Invoke-SidecarRequests {
         "http://docker/v1.45/containers/$id/json")
     if ($code -cne '404') { throw 'The guest could see its management container' }
     Record-Acceptance 'filteredSocket'
-    # Exercise both real clients. Only Luna's own window answers a hold.
+    # Exercise both real clients. Only Luna's own window answers a hold. It
+    # also resolves Windows folders, so -ProxyAnswers holds a capability.
     $request = @'
 status=0
+if test "$5" = capability; then
+    yaml='cap_add: [NET_BIND_SERVICE]'
+    set -- "$1" "$2" "$3" "$4" --cap-add NET_BIND_SERVICE
+    check=/bin/true
+else
+    yaml="volumes: [\"$5:/fixture:ro\"]"
+    set -- "$1" "$2" "$3" "$4" -v "$5:/fixture:ro"
+    check='test -e /fixture/marker'
+fi
 if test "$4" = compose; then
     cat > "$3.yml" <<YML
 name: hold-$2
@@ -272,12 +286,12 @@ services:
     network_mode: none
     pull_policy: never
     labels: {luna.test: w13b2, luna.test.run: "$2"}
-    volumes: ["$5:/fixture:ro"]
-    command: ["/bin/true"]
+    $yaml
+    command: ["/bin/sh", "-c", "$check"]
 YML
     timeout 635 docker compose -f "$3.yml" run --rm --no-deps probe > "$3.out" 2>&1 || status=$?
 else
-    timeout 635 docker run --rm --pull=never --label luna.test=w13b2 --label "luna.test.run=$2" -v "$5:/fixture:ro" "$1" /bin/true > "$3.out" 2>&1 || status=$?
+    timeout 635 docker run --rm --pull=never --label luna.test=w13b2 --label "luna.test.run=$2" "$5" "$6" "$1" /bin/sh -c "$check" > "$3.out" 2>&1 || status=$?
 fi
 printf '%s\n' "$status" > "$3.done"
 '@
@@ -300,7 +314,7 @@ printf '%s\n' "$status" > "$3.done"
     }
     $tool = 'cli'
     foreach ($which in 'cli', 'compose') {
-        Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'engine and runtime paths are private'
+        Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'bind source is not a supported Windows host path'
         foreach ($source in "$root/.luna", "$root/library", "$root/projects-other", $root, '/home') {
             Confirm-BindOutcome (Invoke-BindProbe $which 'private-home' $source) 'environment home is private'
         }
@@ -323,20 +337,32 @@ with subprocess.Popen(['/binvol/luna', '--docker-proxy-control'],
     while True:
         held = exchange({'op': 'list'})
         if held is not None:
-            if held['environment'] != environment or len(held['fields']) != 1 or not held['fields'][0].startswith('Docker VM path /tmp mounted at /fixture (read-only).'):
+            if held['environment'] != environment or len(held['fields']) != 1 or held['fields'][0] != 'CapAdd = ["NET_BIND_SERVICE"]':
                 raise RuntimeError('Unexpected fixture approval scope')
             exchange({'op': decision, 'id': held['id']})
             break
         if time.monotonic() >= until:
-            raise RuntimeError('The fixture did not produce the /tmp hold')
+            raise RuntimeError('The fixture did not produce the capability hold')
         time.sleep(0.25)
     control.stdin.close()
 '@
+    # A folder outside the test Luna's own, spelled as Docker Desktop mounts it.
+    $held = if ($ProxyAnswers) { 'capability' } else {
+        New-Item -ItemType Directory -Path $bindFolder | Out-Null
+        Set-Content -LiteralPath (Join-Path $bindFolder 'marker') -Value $nonce
+        Get-DesktopPath $bindFolder
+    }
+    if (!$ProxyAnswers) {
+        foreach ($which in 'cli', 'compose') {
+            Confirm-BindOutcome (Invoke-BindProbe $which 'luna-data' (Get-DesktopPath $stage)) 'Windows host bind could not be verified'
+        }
+        Record-Acceptance 'lunaDataMountRefused'
+    }
     $decisions = if ($SkipApprovalTiming) { @('no', 'yes') } else { @('no', 'yes', 'timeout') }
     foreach ($decision in $decisions) {
         $which = if ($decision -ceq 'yes') { 'cli' } elseif ($decision -ceq 'no') { 'compose' } else { $tool }
         $timer = [Diagnostics.Stopwatch]::StartNew()
-        $file = Invoke-BindProbe $which $decision '/tmp'
+        $file = Invoke-BindProbe $which $decision $held
         if ($ProxyAnswers) {
             $receipt = Checkpoint
             Assert-Sidecar $receipt $id $imageId
@@ -353,7 +379,7 @@ with subprocess.Popen(['/binvol/luna', '--docker-proxy-control'],
         }
         if (!$ProxyAnswers -and $decision -ceq 'yes') {
             foreach ($other in 'cli', 'compose') {
-                Confirm-BindOutcome (Invoke-BindProbe $other 'busy' '/tmp') 'Another question is open'
+                Confirm-BindOutcome (Invoke-BindProbe $other 'busy' $held) 'Another question is open'
             }
             if (!$SkipApprovalTiming) {
                 Start-Sleep -Seconds 62
@@ -665,6 +691,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
         $steps = @("environment $action $name")
         if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
         Drive $steps
+        $sent = [Diagnostics.Stopwatch]::StartNew()
         if ($CloseSettings) {
             Drive @('panel close')
             Expect-Drive 'panels' 'no panel up'
@@ -679,6 +706,12 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
                 Drive @('panel close', 'panel settings')
                 Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
                 Drive $steps
+                $sent.Restart()
+            } elseif (!$CloseSettings -and $sent.Elapsed.TotalSeconds -gt 15) {
+                # The row drops an action sent while it is being read again,
+                # and one sent twice while the first still runs.
+                Drive $steps
+                $sent.Restart()
             }
             $false
         } 120

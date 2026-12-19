@@ -170,10 +170,14 @@ minute before approval. It checks confinement, replacement, restart and resource
 Use `-SkipApprovalTiming` for layout checks that still confirm approval
 and denial without waiting for the two timing assertions. Add
 `-ProxyAnswers` to use the verified fixture proxy's control connection
-for the two `/tmp` requests. That combination exercises the proxy's
+for the two requests, which then ask for an added capability, since only the
+window's core can check a Windows folder. That combination exercises the proxy's
 decision path without driving the window's approval dialog.
 Both Update cases also replace the executable on the same signed image,
 check that projects and private data survive, and confirm Remove.
+
+Each run builds `docker/env-luna` from an empty cache and gives that build 20
+minutes. Every other Docker command keeps a limit of 6 minutes or less.
 
 Run on the Docker Desktop backend already in use. The evidence records
 whether it was Docker VMM or WSL 2. Omit `-Build` to reuse a matching pair
