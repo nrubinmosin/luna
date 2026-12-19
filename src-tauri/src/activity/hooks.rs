@@ -5,6 +5,18 @@
 
 use super::*;
 
+/// A background task a `Stop` lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    /// The model's own description of it, else its kind. Never its command,
+    /// which may hold a secret and would go to the log.
+    pub name: String,
+    /// Of a kind the registry speaks for: `shell` or busy while one works, so
+    /// its idle says none does. Not so a monitor, an MCP task or a cloud
+    /// session, nor a kind not known here.
+    pub in_registry: bool,
+}
+
 /// What a hook told us.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookEvent {
@@ -21,7 +33,7 @@ pub enum HookEvent {
     /// `Stop` that lists background tasks (`background_tasks`: shells,
     /// background agents) or session crons (`session_crons`) still there: the
     /// turn is over, the session's work is not.
-    IdleWith { tasks: u32, crons: u32 },
+    IdleWith { tasks: Vec<Task>, crons: u32 },
     /// `StopFailure`: the turn is over because the API refused it — a usage
     /// limit, a lost login. No `Stop` follows.
     Failed(&'static str),
@@ -72,6 +84,30 @@ pub fn listed(v: &serde_json::Value) -> u32 {
     }
 }
 
+/// The background tasks a `Stop` lists (`background_tasks`), as many as are
+/// worth naming.
+fn tasks(v: &serde_json::Value) -> Vec<Task> {
+    let task = |t: &serde_json::Value| {
+        let word = |key: &str| {
+            // The model's words, on their way to the log, notices and the
+            // window: one line of plain text.
+            let plain: String = t[key].as_str()?.chars().map(|c| if crate::power::safe(c) { c } else { ' ' }).collect();
+            let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!plain.is_empty()).then(|| plain.chars().take(80).collect::<String>())
+        };
+        let name = word("description").or_else(|| word("type")).unwrap_or_else(|| "background task".into());
+        // Its words for its task types, off the 2.1.325 binary. Those after
+        // `teammate` are its own housekeeping, and an idle teammate is listed
+        // as running.
+        let in_registry = matches!(
+            t["type"].as_str(),
+            Some("shell" | "subagent" | "workflow" | "teammate" | "dream" | "auto-mode scan" | "memory import" | "memory save")
+        );
+        Task { name, in_registry }
+    };
+    v.as_array().map(|all| all.iter().take(32).map(task).collect()).unwrap_or_default()
+}
+
 impl HookEvent {
     pub fn parse(body: &str) -> Option<HookEvent> {
         let v: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -95,8 +131,8 @@ impl HookEvent {
         match v["hook_event_name"].as_str()? {
             "UserPromptSubmit" => Some(HookEvent::Submitted),
             "PostToolUse" | "PostToolUseFailure" => Some(HookEvent::Busy),
-            "Stop" => match (listed(&v["background_tasks"]), listed(&v["session_crons"])) {
-                (0, 0) => Some(HookEvent::Idle),
+            "Stop" => match (tasks(&v["background_tasks"]), listed(&v["session_crons"])) {
+                (tasks, 0) if tasks.is_empty() => Some(HookEvent::Idle),
                 (tasks, crons) => Some(HookEvent::IdleWith { tasks, crons }),
             },
             // A permission prompt is up, or a question the model put.
@@ -150,23 +186,11 @@ pub fn on_hook_about(chat_id: &str, ev: HookEvent, subject: Option<String>) {
             }
         }
     }
-    // The first prompt, if no submit into its pane was seen to go in first:
-    // what its job holds now came up with its CLI. Only then: by a later hook
-    // (a `PostToolUse` with the prompt's own hook missed) a tool may have
-    // started a shell, which is no furniture.
-    if ev == HookEvent::Submitted {
-        submitting(chat_id);
-    }
-    let starts = matches!(ev, HookEvent::Busy | HookEvent::Submitted | HookEvent::Waiting);
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
     let t = track(&mut st.tracks, &mut st.ended, chat_id);
     if let Some(p) = provider {
         t.codex = p == Provider::Codex;
-    }
-    if starts && !t.turned {
-        t.first_turn_ms.get_or_insert(now);
-        t.turned = true;
     }
     if t.codex {
         hear_codex(t, &ev, subject, now);
@@ -176,47 +200,6 @@ pub fn on_hook_about(chat_id: &str, ev: HookEvent, subject: Option<String>) {
     // A hook is the CLI at work, whatever it says: a turn that began and ended
     // between two reads starts a power-off's quiet window over all the same.
     stamp(st);
-}
-
-/// A prompt is about to go into a terminal session's CLI: a person's Enter on
-/// a draft, Luna's text sent, or the CLI's own `UserPromptSubmit`, whichever
-/// comes first. Its first one for a CLI process takes the last look at the
-/// CLI's own furniture (its MCP servers) in its job, before any turn could
-/// start a shell there; none after adds to it (`Track::furnished_for`). Takes
-/// the session map and lists the job: not to be called with either held.
-pub fn submitting(chat_id: &str) {
-    let Some(p) = crate::pty::manager().probe(chat_id) else { return };
-    let done = |t: &Track| furnished(t, p.spawned_at_ms);
-    if state().lock().unwrap_or_else(|e| e.into_inner()).tracks.get(chat_id).is_some_and(done) {
-        return;
-    }
-    // Read before the lock, as a read of the job takes a moment and the
-    // hook waits.
-    let before = crate::procs::in_job(p.job.as_deref(), p.pid);
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let st = &mut *st;
-    furnish(track(&mut st.tracks, &mut st.ended, chat_id), p.spawned_at_ms, before);
-}
-
-/// Whether the furniture of the CLI process spawned at `spawned_at_ms` is
-/// taken: its first prompt went in, or a turn of it began.
-pub(super) fn furnished(t: &Track, spawned_at_ms: u128) -> bool {
-    t.furnished_for == spawned_at_ms || (t.turned && t.spawned_at_ms == spawned_at_ms)
-}
-
-/// The furniture of the CLI process spawned at `spawned_at_ms`, as its first
-/// prompt goes in: what its job holds then, on top of what the looks before
-/// found. A job that will not list adds nothing, and nothing is added after.
-pub(super) fn furnish(t: &mut Track, spawned_at_ms: u128, job: Option<Vec<(crate::procs::ProcRead, String)>>) {
-    if furnished(t, spawned_at_ms) {
-        return;
-    }
-    // A process no read has folded yet: what was furniture was the last one's.
-    if t.spawned_at_ms != 0 && t.spawned_at_ms != spawned_at_ms {
-        t.furniture.clear();
-    }
-    t.furniture.extend(job.into_iter().flatten().map(|(r, _)| r));
-    t.furnished_for = spawned_at_ms;
 }
 
 /// What a Codex chat's hook says beyond the turn's word (`fold_codex`): a
@@ -282,7 +265,7 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
         HookEvent::Idle | HookEvent::IdleWith { .. } => {
             (t.stop_tasks, t.stop_crons) = match ev {
                 HookEvent::IdleWith { tasks, crons } => (tasks, crons),
-                _ => (0, 0),
+                _ => (Vec::new(), 0),
             };
             t.hook = Some(Turn::Idle);
             // `Stop`: a turn is over, whether or not any read saw it run;
@@ -293,6 +276,13 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
         }
         HookEvent::Failed(error) => {
             t.hook = Some(Turn::Idle);
+            // It lists no tasks, and the turn may be the one a task's end
+            // started. After a limit its dialog stays up, and the registry has
+            // no word on tasks behind it: the old list would hold the PC until
+            // someone came, so it goes, and a task still running with it.
+            if Outcome::of_error(Some(error)) == Outcome::UsageLimit {
+                t.stop_tasks.clear();
+            }
             count_stop(t);
             t.was_busy = false;
             t.ended_by_hook = true;
@@ -308,7 +298,7 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
         HookEvent::Gone => {
             t.hook = Some(Turn::Idle);
             t.agents.clear();
-            (t.stop_tasks, t.stop_crons) = (0, 0);
+            (t.stop_tasks, t.stop_crons) = (Vec::new(), 0);
         }
         HookEvent::AgentAtWork(_) | HookEvent::AgentWaiting(_) | HookEvent::AgentDone(_) => return,
     }
@@ -349,11 +339,19 @@ mod tests {
         assert_eq!(ev("Stop", r#","stop_hook_active":false"#), Some(HookEvent::Idle));
         // Claude Code 2.1.327's `Stop` lists what runs on beside the turn.
         assert_eq!(ev("Stop", r#","background_tasks":[],"session_crons":[]"#), Some(HookEvent::Idle));
-        assert_eq!(
-            ev("Stop", r#","background_tasks":[{"task_id":"b1","task_type":"local_bash"},{"task_id":"a2"}],"session_crons":[{"id":"c1"}]"#),
-            Some(HookEvent::IdleWith { tasks: 2, crons: 1 })
-        );
-        assert_eq!(ev("Stop", r#","background_tasks":3"#), Some(HookEvent::IdleWith { tasks: 3, crons: 0 }), "a count as given");
+        // As 2.1.353 sends them: named by description, never by command, on one
+        // plain line.
+        let listed = r#","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Sleep  25\u001b[2J\n seconds","command":"sleep 25"},{"id":"a2","type":"monitor"},{"id":"x"}],"session_crons":[{"id":"c1"}]"#;
+        let task = |name: &str, in_registry| Task { name: name.into(), in_registry };
+        let tasks = vec![task("Sleep 25 [2J seconds", true), task("monitor", false), task("background task", false)];
+        assert_eq!(ev("Stop", listed), Some(HookEvent::IdleWith { tasks, crons: 1 }));
+        // Which of its kinds the registry's idle ends.
+        let in_registry = |kind: &str| match ev("Stop", &format!(r#","background_tasks":[{{"type":"{kind}"}}]"#)) {
+            Some(HookEvent::IdleWith { tasks, .. }) => tasks[0].in_registry,
+            other => panic!("{other:?}"),
+        };
+        assert!(["shell", "subagent", "workflow", "teammate", "dream", "memory save"].into_iter().all(in_registry));
+        assert!(!["monitor", "MCP task", "cloud session", "something new"].into_iter().any(in_registry));
         assert_eq!(ev("SessionEnd", ""), Some(HookEvent::Gone));
         assert_eq!(ev("Notification", r#","notification_type":"permission_prompt""#), Some(HookEvent::Waiting));
         assert_eq!(ev("Notification", r#","notification_type":"idle_prompt""#), None);
@@ -495,8 +493,8 @@ mod tests {
         hook(r#"{"hook_event_name":"SubagentStop","agent_id":"a1"}"#);
         let at = now_ms();
         assert_eq!(read(at).phase, Phase::Running);
-        assert_eq!(read(at + STALE_DISK_MS + 1).phase, Phase::Ended, "no hook since: left behind");
-        assert!(!turn_state(id).unwrap().children_busy);
+        assert_eq!(read(at + STALE_DISK_MS + 1).phase, Phase::Ended, "no hook since: no turn anyone waits on");
+        assert!(turn_state(id).unwrap().children_busy, "but at something, by the CLI's own word");
         forget(id);
     }
 

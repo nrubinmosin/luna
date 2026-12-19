@@ -17,8 +17,8 @@ pub(crate) struct Desktop {
     edges: std::cell::OnceCell<(u64, Option<Vec<(u32, u32)>>)>,
 }
 
-/// One generation of a chat or one helper job. Cloned so the OS reads
-/// don't hold the activity or helper registry locks.
+/// What was seen of one helper's job. Cloned so the OS reads don't hold the
+/// helper registry's lock.
 #[derive(Clone, Default)]
 pub(crate) struct Work {
     #[cfg(windows)]

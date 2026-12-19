@@ -632,7 +632,7 @@ pub(super) fn life_of(e: &Entry) -> crate::activity::Life {
             // looked at by name, is there all the same.
             shells: names.len().max(usize::from(left)) as u32,
             names,
-            unlisted: e.run.is_none() && (e.left_unlisted || !e.outside.is_empty()),
+            unlisted: e.run.is_none() && (e.left_unlisted || e.in_doubt() || !e.outside.is_empty()),
             ..Default::default()
         },
         turns_ended: e.turns_ended,
@@ -657,7 +657,7 @@ pub(super) fn left_of(read: Vec<(crate::procs::ProcRead, String)>) -> Vec<Leftov
 /// Notes what a helper's job held at a look between its turns (`procs::left_in`):
 /// None, a job that would not list, keeps what was last seen and marks it not
 /// known (`left_unlisted`), which its record counts as active. Whether what is
-/// there changed, for the window and the power-off's quiet window.
+/// there changed, for the window.
 pub(super) fn note_left(e: &mut Entry, read: Option<Vec<(crate::procs::ProcRead, String)>>) -> bool {
     let Some(read) = read else {
         let changed = !e.left_unlisted;
@@ -675,13 +675,16 @@ pub(super) fn note_left(e: &mut Entry, read: Option<Vec<(crate::procs::ProcRead,
 
 #[cfg(all(test, windows))]
 pub fn lives() -> Vec<(String, crate::activity::Life)> {
-    lives_on(&Default::default())
+    lives_on(&Default::default()).into_iter().map(|(id, life, _)| (id, life)).collect()
 }
 
 /// Every helper's record, for the board power/ follows: between turns what
-/// its turns left is read afresh from its job first. Each read lapses the
-/// openings the window never settled too.
-pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::activity::Life)> {
+/// its turns left is read afresh from its job first, to be shown: it is no
+/// activity, so a leftover that keeps starting others does not hold a
+/// power-off's quiet window open. With each, whether a turn an earlier core
+/// left may still be running (`Entry::in_doubt`), looked at afresh. Each read
+/// lapses the openings the window never settled too.
+pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::activity::Life, bool)> {
     lapse_openings(std::time::Instant::now());
     let mut moved = false;
     #[cfg(windows)]
@@ -708,7 +711,8 @@ pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::a
     }
     // Its CLIs' asks on stdout nobody answered in time are refused, and those
     // that can no longer be answered go (ask.rs `expire_asks`).
-    moved |= expire_asks();
+    let expired = expire_asks();
+    moved |= expired;
     // Observe active turns too: the launcher may exit before the turn does.
     let jobs: Vec<_> = lock()
         .entries
@@ -736,11 +740,18 @@ pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::a
         }
     }
     refresh_outside(desktop, &mut moved);
-    if moved {
+    if expired {
         crate::activity::touch();
+    }
+    if moved {
         changed();
     }
-    lock().entries.iter().map(|(id, e)| (id.clone(), life_of(e))).collect()
+    let mut r = lock();
+    let read = |(id, e): (&String, &mut Entry)| {
+        e.settle_unsure();
+        (id.clone(), life_of(e), e.in_doubt())
+    };
+    r.entries.iter_mut().map(read).collect()
 }
 
 fn refresh_outside(desktop: &crate::procs::Desktop, moved: &mut bool) {

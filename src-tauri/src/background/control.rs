@@ -80,26 +80,26 @@ pub fn kill(id: &str) -> Vec<String> {
 /// that: the turns that were in no job are walked below by parent links, as
 /// `lives` does, and where the walk finds nothing, which a helper with no
 /// pid to walk from always does, what it left is settled as not found.
-/// Anything the walk does find stays, and stays active.
+/// Anything the walk does find stays, and stays active. So is a last turn in
+/// doubt with no process on record to look for (`Entry::in_doubt`).
 fn settle_unlisted(id: &str) {
-    let turns = {
-        let mut r = lock();
-        let Some(e) = r
-            .entries
-            .get_mut(id)
-            .filter(|e| e.run.is_none() && e.job.is_none() && !e.ending_left && (e.left_unlisted || !e.outside.is_empty()))
-        else {
-            return;
+    let turns =
+        {
+            let mut r = lock();
+            let Some(e) = r.entries.get_mut(id).filter(|e| {
+                e.run.is_none() && e.job.is_none() && !e.ending_left && (e.left_unlisted || e.in_doubt() || !e.outside.is_empty())
+            }) else {
+                return;
+            };
+            walks(e)
         };
-        walks(e)
-    };
     // Read with no lock held: it takes a snapshot of every process.
     let reads = read_walks(&Default::default(), turns);
     let settled = {
         let mut r = lock();
         let Some(e) = r.entries.get_mut(id).filter(|e| e.run.is_none() && e.job.is_none()) else { return };
         see_outside(e, reads);
-        let settled = e.outside.is_empty() && e.left_unlisted;
+        let settled = e.outside.is_empty() && (e.left_unlisted || (e.in_doubt() && e.cli.is_none()));
         #[cfg(windows)]
         let settled = settled && !e.has_keeper();
         if settled {
@@ -1589,6 +1589,21 @@ mod tests {
             assert!(!counts(&id), "{provider:?}: stopped, nothing is found, so it is settled");
             assert!(lock().entries[&id].left_seen_out, "{provider:?}: and stays so for the next core");
             lock().entries.remove(&id);
+            // A last turn in doubt: taken as gone with no process on record,
+            // and kept while the one on record is there.
+            let here = std::process::id();
+            let here = (here, crate::procs::started_of(here).unwrap());
+            for (cli, holds) in [(None, false), (Some(here), true)] {
+                let mut e = entry(provider);
+                (e.unsure, e.cli) = (true, cli);
+                lock().entries.insert(id.clone(), e);
+                let held = || lives_on(&Default::default()).into_iter().find(|(h, _, _)| *h == id).unwrap().2;
+                assert!(held() && counts(&id), "{provider:?} {cli:?}");
+                assert!(kill(&id).is_empty());
+                assert_eq!((held(), counts(&id)), (holds, holds), "{provider:?} {cli:?}");
+                assert!(lock().entries[&id].unsure, "no turn starts beside it all the same");
+                lock().entries.remove(&id);
+            }
         }
     }
 

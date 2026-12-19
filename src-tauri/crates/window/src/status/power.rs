@@ -5,9 +5,9 @@
 use super::dto::{PowerState, SessionActivity, Turn};
 
 /// What the keep-awake switch holds the PC for, as the core counts a session
-/// active (activity/record.rs `Life::active`, ADR-0031): a turn held on a
+/// active (activity/mod.rs `SessionLife::busy`, ADR-0044): a turn held on a
 /// question is not over, and nothing is measured of what a terminal prints.
-pub const KEEP_AWAKE_NOTE: &str = "Held while any session is active: mid-turn, waiting for your answer, running anything it started, or in a state Luna cannot tell. Let go a minute after the last one goes quiet.";
+pub const KEEP_AWAKE_NOTE: &str = "Held while any session is active: mid-turn, waiting for your answer, running something in its CLI's background, or in a state Luna cannot tell. Let go a minute after the last one goes quiet.";
 
 /// What the chip is, which decides its fill and its click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

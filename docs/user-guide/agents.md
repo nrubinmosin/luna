@@ -472,7 +472,8 @@ the current `askId`. Set `allow` to `true` to let the call proceed or
   The 30-minute quiet
   check has its own allowance and leaves the idle stall available.
 - Work a turn left running appears as `leftRunning` in get diagnostics. It
-  keeps the helper and the PC active. The 30-minute quiet check respects a
+  keeps the helper from being deleted by itself, not the PC awake
+  ([power](power.md#what-active-means)). The 30-minute quiet check respects a
   command's deadline plus five minutes. Luna still wakes a lead that has
   nothing to say when its delegates finish.
 - **Breaker:** past 12 turn-end notices about one session in 15 minutes, Luna

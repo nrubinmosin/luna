@@ -3,7 +3,7 @@
 //! deleting a chat, and the sessions no chat claims any more.
 
 use super::probe::{meta_from_disk, probe_of, Probe};
-use super::screen::{draft_after, paste_lapsed, typed_by_person, DRAFT_FLAGS};
+use super::screen::{draft_after, paste_lapsed, typed_by_person};
 use super::start::claude_instructions_dir;
 use super::{manager, now_ms, GuestUi, Input, PtyManager, Session, READER_WAIT};
 use crate::provider::Provider;
@@ -49,10 +49,6 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
     };
     if !reply && typed_by_person(&data) {
         crate::activity::touch();
-    }
-    // An Enter on a draft sends a prompt: the CLI's furniture is taken first.
-    if !reply && manager().sends_draft(&id, &data) {
-        crate::activity::submitting(&id);
     }
     let state = manager();
     let sessions = {
@@ -1227,18 +1223,6 @@ impl PtyManager {
         (at > 0).then(|| now_ms().saturating_sub(at))
     }
 
-    /// Whether a person's `data` holds an Enter that sends a prompt: one on
-    /// text in the composer, as the keys before it leave it (`draft_after`),
-    /// not inside a paste nor after a backslash. An Enter on an empty composer
-    /// (a startup dialog, a menu) sends none.
-    pub fn sends_draft(&self, id: &str, data: &str) -> bool {
-        let Some(at) = data.find('\r') else { return false };
-        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(s) = sessions.get(id) else { return false };
-        let before = draft_after(s.draft.load(Ordering::Relaxed), &data[..at]);
-        before & !DRAFT_FLAGS > 0 && before & DRAFT_FLAGS == 0
-    }
-
     /// Keeps a person's keys back from the session until the hold is
     /// dropped, then sends them on in the order they came: Luna is typing
     /// around their draft, and a key landing in between would go out with
@@ -1271,10 +1255,6 @@ impl PtyManager {
     }
 
     fn write_through(&self, id: &str, data: &[u8]) -> Result<(), String> {
-        // Luna's Enter sends what it typed: the CLI's furniture is taken first.
-        if data.contains(&b'\r') {
-            crate::activity::submitting(id);
-        }
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions.get(id).ok_or("no such session")?;
         s.input_tx.send(Input::Bytes(data.to_vec()))
@@ -2059,21 +2039,15 @@ pub(super) mod tests {
     }
 
     /// A person's keys are activity as they come, before they land: an Enter
-    /// after a power-off's fresh read moves the stamp that decides it. Only an
-    /// Enter on text in the composer sends a prompt.
+    /// after a power-off's fresh read moves the stamp that decides it.
     #[test]
-    fn a_persons_enter_moves_the_stamp_and_sends_a_draft() {
+    fn a_persons_enter_moves_the_stamp() {
         let id = "keys-enter";
         let dir = scratch("keys-enter");
         let quit = fake_session(id, &dir.to_string_lossy(), PROMPT);
-        assert!(!manager().sends_draft(id, "\r"), "an Enter on an empty composer: a dialog, a menu");
         let before = std::time::Instant::now();
         write_session(id.into(), "\r".into(), None).unwrap();
         assert!(crate::activity::last_activity() >= before, "the Enter moved the stamp");
-        write_session(id.into(), "fix it".into(), None).unwrap();
-        assert!(manager().sends_draft(id, "\r"));
-        assert!(manager().sends_draft(id, " now\r"));
-        assert!(!manager().sends_draft(id, "\x1b[200~a\rb"), "inside a paste: text");
         quit.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
     }

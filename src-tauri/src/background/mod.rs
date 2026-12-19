@@ -293,6 +293,13 @@ impl Entry {
         }
         self.unsure
     }
+
+    /// Whether that turn may still be running, as far as the PC goes: `unsure`,
+    /// but for one with no process on record to look for that an explicit stop
+    /// took as gone (`settle_unlisted`), which would hold it for good.
+    fn in_doubt(&self) -> bool {
+        self.unsure && !(self.cli.is_none() && self.left_seen_out)
+    }
 }
 
 /// Whether a turn's CLI (`Entry::cli`) is seen gone: the system says its pid

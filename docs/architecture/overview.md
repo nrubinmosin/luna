@@ -103,8 +103,8 @@ flowchart LR
   Main event families: `pty://output`, `pty://exit`, `power://state`,
   `agent://background`.
 - **Status.** `activity/` keeps one lifecycle record per session from CLI
-  signals for its turn and background work. Hooks, session files, rollouts
-  and tracked shell processes supply those signals. `power/` uses the records
+  signals for its turn and background work. Hooks, session files and rollouts
+  supply those signals; no process is measured. `power/` uses the records
   to decide which sessions keep the PC awake ([power and lifecycle](power-and-lifecycle.md)).
 - **Agents.** A session with Luna's tools calls `POST /mcp` on the hub with its
   bearer token. Every helper it spawns runs in the core, in the background, with
