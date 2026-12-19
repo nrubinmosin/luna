@@ -631,6 +631,17 @@ pub fn relay() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_client_that_closed_its_end_is_gone() {
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(!gone(&server));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!gone(&server), "a client that finished sending still reads");
+        drop(client);
+        assert!(gone(&server));
+    }
+
     use std::sync::Arc;
     use std::thread;
 

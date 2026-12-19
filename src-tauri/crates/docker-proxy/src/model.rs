@@ -833,7 +833,8 @@ impl Create {
         let primary = text(&host.NetworkMode);
         if receipts.networks.contains(primary) {
             let endpoints = self.NetworkingConfig.get_or_insert_default().EndpointsConfig.get_or_insert_default();
-            if !endpoints.contains_key(primary) {
+            // The engine attaches only the endpoints listed, if any are.
+            if endpoints.is_empty() {
                 endpoints.insert(primary.into(), Some(Endpoint::default().own(primary)?));
             }
         }

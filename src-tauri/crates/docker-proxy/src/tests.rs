@@ -1130,6 +1130,27 @@ fn own_networks_are_pinned_by_id_on_create_and_connect() {
 }
 
 #[test]
+fn a_primary_network_left_out_of_the_listed_endpoints_is_not_added() {
+    let (own, other) = ("a".repeat(64), "b".repeat(64));
+    let root = tempfile::tempdir().unwrap();
+    let receipts = json!({"environment":"guest","containers":[],"networks":[own,other],"volumes":{},"execs":{}});
+    let receipts: crate::proxy::Receipts = serde_json::from_value(receipts).unwrap();
+    let p = proxy(root.path());
+    let network = |id: &str| {
+        let mut network = pc_network(id);
+        network.1["Labels"] = json!({OWNER:"guest"});
+        network
+    };
+    let engine = fake(root.path(), vec![network(&own), network(&other)]);
+    let body = json!({"Image":"i","HostConfig":{"NetworkMode":"app"},"NetworkingConfig":{"EndpointsConfig":{"back":{}}}});
+    let mut create: crate::model::Create = parse(body.to_string().as_bytes()).unwrap();
+    create.prepare(&p, &receipts, &mut Default::default()).unwrap();
+    engine.join().unwrap();
+    let body = serde_json::to_value(create).unwrap();
+    assert_eq!(body["NetworkingConfig"]["EndpointsConfig"], json!({(&other):{"NetworkID":other}}));
+}
+
+#[test]
 fn a_default_gateway_priority_goes_no_further_and_another_is_refused() {
     let (own, container) = ("a".repeat(64), "c".repeat(64));
     let mut network = pc_network(&own);

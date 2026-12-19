@@ -1162,7 +1162,9 @@ impl Proxy {
                             return deny(NETWORK_UNPINNED);
                         }
                         if !r.joinable.contains(&id) {
-                            return deny("This PC network attachment predates the shared-network checks; recreate the container");
+                            return deny(
+                                "network attachment predates the shared-network checks, or its network was removed; recreate the container",
+                            );
                         }
                         let identity = endpoint["NetworkID"]
                             .as_str()
@@ -1269,11 +1271,11 @@ impl Proxy {
         self.verify_binds(&start_binds)?;
         for id in start_networks {
             if !self.get(&format!("/networks/{id}")).is_ok_and(|network| network["Id"] == id) {
-                return deny("This PC network attachment no longer resolves to its recorded ID; recreate the container");
+                return deny("network attachment no longer resolves to its recorded ID; recreate the container");
             }
         }
-        // These answer with no body, and a stop can take as long as the
-        // container's grace period.
+        // These answer with no body to keep, and a stop can take as long as
+        // the container's grace period.
         let _permit = (*kind != "containers" || !matches!(tail, ["start" | "stop" | "restart" | "kill"])).then_some(permit);
         let result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
