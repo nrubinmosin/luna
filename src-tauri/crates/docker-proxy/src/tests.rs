@@ -225,6 +225,28 @@ fn volume_prune_requires_current_swarm_status() {
     assert!(requests[3].starts_with("GET /v1.45/volumes?"));
 }
 
+/// Docker Desktop with a clean image and no volume of any name.
+fn without_volumes(req: &str) -> (u16, Value) {
+    let (head, body) = req.split_once("\r\n\r\n").unwrap();
+    let key = "f".repeat(64);
+    match head.split(' ').take(2).collect::<Vec<_>>()[..] {
+        ["GET", path] if path.starts_with("/v1.45/volumes/") => (404, Value::Null),
+        ["GET", path] if path.starts_with("/v1.45/images/") => clean_image(),
+        ["GET", "/v1.45/info"] => (200, json!({"OperatingSystem":"Docker Desktop","KernelVersion":"7.0.14-linuxkit"})),
+        ["GET", _] => created(&key),
+        ["POST", "/v1.45/volumes/create"] => {
+            let mut volume = serde_json::from_str::<Value>(body).unwrap();
+            volume["Driver"] = "local".into();
+            (201, volume)
+        }
+        _ => (201, json!({"Id":key})),
+    }
+}
+fn posted(calls: &[String]) -> Vec<Value> {
+    let bodies = calls.iter().filter(|call| call.starts_with("POST ")).map(|call| call.split_once("\r\n\r\n").unwrap().1);
+    bodies.map(|body| serde_json::from_str(body).unwrap()).collect()
+}
+
 #[test]
 fn cli_and_compose_default_fields_are_modeled() {
     let e: model::Exec = parse(br#"{"Detach":false,"Cmd":["true"]}"#).unwrap();
@@ -411,40 +433,43 @@ fn a_refusal_names_only_the_settings_behind_it() {
     let host = json!({"LogConfig":{"Type":"","Config":{}},"Isolation":"default","Sysctls":{"key":"value"}});
     let Err(Error::Refusal(why)) = prepare(&proxy(root.path()), host) else { panic!() };
     assert!(why.contains("(Sysctls)"), "{why}");
+    for (name, value) in [
+        ("MaskedPaths", json!([])),
+        ("ReadonlyPaths", json!([])),
+        ("StorageOpt", json!({"size":"1"})),
+        ("Annotations", json!({"key":"value"})),
+        ("Links", json!(["other"])),
+        ("VolumesFrom", json!(["other"])),
+        ("CgroupParent", json!("parent")),
+        ("Cgroup", json!("x")),
+        ("ContainerIDFile", json!("x")),
+        ("Isolation", json!("x")),
+        ("VolumeDriver", json!("other")),
+        ("LogConfig", json!({"Type":"syslog"})),
+        ("LogConfig", json!({"Type":"json-file","Config":{"max-size":"1m"}})),
+        ("BlkioWeightDevice", json!([{}])),
+        ("BlkioDeviceReadBps", json!([{}])),
+        ("BlkioDeviceWriteBps", json!([{}])),
+        ("BlkioDeviceReadIOps", json!([{}])),
+        ("BlkioDeviceWriteIOps", json!([{}])),
+    ] {
+        let Err(Error::Refusal(why)) = prepare(&proxy(root.path()), json!({name:value})) else { panic!("{name}") };
+        assert!(why.contains(&format!("({name})")), "{why}");
+    }
 }
 
 #[test]
 fn a_mount_of_a_free_volume_name_creates_the_volume_first() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
-    let key = "a".repeat(64);
-    let reply = created(&key);
     // Both checks look each mount up, and each creation its volume.
-    let engine = answering(root.path(), 13, move |req| {
-        let body = req.split_once("\r\n\r\n").unwrap().1;
-        match req.split(' ').take(2).collect::<Vec<_>>()[..] {
-            ["GET", path] if path.starts_with("/v1.45/volumes/") => (404, Value::Null),
-            ["GET", path] if path.starts_with("/v1.45/images/") => clean_image(),
-            ["GET", _] => reply.clone(),
-            ["POST", "/v1.45/volumes/create"] => {
-                let mut volume = serde_json::from_str::<Value>(body).unwrap();
-                volume["Driver"] = "local".into();
-                (201, volume)
-            }
-            _ => (201, json!({"Id":reply.1["Id"]})),
-        }
-    });
+    let engine = answering(root.path(), 13, without_volumes);
     let create =
         json!({"Image":"i","HostConfig":{"Binds":["one:/a","one:/b:ro"],"Mounts":[{"Type":"volume","Source":"two","Target":"/c"}]}});
     let answer = run(&p, "POST", "/containers/create", create.to_string().as_bytes());
     assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
     let receipts: Value = serde_json::from_slice(&std::fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
-    let sent = engine.join().unwrap();
-    let posted = sent
-        .iter()
-        .filter(|req| req.starts_with("POST "))
-        .map(|req| serde_json::from_str::<Value>(req.split_once("\r\n\r\n").unwrap().1).unwrap())
-        .collect::<Vec<_>>();
+    let posted = posted(&engine.join().unwrap());
     assert_eq!(posted.len(), 3);
     for (volume, name) in posted.iter().zip(["one", "two"]) {
         assert_eq!(volume["Name"], name);
@@ -476,6 +501,29 @@ fn a_mount_never_takes_a_volume_held_outside_the_environment() {
         assert!(engine.join().unwrap().iter().all(|req| !req.contains("/containers/create")));
         assert!(!std::fs::read_to_string(root.path().join("receipts.json")).unwrap_or_default().contains(r#""v""#));
     }
+}
+
+#[test]
+fn a_volume_whose_creation_got_no_answer_is_still_the_environments() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = fake(root.path(), vec![(404, Value::Null), (500, Value::Null)]);
+    assert!(run(&proxy(root.path()), "POST", "/volumes/create", br#"{"Name":"v"}"#).starts_with("HTTP/1.1 5"));
+    let mut made = posted(&engine.join().unwrap()).remove(0);
+    made["Driver"] = "local".into();
+    std::fs::remove_file(root.path().join("engine")).unwrap();
+    let engine = fake(root.path(), vec![(200, made.clone()), (200, made)]);
+    assert!(run(&proxy(root.path()), "GET", "/volumes/v", &[]).starts_with("HTTP/1.1 200"));
+    engine.join().unwrap();
+}
+
+#[test]
+fn a_volume_name_the_engine_refuses_is_the_requests_fault() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = fake(root.path(), vec![(404, Value::Null), clean_image(), (404, Value::Null), (404, Value::Null), (400, Value::Null)]);
+    let answer = run(&proxy(root.path()), "POST", "/containers/create", br#"{"Image":"i","HostConfig":{"Binds":["c:/data"]}}"#);
+    assert!(answer.starts_with("HTTP/1.1 403") && answer.contains(model::INVALID_NAME), "{answer}");
+    engine.join().unwrap();
+    assert!(!std::fs::read_to_string(root.path().join("receipts.json")).unwrap().contains(r#""c""#));
 }
 
 #[test]
@@ -1942,15 +1990,9 @@ fn host_bind_checks_rewrite_both_syntaxes_and_force_read_only() {
 fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
     let root = tempfile::tempdir().unwrap();
     let p = proxy(root.path());
-    let engine = fake(
-        root.path(),
-        vec![
-            (200, json!({"OperatingSystem":"Docker Desktop","KernelVersion":"7.0.14-linuxkit"})),
-            clean_image(),
-            (201, json!({"Id":"f".repeat(64)})),
-            created(&"f".repeat(64)),
-        ],
-    );
+    // The new volume beside the bind is looked up by all three checks and
+    // by its own creation.
+    let engine = answering(root.path(), 9, without_volumes);
     use std::time::{Duration, Instant};
     let reply = thread::scope(|scope| {
         let (control, sidecar) = UnixStream::pair().unwrap();
@@ -1959,8 +2001,8 @@ fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
             // SAFETY: geteuid has no preconditions or side effects.
             p.control.serve_with_receipts(sidecar, unsafe { libc::geteuid() }, |ids| p.missing_bind_receipts(ids)).unwrap();
         });
-        let client =
-            scope.spawn(|| run(&p, "POST", "/containers/create", br#"{"Image":"i","HostConfig":{"Binds":["E:/junction:/fixtures:ro"]}}"#));
+        let body = br#"{"Image":"i","HostConfig":{"Binds":["E:/junction:/fixtures:ro","new:/data"]}}"#;
+        let client = scope.spawn(|| run(&p, "POST", "/containers/create", body));
         let mut control = BufReader::new(control);
         let mut call = |command: Value| {
             writeln!(control.get_mut(), "{}", json!({"version":1,"command":command})).unwrap();
@@ -2001,11 +2043,13 @@ fn host_bind_grant_uses_the_private_link_and_sends_only_the_resolved_source() {
     });
     assert!(reply.starts_with("HTTP/1.1 201"), "{reply}");
     let calls = engine.join().unwrap();
-    let (_, body) = calls[2].split_once("\r\n\r\n").unwrap();
-    let create: Value = serde_json::from_str(body).unwrap();
+    let sent = posted(&calls);
+    let [volume, create] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!((&volume["Name"], &volume["Labels"][OWNER]), (&json!("new"), &json!("guest")));
     assert_eq!(create["HostConfig"]["Mounts"][0]["Source"], "/host_mnt/d/Real Fixtures");
     assert_eq!(create["HostConfig"]["Mounts"][0]["ReadOnly"], true);
-    assert!(!body.contains("junction"));
+    assert_eq!(create["HostConfig"]["Mounts"][1]["Source"], "new");
+    assert!(!create.to_string().contains("junction"));
 }
 
 #[test]

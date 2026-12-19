@@ -17,6 +17,7 @@ type Strings = Vec<String>;
 pub const OWNER: &str = host_bind::WORKLOAD;
 pub const GATEWAY_PRIORITY: &str = "gateway priority needs Docker API v1.48";
 pub const TMPFS_OPTION: &str = "unsupported tmpfs option";
+pub const INVALID_NAME: &str = "invalid, reserved or ID-shaped name";
 
 macro_rules! object {
     ($name:ident {$($field:ident:$type:ty),* $(,)?})=>{
@@ -259,7 +260,7 @@ pub fn identifier(s: &str) -> bool {
 }
 pub fn name(s: &str) -> Result<()> {
     if !identifier(s) || hex_id(s) || s.starts_with("luna-env-") || s.starts_with("luna-seed-") {
-        return deny("invalid, reserved or ID-shaped name");
+        return deny(INVALID_NAME);
     }
     Ok(())
 }
@@ -625,7 +626,7 @@ impl Host {
         }
         for (target, options) in self.Tmpfs.iter().flatten() {
             if !clean(target) {
-                return deny("invalid mount options");
+                return deny("a tmpfs needs an absolute path with no trailing slash");
             }
             if !options.is_empty() && !options.split(',').all(tmpfs_option) {
                 return deny(TMPFS_OPTION);

@@ -295,16 +295,18 @@ impl Proxy {
         }
         let stamp = format!("{:032x}", super::control::random()?);
         v.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
+        // Recorded first: a lost answer must not leave a volume of ours that
+        // we refuse. Alone the receipt grants nothing, the stamp must match.
+        r.volumes.insert(key.clone(), stamp.clone());
+        self.save(r)?;
         let result = Response::json(&self.engine, "POST", "/volumes/create", &serde_json::to_value(v)?)?;
-        if result.0 == 201 {
-            // The engine answers with a volume another client made meanwhile.
-            if result.1["Name"] != key || result.1["Labels"][STAMP] != stamp || !owned(&result.1, &r.environment) {
-                return Ok((409, Value::Null));
-            }
-            r.volumes.insert(key, stamp);
+        // The engine answers with a volume another client made meanwhile.
+        let taken = result.0 == 201 && (result.1["Name"] != key || result.1["Labels"][STAMP] != stamp || !owned(&result.1, &r.environment));
+        if taken || matches!(result.0, 400..=499) {
+            r.volumes.remove(&key);
             self.save(r)?;
         }
-        Ok(result)
+        if taken { Ok((409, Value::Null)) } else { Ok(result) }
     }
     /// The engine would create a missing volume without our labels, so do it
     /// here, as the last step before the container's own create.
@@ -313,6 +315,8 @@ impl Proxy {
             match self.create_volume(model::Volume { Name: Some(key.into()), ..Default::default() }, r)?.0 {
                 201 => (),
                 409 => return deny(VOLUME_TAKEN),
+                // The engine's own rule for names, such as their least length.
+                400 => return deny(model::INVALID_NAME),
                 _ => return Err(Error::Engine),
             }
         }
