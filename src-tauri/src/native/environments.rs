@@ -103,15 +103,23 @@ fn publish_guest_state(all: &Links, target: &Target, payload: &Value) -> bool {
 /// shows as connecting before its real state is told.
 const SETTLE: Duration = Duration::from_secs(60);
 
-/// The replacement succeeded: its old link is gone and the new one is not
-/// up yet. Say so without an error, and hold back failed attempts until `end`.
+/// The replacement succeeded: its old link is gone, or was before it began,
+/// and the new one is not up yet. Say so without an error, and hold back
+/// failed attempts until `end`.
 fn settle_replacement(all: &mut Links, id: &EnvironmentId, old: Option<&Arc<GuestLink>>, grace: Duration) -> Instant {
     let end = Instant::now() + grace;
     all.settling.insert(id.clone(), end);
     if let Some(w) = all.workspaces.get_mut(id) {
-        if old.is_some_and(|old| w.link.as_ref().is_some_and(|link| Arc::ptr_eq(link, old))) {
+        let broken = match &w.link {
+            Some(link) => old.is_some_and(|old| Arc::ptr_eq(link, old)),
+            None => w.offline.state == "down",
+        };
+        if broken {
+            // Counted on from the link itself: the window drops a state whose
+            // revision is behind the one it shows.
+            let revision = w.state().revision + 1;
             w.link = None;
-            w.offline = LinkState { state: "starting", revision: w.state().revision + 1, ..Default::default() };
+            w.offline = LinkState { state: "starting", revision, ..Default::default() };
         }
     }
     end
@@ -213,6 +221,41 @@ fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_ove
     let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
     all.workspaces.get_mut(&id).unwrap().offline = LinkState { state: "up", ..Default::default() };
     assert!(expire_settling(&mut all, &id, end).is_none());
+}
+
+#[test]
+fn a_successful_replacement_says_connecting_over_whatever_the_window_showed() {
+    let native_link = corelink::test_link::TestLink::new();
+    let (inbox, _rx) = luna_window::mailbox();
+    // The link had reconnected before, so its revision is far ahead.
+    let id = || EnvironmentId::try_from(crate::secret::random_hex(16)).unwrap();
+    let linked = |id: &EnvironmentId| {
+        let attachment = corelink::Attachment { generation: 0, incarnation: "a".repeat(32), container: String::new() };
+        GuestLink::for_attachment(id.clone(), attachment, 9, false)
+    };
+    let needs_recovery = LinkState { state: "down", error: Some("Needs recovery in Settings.".into()), revision: 4, ..Default::default() };
+    let stopped = LinkState { state: "stopped", revision: 4, ..Default::default() };
+    for (link, offline, expected) in
+        [(true, LinkState::default(), ("starting", 10)), (false, needs_recovery, ("starting", 5)), (false, stopped, ("stopped", 4))]
+    {
+        native_link.connect(None);
+        let revision = native().revision.unwrap();
+        let id = id();
+        let mut w = workspace(&id, &inbox, "work".into(), 1);
+        w.link = link.then(|| linked(&id));
+        w.offline = offline;
+        links().workspaces.insert(id.clone(), w);
+        // Without the core the listing after it fails; the state is told before.
+        let _ = maintain(revision, revision, id.clone(), false, false, true, || {
+            native_link.lose();
+            Ok(Value::Null)
+        });
+        let mut all = links();
+        let now = all.workspaces.remove(&id).unwrap().state();
+        assert_eq!((now.state, now.revision), expected);
+        assert!(expected.0 == "stopped" || now.error.is_none());
+        assert!(all.settling.remove(&id).is_some());
+    }
 }
 
 #[test]

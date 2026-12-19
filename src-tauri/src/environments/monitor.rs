@@ -377,8 +377,14 @@ fn settle(id: &EnvironmentId, grace: Option<Duration>) {
 }
 
 fn publish(id: &EnvironmentId) {
-    let (summary, error) = row_status(id);
-    crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":summary,"error":error}));
+    loop {
+        let told = row_status(id);
+        crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":told.0,"error":told.1}));
+        // The observer may have told a newer state before this one went out.
+        if row_status(id) == told {
+            return;
+        }
+    }
 }
 
 pub(super) fn wind_down(id: &EnvironmentId) -> Result<(), String> {

@@ -532,15 +532,19 @@ enum Kind<'a> {
     Replacement { wait: std::time::Duration, abandoned: &'a dyn Fn() -> bool },
 }
 
-/// Retries the whole open, so no target lock is held while waiting.
+/// Retries the whole open, so no target lock is held between tries. A Quit
+/// ends the wait, and a window that left in it gets nothing replaced.
 fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Result<Target, String> {
     let Kind::Replacement { wait, abandoned } = kind else { return Target::open(root, id) };
     let deadline = std::time::Instant::now() + *wait;
+    let mut waited = false;
     loop {
         match Target::open(root, id) {
-            Err(why) if why == BUSY && std::time::Instant::now() < deadline && !abandoned() => {
+            Err(why) if why == BUSY && std::time::Instant::now() < deadline && !abandoned() && !frozen() => {
+                waited = true;
                 std::thread::sleep(BUSY_POLL.min(deadline.saturating_duration_since(std::time::Instant::now())));
             }
+            Ok(_) if waited && abandoned() => return Err(CHANGED.into()),
             result => return result,
         }
     }
@@ -1044,6 +1048,12 @@ mod tests {
             });
             assert_eq!(wait(std::time::Duration::from_secs(20), &|| false).unwrap(), id);
         });
+        // One whose window leaves during the wait replaces nothing.
+        let held = Mutex::new(Some(Target::open(root.path(), &id).unwrap()));
+        // Asked the first time, the window is there and the target comes free.
+        let left = || held.lock().unwrap().take().is_none();
+        assert_eq!(wait(std::time::Duration::from_secs(20), &left).unwrap_err(), CHANGED);
+        drop(Target::open(root.path(), &id).unwrap());
         // Stop, Remove and Start never wait.
         let held = Target::open(root.path(), &id).unwrap();
         let started = std::time::Instant::now();

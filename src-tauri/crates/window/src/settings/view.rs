@@ -1917,26 +1917,28 @@ impl SettingsPanel {
                 if pending.is_some() || progress.is_some() {
                     continue;
                 }
+                let alert =
+                    |error: String| ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)).selector(|| "environment-alert".into());
                 let core = self.models.core.read(cx);
                 let failure = match core.environment_work.get(&row.id) {
                     Some(EnvironmentWork::Failed { reason, .. }) => Some(reason),
                     _ => row.lifecycle_failure.as_ref(),
                 };
                 if let Some(error) = failure {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                    group_rows = group_rows.child(alert(error.clone()));
                 }
                 if let Some(error) = &row.refresh_error {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · Refresh check failed: {error}", row.name)));
+                    group_rows = group_rows.child(alert(format!("Refresh check failed: {error}")));
                 }
                 if let Some(error) = guest.as_ref().and_then(|g| g.core.read(cx).link().error.as_ref())
                     && (row.status != "Stopped" || guest.as_ref().is_some_and(|g| g.core.read(cx).link().state == LinkState::Down))
                 {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                    group_rows = group_rows.child(alert(error.clone()));
                 }
                 if let Some(error) = control_error
                     && row.status != "Stopped"
                 {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                    group_rows = group_rows.child(alert(error.clone()));
                 }
             }
         }

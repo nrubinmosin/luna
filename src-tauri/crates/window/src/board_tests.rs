@@ -2761,7 +2761,7 @@ mod clicks {
 
     #[gpui::test]
     fn a_replacement_shows_a_calm_label_until_its_reply(cx: &mut TestAppContext) {
-        let rows = guest_rows(json!({"recovery":{"nonce":"n","candidateDigest":"new"}}));
+        let rows = guest_rows(json!({"recovery":{"nonce":"n","candidateDigest":"new"},"controlError":"Unable to verify guest control."}));
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
             host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
             host.defer(panels_cmd::ENVIRONMENT_RECOVER);
@@ -2772,14 +2772,17 @@ mod clicks {
         w.cx.run_until_parked();
         for reply in [Ok(rows.clone()), Err("Recovery failed.".to_owned())] {
             assert_eq!(label(&w), None);
+            assert!(w.cx.debug_bounds("environment-alert").is_some());
             w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "recover guest", window, cx)));
             w.cx.run_until_parked();
             assert_eq!(label(&w), Some("Recovering…"));
+            assert!(w.cx.debug_bounds("environment-alert").is_none(), "no red beside the operation's label");
             assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_RECOVER).len(), 1 + usize::from(reply.is_err()));
             assert!(w.host.resolve(panels_cmd::ENVIRONMENT_RECOVER, reply.clone()));
             w.cx.run_until_parked();
             // A failure leaves nothing hidden: the link and the operation's error show.
             assert_eq!(label(&w), None);
+            assert!(w.cx.debug_bounds("environment-alert").is_some());
             w.host.defer(panels_cmd::ENVIRONMENT_RECOVER);
         }
     }
