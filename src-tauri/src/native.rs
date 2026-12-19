@@ -555,7 +555,7 @@ fn update_settings_at(file: &std::path::Path, change: impl FnOnce(&mut serde_jso
     change(&mut kept);
     kept.insert("version".into(), SETTINGS_VERSION.into());
     let json = serde_json::to_vec_pretty(&kept).map_err(|e| e.to_string())?;
-    crate::secret::write_private(file, &json).map_err(|e| e.to_string())
+    crate::secret::write_private_synced(file, &json).map_err(|e| e.to_string())
 }
 
 fn theme_writer() -> &'static Arc<Writer<ThemePref>> {

@@ -279,7 +279,12 @@ impl Dirs {
         self.data.join(FOLDERS_DIR)
     }
     fn ledger(&self) -> PathBuf {
-        self.data.join("library-state.json")
+        self.data.join(LEDGER_FILE)
+    }
+    /// The ledger again, as the last save wrote it: what a ledger that will
+    /// not parse is taken from (`Ledger::kept_since`).
+    fn kept_ledger(&self) -> PathBuf {
+        self.data.join(KEPT_LEDGER_FILE)
     }
     fn unreadable_ledger(&self) -> PathBuf {
         self.data.join("library-state.json.unreadable")
@@ -297,9 +302,9 @@ impl Dirs {
     /// after the rename, the rewrite fails without making it again.
     fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         if self.root.starts_with(&self.data) {
-            crate::secret::write_private_as(path, bytes, TMP_SUFFIX).map_err(|e| format!("{}: {e}", path.display()))
+            crate::secret::write_private_synced_as(path, bytes, TMP_SUFFIX).map_err(|e| format!("{}: {e}", path.display()))
         } else {
-            write_copy_in_place(path, bytes)
+            write_in_place(path, bytes, true)
         }
     }
 }
@@ -313,6 +318,9 @@ struct SourceIdentity {
     path: String,
     id: String,
 }
+
+const LEDGER_FILE: &str = "library-state.json";
+const KEPT_LEDGER_FILE: &str = "library-state.json.kept";
 
 /// What Luna last wrote at each destination, file by file.
 #[derive(Serialize, Deserialize, Default)]
@@ -418,19 +426,11 @@ impl Ledger {
         use std::io::ErrorKind::NotFound;
         let path = dirs.ledger();
         let failed = |e: &dyn std::fmt::Display| format!("The library ledger {} cannot be read ({e}). Layout is paused.", path.display());
-        let read = || -> std::io::Result<Vec<u8>> {
-            use std::io::Read;
-            let dir = crate::held::Dir::open_followed(&dirs.data)?;
-            let mut file = dir.open_file("library-state.json")?.ok_or(NotFound)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        };
-        match read() {
-            Ok(bytes) => {
-                let ledger = Self::parse(&bytes).map_err(|e| failed(&e))?;
-                Ok((Some(bytes), ledger))
-            }
+        match Self::bytes_at(dirs, LEDGER_FILE) {
+            Ok((bytes, saved)) => match Self::parse(&bytes) {
+                Ok(ledger) => Ok((Some(bytes), ledger)),
+                Err(e) => Self::kept_since(dirs, saved).ok_or_else(|| failed(&e)),
+            },
             Err(e) if e.kind() == NotFound => {
                 let aside = dirs.unreadable_ledger();
                 match std::fs::symlink_metadata(&aside) {
@@ -441,6 +441,34 @@ impl Ledger {
             }
             Err(e) => Err(failed(&e)),
         }
+    }
+
+    /// A ledger file of the data dir and when it was written.
+    fn bytes_at(dirs: &Dirs, name: &str) -> std::io::Result<(Vec<u8>, std::time::SystemTime)> {
+        use std::io::Read;
+        let dir = crate::held::Dir::open_followed(&dirs.data)?;
+        let mut file = dir.open_file(name)?.ok_or(std::io::ErrorKind::NotFound)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes, file.metadata()?.modified()?))
+    }
+
+    /// The copy `store` keeps, for a ledger written at `saved` that will not
+    /// parse. `store` writes the copy second, so an older one is not of that
+    /// ledger: an earlier Luna, which keeps none, or a person wrote it since,
+    /// and the copy could claim a file that is the person's by now.
+    fn kept_since(dirs: &Dirs, saved: std::time::SystemTime) -> Option<(Option<Vec<u8>>, Ledger)> {
+        let (bytes, _) = Self::bytes_at(dirs, KEPT_LEDGER_FILE).ok().filter(|(_, kept)| *kept >= saved)?;
+        let ledger = Self::parse(&bytes).ok()?;
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            let (bad, copy) = (dirs.ledger(), dirs.kept_ledger());
+            crate::log::warn(
+                "library",
+                &format!("the library ledger {} will not parse; its copy at {} is used", bad.display(), copy.display()),
+            );
+        });
+        Some((Some(bytes), ledger))
     }
 
     fn for_layout(dirs: &Dirs, act: bool) -> Result<(Option<Vec<u8>>, Ledger), String> {
@@ -494,14 +522,48 @@ impl Ledger {
             return Err(format!("{}: will not write for the test", dirs.ledger().display()));
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        // Luna's own, in the data dir: private like the rest of it, where
-        // `write_file` is for the copies in account folders.
-        crate::secret::write_private(&dirs.ledger(), text.as_bytes()).map_err(|e| format!("{}: {e}", dirs.ledger().display()))?;
+        Self::store(dirs, text.as_bytes()).map_err(|e| format!("{}: {e}", dirs.ledger().display()))?;
         if let Some(line) = self.left_by_0_19_line() {
             crate::log::info("library", &line);
         }
         if self.older {
             drop_old_blobs(dirs);
+        }
+        Ok(())
+    }
+}
+
+impl Ledger {
+    /// `bytes` as the ledger, then as the copy kept beside it, each on disk
+    /// before it is in place (a power cut would else leave a file of zeros).
+    /// Nothing is written where both hold them already: a pass saves before
+    /// each session's start. Luna's own, in the data dir: private like the
+    /// rest of it, where `write_file` is for the copies in account folders.
+    fn store(dirs: &Dirs, bytes: &[u8]) -> std::io::Result<()> {
+        let at = |name| Self::bytes_at(dirs, name).ok().filter(|(there, _)| there == bytes).map(|(_, saved)| saved);
+        if let (Some(saved), Some(kept)) = (at(LEDGER_FILE), at(KEPT_LEDGER_FILE)) {
+            if kept >= saved {
+                return Ok(());
+            }
+        }
+        crate::secret::write_private_synced(&dirs.ledger(), bytes)?;
+        let kept = dirs.kept_ledger();
+        if let Err(e) = crate::secret::write_private_synced(&kept, bytes) {
+            // The one there is of an earlier save: its time says so too,
+            // unless the clock was set back since.
+            let _ = std::fs::remove_file(&kept);
+            crate::log::warn("library", &format!("no copy of the library ledger is kept at {}: {e}", kept.display()));
+        }
+        Ok(())
+    }
+
+    /// No ledger, as before the first save.
+    fn forget(dirs: &Dirs) -> std::io::Result<()> {
+        for path in [dirs.kept_ledger(), dirs.ledger()] {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
         Ok(())
     }

@@ -1058,6 +1058,83 @@ mod tests {
         unlink_dir(&link);
     }
 
+    fn written_at(path: &Path) -> std::time::SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// `bytes` in the ledger's place, as if written at `at`.
+    fn spoil(dirs: &Dirs, bytes: &[u8], at: std::time::SystemTime) {
+        fs::write(dirs.ledger(), bytes).unwrap();
+        fs::File::options().write(true).open(dirs.ledger()).unwrap().set_modified(at).unwrap();
+    }
+
+    /// What a power cut left of a ledger written without a flush: its
+    /// length, all zeros, and the time of its writing.
+    #[test]
+    fn a_ledger_of_zeros_is_taken_from_the_copy_kept_at_the_last_save() {
+        let f = Fixture::new("source-zeroed-ledger");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        assert_eq!(run(&f, &lib, true).written.len(), 3);
+        let good = fs::read(f.dirs.ledger()).unwrap();
+        assert_eq!(fs::read(f.dirs.kept_ledger()).unwrap(), good);
+        let zeros = vec![0; good.len()];
+        spoil(&f.dirs, &zeros, written_at(&f.dirs.ledger()));
+        // Looking changes nothing on disk.
+        assert!(run(&f, &lib, false).source_problem.is_none());
+        assert_eq!(fs::read(f.dirs.ledger()).unwrap(), zeros);
+        // The copies are known as Luna's, so a new text reaches them.
+        f.skill("review", "Review it well.");
+        let o = run(&f, &lib, true);
+        assert!(o.source_problem.is_none());
+        assert_eq!(o.written.len(), 3);
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Review it well."));
+        assert!(!f.dirs.unreadable_ledger().exists());
+        assert!(Ledger::parse(&fs::read(f.dirs.ledger()).unwrap()).is_ok());
+        assert_eq!(fs::read(f.dirs.ledger()).unwrap(), fs::read(f.dirs.kept_ledger()).unwrap());
+        // With no ledger at all the copy stands for none.
+        fs::remove_file(f.dirs.ledger()).unwrap();
+        assert!(Ledger::read(&f.dirs).unwrap().0.is_none());
+    }
+
+    /// An earlier Luna saves the ledger alone, and a person may edit it: the
+    /// copy from before then could claim what is the person's by now.
+    #[test]
+    fn a_kept_copy_older_than_the_bad_ledger_is_not_used() {
+        let f = Fixture::new("source-stale-kept-ledger");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        assert_eq!(run(&f, &lib, true).written.len(), 3);
+        let theirs = f.account(1).join("skills/review/SKILL.md");
+        fs::write(&theirs, "the person's own by now").unwrap();
+        spoil(&f.dirs, &[0; 9], written_at(&f.dirs.kept_ledger()) + std::time::Duration::from_secs(1));
+        let o = run(&f, &lib, true);
+        assert!(o.source_problem.unwrap().contains(".unreadable"));
+        assert!(o.written.is_empty() && o.removed.is_empty());
+        assert_eq!(fs::read_to_string(&theirs).unwrap(), "the person's own by now");
+        assert_eq!(fs::read(f.dirs.unreadable_ledger()).unwrap(), [0; 9]);
+        assert!(f.dirs.kept_ledger().exists());
+    }
+
+    #[test]
+    fn a_save_that_changes_nothing_writes_nothing_and_a_missing_copy_is_made_again() {
+        let f = Fixture::new("source-unchanged-ledger");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        run(&f, &lib, true);
+        run(&f, &lib, true);
+        let long_ago = written_at(&f.dirs.ledger()) - std::time::Duration::from_secs(60);
+        for path in [f.dirs.ledger(), f.dirs.kept_ledger()] {
+            fs::File::options().write(true).open(path).unwrap().set_modified(long_ago).unwrap();
+        }
+        run(&f, &lib, true);
+        assert_eq!(written_at(&f.dirs.ledger()), long_ago);
+        assert_eq!(written_at(&f.dirs.kept_ledger()), long_ago);
+        fs::remove_file(f.dirs.kept_ledger()).unwrap();
+        run(&f, &lib, true);
+        assert_eq!(fs::read(f.dirs.ledger()).unwrap(), fs::read(f.dirs.kept_ledger()).unwrap());
+    }
+
     #[test]
     fn a_corrupt_ledger_is_quarantined_and_layout_stays_paused_until_it_is_restored() {
         let f = Fixture::new("source-corrupt-ledger");
@@ -1066,6 +1143,7 @@ mod tests {
         assert_eq!(run(&f, &lib, true).written.len(), 3);
         let good = fs::read(f.dirs.ledger()).unwrap();
         fs::write(f.dirs.ledger(), "partial").unwrap();
+        fs::remove_file(f.dirs.kept_ledger()).unwrap();
         assert!(run(&f, &lib, false).source_problem.is_some());
         assert!(!f.dirs.unreadable_ledger().exists());
         for _ in 0..2 {

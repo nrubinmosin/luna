@@ -61,9 +61,9 @@ fn walk_files(dir: &Path, with_tmp: bool) -> Result<Files, String> {
 /// a write beside it, and one left by a write that died taken for the skill's.
 pub(super) const TMP_SUFFIX: &str = ".luna-tmp";
 
-/// One of Luna's own files (the library, its blobs and backups), through a
-/// temp file beside it, so a reader never sees half, made private as it is
-/// made under a random name nobody can have ready
+/// One of Luna's own files that it can make again (`back_up` flushes its
+/// own), through a temp file beside it, so a reader never sees half, made
+/// private as it is made under a random name nobody can have ready
 /// (`secret::write_private_as`): they sit in the data dir, which may be open
 /// to others.
 pub(super) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -86,12 +86,18 @@ pub(super) fn write_copy(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 pub(super) fn write_copy_in_place(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_in_place(path, bytes, false)
+}
+
+/// `sync`: on disk before it is in place, for a text that is nowhere else. A
+/// copy lost to a power cut is laid out again by the next pass.
+pub(super) fn write_in_place(path: &Path, bytes: &[u8], sync: bool) -> Result<(), String> {
     use std::io::Write;
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}{TMP_SUFFIX}", crate::secret::random_hex(8)));
     let tmp = PathBuf::from(tmp);
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("{}: {e}", path.display()))?;
-    let wrote = file.write_all(bytes);
+    let wrote = file.write_all(bytes).and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     // Closed before the rename, which Windows refuses for a file held open.
     drop(file);
     wrote.and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
@@ -382,15 +388,21 @@ pub(super) fn drop_old_blobs(dirs: &Dirs) {
 /// a folder of its own in the backups, named for the moment and the last two
 /// parts of the path (the whole path would outgrow Windows' limit): the file,
 /// or the folder with all in it, by its own name, and the whole path beside it
-/// in `from.txt`, where no file of a skill's own can be.
+/// in `from.txt`, where no file of a skill's own can be. Each is on disk before
+/// it is in place: once the caller goes on, an edit may be nowhere else.
 pub(super) fn back_up(dirs: &Dirs, from: &Path, files: &Files) -> Result<PathBuf, String> {
     let dir = backup_slot(dirs, from)?;
     let saved = dir.join(from.file_name().unwrap_or_default());
     for (rel, bytes) in files {
         let path = if rel.is_empty() { saved.clone() } else { join_rel(&saved, rel) };
-        write_file(&path, bytes)?;
+        let at = |e: std::io::Error| format!("{}: {e}", path.display());
+        path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(at)?;
+        crate::secret::write_private_synced_as(&path, bytes, TMP_SUFFIX).map_err(at)?;
     }
-    write_file(&dir.join("from.txt"), from.to_string_lossy().as_bytes())?;
+    let note = dir.join("from.txt");
+    crate::secret::write_private_synced_as(&note, from.to_string_lossy().as_bytes(), TMP_SUFFIX)
+        .and_then(|()| crate::secret::sync_dir(&dirs.backups()))
+        .map_err(|e| format!("{}: {e}", note.display()))?;
     Ok(dir)
 }
 

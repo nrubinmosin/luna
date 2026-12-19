@@ -377,9 +377,11 @@ already in their accounts. To delete the last skill in the window, use
 removal can still happen during a file-by-file move if a pass reads the
 library after some entries have already gone.
 
-If Luna sets aside an unreadable `library-state.json` as
-`library-state.json.unreadable`, restore a readable ledger at the original
-path to resume layout. You can also move the `.unreadable` file away to
+If `library-state.json` is damaged, Luna goes on from the copy it keeps
+beside it, `library-state.json.kept`. Where that copy is missing or older
+than the damaged file, Luna sets the damaged file aside as
+`library-state.json.unreadable`, and layout waits: restore a readable ledger
+at the original path to resume it. You can also move the `.unreadable` file away to
 let Luna start a new ledger. The old ledger records which copies Luna
 owned. With a new ledger, Luna can adopt copies that match the library.
 

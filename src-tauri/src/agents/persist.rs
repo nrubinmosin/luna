@@ -632,7 +632,7 @@ fn update_stop_file() -> std::path::PathBuf {
 fn keep_update_stop(kept: &KeptStop) {
     let written = serde_json::to_vec(kept)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| crate::secret::write_private(&update_stop_file(), &bytes).map_err(|e| e.to_string()));
+        .and_then(|bytes| crate::secret::write_private_synced(&update_stop_file(), &bytes).map_err(|e| e.to_string()));
     if let Err(e) = written {
         crate::log::warn(
             "update",
@@ -772,7 +772,7 @@ pub fn save_chats() {
 }
 
 fn write_chats(path: &Path, bytes: &[u8]) -> bool {
-    if let Err(e) = crate::secret::write_private(path, bytes) {
+    if let Err(e) = crate::secret::write_private_synced(path, bytes) {
         crate::log::warn("agents", &format!("could not save the chats' ties to {}: {e}", path.display()));
         return false;
     }
