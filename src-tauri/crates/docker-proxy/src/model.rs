@@ -15,6 +15,7 @@ use std::path::Path;
 type Map<T> = BTreeMap<String, T>;
 type Strings = Vec<String>;
 pub const OWNER: &str = host_bind::WORKLOAD;
+pub const GATEWAY_PRIORITY: &str = "gateway priority needs Docker API v1.48";
 
 macro_rules! object {
     ($name:ident {$($field:ident:$type:ty),* $(,)?})=>{
@@ -76,7 +77,8 @@ object!(Endpoint {
     IPv6Gateway: String,
     GlobalIPv6Address: String,
     GlobalIPv6PrefixLen: i64,
-    DNSNames: Strings
+    DNSNames: Strings,
+    GwPriority: i64
 });
 object!(Ipam { IPv4Address: String, IPv6Address: String, LinkLocalIPs: Strings });
 object!(Restart { Name: String, MaximumRetryCount: i64 });
@@ -304,14 +306,35 @@ impl Network {
     }
 }
 impl Endpoint {
-    pub fn check(&self) -> Result<()> {
+    /// Compose sends `GwPriority: 0`, the engine's default, whatever API
+    /// version it negotiated. The field came with v1.48, so it goes no
+    /// further, and a priority that would be lost is refused.
+    fn drop_gateway_priority(&mut self) -> Result<()> {
+        match self.GwPriority.take() {
+            None | Some(0) => Ok(()),
+            Some(_) => deny(GATEWAY_PRIORITY),
+        }
+    }
+
+    pub fn check(&mut self) -> Result<()> {
+        self.drop_gateway_priority()?;
         if options(&self.DriverOpts) || any(&self.Links) || !text(&self.NetworkID).is_empty() || !text(&self.EndpointID).is_empty() {
             return deny("unsupported endpoint settings");
         }
         Ok(())
     }
 
-    pub fn foreign(self, id: &str, prefix: &str) -> Result<Self> {
+    /// The engine keeps an endpoint's network ID from the start. Without one
+    /// it finds the network by name at the container's first start, and the
+    /// environment could have let another network take that name.
+    pub fn own(mut self, id: &str) -> Result<Self> {
+        self.check()?;
+        self.NetworkID = Some(id.into());
+        Ok(self)
+    }
+
+    pub fn foreign(mut self, id: &str, prefix: &str) -> Result<Self> {
+        self.drop_gateway_priority()?;
         let Self {
             Aliases,
             IPAMConfig,
@@ -327,6 +350,7 @@ impl Endpoint {
             IPv6Gateway,
             GlobalIPv6Address,
             GlobalIPv6PrefixLen,
+            GwPriority: _,
         } = self;
         if IPAMConfig
             .is_some_and(|ipam| !text(&ipam.IPv4Address).is_empty() || !text(&ipam.IPv6Address).is_empty() || any(&ipam.LinkLocalIPs))
@@ -780,15 +804,21 @@ impl Create {
         let resolve = |key: &str, foreign: &mut BTreeSet<String>| match key {
             "" | "default" | "bridge" => Ok(proxy.config.default_network.clone()),
             "none" | "host" => Ok(key.into()),
-            other => proxy.network_for_join(other, receipts, foreign),
+            // As for a missing volume, the Docker CLI takes a 404 for a missing image.
+            other => proxy.network_for_join(other, receipts, foreign).map_err(|e| match e {
+                Error::Missing => Error::Denied(crate::proxy::NETWORK_MISSING),
+                e => e,
+            }),
         };
         host.NetworkMode = Some(resolve(text(&host.NetworkMode), foreign)?);
         if let Some(endpoints) = endpoints {
-            for (key, value) in std::mem::take(endpoints) {
+            for (key, mut value) in std::mem::take(endpoints) {
                 let key = resolve(&key, foreign)?;
                 // Foreign endpoints are checked and pinned after resolving the primary network too.
-                if !foreign.contains(&key)
-                    && let Some(endpoint) = &value
+                if receipts.networks.contains(&key) {
+                    value = Some(value.unwrap_or_default().own(&key)?);
+                } else if !foreign.contains(&key)
+                    && let Some(endpoint) = &mut value
                 {
                     endpoint.check()?;
                 }
@@ -798,6 +828,14 @@ impl Create {
                 if endpoints.insert(key, value).is_some() {
                     return deny("duplicate network");
                 }
+            }
+        }
+        let primary = text(&host.NetworkMode);
+        if receipts.networks.contains(primary) {
+            let endpoints = self.NetworkingConfig.get_or_insert_default().EndpointsConfig.get_or_insert_default();
+            // The engine attaches only the endpoints listed, if any are.
+            if endpoints.is_empty() {
+                endpoints.insert(primary.into(), Some(Endpoint::default().own(primary)?));
             }
         }
         Ok(risks)

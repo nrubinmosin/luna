@@ -2,7 +2,7 @@
 # A second label scopes cleanup to this invocation.
 param([switch]$SkipBuild, [switch]$SkipRyuk)
 . "$PSScriptRoot/lib.ps1"
-$client = 'ghcr.io/nrubinmosin/env-luna@sha256:725029fb52b9e63233641c32bd3b40dab6b7a8964fce2b2314d75da33dfc5f5e'
+$client = 'ghcr.io/nrubinmosin/env-luna@sha256:faa57e5c3d109c080ae00de81474c619892a2b11a4466cecf3891d8bab48bb9a'
 $run = 'w13a-' + [guid]::NewGuid().ToString('N')
 $labels = @('--label', 'luna.test=w13a', '--label', "luna.test.run=$run")
 $filter = @('--filter', 'label=luna.test=w13a', '--filter', "label=luna.test.run=$run")
@@ -197,6 +197,9 @@ if timeout 2 docker run --privileged "${labels[@]}" "${base[@]}" -c true; then e
 '@
     Invoke-Engine run --rm @labels --network $network --user 1000:1000 -e "RUN=$run" -e "IMAGE=$toolchain" -e "RYUK=$ryuk" -e "RESERVED=$client" `
         @connection -v "${work}:/work" --entrypoint /usr/bin/timeout $client 180 /bin/bash -c $case
+    $compose = ConvertTo-BashScript (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'env-compose.test.sh') -Raw)
+    Invoke-Engine run --rm @labels --network $network --user 1000:1000 @connection --entrypoint /usr/bin/timeout $client 240 `
+        /bin/bash -c $compose compose $toolchain $run 'luna.test=w13a' "luna.test.run=$run"
     if ((Invoke-Engine ps -aq @filter --filter "label=w13a.ryuk=$run")) {
         throw 'Ryuk left the target container on the engine.'
     }

@@ -480,6 +480,9 @@ test "$(curl --max-time 5 --unix-socket /var/run/docker.sock -sS -o /dev/null -w
 docker rm "$RUN-ryuk"
 '@
         Guest @('/usr/bin/timeout', '160', '/bin/bash', '-ec', (ConvertTo-BashScript $test), 'sh', $nonce, $ryuk, $root) 180 | Out-Host
+        $compose = ConvertTo-BashScript (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'env-compose.test.sh') -Raw)
+        Guest @('/usr/bin/timeout', '240', '/bin/bash', '-c', $compose, 'compose', 'alpine:3', "w13b2-$nonce",
+            'luna.test=w13b2', "luna.test.run=$nonce") 260 | Out-Host
         Assert-Engine
         if ((Docker-Checked @('container', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce")) -or
             (Docker-Checked @('image', 'ls', '-aq', '--filter', "label=luna.test.run=$nonce"))) { throw 'Workload resources remain' }
@@ -487,6 +490,7 @@ docker rm "$RUN-ryuk"
         Record-Acceptance 'nestedProjectBind'
         Record-Acceptance 'composeReadWriteBind'
         Record-Acceptance 'composeAttachedExitCode'
+        Record-Acceptance 'composeNetworksAndVolumes'
         Record-Acceptance 'workSwapIsolated'
         Record-Acceptance 'buildxAndRyuk'
     } finally {

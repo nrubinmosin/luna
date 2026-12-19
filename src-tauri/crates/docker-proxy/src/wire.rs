@@ -523,6 +523,9 @@ pub fn explain(reason: &str) -> String {
         crate::proxy::VOLUME_MISSING => {
             "Create it with docker volume create before docker run. Volume names are shared with This PC, so choose a free one."
         }
+        crate::proxy::NETWORK_MISSING => "Create it first with docker network create, or check the name with docker network ls.",
+        crate::proxy::NETWORK_UNPINNED => "Remove it and create it again. For Compose: docker compose up --force-recreate.",
+        crate::model::GATEWAY_PRIORITY => "The environment speaks v1.45. Remove gw_priority from the network settings.",
         "resource conflict" => "The resource is in use or the name is taken. Check this environment's workloads or choose a free name.",
         "engine request failed" => {
             "Docker could not complete the request. Check Docker Desktop and the environment status in Luna before retrying."

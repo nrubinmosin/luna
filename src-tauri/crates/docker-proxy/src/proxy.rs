@@ -13,25 +13,38 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::{
-    Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 // Keep permits through serialization and downstream writes, including
 // slow readers. Long-running relays release them after the response head.
-struct Permit<'a>(&'a AtomicUsize);
+struct Permit<'a>(&'a Permits);
+#[derive(Default)]
+struct Permits {
+    active: Mutex<usize>,
+    freed: Condvar,
+}
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.freed.notify_one();
     }
 }
-impl<'a> Permit<'a> {
-    fn take(active: &'a AtomicUsize) -> Result<Self> {
-        active.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 4).then_some(n + 1)).map_err(|_| Error::Denied("proxy busy"))?;
-        Ok(Self(active))
+impl Permits {
+    /// Compose creates a project's volumes side by side, so a request past
+    /// the limit waits its turn. The guest's connection limit bounds how
+    /// many wait.
+    fn take(&self, patience: Duration) -> Result<Permit<'_>> {
+        let (mut active, _) = self.freed.wait_timeout_while(self.active.lock().unwrap(), patience, |n| *n >= MAX_BUFFERED).unwrap();
+        if *active >= MAX_BUFFERED {
+            return deny("proxy busy");
+        }
+        *active += 1;
+        Ok(Permit(self))
     }
 }
+const MAX_BUFFERED: usize = 4;
+const PERMIT_PATIENCE: Duration = Duration::from_secs(30);
 
 const MAX_EXECS: usize = 256;
 // Reconcile against a complete engine inventory before expiring an unresolved stamp.
@@ -42,6 +55,8 @@ fn now() -> u64 {
 const MAX_PENDING: usize = 1024;
 const STAMP: &str = host_bind::STAMP;
 pub const VOLUME_MISSING: &str = "named volume is missing or not owned by this environment";
+pub const NETWORK_MISSING: &str = "network is missing or not available to this environment";
+pub const NETWORK_UNPINNED: &str = "the container has no recorded ID for one of its networks; recreate the container";
 const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,7 +84,7 @@ pub struct Receipts {
     pending: BTreeSet<String>,
     #[serde(skip)]
     removed: VecDeque<String>,
-    networks: BTreeSet<String>,
+    pub(crate) networks: BTreeSet<String>,
     volumes: BTreeMap<String, String>,
     execs: BTreeMap<String, String>,
     #[serde(default)]
@@ -106,7 +121,7 @@ pub struct Proxy {
     private: PathBuf,
     receipts: Mutex<Receipts>,
     join_admission: Mutex<()>,
-    buffered: AtomicUsize,
+    buffered: Permits,
 }
 
 fn owned(value: &Value, env: &str) -> bool {
@@ -174,7 +189,7 @@ impl Proxy {
             control: Control::default(),
             receipts: Mutex::new(receipts),
             join_admission: Mutex::new(()),
-            buffered: AtomicUsize::new(0),
+            buffered: Permits::default(),
         })
     }
     fn save(&self, state: &Receipts) -> Result<()> {
@@ -894,9 +909,7 @@ impl Proxy {
         let (container, inspected) = self.resource("containers", connect.Container.as_deref().unwrap_or_default(), &r)?;
         let network = self.network_for_join(key, &r, &mut foreign)?;
         let prefix = if foreign.is_empty() {
-            if let Some(endpoint) = &connect.EndpointConfig {
-                endpoint.check()?;
-            }
+            connect.EndpointConfig = Some(connect.EndpointConfig.take().unwrap_or_default().own(&network)?);
             None
         } else {
             let prefix = model::network_prefix(&self.config.environment_name)?;
@@ -993,7 +1006,10 @@ impl Proxy {
     }
 
     pub fn dispatch(&self, client: &mut Reader, req: Request) -> Result<Option<Response>> {
-        let permit = Permit::take(&self.buffered)?;
+        let permit = self.buffered.take(PERMIT_PATIENCE)?;
+        if super::control::gone(client.get_ref()) {
+            return deny("client left before its turn");
+        }
         let parts = req.path[1..].split('/').collect::<Vec<_>>();
         let method = req.method.as_str();
         let route = (method, parts.as_slice());
@@ -1079,12 +1095,12 @@ impl Proxy {
                 return output(client, result);
             }
             ("POST", ["networks", key, "connect"]) => return output(client, self.connect_network(client, &req, key)?),
-            _ => return self.target(client, &req, &parts),
+            _ => return self.target(client, &req, &parts, permit),
         }
         Ok(Some(Response::open(&self.engine, method, &req.target(&req.path), &[], false)?))
     }
 
-    fn target(&self, client: &mut Reader, req: &Request, parts: &[&str]) -> Result<Option<Response>> {
+    fn target(&self, client: &mut Reader, req: &Request, parts: &[&str], permit: Permit) -> Result<Option<Response>> {
         let [kind, key, tail @ ..] = parts else { return deny("unsupported Docker endpoint") };
         let method = req.method.as_str();
         let mut r = self.receipts.lock().unwrap();
@@ -1140,8 +1156,15 @@ impl Proxy {
                         return deny("container network attachments could not be verified; recreate the container");
                     }
                     for endpoint in self.foreign_endpoints(&inspected, &r) {
+                        // By name alone the engine would take whatever network
+                        // has the name at the start.
+                        if endpoint["NetworkID"] == "" {
+                            return deny(NETWORK_UNPINNED);
+                        }
                         if !r.joinable.contains(&id) {
-                            return deny("This PC network attachment predates the shared-network checks; recreate the container");
+                            return deny(
+                                "network attachment predates the shared-network checks, or its network was removed; recreate the container",
+                            );
                         }
                         let identity = endpoint["NetworkID"]
                             .as_str()
@@ -1191,7 +1214,7 @@ impl Proxy {
             ("networks", "POST", ["disconnect"]) => {
                 req.check(&[], true, false)?;
                 let mut connect: model::Connect = parse(&req.body)?;
-                if let Some(endpoint) = &connect.EndpointConfig {
+                if let Some(endpoint) = &mut connect.EndpointConfig {
                     endpoint.check()?
                 }
                 let (container, inspected) = self.resource("containers", connect.Container.as_deref().unwrap_or_default(), &r)?;
@@ -1248,9 +1271,12 @@ impl Proxy {
         self.verify_binds(&start_binds)?;
         for id in start_networks {
             if !self.get(&format!("/networks/{id}")).is_ok_and(|network| network["Id"] == id) {
-                return deny("This PC network attachment no longer resolves to its recorded ID; recreate the container");
+                return deny("network attachment no longer resolves to its recorded ID; recreate the container");
             }
         }
+        // These answer with no body to keep, and a stop can take as long as
+        // the container's grace period.
+        let _permit = (*kind != "containers" || !matches!(tail, ["start" | "stop" | "restart" | "kill"])).then_some(permit);
         let result = Response::json(&self.engine, method, &target, &data)?;
         if method == "DELETE" && (200..300).contains(&result.0) {
             let mut r = guard.unwrap_or_else(|| self.receipts.lock().unwrap());
@@ -1583,11 +1609,19 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_buffer_permits_are_released() {
-        let count = AtomicUsize::new(0);
-        let permits = (0..4).map(|_| Permit::take(&count).unwrap()).collect::<Vec<_>>();
-        assert!(Permit::take(&count).is_err());
+        let all = Permits::default();
+        let mut permits = (0..4).map(|_| all.take(Duration::ZERO).unwrap()).collect::<Vec<_>>();
+        assert!(matches!(all.take(Duration::from_millis(1)), Err(Error::Denied("proxy busy"))));
+        // Twelve more, as Compose sends them, each get a turn.
+        let began = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let waiting = (0..12).map(|_| s.spawn(|| all.take(Duration::from_secs(20)).is_ok())).collect::<Vec<_>>();
+            permits.pop();
+            assert!(waiting.into_iter().all(|turn| turn.join().unwrap()));
+        });
+        assert!(began.elapsed() < Duration::from_secs(10), "a freed slot woke nobody");
         drop(permits);
-        assert!(Permit::take(&count).is_ok());
+        assert_eq!(*all.active.lock().unwrap(), 0);
     }
     #[test]
     fn targeted_stop_releases_the_environment_lock() {
@@ -1613,6 +1647,7 @@ mod tests {
                     if i == 1 {
                         assert!(head.contains(&format!("/{id}/stop?t=600 ")));
                         assert!(proxy.receipts.try_lock().is_ok());
+                        assert_eq!(*proxy.buffered.active.lock().unwrap(), 0);
                     }
                     wire::reply(reader.get_mut(), 200, reply.to_string().as_bytes()).unwrap();
                 }

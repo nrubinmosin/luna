@@ -509,6 +509,16 @@ Attached `up --exit-code-from probe` stopped after create without the
 engine's `SystemTime` in `/info`. Adding just that field let Compose 5.8.1
 subscribe to events, stream the service's output and return exit code 23.
 
+Compose 5.8.1 puts `GwPriority: 0` in every endpoint although the proxy
+negotiates v1.45 and the field came with v1.48. It creates a project's volumes
+side by side, ten at once for ten volumes. Docker CLI 26.1.5 reads any 404 to a
+container create as a missing image, whatever was missing.
+
+Docker Engine 29.10.2 keeps a `NetworkID` given in a create request. Without
+one it reports an empty ID until the first start and takes the ID only then.
+With one, a start fails if that network is gone, even when another now has its
+name.
+
 On Docker Engine 29.10.2, `docker exec --user 1000:1000` inherited group
 0 from `--group-add 0`. Starting the sidecar with `--user 1001:0` and
 `--group-add 1000` kept group 0 on the proxy while the same exec reported

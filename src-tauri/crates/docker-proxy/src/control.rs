@@ -205,6 +205,14 @@ fn connected(stream: &UnixStream) -> bool {
     unsafe { libc::poll(&mut fd, 1, 0) == 0 }
 }
 
+/// Whether the client has closed its end. One that only finished sending
+/// still reads the answer.
+pub(crate) fn gone(stream: &UnixStream) -> bool {
+    let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // SAFETY: fd is a single live pollfd for the duration of this call.
+    unsafe { libc::poll(&mut fd, 1, 0) > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR) != 0 }
+}
+
 fn visible(input: &str) -> String {
     input
         .chars()
@@ -623,6 +631,17 @@ pub fn relay() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_client_that_closed_its_end_is_gone() {
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(!gone(&server));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!gone(&server), "a client that finished sending still reads");
+        drop(client);
+        assert!(gone(&server));
+    }
+
     use std::sync::Arc;
     use std::thread;
 
