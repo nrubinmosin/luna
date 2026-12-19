@@ -715,7 +715,9 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
             } elseif (!$CloseSettings -and $sent.Elapsed.TotalSeconds -gt 15) {
                 # The row drops an action sent while it is being read again
                 # and logs nothing. It also drops one sent again while the
-                # first still runs.
+                # first still runs. A Start whose workspace could not be saved
+                # shows its error in Settings alone.
+                Expect-Drive 'environment state' '\) Up error None'
                 Drive $steps
                 $sent.Restart()
             }
