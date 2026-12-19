@@ -219,7 +219,10 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
     use std::{process::Command, time::Duration};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let stage = exe.parent().ok_or("no provisioning fixture directory")?;
-    let timeout = seconds.parse::<u64>().ok().filter(|n| (1..=360).contains(n)).ok_or("invalid fixture deadline")?;
+    // A cold image build is mostly downloads, so it alone may take longer.
+    let build = mode == "docker" && args.starts_with(&["buildx".into(), "build".into()]);
+    let limit = if build { 1200 } else { 360 };
+    let timeout = seconds.parse::<u64>().ok().filter(|n| (1..=limit).contains(n)).ok_or("invalid fixture deadline")?;
     let mut command = match mode {
         "docker" => Docker::new(stage.join("docker-config"))?.fixture_command(&args.iter().map(String::as_str).collect::<Vec<_>>()),
         "driver" | "window-tool" => {
@@ -234,7 +237,13 @@ fn fixture_process(mode: &str, seconds: &str, args: &[String]) -> Result<serde_j
         }
         _ => return Err("unsupported fixture process".into()),
     };
-    let (status, out, err) = capture(&mut command, Input::None, Duration::from_secs(timeout))?;
+    let (status, out, err) = capture(&mut command, Input::None, Duration::from_secs(timeout)).map_err(|e| {
+        if build {
+            format!("image build of {}, {timeout} s allowed: {e}", args.last().map_or("", String::as_str))
+        } else {
+            e
+        }
+    })?;
     Ok(serde_json::json!({
         "Code": status.code().unwrap_or(-1), "Out": String::from_utf8_lossy(&out).trim(), "Err": String::from_utf8_lossy(&err).trim(),
     }))
