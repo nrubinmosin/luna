@@ -1058,6 +1058,40 @@ mod tests {
         unlink_dir(&link);
     }
 
+    /// What a power cut left of a ledger written without a flush: its
+    /// length, all zeros.
+    #[test]
+    fn a_ledger_of_zeros_is_taken_from_the_copy_kept_at_the_last_save() {
+        let f = Fixture::new("source-zeroed-ledger");
+        f.skill("review", "Review it.");
+        let lib = LibrarySettings { skills: skills(&["review"]), ..Default::default() };
+        assert_eq!(run(&f, &lib, true).written.len(), 3);
+        let good = fs::read(f.dirs.ledger()).unwrap();
+        assert_eq!(fs::read(f.dirs.kept_ledger()).unwrap(), good);
+        let zeros = vec![0; good.len()];
+        fs::write(f.dirs.ledger(), &zeros).unwrap();
+        // Looking changes nothing on disk.
+        assert!(run(&f, &lib, false).source_problem.is_none());
+        assert_eq!(fs::read(f.dirs.ledger()).unwrap(), zeros);
+        // The copies are known as Luna's, so a new text reaches them.
+        f.skill("review", "Review it well.");
+        let o = run(&f, &lib, true);
+        assert!(o.source_problem.is_none());
+        assert_eq!(o.written.len(), 3);
+        assert!(f.read(1, "skills/review/SKILL.md").contains("Review it well."));
+        assert_eq!(fs::read(f.dirs.unreadable_ledger()).unwrap(), zeros);
+        assert_eq!(fs::read(f.dirs.ledger()).unwrap(), fs::read(f.dirs.kept_ledger()).unwrap());
+        // A second time, with one set aside already.
+        fs::write(f.dirs.ledger(), "partial").unwrap();
+        assert!(run(&f, &lib, true).source_problem.is_none());
+        assert!(Ledger::parse(&fs::read(f.dirs.ledger()).unwrap()).is_ok());
+        assert_eq!(fs::read(f.dirs.unreadable_ledger()).unwrap(), zeros);
+        // Without a ledger and with none set aside, the copy makes none.
+        fs::remove_file(f.dirs.ledger()).unwrap();
+        fs::remove_file(f.dirs.unreadable_ledger()).unwrap();
+        assert!(Ledger::read(&f.dirs).unwrap().0.is_none());
+    }
+
     #[test]
     fn a_corrupt_ledger_is_quarantined_and_layout_stays_paused_until_it_is_restored() {
         let f = Fixture::new("source-corrupt-ledger");
@@ -1066,6 +1100,7 @@ mod tests {
         assert_eq!(run(&f, &lib, true).written.len(), 3);
         let good = fs::read(f.dirs.ledger()).unwrap();
         fs::write(f.dirs.ledger(), "partial").unwrap();
+        fs::remove_file(f.dirs.kept_ledger()).unwrap();
         assert!(run(&f, &lib, false).source_problem.is_some());
         assert!(!f.dirs.unreadable_ledger().exists());
         for _ in 0..2 {

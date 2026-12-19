@@ -645,7 +645,7 @@ fn save(
     let _time = crate::diagnostics::time("file-save", "settings");
     notice_legacy_choices(settings, seen, log).map_err(|e| format!("Could not log the old library folder instructions: {e}"))?;
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    crate::secret::write_private(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    crate::secret::write_private_synced(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
     settings.library.removed_folder_instructions.clear();
     Ok(())
 }

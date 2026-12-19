@@ -118,6 +118,7 @@ const OWN_NAMES: &[&str] = &[
     // passes.
     "library-folders",
     "library-state.json",
+    "library-state.json.kept",
     "library-state.json.unreadable",
     "library-state.json.lock",
     // As "handoffs" above.

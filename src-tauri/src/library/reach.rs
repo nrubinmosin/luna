@@ -366,11 +366,8 @@ fn put_back(dirs: &Dirs, before: Option<&[u8]>, moves: &[(PathBuf, PathBuf)]) ->
         }
     }
     let restored = match before {
-        Some(bytes) if stuck.is_empty() => crate::secret::write_private(&dirs.ledger(), bytes).map_err(|e| e.to_string()),
-        None if stuck.is_empty() => match std::fs::remove_file(dirs.ledger()) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        },
+        Some(bytes) if stuck.is_empty() => Ledger::store(dirs, bytes).map_err(|e| e.to_string()),
+        None if stuck.is_empty() => Ledger::forget(dirs).map_err(|e| e.to_string()),
         _ => {
             let mut ledger: Ledger = before.and_then(|b| Ledger::parse(b).ok()).unwrap_or_default();
             for (a, b) in &stuck {
@@ -859,6 +856,7 @@ mod tests {
         let mut f = Fixture::new("rename-bad-ledger");
         let mut lib = laid_for_a_rename(&f);
         std::fs::write(f.dirs.ledger(), "{ half").unwrap();
+        std::fs::remove_file(f.dirs.kept_ledger()).unwrap();
         let account = f.account(0);
         assert!(rename(&mut f, 0, "office", &mut lib, Ok(())).is_err());
         assert!(account.join("CLAUDE.md").is_file());

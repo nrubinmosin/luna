@@ -1268,9 +1268,10 @@ pub fn restrict(file: &std::fs::File) -> io::Result<()> {
 
 /// Writes `bytes` to `path` through `create_private` and a rename in the
 /// same folder: a reader sees the old file or the new one whole, and the new
-/// one is never readable by anyone else. Luna's state files in its data dir
-/// are written so, or through `open_private`. The temporary file's name is
-/// random, so nobody can have one ready for it.
+/// one is never readable by anyone else. What a run leaves for itself or can
+/// make again is written so; what must outlast a power cut goes through
+/// `write_private_synced`. The temporary file's name is random, so nobody
+/// can have one ready for it.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private_as(path, bytes, ".tmp")
 }
@@ -1285,7 +1286,8 @@ pub fn write_private_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<(
 /// `write_private`, on disk before it is in place: the new file is flushed
 /// before the rename and, on Unix, the folder after it, so a power cut
 /// leaves the old file or the new one whole, never the name on half a
-/// file. For a file that says what Luna runs (the managed CLI's `current`).
+/// file. For what Luna cannot make again: the settings, the helpers, the
+/// library's ledger, what it runs (the managed CLI's `current`).
 pub fn write_private_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     write_through(path, &path.with_file_name(format!("{name}.{}.tmp", random_hex(8))), bytes, true)?;

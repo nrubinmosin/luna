@@ -179,8 +179,12 @@ and the helper goes on as its parent's.
 | Helpers, their queues and ties | core | `<data>/helpers.json` |
 | What agents are owed by the person's chats, held sends, spawns under way, untold lines | core | `<data>/chat-ties.json` |
 | Spawn history | core | `<data>/agents.jsonl` |
-| Library ledger | core and window | `<data>/library-state.json` |
+| Library ledger | core and window | `<data>/library-state.json`, and its copy from the last save in `library-state.json.kept` |
 | Log | both | `<data>/luna.log` |
+
+The settings, the helpers, the chats' ties, the window's preferences and the
+library ledger are written through `secret::write_private_synced`: on disk
+before they are in place, so a power cut leaves the old file or the new one.
 
 The window and core add [incident diagnostics](diagnostics.md) to the log.
 

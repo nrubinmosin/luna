@@ -555,7 +555,15 @@ each command returns.
   the ledger is manually deleted, existing account entries carry no
   ownership marker, so Luna cannot distinguish them from foreign files
   and applies the same first-run rule.
-- When the ledger cannot be read or parsed, layout pauses. An acting pass
+- Every save of the ledger is flushed to disk before it is in place, then
+  written again as `library-state.json.kept` (`Ledger::store`). When the
+  ledger will not parse, or was set aside for that, the kept copy stands for
+  it, and an acting pass sets the bad one aside and writes the ledger anew. A
+  kept copy that cannot be written is removed: an older one could claim a
+  file that has become the person's. A ledger that cannot be opened is not
+  replaced by the copy, since it may be whole.
+- When the ledger cannot be read or parsed and no kept copy stands for it,
+  layout pauses. An acting pass
   tries to rename a bad plain ledger to `library-state.json.unreadable`,
   retaining its permissions and any earlier quarantine. Layout stays
   paused until a readable ledger is restored or the quarantine is moved

@@ -242,7 +242,7 @@ fn save_with(update: impl FnOnce(&mut SavedState)) -> bool {
     crate::agents::save_chats();
     let Ok(bytes) = serde_json::to_vec_pretty(&snapshot()) else { return false };
     let path = saved_file();
-    match last.publish(bytes, |bytes| crate::secret::write_private(&path, bytes)) {
+    match last.publish(bytes, |bytes| crate::secret::write_private_synced(&path, bytes)) {
         Ok(()) => true,
         Err(e) => {
             crate::log::warn("background", &format!("could not save the helpers to {}: {e}", path.display()));
