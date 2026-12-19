@@ -8,6 +8,33 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-19
+
+Docker Compose projects come up in environments again, and a power cut no
+longer costs Luna its settings or an environment its library record. After the
+update, press **Update** or **Refresh** on each environment in Settings: the
+Compose fixes reach it only then.
+
+### Fixed
+
+- A power cut no longer leaves Luna's settings, helpers, window preferences or
+  library record as a file of zeros. An environment could lose its library
+  record this way, and library changes then stopped reaching its accounts.
+- Luna keeps a second copy of the library record and goes on from it when the
+  first is damaged.
+- Backups of edits the library writes over, and unsaved drafts in the
+  editors, survive a power cut too.
+- Docker Compose works in environments again. Containers on a project's own
+  networks start, Compose's current version can create them, and a project
+  with many volumes no longer fails with "proxy busy".
+  A container created before the update that never started has to be
+  recreated, for example with `docker compose up --force-recreate`.
+- In an environment, `docker run` with a network or a named volume that does not
+  exist says so and how to create it. Docker used to report a missing image.
+- When an environment runs another version of Luna's core, its row in Settings
+  names the button that replaces it, **Update** or **Refresh**. It used to
+  ask for Refresh even when only Update was there.
+
 ## [0.30.1] - 2026-12-19
 
 "Shut down when done" now goes by what each chat's CLI says is running, so
@@ -2746,7 +2773,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.1...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.2...HEAD
+[0.30.2]: https://github.com/nrubinmosin/luna/compare/v0.30.1...v0.30.2
 [0.30.1]: https://github.com/nrubinmosin/luna/compare/v0.30.0...v0.30.1
 [0.30.0]: https://github.com/nrubinmosin/luna/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/nrubinmosin/luna/compare/v0.28.1...v0.29.0
