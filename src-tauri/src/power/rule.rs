@@ -326,10 +326,8 @@ pub fn tick(summary: &Summary, fresh: impl FnOnce() -> Summary) {
             Effect::Countdown { quiet_for_s } => {
                 let a = action.unwrap_or(Action::Log);
                 crate::log::warn("power", &format!("no session active for {quiet_for_s}s; {} in {}s", a.as_str(), COUNTDOWN_MS / 1000));
-                notify(
-                    &format!("Luna will {} the PC in a minute", verb(a)),
-                    "No session has been active for the whole quiet window. Click the power chip in Luna to cancel.",
-                );
+                let (title, body) = countdown_notice(a, dry());
+                notify(&title, body);
             }
             Effect::Due => {}
             Effect::Fire(a) => {

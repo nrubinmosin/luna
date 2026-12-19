@@ -12,6 +12,16 @@ pub fn notify(title: &str, body: &str) {
     send(None, title, body);
 }
 
+/// What tells of a countdown begun. A dry run's says first that the PC stays
+/// on: it shows on the desktop of whoever is using the PC.
+pub(super) fn countdown_notice(action: Action, dry: bool) -> (String, &'static str) {
+    if dry {
+        return ("Luna test: your PC stays on".into(), "A test build is checking its power rule. It only logs what it would do.");
+    }
+    let title = format!("Luna will {} the PC in a minute", verb(action));
+    (title, "No session has been active for the whole quiet window. Click the power chip in Luna to cancel.")
+}
+
 /// One about a chat, which a click on it opens.
 pub fn notify_chat(chat_id: &str, title: &str, body: &str) {
     send(Some(chat_id), title, body);
@@ -916,6 +926,16 @@ pub(super) mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test build's countdown is seen on the desktop in use, so it never
+    /// reads as the PC about to go down.
+    #[test]
+    fn a_dry_countdown_says_the_pc_stays_on() {
+        for action in [Action::Shutdown, Action::Restart, Action::Hibernate, Action::Sleep] {
+            assert_eq!(countdown_notice(action, true).0, "Luna test: your PC stays on");
+            assert_eq!(countdown_notice(action, false).0, format!("Luna will {} the PC in a minute", verb(action)));
+        }
+    }
 
     #[test]
     fn nothing_here_touches_the_machine_in_a_test() {
