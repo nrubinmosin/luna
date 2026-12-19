@@ -788,6 +788,7 @@ if ($Case -in 'EndToEnd', 'ProviderProbe') {
     $evidence.backend = if ($evidence.kernel -match 'WSL2') { 'WSL 2' } elseif ($evidence.kernel -match 'linuxkit') { 'Docker VMM' } else { 'unknown' }
     Record-Acceptance 'matchingTestArtifacts' $linuxFingerprint
 }
+$id = $null
 $imageId = $null
 $partialId = $null
 $fixtureName = "partial-$nonce$suffix"
