@@ -37,11 +37,15 @@ fn created(key: &str) -> (u16, Value) {
     (200, json!({"Id":key,"Image":clean_image().1["Id"]}))
 }
 pub(crate) fn fake(root: &Path, replies: Vec<(u16, Value)>) -> thread::JoinHandle<Vec<String>> {
+    let (count, mut replies) = (replies.len(), replies.into_iter());
+    answering(root, count, move |_| replies.next().unwrap())
+}
+/// An engine that answers `count` requests by what each one says.
+fn answering(root: &Path, count: usize, mut answer: impl FnMut(&str) -> (u16, Value) + Send + 'static) -> thread::JoinHandle<Vec<String>> {
     let listener = UnixListener::bind(root.join("engine")).unwrap();
     thread::spawn(move || {
-        replies
-            .into_iter()
-            .map(|(code, reply)| {
+        (0..count)
+            .map(|_| {
                 let (stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream);
                 let mut req = String::new();
@@ -52,6 +56,7 @@ pub(crate) fn fake(root: &Path, replies: Vec<(u16, Value)>) -> thread::JoinHandl
                 let mut body = vec![0; size];
                 reader.read_exact(&mut body).unwrap();
                 req.push_str(&String::from_utf8(body).unwrap());
+                let (code, reply) = answer(&req);
                 // The proxy discards an engine error immediately after the
                 // status line and headers. Its peer can close during the body.
                 if let Err(e) = super::wire::reply(reader.get_mut(), code, format!("{reply}\n").as_bytes()) {
@@ -347,13 +352,139 @@ fn host_policy() {
     ] {
         assert!(prepare(&p, field.clone()).is_err(), "{field}")
     }
-    for source in ["management", "exe", "state", "work", "ipc", "other", "", &"a".repeat(64)] {
+    // Refused by name alone: this proxy has no engine to ask.
+    let private = ["management", "exe", "state", "work", "ipc"].map(|source| (source, crate::proxy::VOLUME_TAKEN));
+    let (hex, invalid) = ("a".repeat(64), "invalid, reserved or ID-shaped name");
+    for (source, why) in private.into_iter().chain([("", invalid), (hex.as_str(), invalid), ("luna-env-x", invalid), ("a/b", invalid)]) {
         for host in [json!({"Binds":[format!("{source}:/t")]}), json!({"Mounts":[{"Type":"volume","Source":source,"Target":"/t"}]})] {
-            let refused = prepare(&p, host);
-            assert!(matches!(refused, Err(Error::Denied(crate::proxy::VOLUME_MISSING))), "{source:?}");
+            assert!(matches!(prepare(&p, host), Err(Error::Denied(refused)) if refused == why), "{source:?}");
         }
     }
     assert!(prepare(&p, json!({"SecurityOpt":["no-new-privileges"]})).unwrap().1.is_empty())
+}
+
+#[test]
+fn a_tmpfs_carries_only_its_size_owner_and_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    for options in ["", "size=64m", "rw,noexec,nosuid,nodev,size=50%", "ro,exec,mode=1777,uid=1000,gid=1000,nr_inodes=10k"] {
+        let (sent, risks) = prepare(&p, json!({"Tmpfs":{"/data":options}})).unwrap();
+        assert!(risks.is_empty());
+        assert_eq!(sent["HostConfig"]["Tmpfs"], json!({"/data":options}));
+    }
+    for options in ["suid", "dev", "size=", "size=1t", "size=-1", "mode=888", "mode=17777", "uid=root", "mpol=bind:0", "shared", "rw,", " "]
+    {
+        assert!(matches!(prepare(&p, json!({"Tmpfs":{"/data":options}})), Err(Error::Denied(model::TMPFS_OPTION))), "{options:?}");
+    }
+    for target in ["/", "data", "/a/../b", "/a//b"] {
+        assert!(prepare(&p, json!({"Tmpfs":{target:""}})).is_err(), "{target}");
+    }
+
+    let mount = |extra: Value| {
+        let mut mount = json!({"Type":"tmpfs","Target":"/data"});
+        mount.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"Mounts":[mount]})
+    };
+    for extra in [json!({}), json!({"ReadOnly":true}), json!({"TmpfsOptions":{"SizeBytes":67108864,"Mode":0o1777}})] {
+        let (sent, risks) = prepare(&p, mount(extra.clone())).unwrap();
+        assert!(risks.is_empty());
+        assert_eq!(sent["HostConfig"]["Mounts"], mount(extra)["Mounts"]);
+    }
+    for extra in [
+        json!({"Source":"v"}),
+        json!({"TmpfsOptions":{"SizeBytes":-1}}),
+        json!({"TmpfsOptions":{"Mode":0o10000}}),
+        json!({"TmpfsOptions":{"Options":[["suid"]]}}),
+        json!({"BindOptions":{}}),
+        json!({"VolumeOptions":{}}),
+        json!({"Type":"volume","Source":"v","TmpfsOptions":{}}),
+        json!({"Type":"bind","Source":"/guest/work/x","TmpfsOptions":{}}),
+    ] {
+        assert!(prepare(&p, mount(extra.clone())).is_err(), "{extra}");
+    }
+}
+
+#[test]
+fn a_refusal_names_only_the_settings_behind_it() {
+    let root = tempfile::tempdir().unwrap();
+    // The Docker CLI sends an empty LogConfig with every create.
+    let host = json!({"LogConfig":{"Type":"","Config":{}},"Isolation":"default","Sysctls":{"key":"value"}});
+    let Err(Error::Refusal(why)) = prepare(&proxy(root.path()), host) else { panic!() };
+    assert!(why.contains("(Sysctls)"), "{why}");
+}
+
+#[test]
+fn a_mount_of_a_free_volume_name_creates_the_volume_first() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let key = "a".repeat(64);
+    let reply = created(&key);
+    // Both checks look each mount up, and each creation its volume.
+    let engine = answering(root.path(), 13, move |req| {
+        let body = req.split_once("\r\n\r\n").unwrap().1;
+        match req.split(' ').take(2).collect::<Vec<_>>()[..] {
+            ["GET", path] if path.starts_with("/v1.45/volumes/") => (404, Value::Null),
+            ["GET", path] if path.starts_with("/v1.45/images/") => clean_image(),
+            ["GET", _] => reply.clone(),
+            ["POST", "/v1.45/volumes/create"] => {
+                let mut volume = serde_json::from_str::<Value>(body).unwrap();
+                volume["Driver"] = "local".into();
+                (201, volume)
+            }
+            _ => (201, json!({"Id":reply.1["Id"]})),
+        }
+    });
+    let create =
+        json!({"Image":"i","HostConfig":{"Binds":["one:/a","one:/b:ro"],"Mounts":[{"Type":"volume","Source":"two","Target":"/c"}]}});
+    let answer = run(&p, "POST", "/containers/create", create.to_string().as_bytes());
+    assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+    let receipts: Value = serde_json::from_slice(&std::fs::read(root.path().join("receipts.json")).unwrap()).unwrap();
+    let sent = engine.join().unwrap();
+    let posted = sent
+        .iter()
+        .filter(|req| req.starts_with("POST "))
+        .map(|req| serde_json::from_str::<Value>(req.split_once("\r\n\r\n").unwrap().1).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(posted.len(), 3);
+    for (volume, name) in posted.iter().zip(["one", "two"]) {
+        assert_eq!(volume["Name"], name);
+        assert_eq!(volume["Labels"][OWNER], "guest");
+        assert_eq!(volume["Labels"]["io.github.nrubinmosin.luna.receipt"], receipts["volumes"][name]);
+    }
+    assert_eq!(posted[2]["Image"], "i");
+}
+
+#[test]
+fn a_mount_never_takes_a_volume_held_outside_the_environment() {
+    let foreign = || (200, json!({"Name":"v","Driver":"local","Labels":null}));
+    let free = || (404, Value::Null);
+    let forged = || (200, json!({"Name":"v","Driver":"local","Labels":{OWNER:"guest"}}));
+    for replies in [
+        vec![foreign()],
+        vec![forged()],
+        // Taken while the image is inspected, before the volume is created,
+        // and between that check and the creation.
+        vec![free(), clean_image(), foreign()],
+        vec![free(), clean_image(), free(), foreign()],
+        vec![free(), clean_image(), free(), free(), (201, foreign().1)],
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let engine = fake(root.path(), replies);
+        let p = proxy(root.path());
+        let answer = run(&p, "POST", "/containers/create", br#"{"Image":"i","HostConfig":{"Binds":["v:/data"]}}"#);
+        assert!(answer.starts_with("HTTP/1.1 403") && answer.contains(crate::proxy::VOLUME_TAKEN), "{answer}");
+        assert!(engine.join().unwrap().iter().all(|req| !req.contains("/containers/create")));
+        assert!(!std::fs::read_to_string(root.path().join("receipts.json")).unwrap_or_default().contains(r#""v""#));
+    }
+}
+
+#[test]
+fn a_request_without_approval_leaves_no_volume_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let engine = fake(root.path(), vec![(404, Value::Null)]);
+    let body = br#"{"Image":"i","HostConfig":{"Privileged":true,"Binds":["v:/data"]}}"#;
+    assert!(run(&proxy(root.path()), "POST", "/containers/create", body).starts_with("HTTP/1.1 403"));
+    assert!(engine.join().unwrap()[0].starts_with("GET /v1.45/volumes/v "));
 }
 
 #[test]
@@ -1610,7 +1741,6 @@ fn creation_limits_and_private_roots() {
         json!({"Ulimits":[{"Name":"nofile","Soft":1,"Hard":65537}]}),
         json!({"Ulimits":[{"Name":"nofile","Soft":-1,"Hard":1}]}),
         json!({"Ulimits":[{"Name":"nofile","Soft":2,"Hard":1}]}),
-        json!({"Tmpfs":{"/tmp":"rw"}}),
         json!({"Cgroup":"x"}),
         json!({"ContainerIDFile":"x"}),
         json!({"Isolation":"x"}),

@@ -54,7 +54,7 @@ fn now() -> u64 {
 }
 const MAX_PENDING: usize = 1024;
 const STAMP: &str = host_bind::STAMP;
-pub const VOLUME_MISSING: &str = "named volume is missing or not owned by this environment";
+pub const VOLUME_TAKEN: &str = "the volume name is taken outside this environment";
 pub const NETWORK_MISSING: &str = "network is missing or not available to this environment";
 pub const NETWORK_UNPINNED: &str = "the container has no recorded ID for one of its networks; recreate the container";
 const NETWORK_TARGET_MISSING: &str = "container network target is missing or not owned by this environment";
@@ -269,6 +269,54 @@ impl Proxy {
     }
     pub fn volume(&self, key: &str, r: &Receipts) -> Result<()> {
         if self.check_volume(key, r)? { Ok(()) } else { not_found() }
+    }
+    /// A mount may name a volume of this environment or a free name, whose
+    /// volume is created with the container. A name held elsewhere is refused.
+    pub fn check_mounted_volume(&self, key: &str, r: &Receipts) -> Result<()> {
+        name(key)?;
+        if self.reserved(key) {
+            return deny(VOLUME_TAKEN);
+        }
+        match self.get(&format!("/volumes/{key}")) {
+            Ok(v) if v["Name"] == key && self.volume_owned(&v, r) => Ok(()),
+            Ok(_) => deny(VOLUME_TAKEN),
+            Err(Error::Missing) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    fn create_volume(&self, mut v: model::Volume, r: &mut Receipts) -> Result<(u16, Value)> {
+        v.check(self)?;
+        let key = v.Name.clone().unwrap();
+        match self.get(&format!("/volumes/{key}")) {
+            Ok(existing) if self.volume_owned(&existing, r) => return Ok((201, existing)),
+            Ok(_) => return Ok((409, Value::Null)),
+            Err(Error::Missing) => (),
+            Err(e) => return Err(e),
+        }
+        let stamp = format!("{:032x}", super::control::random()?);
+        v.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
+        let result = Response::json(&self.engine, "POST", "/volumes/create", &serde_json::to_value(v)?)?;
+        if result.0 == 201 {
+            // The engine answers with a volume another client made meanwhile.
+            if result.1["Name"] != key || result.1["Labels"][STAMP] != stamp || !owned(&result.1, &r.environment) {
+                return Ok((409, Value::Null));
+            }
+            r.volumes.insert(key, stamp);
+            self.save(r)?;
+        }
+        Ok(result)
+    }
+    /// The engine would create a missing volume without our labels, so do it
+    /// here, as the last step before the container's own create.
+    fn create_volumes(&self, create: &model::Create, r: &mut Receipts) -> Result<()> {
+        for key in create.volumes().into_iter().filter(|key| !self.reserved(key)) {
+            match self.create_volume(model::Volume { Name: Some(key.into()), ..Default::default() }, r)?.0 {
+                201 => (),
+                409 => return deny(VOLUME_TAKEN),
+                _ => return Err(Error::Engine),
+            }
+        }
+        Ok(())
     }
     fn check_volume_removal(&self) -> Result<()> {
         // On a manager, even an unforced delete can fall back to a Swarm volume after a local miss.
@@ -560,7 +608,6 @@ impl Proxy {
     fn create(&self, client: &Reader, req: &Request) -> Result<(u16, Value)> {
         let mut r = self.receipts.lock().unwrap();
         let mut risks = Vec::new();
-        let mut volume = None;
         let mut exec = None;
         let mut privileged_exec = false;
         let mut path = req.path.clone();
@@ -591,19 +638,7 @@ impl Proxy {
             }
             "/volumes/create" => {
                 req.check(&[], true, false)?;
-                let mut v: model::Volume = parse(&req.body)?;
-                v.check(self)?;
-                let key = v.Name.clone().unwrap();
-                match self.get(&format!("/volumes/{key}")) {
-                    Ok(existing) if self.volume_owned(&existing, &r) => return Ok((201, existing)),
-                    Ok(_) => return Ok((409, Value::Null)),
-                    Err(Error::Missing) => (),
-                    Err(e) => return Err(e),
-                }
-                let stamp = format!("{:032x}", super::control::random()?);
-                v.Labels.as_mut().unwrap().insert(STAMP.into(), stamp.clone());
-                volume = Some((key, stamp));
-                serde_json::to_value(v)?
+                return self.create_volume(parse(&req.body)?, &mut r);
             }
             "/networks/create" => {
                 req.check(&[], true, false)?;
@@ -730,6 +765,7 @@ impl Proxy {
             prepared.publish_all_ports(image_ports)?;
             if sources.is_empty() && foreign.is_empty() {
                 prepared.materialize(self)?;
+                self.create_volumes(&prepared, &mut r)?;
             }
             body = serde_json::to_value(prepared)?;
             r.check_binds(&sources)?;
@@ -775,7 +811,8 @@ impl Proxy {
                 if networks != foreign || serde_json::to_value(&prepared)? != body {
                     return deny("request changed during host access checks");
                 }
-                prepared.materialize(self)
+                prepared.materialize(self)?;
+                self.create_volumes(&prepared, &mut r)
             });
             if let Err(why) = ready {
                 r.cancel_pending(&stamp);
@@ -832,12 +869,7 @@ impl Proxy {
             return Ok(result);
         }
         if result.0 == 201 {
-            if let Some((key, stamp)) = volume {
-                if result.1["Name"] != key || result.1["Labels"][STAMP] != stamp || !owned(&result.1, &r.environment) {
-                    return Ok((409, Value::Null));
-                }
-                r.volumes.insert(key, stamp);
-            } else if let Some(key) = exec {
+            if let Some(key) = exec {
                 let exec_id = id(&result.1)?;
                 r.exec_at.insert(exec_id.clone(), now());
                 r.execs.insert(exec_id, key);
