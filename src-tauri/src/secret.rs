@@ -1287,10 +1287,15 @@ pub fn write_private_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<(
 /// before the rename and, on Unix, the folder after it, so a power cut
 /// leaves the old file or the new one whole, never the name on half a
 /// file. For what Luna cannot make again: the settings, the helpers, the
-/// library's ledger, what it runs (the managed CLI's `current`).
+/// library's ledger, an editor's draft, what it runs (the managed CLI's `current`).
 pub fn write_private_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_synced_as(path, bytes, ".tmp")
+}
+
+/// `write_private_synced` with `write_private_as`'s temporary name.
+pub fn write_private_synced_as(path: &Path, bytes: &[u8], suffix: &str) -> io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    write_through(path, &path.with_file_name(format!("{name}.{}.tmp", random_hex(8))), bytes, true)?;
+    write_through(path, &path.with_file_name(format!("{name}.{}{suffix}", random_hex(8))), bytes, true)?;
     match path.parent() {
         Some(dir) => sync_dir(dir),
         None => Ok(()),

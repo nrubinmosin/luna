@@ -556,12 +556,13 @@ each command returns.
   ownership marker, so Luna cannot distinguish them from foreign files
   and applies the same first-run rule.
 - Every save of the ledger is flushed to disk before it is in place, then
-  written again as `library-state.json.kept` (`Ledger::store`). When the
-  ledger will not parse, or was set aside for that, the kept copy stands for
-  it, and an acting pass sets the bad one aside and writes the ledger anew. A
-  kept copy that cannot be written is removed: an older one could claim a
-  file that has become the person's. A ledger that cannot be opened is not
-  replaced by the copy, since it may be whole.
+  written again as `library-state.json.kept` (`Ledger::store`). A ledger
+  that is there and will not parse is taken from that copy, which the next
+  save writes over it, but only if the copy was written no earlier than the
+  ledger (by the files' times). An older one is of a ledger an earlier Luna
+  or a person has changed since, and could claim a file that is the person's
+  by now. A ledger that cannot be opened may be whole, and a missing one is
+  none: the copy stands for neither.
 - When the ledger cannot be read or parsed and no kept copy stands for it,
   layout pauses. An acting pass
   tries to rename a bad plain ledger to `library-state.json.unreadable`,
@@ -679,7 +680,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | --- | --- |
 | A file held open mid-save | that unit is `failed` for the pass; copies stay |
 | Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and Library shows the source path and problem |
-| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read | layout pauses. Library reports the problem or offers **Confirm removal** when all copies of a kind would go |
+| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read and no copy kept at its own save stands for it | layout pauses. Library reports the problem or offers **Confirm removal** when all copies of a kind would go |
 | A copy of Luna's edited in place (by hand or a model) | backed up, then the library's written over it at the next acting pass, logged; the edit is in `library-backups/` for 30 days |
 | Account instructions edited in place, then no longer wanted there | kept as the person's, ownership note dropped, logged once |
 | A skill copy edited in place, then no longer wanted there | backed up, then taken out, logged |

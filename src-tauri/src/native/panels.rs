@@ -317,7 +317,7 @@ fn write_draft(path: &Path, draft: &Option<Draft>) -> Result<(), String> {
     match draft {
         Some(d) => {
             let json = serde_json::to_vec(d).map_err(|e| e.to_string())?;
-            crate::secret::write_private(path, &json).map_err(|e| format!("cannot keep the editor's draft: {e}"))
+            crate::secret::write_private_synced(path, &json).map_err(|e| format!("cannot keep the editor's draft: {e}"))
         }
         None => match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot forget the editor's draft: {e}")),

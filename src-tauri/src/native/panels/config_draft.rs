@@ -172,7 +172,7 @@ fn account_key(provider: crate::provider::Provider, path: &str, id: &str) -> Str
 fn write(path: &Path, draft: &Option<Draft>) -> Result<(), String> {
     let result = if let Some(draft) = draft {
         let bytes = serde_json::to_vec(draft).map_err(|e| e.to_string())?;
-        crate::secret::write_private(path, &bytes)
+        crate::secret::write_private_synced(path, &bytes)
     } else {
         match std::fs::remove_file(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
