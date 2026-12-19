@@ -465,15 +465,15 @@ impl Connection {
                 Ok(Value::Null)
             }
             Operation::Lifecycle { action, request } => {
-                let kind = if action == Action::Start { Kind::Start } else { Kind::Immediate };
-                let notice = maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
-                    // A queued request cannot begin after its window has
-                    // disconnected. Once begun, List sees the busy target.
-                    if self.closed.load(Ordering::Acquire) {
-                        return Err(CHANGED.into());
-                    }
-                    lifecycle::run(target, action, &request, progress)
-                })?;
+                let notice =
+                    maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, Kind::of(action), |target, progress| {
+                        // A queued request cannot begin after its window has
+                        // disconnected. Once begun, List sees the busy target.
+                        if self.closed.load(Ordering::Acquire) {
+                            return Err(CHANGED.into());
+                        }
+                        lifecycle::run(target, action, &request, progress)
+                    })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
@@ -540,6 +540,16 @@ enum Kind<'a> {
     Replacement { wait: std::time::Duration, abandoned: &'a dyn Fn() -> bool },
 }
 
+impl Kind<'_> {
+    fn of(action: Action) -> Self {
+        if action == Action::Start {
+            Self::Start
+        } else {
+            Self::Immediate
+        }
+    }
+}
+
 /// Retries the whole open, so no target lock is held between tries. Once
 /// abandoned during the wait, nothing is replaced.
 fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Result<Target, String> {
@@ -592,7 +602,8 @@ fn maintain<T>(
                 state.busy = false;
                 state.progress = None;
             }
-            if self.returning {
+            // A failure also ends the quiet an earlier operation left.
+            if self.returning || !self.succeeded.get() {
                 super::monitor::returned(self.id, self.succeeded.get());
             }
         }
@@ -1082,7 +1093,7 @@ mod tests {
         let id = entry.record.id.clone();
         drop(Target::insert(root.path(), entry).unwrap());
         let replacement = || Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
-        for kind in [replacement as fn() -> Kind<'static>, || Kind::Start] {
+        for kind in [replacement as fn() -> Kind<'static>, || Kind::of(Action::Start)] {
             let run = |outcome: Result<(), String>| {
                 maintain(root.path(), &id, 1, kind(), |_, _| {
                     assert!(super::super::monitor::hushed(&id));
@@ -1093,7 +1104,9 @@ mod tests {
             assert!(!super::super::monitor::hushed(&id));
             run(Ok(())).unwrap();
             assert!(super::super::monitor::hushed(&id));
-            super::super::monitor::returned(&id, false);
+            // A Stop that fails in that minute leaves nothing hidden.
+            maintain(root.path(), &id, 1, Kind::of(Action::Stop), |_, _| Err::<(), _>("failed".into())).unwrap_err();
+            assert!(!super::super::monitor::hushed(&id));
         }
         maintain(root.path(), &id, 1, Kind::Immediate, |_, _| {
             assert!(!super::super::monitor::hushed(&id));

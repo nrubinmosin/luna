@@ -41,14 +41,34 @@ impl Workspace {
     }
 }
 
+/// What an operation does to the guest's link on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    /// Nothing: a link that breaks meanwhile is told of.
+    None,
+    Shutdown,
+    /// Update, Refresh, Recover: it breaks, and the guest comes back by itself.
+    Replaced,
+    /// The guest comes up by itself, and may fail to answer at first.
+    Started,
+}
+
+impl Effect {
+    fn of(action: Action) -> Self {
+        match action {
+            Action::Stop | Action::Remove => Self::Shutdown,
+            Action::Start => Self::Started,
+            _ => Self::None,
+        }
+    }
+
+    fn returns(self) -> bool {
+        matches!(self, Self::Replaced | Self::Started)
+    }
+}
+
 enum Maintenance {
-    /// A replacement (Update, Refresh, Recover) breaks the link on purpose,
-    /// as a shutdown does, but the guest comes back by itself. A Start
-    /// counts as one: its first attempts to connect may fail too.
-    Running {
-        expected_shutdown: bool,
-        replacing: bool,
-    },
+    Running(Effect),
     // The coordinator may have deleted the registration before losing
     // the reply. Keep the writer and UI sealed until a fresh List.
     ConfirmingRemoval(Vec<oneshot::Sender<()>>),
@@ -81,16 +101,16 @@ fn links() -> std::sync::MutexGuard<'static, Links> {
 }
 
 fn expected_shutdown(all: &Links, id: &EnvironmentId) -> bool {
-    matches!(all.busy.get(id), Some(Maintenance::Running { expected_shutdown: true, .. }))
+    matches!(all.busy.get(id), Some(Maintenance::Running(Effect::Shutdown)))
 }
 
-/// A replacement hides every state but `up` while it runs. After it
+/// A replacement or a Start hides every state but `up` while it runs. After it
 /// succeeded only a failed connection is hidden: a core of another build
 /// found then is news.
 fn replacement_quiet(all: &Links, id: &EnvironmentId, state: &str) -> bool {
     state != "up"
         && match all.busy.get(id) {
-            Some(Maintenance::Running { replacing: true, .. }) => true,
+            Some(Maintenance::Running(effect)) if effect.returns() => true,
             _ => state == "down" && all.settling.get(id).is_some_and(|end| Instant::now() < *end),
         }
 }
@@ -104,16 +124,17 @@ fn publish_guest_state(all: &Links, target: &Target, payload: &Value) -> bool {
 /// shows as connecting before its real state is told.
 const SETTLE: Duration = Duration::from_secs(60);
 
-/// The replacement succeeded: its old link is gone, or was before it began,
+/// The operation succeeded: its old link is gone, or was before it began,
 /// and the new one is not up yet. Say so without an error, and hold back
 /// failed attempts until `end`.
-fn settle_replacement(all: &mut Links, id: &EnvironmentId, old: Option<&Arc<GuestLink>>, grace: Duration) -> Instant {
+fn settle(all: &mut Links, id: &EnvironmentId, effect: Effect, old: Option<&Arc<GuestLink>>, grace: Duration) -> Instant {
     let end = Instant::now() + grace;
     all.settling.insert(id.clone(), end);
     if let Some(w) = all.workspaces.get_mut(id) {
         let broken = match &w.link {
             Some(link) => old.is_some_and(|old| Arc::ptr_eq(link, old)),
-            None => w.offline.state == "down",
+            // A stopped environment stays stopped through an Update.
+            None => w.offline.state == "down" || effect == Effect::Started && w.offline.state == "stopped",
         };
         if broken {
             // Counted on from the link itself: the window drops a state whose
@@ -171,9 +192,7 @@ fn expected_shutdown_mutes_only_its_target_until_the_outcome() {
     for (action, muted) in [(Action::Stop, true), (Action::Remove, true), (Action::Start, true), (Action::Forget, false)] {
         let mut all = Links::default();
         assert!(publish_guest_state(&all, &target, &down));
-        let (expected_shutdown, replacing) = expected(action);
-        assert!(!(expected_shutdown && replacing), "a guest shut down does not come back by itself");
-        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown, replacing });
+        all.busy.insert(id.clone(), Maintenance::Running(Effect::of(action)));
         assert_eq!(publish_guest_state(&all, &target, &down), !muted);
         assert!(publish_guest_state(&all, &other, &down));
         assert!(publish_guest_state(&all, &target, &json!({"state":"up"})));
@@ -195,7 +214,7 @@ fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_ove
     w.link = Some(old.clone());
     all.workspaces.insert(id.clone(), w);
     // While it runs, nothing but up is shown, for its environment only.
-    all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown: false, replacing: true });
+    all.busy.insert(id.clone(), Maintenance::Running(Effect::Replaced));
     for hidden in ["down", "mismatch", "starting"] {
         assert!(!publish_guest_state(&all, &target, &state(hidden)), "{hidden}");
         assert!(publish_guest_state(&all, &other, &state(hidden)), "{hidden}");
@@ -209,7 +228,7 @@ fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_ove
     all.workspaces.get_mut(&id).unwrap().link = Some(old.clone());
     // After a success it shows as connecting, without an error.
     all.busy.remove(&id);
-    let end = settle_replacement(&mut all, &id, Some(&old), Duration::from_secs(60));
+    let end = settle(&mut all, &id, Effect::Replaced, Some(&old), Duration::from_secs(60));
     let connecting = all.workspaces[&id].state();
     assert_eq!((connecting.state, connecting.error), ("starting", None));
     assert!(all.workspaces[&id].link.is_none());
@@ -226,17 +245,17 @@ fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_ove
     assert_eq!((told.state, told.error.as_deref()), ("down", Some("lost")));
     assert!(publish_guest_state(&all, &target, &state("down")));
     // Docker says nothing of the guest all that time, so no new link starts.
-    let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
+    let end = settle(&mut all, &id, Effect::Replaced, None, Duration::ZERO);
     assert_eq!((all.workspaces[&id].state().state, all.workspaces[&id].state().revision), ("starting", 10));
     let told = expire_settling(&mut all, &id, end).unwrap();
     assert_eq!((told.state, told.error.is_some(), told.revision), ("down", true, 11));
-    let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
+    let end = settle(&mut all, &id, Effect::Replaced, None, Duration::ZERO);
     all.workspaces.get_mut(&id).unwrap().offline = LinkState { state: "up", ..Default::default() };
     assert!(expire_settling(&mut all, &id, end).is_none());
 }
 
 #[test]
-fn a_successful_replacement_says_connecting_over_whatever_the_window_showed() {
+fn a_guest_coming_back_says_connecting_over_whatever_the_window_showed() {
     let native_link = corelink::test_link::TestLink::new();
     let (inbox, _rx) = luna_window::mailbox();
     // The link had reconnected before, so its revision is far ahead.
@@ -246,10 +265,13 @@ fn a_successful_replacement_says_connecting_over_whatever_the_window_showed() {
         GuestLink::for_attachment(id.clone(), attachment, 9, false)
     };
     let needs_recovery = LinkState { state: "down", error: Some("Needs recovery in Settings.".into()), revision: 4, ..Default::default() };
-    let stopped = LinkState { state: "stopped", revision: 4, ..Default::default() };
-    for (link, offline, expected) in
-        [(true, LinkState::default(), ("starting", 10)), (false, needs_recovery, ("starting", 5)), (false, stopped, ("stopped", 4))]
-    {
+    let stopped = || LinkState { state: "stopped", error: Some("Start the environment.".into()), revision: 4, ..Default::default() };
+    for (effect, link, offline, expected) in [
+        (Effect::Replaced, true, LinkState::default(), ("starting", 10)),
+        (Effect::Replaced, false, needs_recovery, ("starting", 5)),
+        (Effect::Replaced, false, stopped(), ("stopped", 4)),
+        (Effect::of(Action::Start), false, stopped(), ("starting", 5)),
+    ] {
         native_link.connect(None);
         let revision = native().revision.unwrap();
         let id = id();
@@ -259,7 +281,7 @@ fn a_successful_replacement_says_connecting_over_whatever_the_window_showed() {
         links().workspaces.insert(id.clone(), w);
         // The listing after it is refused at once by a core of another
         // release; the state is told before.
-        let _ = maintain(revision, revision, id.clone(), false, false, true, || Ok(Value::Null));
+        let _ = maintain(revision, revision, id.clone(), false, effect, || Ok(Value::Null));
         let mut all = links();
         let now = all.workspaces.remove(&id).unwrap().state();
         assert_eq!((now.state, now.revision), expected);
@@ -274,7 +296,7 @@ fn a_replacement_that_ends_before_its_grace_is_over_shows_the_real_state_again()
     let target = Target::Docker(id.clone());
     let down = json!({"state":"down","error":"Unable to verify guest control"});
     let mut all = Links::default();
-    let end = settle_replacement(&mut all, &id, None, Duration::from_secs(60));
+    let end = settle(&mut all, &id, Effect::Replaced, None, Duration::from_secs(60));
     assert!(!publish_guest_state(&all, &target, &down));
     // A second replacement starts over; an operation that fails settles nothing.
     all.settling.remove(&id);
@@ -283,7 +305,7 @@ fn a_replacement_that_ends_before_its_grace_is_over_shows_the_real_state_again()
     let link = corelink::test_link::TestLink::new();
     link.connect(None);
     let revision = native().revision.unwrap();
-    let result = maintain(revision, revision, id.clone(), false, false, true, || {
+    let result = maintain(revision, revision, id.clone(), false, Effect::Replaced, || {
         assert!(!publish_guest_state(&links(), &target, &down));
         Err("refused".into())
     });
@@ -782,7 +804,7 @@ fn refused_removal_preserves_the_reader_and_acknowledged_chat_list() {
     workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
     let target = Target::Docker(id.clone());
     let down = json!({"state":"down","error":"Unable to verify guest control"});
-    let result = maintain(revision, revision, id.clone(), true, true, false, || {
+    let result = maintain(revision, revision, id.clone(), true, Effect::Shutdown, || {
         assert!(!publish_guest_state(&links(), &target, &down));
         Err("busy".into())
     });
@@ -804,7 +826,7 @@ fn refused_stop_releases_disconnect_muting() {
     let target = Target::Docker(id.clone());
     let down = json!({"state":"down"});
     assert!(publish_guest_state(&links(), &target, &down));
-    let result = maintain(revision, revision, id, false, true, false, || {
+    let result = maintain(revision, revision, id, false, Effect::Shutdown, || {
         assert!(!publish_guest_state(&links(), &target, &down));
         Err("busy".into())
     });
@@ -828,7 +850,7 @@ fn lost_removal_reply_waits_for_a_fresh_registry_before_thawing_or_retiring() {
         links().workspaces.insert(id.clone(), w);
         workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
         let stale = links().changes;
-        let result = maintain(revision, revision, id.clone(), true, true, false, || {
+        let result = maintain(revision, revision, id.clone(), true, Effect::Shutdown, || {
             native_link.lose();
             Err("reply lost".into())
         });
@@ -1097,23 +1119,21 @@ fn refresh_offer(row: &mut Value, offer: Result<Value, String>) {
 
 fn update_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
-    maintain(generation, request.expected_revision, request.id.clone(), false, false, true, || coordinate(Operation::Update { request }))
+    maintain(generation, request.expected_revision, request.id.clone(), false, Effect::Replaced, || {
+        coordinate(Operation::Update { request })
+    })
 }
 
 fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
-    maintain(generation, request.expected_revision, request.id.clone(), false, false, true, || coordinate(Operation::Recover { request }))
-}
-
-/// What an action does to the guest's link on purpose, as
-/// `Maintenance::Running` says it.
-fn expected(action: Action) -> (bool, bool) {
-    (matches!(action, Action::Stop | Action::Remove), action == Action::Start)
+    maintain(generation, request.expected_revision, request.id.clone(), false, Effect::Replaced, || {
+        coordinate(Operation::Recover { request })
+    })
 }
 
 fn lifecycle_for(generation: u64, mut args: Value, action: Action) -> Result<Value, String> {
-    let (shutdown, returning) = expected(action);
-    let workspace_error: Option<String> = if shutdown {
+    let effect = Effect::of(action);
+    let workspace_error: Option<String> = if effect == Effect::Shutdown {
         serde_json::from_value(args.as_object_mut().and_then(|args| args.remove("workspaceError")).unwrap_or_default())
             .map_err(|_| "Invalid workspace save error.")?
     } else {
@@ -1125,15 +1145,9 @@ fn lifecycle_for(generation: u64, mut args: Value, action: Action) -> Result<Val
         if let Some(why) = workspace_error {
             return Err(why.chars().take(500).collect());
         }
-        maintain(
-            generation,
-            request.expected_revision,
-            id.clone(),
-            matches!(action, Action::Remove | Action::Forget),
-            shutdown,
-            returning,
-            || coordinate(Operation::Lifecycle { action, request }),
-        )
+        maintain(generation, request.expected_revision, id.clone(), matches!(action, Action::Remove | Action::Forget), effect, || {
+            coordinate(Operation::Lifecycle { action, request })
+        })
     })
 }
 
@@ -1142,11 +1156,11 @@ fn maintain(
     expected_revision: u64,
     id: EnvironmentId,
     removing: bool,
-    expected_shutdown: bool,
-    replacing: bool,
+    effect: Effect,
     run: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
     let inbox = INBOX.get();
+    let expected_shutdown = effect == Effect::Shutdown;
     let before = {
         let mut all = links();
         if expected_revision != generation || native().revision != Some(generation) {
@@ -1155,7 +1169,7 @@ fn maintain(
         if all.busy.contains_key(&id) {
             return Err("The environment is under maintenance.".into());
         }
-        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown, replacing });
+        all.busy.insert(id.clone(), Maintenance::Running(effect));
         all.settling.remove(&id);
         all.changes += 1;
         all.workspaces.get(&id).and_then(|w| w.link.clone())
@@ -1182,8 +1196,8 @@ fn maintain(
             if let Some(inbox) = inbox {
                 inbox.removed(Target::Docker(id.clone()));
             }
-        } else if result.is_ok() && replacing {
-            settle_end = Some(settle_replacement(&mut all, &id, before.as_ref(), SETTLE));
+        } else if result.is_ok() && effect.returns() {
+            settle_end = Some(settle(&mut all, &id, effect, before.as_ref(), SETTLE));
             if let (Some(inbox), Some(w)) = (inbox, all.workspaces.get(&id)) {
                 announce(inbox, &id, w);
             }
@@ -1201,7 +1215,7 @@ fn maintain(
                     }
                 }
             }
-        } else if let (true, Some(inbox), Some(w)) = (expected_shutdown || replacing, inbox, all.workspaces.get(&id)) {
+        } else if let (true, Some(inbox), Some(w)) = (effect != Effect::None, inbox, all.workspaces.get(&id)) {
             announce(inbox, &id, w);
         }
     }
@@ -1260,7 +1274,7 @@ fn attach_for(generation: u64, args: Value) -> Result<Value, String> {
     }
     let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment attachment: {e}"))?;
     let inbox = INBOX.get().ok_or("The window is closed.")?;
-    maintain(generation, expected_revision, id.clone(), false, false, false, || {
+    maintain(generation, expected_revision, id.clone(), false, Effect::None, || {
         let rows = list(Value::Null)?;
         let rows = rows["environments"].as_array().ok_or("Invalid environment registry.")?;
         let name = rows

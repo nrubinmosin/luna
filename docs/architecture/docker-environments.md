@@ -543,19 +543,21 @@ between tries, and stops for a Quit or when the requesting window's
 connection has closed. Stop, Remove and Start still refuse at once, and the
 request is checked against the record read after the wait. A Start is
 muted the same way, since the guest's core takes a moment to answer. While
-a replacement or a Start runs, the native window publishes no guest state but `up` for that target (the
-`replacing` flag of the busy entry). After it succeeds the target shows
-as starting with no error, and for 60 seconds the new link's failed
-attempts (`down`) are withheld; `up` and a core mismatch pass at once, and
-an `up` ends the grace. What the registry read finds meanwhile, such as an
-unavailable engine, is told at once. When it lapses, or the operation fails, the link's
-real state is published again; a guest Docker has said nothing of by then
-is down. `guest_state` applies the same hiding
-for a window that asks. The monitor withholds that target's `controlError`
-for the same period, keyed by environment ID because an update changes the
-receipt and so replaces the observation, and publishes
-`environment://delivery` itself when the period ends, so a long observer
-backoff cannot delay it. Logs, power holds and other targets are unchanged.
+a replacement or a Start runs, the native window publishes no guest state
+but `up` for that target (the `Effect` of the busy entry). After it
+succeeds the target shows as starting with no error, except that one
+updated while stopped stays stopped, and for 60 seconds the new link's
+failed attempts (`down`) are withheld; `up` and a core mismatch pass at
+once, and an `up` ends the grace. What the registry read finds meanwhile,
+such as an unavailable engine, is told at once. When it lapses, or the
+operation fails, the link's real state is published again; a guest Docker
+has said nothing of by then is down. `guest_state` applies the same hiding
+for a window that asks. The monitor withholds that target's `controlError`,
+the proxy's included, for the whole 60 seconds even once the link is up,
+since the proxy may come back after the core. It is keyed by environment ID
+because an update changes the receipt and so replaces the observation, and
+publishes `environment://delivery` itself when the period ends, so a long
+observer backoff cannot delay it. Logs, power holds and other targets are unchanged.
 The window shows the operation's label through the guest's
 `expected_shutdown`, and the Settings row skips its alerts while its update
 runs. Settings watches each guest link while it holds the rows and asks for
