@@ -65,8 +65,8 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   its own makes the record `asking`; each is the session's latest word, as a
   turn's hook is (`hook_at_ms`). Every 5 s the registry
   `sessions/<pid>.json` is read (`claude::session::status`): its status word
-  (`turn_of`), when it was set (`statusUpdatedAt`), and the background shells it
-  names (`shell`, 2.1.327 on; a list, an object or a count). It settles a hook
+  (`turn_of`; `shell` is idle with a background shell running, 2.1.327 on) and
+  when it was set (`statusUpdatedAt`). It settles a hook
   missed: the registry beats an "idle" from a hook; a hook's "waiting" beats
   the registry's "busy" (a permission prompt is inside a turn); the registry's
   `waiting` beats a hook's "busy". No mark is eternal, and each ages only
@@ -77,8 +77,11 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   (`statusUpdatedAt`): an idle from before, or of no known time, never ends
   the turn a hook began, however long it is read. The registry's "busy"
   against a hook's "idle" stands when the registry set it after the hook (a
-  turn whose start hook was missed), else is a registry left behind after
-  60 s. An idle registry set after the last hook, a subagent's included, and
+  turn whose start hook was missed), else is no turn anyone waits on after
+  60 s. It may still be one that the account's own `Stop` hook sent on into a
+  long command, so the record stays active, its work not known
+  (`background.unlisted`), until the registry says otherwise or the turn
+  ended on an error. An idle registry set after the last hook, a subagent's included, and
   read for 15 s means no subagent is left. A `Stop` that arrives after a read
   counted its turn as ended (`read_counted`) counts nothing. The registry entry is the one named
   by the CLI's pid, else the one resumed, else the one live `cli` entry for
@@ -92,9 +95,11 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   Its shells are what its last `Stop` and its registry say: the registry's
   status is `shell`, in place of `idle`, while a background shell runs between
   turns. A background task that ends starts a turn, whose `Stop` lists what is
-  left; one ended by hand starts none, so a `Stop`'s tasks also go once the
+  left; one ended by hand starts none, so a `Stop`'s shells also go once the
   registry, set after that `Stop`, says `idle`. A registry that does not read,
-  or gives no time, leaves them. Tasks are named by the model's description,
+  or gives no time, leaves them. A task of another kind (a monitor, an MCP
+  task) the registry may have no word for, and it stands until the next `Stop`
+  or `StopFailure`. Tasks are named by the model's description,
   never by their command, as the names go to the log.
 - **Codex, a chat.** Luna's status hooks and its rollout. The hooks
   (`codex/hooks.rs`), given at launch as `-c hooks.<Event>` and trusted one by
@@ -208,14 +213,16 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   the job (`procs::adopt` or, on Windows, `join` refused: `Entry::outside`),
   from its end until a walk below its CLI by parent links, of processes born
   since the turn began, finds nothing left. Only a snapshot taken after
-  observing that turn end can settle the walk. The arming reply lists
-  verified workers even while the walk remains outstanding. Off Windows
+  observing that turn end can settle the walk. Off Windows
   there is no such walk, and it stays unknown. On Windows the next core
   reopens a job kept by the one that left, and reads what it holds right away.
   Work seen out with the previous core's tie, by `stop_all`, or by the job
   keeper is known gone. It stays so through later cores until the next turn.
   Older records for untied jobs had no way to recover the handle. Work those
   records could not account for still reads as unknown and active.
+  A helper whose last turn an earlier core left with no tie (`Entry::unsure`)
+  may still be in it, so it does hold the PC until that turn's CLI is seen gone
+  (`settle_unsure`, at every read).
 
 ### Views
 
@@ -400,9 +407,8 @@ first. Only on consent does Luna ask guests to wind down in parallel
 - **The activity stamp:** one moment on the monotonic clock
   (`activity::last_activity`, an `Instant`), moved by every signal: any hook,
   a read that found a session active or any input of a record changed (a
-  registry word or its time, a rollout growing, a job's counted members, a turn
-  count, a session gone), a helper's turn claimed or ended or its job
-  changing (`touch`), an agent's call that may start work coming in or going
+  registry word or its time, a rollout growing, a turn
+  count, a session gone), a helper's turn claimed or ended (`touch`), an agent's call that may start work coming in or going
   (`power::enter`), a helper's turn about to start, Luna's text into a pane
   (`PtyManager::write`), a person's key into one (`write_session`, before it
   lands). Activity that comes and goes between two reads moves it
@@ -826,7 +832,8 @@ through the `log` facade (native.rs `ToLunaLog`).
 | --- | --- |
 | A missed `Stop` hook | hook "busy" goes stale 15 s into an idle the registry set after the hook; its `Stop` arriving late counts nothing |
 | A registry idle older than the hook, or of no known time | never ends the hook's turn nor drops a subagent whose hook came later: active until a later word |
-| A forgotten `tail -F` or idle server | its session stays active, and holds the PC and a power-off, for as long as it runs: `luna_session_stop` between turns, or a delete, ends it |
+| A forgotten `tail -F` or idle server in the background of a chat's CLI | the chat stays active, and holds the PC and a power-off, for as long as the CLI says it runs: ending it there, or closing the chat, lets go |
+| A process a chat's command detached, or a helper's turn left | holds neither the PC nor a power-off; a helper's is shown, and `luna_session_stop` between turns, or a delete, ends it |
 | A hook missed and no registry to settle it, a rollout not found after a key was typed | `unknown`: active until the CLI says otherwise |
 | A Codex turn on an approval dialog | reads `asking` from its `PermissionRequest` hook or from its screen: active either way |
 | A Codex chat's hook not posted (curl failed, the listener busy) | nothing ends early: the rollout alone ends a turn; a lost `PermissionRequest` is read off the screen |

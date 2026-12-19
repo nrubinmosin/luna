@@ -319,8 +319,8 @@ running (`Entry::run`: its record's `running` or `asking`), and by a spawn
 under way (`promise_place`); each session counts once, as its spawn's
 promise is taken over by its first turn in the hold that makes the helper
 (`start_on`). A helper between turns takes none, whatever its turns left
-running (shells, crons, a job that would not list): those are the power
-rule's to weigh, and no turn of its CLI runs. A Claude Code lead whose CLI
+running (shells, a job that would not list): those hold no PC either
+([ADR-0044](../adr/0044-the-cli-says-what-holds-the-pc.md)), and no turn of its CLI runs. A Claude Code lead whose CLI
 stays up past its answer for its background tasks keeps its run, and its
 place, until that process goes: its background subagents are model work,
 and the turns its CLI starts by itself at a task's end pass no check of
@@ -719,7 +719,7 @@ turn, stopped on a prompt (once per stop) or exited.
   "finished its turn" adds `[idle; send to resume]` (`NOTHING_RUNNING`) when
   nothing would start its
   next turn (`runs_nothing`): idle with nothing its turns left
-  (`children_busy`: what its job holds, both CLIs; a Claude Code `-p` turn
+  (`children_busy`: what a helper's job holds, what a chat's CLI names; a Claude Code `-p` turn
   stays open while its background subagents work, and a Codex turn's server
   goes, its subagents with it, as the turn ends), no answer owed to it by anyone
   but that parent, no `wait` of its out, nothing queued, held or reserved for

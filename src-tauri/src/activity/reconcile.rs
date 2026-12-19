@@ -1,7 +1,7 @@
 //! What the disk says of each terminal session, read every few
-//! seconds and folded into its record: Claude Code's registry (its status, and
-//! the background shells it names), Codex's rollout and its subagents'
-//! rollouts, and what each session's job holds besides its CLI. Then the board
+//! seconds and folded into its record: Claude Code's registry (its status, a
+//! background shell included), Codex's rollout and its subagents' rollouts.
+//! No process is looked at. Then the board
 //! — these records with every helper's (`background::lives`) — goes to power/.
 //!
 //! A read is no measurement: it settles what a hook missed (Claude Code's
@@ -87,8 +87,7 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     // old one's turns went with it.
     if t.spawned_at_ms != 0 && t.spawned_at_ms != p.spawned_at_ms {
         t.agents.clear();
-        (t.stop_tasks, t.stop_crons) = (0, 0);
-        t.stop_names.clear();
+        (t.stop_tasks, t.stop_crons) = (Vec::new(), 0);
         // Its hooks and shells are the new process's to say.
         (t.asked, t.prompt_ms, t.end_seen_ms) = (None, 0, 0);
         (t.shells_gone, t.exited_ms) = (Default::default(), 0);
@@ -143,13 +142,13 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
         settle_asked(t);
         settle_exit(t, now);
     }
-    // What `Stop` said ran beside the turn goes once the registry, set since,
-    // says idle and names no shell: one ended by hand starts no turn, and so
-    // no `Stop` without it. A registry that does not read, or with no time of
-    // its own, says nothing, and leaves it to the next `Stop`.
+    // A shell `Stop` named goes once the registry, set since, says idle: one
+    // ended by hand starts no turn, and so no `Stop` without it. A registry
+    // that does not read, or with no time of its own, says nothing, and
+    // leaves it to the next `Stop`, as any other kind of task is: idle may be
+    // all the registry has to say of one that runs.
     if !t.codex && matches!(r.registry, Some((Turn::Idle, Some(at), 0)) if at > t.hook_at_ms) {
-        t.stop_tasks = 0;
-        t.stop_names.clear();
+        t.stop_tasks.retain(|task| !task.shell);
     }
     // Codex: the rollout's count is the truth.
     count_on(t, p.spawned_at_ms, completed);
@@ -211,7 +210,7 @@ pub(crate) fn fresh() -> Summary {
     // The agents' registry is read before the state's lock is taken, never
     // under it.
     let owing = crate::agents::helpers_owing();
-    let reads: Vec<Read> = probes.iter().map(|p| read_on(p)).collect();
+    let reads: Vec<Read> = probes.iter().map(read_on).collect();
     let mut sessions = Vec::with_capacity(probes.len() + helpers.len());
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
@@ -224,7 +223,7 @@ pub(crate) fn fresh() -> Summary {
         moved |= take(t, p, r, now);
         sessions.push(SessionLife::of(&p.id, t.life.clone()));
     }
-    sessions.extend(helpers.into_iter().map(|(id, life)| SessionLife::of_helper(&id, life)));
+    sessions.extend(helpers.into_iter().map(|(id, life, unsure)| SessionLife::of_helper(&id, life, unsure)));
     for s in &mut sessions {
         s.helpers = owing.get(&s.id).copied().unwrap_or(0);
     }
@@ -286,7 +285,7 @@ pub fn start() {
 /// yet, each as a read folds it, the missing evidence made by what the disk
 /// does: a session just started (no registry entry, no rollout), a registry
 /// entry or a `sessions` folder that will not read, a Codex rollout that
-/// holds no turn yet or that will not open. Each is a real read (`read`) of
+/// holds no turn yet or that will not open. Each is a real read (`read_on`) of
 /// files in a folder of the test's own. For the power rule's test that
 /// missing evidence never reads as quiet.
 #[cfg(test)]
@@ -314,7 +313,6 @@ pub(crate) fn lives_without_evidence_for_test() -> Vec<SessionLife> {
         std::fs::create_dir_all(&dir).unwrap();
         dir
     };
-    let read = |p: &crate::pty::ActivityProbe| read_on(p, &Default::default());
     let mut lives = Vec::new();
     let mut folded = |p: &crate::pty::ActivityProbe, r: Read| {
         let mut t = Track::default();
@@ -325,31 +323,31 @@ pub(crate) fn lives_without_evidence_for_test() -> Vec<SessionLife> {
     // Claude Code: no registry entry yet; an entry that is a folder, which
     // will not read; and a `sessions` that is a file, which will not list.
     let none = probe("claude-none", Provider::Claude, &account("claude-none"), Some(4_001));
-    folded(&none, read(&none));
+    folded(&none, read_on(&none));
     let acct = account("claude-entry");
     std::fs::create_dir_all(acct.join("sessions").join("4002.json")).unwrap();
     let entry = probe("claude-entry", Provider::Claude, &acct, Some(4_002));
-    folded(&entry, read(&entry));
+    folded(&entry, read_on(&entry));
     let acct = account("claude-dir");
     std::fs::write(acct.join("sessions"), "not a folder").unwrap();
     let dir = probe("claude-dir", Provider::Claude, &acct, Some(4_003));
-    folded(&dir, read(&dir));
+    folded(&dir, read_on(&dir));
 
     // Codex: no rollout yet; one with no turn in it; one that will not open.
     let codex_none = probe("codex-none", Provider::Codex, &account("codex"), None);
-    folded(&codex_none, read(&codex_none));
+    folded(&codex_none, read_on(&codex_none));
     let acct = account("codex-rollouts");
     crate::codex::session::cli_rollout_for_test(&acct, now - 30_000, "evidence-empty");
     let blank = probe("codex-blank", Provider::Codex, &acct, None);
-    let blank_read = read(&blank);
+    let blank_read = read_on(&blank);
     assert!(blank_read.rollout.as_ref().is_some_and(|r| r.len > 0 && !r.seen_turn && !r.unreadable), "a rollout with no turn in it");
     folded(&blank, blank_read);
     let shut = crate::codex::session::cli_rollout_for_test(&acct, now - 20_000, "evidence-shut");
     let unreadable = probe("codex-shut", Provider::Codex, &acct, None);
     // Found while it reads, then kept from being read.
-    assert!(read(&unreadable).rollout.is_some_and(|r| !r.unreadable));
+    assert!(read_on(&unreadable).rollout.is_some_and(|r| !r.unreadable));
     if let Some(_held) = deny_reads(&shut) {
-        let r = read(&unreadable);
+        let r = read_on(&unreadable);
         assert!(r.rollout.as_ref().is_some_and(|r| r.unreadable), "a rollout that will not open says so");
         folded(&unreadable, r);
     }
@@ -446,7 +444,7 @@ mod tests {
             account_path: String::new(),
             account_dir: None,
             claude_thread: None,
-            }
+        }
     }
 
     fn fold(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> Life {
@@ -470,8 +468,7 @@ mod tests {
         assert!(l.active());
         assert!(!fold(&mut t, &p, idle(0), 8_000).active());
         // The limit dialog is up and the transcript's last line says why.
-        let limit =
-            Read { registry: Some((Turn::Waiting, Some(9_000), 0)), api_error: Some("rate_limit"), ..Default::default() };
+        let limit = Read { registry: Some((Turn::Waiting, Some(9_000), 0)), api_error: Some("rate_limit"), ..Default::default() };
         let l = fold(&mut t, &p, limit, 9_500);
         assert_eq!((l.phase, l.outcome, l.limit()), (Phase::Ended, Some(Outcome::UsageLimit), Some("rate_limit")));
         assert!(!l.active());
@@ -537,6 +534,17 @@ mod tests {
         fold(&mut t, &p, left(), 1_500);
         let l = fold(&mut t, &p, left(), 1_500 + STALE_DISK_MS + 1);
         assert_eq!((l.phase, l.turns_ended), (Phase::Ended, 0));
+        // It may be a turn the account's own `Stop` hook sent on into a long
+        // command, which no hook tells of: the session stays active for as
+        // long as the registry says busy, and no longer.
+        let l = fold(&mut t, &p, left(), 1_500 + 100 * STALE_DISK_MS);
+        assert!(l.background.unlisted && l.active(), "{l:?}");
+        let idle = Read { registry: Some((Turn::Idle, Some(900_000), 0)), ..Default::default() };
+        assert!(!fold(&mut t, &p, idle, 900_100).active());
+        // A turn that died on an error is over, whatever the registry says.
+        apply(&mut t, HookEvent::Failed("rate_limit"), 1_000_000);
+        fold(&mut t, &p, left(), 1_000_100);
+        assert!(!fold(&mut t, &p, left(), 1_000_100 + 2 * STALE_DISK_MS).active());
     }
 
     /// A background shell holds the PC for as long as Claude Code says it runs,
@@ -552,18 +560,39 @@ mod tests {
         assert_eq!((l.phase, l.background.shells, l.active()), (Phase::Ended, 1, true), "a `dev` server on");
         assert!(!fold(&mut t, &p, says(0, Some(2_500)), 3_000).active(), "ended: let go");
         // `Stop` named two.
-        let stop = HookEvent::IdleWith { tasks: 2, crons: 0, names: vec!["Dev server".into(), "Build".into()] };
-        apply(&mut t, stop, 4_000);
+        let task = |name: &str, shell| Task { name: name.into(), shell };
+        apply(&mut t, HookEvent::IdleWith { tasks: vec![task("Dev server", true), task("Build", true)], crons: 0 }, 4_000);
         for word in [says(0, Some(3_900)), says(0, None), says(1, Some(4_100)), Read::default()] {
             let l = fold(&mut t, &p, word, 5_000);
             assert!(l.active() && l.background.names == ["Dev server", "Build"], "{l:?}");
         }
         let l = fold(&mut t, &p, says(0, Some(6_000)), 6_100);
         assert!(!l.active() && l.background.names.is_empty(), "{l:?}");
-        // A cron starts turns by itself, and the registry has no word for it.
-        apply(&mut t, HookEvent::IdleWith { tasks: 1, crons: 1, names: Vec::new() }, 7_000);
+        // A cron, or a task that is no shell, the registry may have no word for.
+        apply(&mut t, HookEvent::IdleWith { tasks: vec![task("Build", true)], crons: 1 }, 7_000);
         let l = fold(&mut t, &p, says(0, Some(7_100)), 7_200);
         assert_eq!((l.background.shells, l.background.crons, l.active()), (0, 1, true));
+        apply(&mut t, HookEvent::IdleWith { tasks: vec![task("Watch CI", false), task("Build", true)], crons: 0 }, 8_000);
+        let l = fold(&mut t, &p, says(0, Some(8_100)), 8_200);
+        assert!(l.active() && l.background.names == ["Watch CI"], "{l:?}");
+        apply(&mut t, HookEvent::Idle, 9_000);
+        assert!(!fold(&mut t, &p, says(0, Some(9_100)), 9_200).active(), "the next `Stop` lists none");
+    }
+
+    /// A task ends, the turn it starts stops on a usage limit, and the limit's
+    /// dialog stays up with nobody there: the tasks of the `Stop` before hold
+    /// the PC no more.
+    #[test]
+    fn a_turn_stopped_on_a_limit_drops_the_tasks_named_before_it() {
+        let p = probe("rc-limit-task", Provider::Claude);
+        let mut t = Track::default();
+        let build = Task { name: "Build".into(), shell: true };
+        apply(&mut t, HookEvent::IdleWith { tasks: vec![build], crons: 0 }, 1_000);
+        apply(&mut t, HookEvent::Submitted, 2_000);
+        apply(&mut t, HookEvent::Failed("rate_limit"), 3_000);
+        let dialog = Read { registry: Some((Turn::Waiting, Some(3_100), 0)), api_error: Some("rate_limit"), ..Default::default() };
+        let l = fold(&mut t, &p, dialog, 4_000);
+        assert_eq!((l.phase, l.limit(), l.active()), (Phase::Ended, Some("rate_limit"), false), "{l:?}");
     }
 
     /// Codex: its rollout's own turn boundaries and its count.
@@ -619,8 +648,7 @@ mod tests {
         assert_eq!((l.phase, l.outcome, l.turns_ended), (Phase::Ended, Some(Outcome::Ok), 1));
         // A `Stop`, and then the rollout will not read: not known, never ended.
         hook(&mut t, HookEvent::Idle, None, 7_000);
-        let shut =
-            Read { rollout: Some(RolloutRead { unreadable: true, ..Default::default() }), ..Default::default() };
+        let shut = Read { rollout: Some(RolloutRead { unreadable: true, ..Default::default() }), ..Default::default() };
         let l = fold(&mut t, &p, shut, 7_500);
         assert_eq!(l.phase, Phase::Unknown);
         assert!(l.active());
@@ -657,8 +685,7 @@ mod tests {
         // Its `Stop` ends nothing.
         hook(&mut t, HookEvent::Idle, None, 700_000);
         assert_eq!(fold(&mut t, &p, after_a(), 700_500).phase, Phase::Running);
-        let shut =
-            Read { rollout: Some(RolloutRead { unreadable: true, ..Default::default() }), ..Default::default() };
+        let shut = Read { rollout: Some(RolloutRead { unreadable: true, ..Default::default() }), ..Default::default() };
         assert_eq!(fold(&mut t, &p, shut, 701_000).phase, Phase::Running, "not ended either way: the prompt says a turn runs");
         // Turn B's end written at last.
         let after_b = codex_read(RolloutRead { completed: 2, len: 80, last_end_ms: Some(702_000), ..Default::default() });
@@ -821,10 +848,8 @@ mod tests {
     fn a_change_between_reads_is_activity() {
         let p = probe("rc-sig", Provider::Codex);
         let mut t = Track::default();
-        let r = |len| Read {
-            rollout: Some(RolloutRead { seen_turn: true, completed: 1, len, ..Default::default() }),
-            ..Default::default()
-        };
+        let r =
+            |len| Read { rollout: Some(RolloutRead { seen_turn: true, completed: 1, len, ..Default::default() }), ..Default::default() };
         assert!(take(&mut t, &p, r(10), 1_000), "first sight");
         assert!(!take(&mut t, &p, r(10), 2_000), "nothing changed, nothing active");
         assert!(take(&mut t, &p, r(20), 3_000), "its rollout grew: a turn came and went between reads");

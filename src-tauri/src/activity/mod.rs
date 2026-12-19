@@ -26,7 +26,7 @@
 //!
 //! - `record`: the record and how each CLI's words fold into it.
 //! - `hooks`: what a hook of either CLI says.
-//! - `reconcile`: what the disk and the jobs say, read every few seconds, and
+//! - `reconcile`: what the disk says, read every few seconds, and
 //!   the board power/ follows.
 
 use crate::provider::Provider;
@@ -54,8 +54,10 @@ const STALE_HOOK_MS: u64 = 15_000;
 /// an idle registry this old means nobody is being asked anything.
 const STALE_WAIT_MS: u64 = 60_000;
 /// The hook said the turn ended, and since then the registry has kept saying
-/// busy for this long with no hook at all: a turn that starts or does anything
-/// fires a hook, so the registry has simply been left behind.
+/// busy for this long with no hook at all: no turn anyone waits on. It may still
+/// be one, an account's own `Stop` hook having sent it on into a long command,
+/// so it keeps the session active for as long as the registry says it
+/// (`Background::unlisted`).
 const STALE_DISK_MS: u64 = 60_000;
 
 /// The turn as the agents' layer counts it, read off the record (`Life::turn`).
@@ -91,11 +93,11 @@ struct Track {
     /// says a dialog is up: a turn stopped on one before any hook said so.
     api_error: Option<&'static str>,
     /// What `Stop` said runs beside the turn it ended: background tasks and
-    /// session crons. Stands until the next `Stop`, `SessionEnd` or respawn.
-    stop_tasks: u32,
+    /// session crons. Stands until the next `Stop`, `SessionEnd` or respawn; a
+    /// task also until a `StopFailure`, and a shell until the registry says
+    /// none runs (`take`).
+    stop_tasks: Vec<Task>,
     stop_crons: u32,
-    /// Those tasks in the CLI's own words, for the log and the power chip.
-    stop_names: Vec<String>,
     /// Background shells the registry says run (its status `shell`), as last
     /// read: at least one, as it gives no count.
     registry_shells: u32,
@@ -262,11 +264,12 @@ impl SessionLife {
         SessionLife::with(id, life, busy)
     }
 
-    /// A helper's: it holds the PC while its turn runs or asks. Its CLI is
-    /// gone between turns, so what is still in its job then is what a command
-    /// detached, which is shown but holds nothing.
-    pub fn of_helper(id: &str, life: Life) -> SessionLife {
-        let busy = life.phase != Phase::Ended;
+    /// A helper's: it holds the PC while its turn runs or asks, or may
+    /// (`unsure`: one an earlier core left, whose CLI is not seen gone). Its CLI
+    /// is gone between turns, so what is still in its job then is what a
+    /// command detached, which is shown but holds nothing.
+    pub fn of_helper(id: &str, life: Life, unsure: bool) -> SessionLife {
+        let busy = life.phase != Phase::Ended || unsure;
         SessionLife::with(id, life, busy)
     }
 
@@ -345,8 +348,8 @@ struct State {
     summary: Summary,
     /// The last activity of any kind, on the monotonic clock, so no change of
     /// the wall clock moves it: a read that found a session active or any input
-    /// of a record changed (`take`), any hook, a helper's turn claimed or ended
-    /// or its job changed, an agent's call that may start work coming or going
+    /// of a record changed (`take`), any hook, a helper's turn claimed or
+    /// ended, an agent's call that may start work coming or going
     /// (`touch`), a sleep (`reset_idle`). Activity between two reads lands here
     /// too, so a power-off's window and countdown start over for it. The core's
     /// start to begin with.
@@ -583,14 +586,18 @@ fn refold(t: &mut Track, now: u64) {
             r.shells.iter().filter(|(id, _, at)| !t.shells_gone.contains(&(id.clone(), *at))).map(|(_, name, _)| name.clone()).collect()
         }
         (_, true) => Vec::new(),
-        _ => t.stop_names.clone(),
+        _ => t.stop_tasks.iter().map(|task| task.name.clone()).collect(),
     };
+    // Busy by Claude Code's own word after a `Stop`, with none of its
+    // subagents at work to account for it: something runs, and it does not say
+    // what. Not after an error, which ended the turn whatever the registry says.
+    let busy_unsaid = !t.codex && phase == Phase::Ended && error.is_none() && t.disk == Some(Turn::Busy) && t.agents.is_empty();
     let background = Background {
-        shells: if t.codex { names.len() as u32 } else { t.registry_shells.max(t.stop_tasks) },
+        shells: if t.codex { names.len() as u32 } else { t.registry_shells.max(t.stop_tasks.len() as u32) },
         crons: t.stop_crons,
         subagents: t.agents.values().filter(|asks| !**asks).count() as u32,
         names,
-        unlisted: false,
+        unlisted: busy_unsaid,
     };
     match phase {
         Phase::Running | Phase::Asking => {
@@ -850,12 +857,13 @@ mod tests {
         let unlisted = Background { unlisted: true, ..Default::default() };
         for background in [left, unlisted] {
             let life = Life { phase: Phase::Ended, background, ..Default::default() };
-            let s = SessionLife::of_helper("h", life.clone());
+            let s = SessionLife::of_helper("h", life.clone(), false);
             assert!(!s.busy && s.life.active() && s.life.status() == "background", "{s:?}");
+            assert!(SessionLife::of_helper("h", life.clone(), true).busy, "its last turn may still run");
             assert!(SessionLife::of("chat", life).busy, "a chat's is what its CLI named");
         }
         for phase in [Phase::Running, Phase::Asking, Phase::Unknown] {
-            assert!(SessionLife::of_helper("h", Life { phase, ..Default::default() }).busy, "{phase:?}");
+            assert!(SessionLife::of_helper("h", Life { phase, ..Default::default() }, false).busy, "{phase:?}");
         }
     }
 

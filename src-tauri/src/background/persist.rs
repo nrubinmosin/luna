@@ -1321,7 +1321,18 @@ mod tests {
         // turn or a later look says.
         let first = taken_up(saved(true, false));
         assert!(first.unsure && first.cut_short && first.run.is_none());
+        assert!(life_of(&first).background.unlisted, "shown as not known, and kept");
         lock().entries.insert("unsure-across".into(), first);
+        let in_doubt = || lives_on(&Default::default()).into_iter().find(|(id, _, _)| id == "unsure-across").unwrap().2;
+        assert!(in_doubt(), "a turn that may run on holds the PC");
+        // Its CLI known, and seen gone (a pid no process has): let go.
+        let unknown = std::mem::replace(&mut lock().entries.get_mut("unsure-across").unwrap().cli, Some((3_999_999_555, 1)));
+        assert!(!in_doubt());
+        {
+            let mut r = lock();
+            let e = r.entries.get_mut("unsure-across").unwrap();
+            (e.cli, e.unsure) = (unknown, true);
+        }
         let on_disk = snapshot().into_iter().find(|s| s.id == "unsure-across").unwrap();
         lock().entries.remove("unsure-across");
         assert!(on_disk.unsure && on_disk.cut_short && !on_disk.running && !on_disk.tied);

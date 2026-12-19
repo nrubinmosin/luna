@@ -5,6 +5,17 @@
 
 use super::*;
 
+/// A background task a `Stop` lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    /// The model's own description of it, else its kind. Never its command,
+    /// which may hold a secret and would go to the log.
+    pub name: String,
+    /// A shell, which the registry has a word for as long as it runs; the
+    /// other kinds (a monitor, an agent) it may have none for.
+    pub shell: bool,
+}
+
 /// What a hook told us.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HookEvent {
@@ -20,9 +31,8 @@ pub enum HookEvent {
     Idle,
     /// `Stop` that lists background tasks (`background_tasks`: shells,
     /// background agents) or session crons (`session_crons`) still there: the
-    /// turn is over, the session's work is not. With the tasks by name, where
-    /// it gives one.
-    IdleWith { tasks: u32, crons: u32, names: Vec<String> },
+    /// turn is over, the session's work is not.
+    IdleWith { tasks: Vec<Task>, crons: u32 },
     /// `StopFailure`: the turn is over because the API refused it — a usage
     /// limit, a lost login. No `Stop` follows.
     Failed(&'static str),
@@ -73,16 +83,21 @@ pub fn listed(v: &serde_json::Value) -> u32 {
     }
 }
 
-/// The background tasks a `Stop` lists, each by the model's own description
-/// of it, else its kind. Never its command, which may hold a secret and would
-/// go to the log.
-fn task_names(v: &serde_json::Value) -> Vec<String> {
-    let name = |t: &serde_json::Value| {
-        let word = |key: &str| t[key].as_str().map(str::trim).filter(|s| !s.is_empty());
-        let name = word("description").or_else(|| word("type"))?;
-        Some(name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect())
+/// The background tasks a `Stop` lists (`background_tasks`), as many as are
+/// worth naming.
+fn tasks(v: &serde_json::Value) -> Vec<Task> {
+    let task = |t: &serde_json::Value| {
+        let word = |key: &str| {
+            // The model's words, on their way to the log, notices and the
+            // window: one line of plain text.
+            let plain: String = t[key].as_str()?.chars().map(|c| if crate::power::safe(c) { c } else { ' ' }).collect();
+            let plain = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!plain.is_empty()).then(|| plain.chars().take(80).collect::<String>())
+        };
+        let name = word("description").or_else(|| word("type")).unwrap_or_else(|| "background task".into());
+        Task { name, shell: t["type"] == "shell" }
     };
-    v.as_array().map(|tasks| tasks.iter().filter_map(name).collect()).unwrap_or_default()
+    v.as_array().map(|all| all.iter().take(32).map(task).collect()).unwrap_or_default()
 }
 
 impl HookEvent {
@@ -108,9 +123,9 @@ impl HookEvent {
         match v["hook_event_name"].as_str()? {
             "UserPromptSubmit" => Some(HookEvent::Submitted),
             "PostToolUse" | "PostToolUseFailure" => Some(HookEvent::Busy),
-            "Stop" => match (listed(&v["background_tasks"]), listed(&v["session_crons"])) {
-                (0, 0) => Some(HookEvent::Idle),
-                (tasks, crons) => Some(HookEvent::IdleWith { tasks, crons, names: task_names(&v["background_tasks"]) }),
+            "Stop" => match (tasks(&v["background_tasks"]), listed(&v["session_crons"])) {
+                (tasks, 0) if tasks.is_empty() => Some(HookEvent::Idle),
+                (tasks, crons) => Some(HookEvent::IdleWith { tasks, crons }),
             },
             // A permission prompt is up, or a question the model put.
             "PermissionRequest" => Some(HookEvent::Waiting),
@@ -240,9 +255,9 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
             t.read_counted = false;
         }
         HookEvent::Idle | HookEvent::IdleWith { .. } => {
-            (t.stop_tasks, t.stop_crons, t.stop_names) = match ev {
-                HookEvent::IdleWith { tasks, crons, names } => (tasks, crons, names),
-                _ => (0, 0, Vec::new()),
+            (t.stop_tasks, t.stop_crons) = match ev {
+                HookEvent::IdleWith { tasks, crons } => (tasks, crons),
+                _ => (Vec::new(), 0),
             };
             t.hook = Some(Turn::Idle);
             // `Stop`: a turn is over, whether or not any read saw it run;
@@ -253,6 +268,12 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
         }
         HookEvent::Failed(error) => {
             t.hook = Some(Turn::Idle);
+            // It lists no tasks, and the turn may be the one a task's end
+            // started: what the last `Stop` named is no word on now. Up on a
+            // limit's dialog the registry has none either, and the old list
+            // would hold the PC until someone came. A shell still running
+            // reads off the registry once it says so.
+            t.stop_tasks.clear();
             count_stop(t);
             t.was_busy = false;
             t.ended_by_hook = true;
@@ -268,8 +289,7 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
         HookEvent::Gone => {
             t.hook = Some(Turn::Idle);
             t.agents.clear();
-            (t.stop_tasks, t.stop_crons) = (0, 0);
-            t.stop_names.clear();
+            (t.stop_tasks, t.stop_crons) = (Vec::new(), 0);
         }
         HookEvent::AgentAtWork(_) | HookEvent::AgentWaiting(_) | HookEvent::AgentDone(_) => return,
     }
@@ -310,15 +330,12 @@ mod tests {
         assert_eq!(ev("Stop", r#","stop_hook_active":false"#), Some(HookEvent::Idle));
         // Claude Code 2.1.327's `Stop` lists what runs on beside the turn.
         assert_eq!(ev("Stop", r#","background_tasks":[],"session_crons":[]"#), Some(HookEvent::Idle));
-        assert_eq!(
-            ev(
-                "Stop",
-                r#","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Sleep  25 seconds","command":"sleep 25"},{"id":"a2","type":"monitor"},{"id":"x"}],"session_crons":[{"id":"c1"}]"#
-            ),
-            Some(HookEvent::IdleWith { tasks: 3, crons: 1, names: vec!["Sleep 25 seconds".into(), "monitor".into()] }),
-            "as 2.1.353 sends it: named by description, never by command"
-        );
-        assert_eq!(ev("Stop", r#","background_tasks":3"#), Some(HookEvent::IdleWith { tasks: 3, crons: 0, names: Vec::new() }), "a count as given");
+        // As 2.1.353 sends them: named by description, never by command, on one
+        // plain line.
+        let listed = r#","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Sleep  25\u001b[2J\n seconds","command":"sleep 25"},{"id":"a2","type":"monitor"},{"id":"x"}],"session_crons":[{"id":"c1"}]"#;
+        let task = |name: &str, shell| Task { name: name.into(), shell };
+        let tasks = vec![task("Sleep 25 [2J seconds", true), task("monitor", false), task("background task", false)];
+        assert_eq!(ev("Stop", listed), Some(HookEvent::IdleWith { tasks, crons: 1 }));
         assert_eq!(ev("SessionEnd", ""), Some(HookEvent::Gone));
         assert_eq!(ev("Notification", r#","notification_type":"permission_prompt""#), Some(HookEvent::Waiting));
         assert_eq!(ev("Notification", r#","notification_type":"idle_prompt""#), None);
@@ -460,8 +477,8 @@ mod tests {
         hook(r#"{"hook_event_name":"SubagentStop","agent_id":"a1"}"#);
         let at = now_ms();
         assert_eq!(read(at).phase, Phase::Running);
-        assert_eq!(read(at + STALE_DISK_MS + 1).phase, Phase::Ended, "no hook since: left behind");
-        assert!(!turn_state(id).unwrap().children_busy);
+        assert_eq!(read(at + STALE_DISK_MS + 1).phase, Phase::Ended, "no hook since: no turn anyone waits on");
+        assert!(turn_state(id).unwrap().children_busy, "but at something, by the CLI's own word");
         forget(id);
     }
 

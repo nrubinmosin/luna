@@ -61,10 +61,13 @@ pub fn status(
     account_path: &str,
 ) -> Option<(String, Option<u64>, u32)> {
     let dir = Path::new(account_path).join("sessions");
-    let v = registry_entry(&dir, pid, resume, cwd, spawned_at_ms)?;
-    let status = v["status"].as_str()?.to_owned();
+    status_of(&registry_entry(&dir, pid, resume, cwd, spawned_at_ms)?)
+}
+
+fn status_of(entry: &serde_json::Value) -> Option<(String, Option<u64>, u32)> {
+    let status = entry["status"].as_str()?.to_owned();
     let shells = u32::from(status == "shell");
-    Some((status, v["statusUpdatedAt"].as_u64(), shells))
+    Some((status, entry["statusUpdatedAt"].as_u64(), shells))
 }
 
 /// The cwd the CLI reports for a live pty session — under `--worktree` that
@@ -188,6 +191,20 @@ pub fn transcript_of(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As 2.1.352 writes it: `shell` is idle with a background shell running.
+    #[test]
+    fn a_shell_status_is_idle_with_a_shell_running() {
+        use crate::activity::{turn_of, Turn};
+        let read = |status: &str| {
+            let (word, at, shells) = status_of(&serde_json::json!({ "status": status, "statusUpdatedAt": 7 })).unwrap();
+            (turn_of(&word), at, shells)
+        };
+        assert_eq!(read("shell"), (Turn::Idle, Some(7), 1));
+        assert_eq!(read("idle"), (Turn::Idle, Some(7), 0));
+        assert_eq!(read("busy"), (Turn::Busy, Some(7), 0));
+        assert_eq!(status_of(&serde_json::json!({ "pid": 1 })), None);
+    }
 
     #[test]
     fn only_a_terminal_sessions_registry_entry_can_be_a_chats() {

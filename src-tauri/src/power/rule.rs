@@ -545,8 +545,8 @@ mod tests {
         assert!(st.armed.is_none());
     }
 
-    /// What a helper's turns left in its job, of either CLI, holds neither the
-    /// PC nor a shutdown, by a real job: a server, or a job that will not list.
+    /// What a helper's turns left in its job holds neither the PC nor a
+    /// shutdown, by a real job: a server, or a job that will not list.
     #[cfg(windows)]
     #[test]
     fn a_helpers_leftover_lets_the_pc_go_and_the_shutdown_fire() {
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!((left.phase, left.background.shells), (Phase::Ended, 1), "{left:?}");
         let unlisted = Life { phase: Phase::Ended, background: Background { unlisted: true, ..Default::default() }, ..Default::default() };
         for life in [left, unlisted] {
-            let b = Summary::of(vec![SessionLife::of_helper(id, life)], at(0));
+            let b = Summary::of(vec![SessionLife::of_helper(id, life, false)], at(0));
             let mut hold = State { holding: true, ..Default::default() };
             advance(&mut hold, true, &b, at(0));
             assert_eq!(advance(&mut hold, true, &b, at(HOLD_LINGER_MS)), [Effect::Hold(false)]);

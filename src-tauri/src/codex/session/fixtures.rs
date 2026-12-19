@@ -50,18 +50,7 @@ struct Scanned {
 
 impl From<Scan> for Scanned {
     fn from(s: Scan) -> Self {
-        let Scan {
-            completed,
-            working,
-            ask,
-            failed,
-            last_said,
-            last_said_at,
-            doubt: _,
-            shells,
-            last_end_ms,
-            turn_started_ms: _,
-        } = s;
+        let Scan { completed, working, ask, failed, last_said, last_said_at, doubt: _, shells, last_end_ms, turn_started_ms: _ } = s;
         Scanned { completed, working, ask, failed, last_said, last_said_at, shells: shells.running(), last_end_ms }
     }
 }

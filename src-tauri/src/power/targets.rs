@@ -38,7 +38,9 @@ pub(crate) struct Pulse {
 
 const MAX: usize = 96;
 const NAMES: usize = 4;
-fn safe(c: char) -> bool {
+/// Whether a character may go on a line of the log, a notice or the window:
+/// no control, no direction mark.
+pub(crate) fn safe(c: char) -> bool {
     !c.is_control() && !matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }
 

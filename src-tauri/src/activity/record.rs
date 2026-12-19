@@ -79,8 +79,9 @@ pub struct Background {
     /// command, a helper's leftover process ("tail.exe (pid 22104)").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
-    /// A helper's job would not list at the last look: what its turns left is
-    /// not known, which counts as something left.
+    /// Something runs, or may, and what is not known, which counts as
+    /// something: a helper's job would not list at the last look, or a chat's
+    /// Claude Code calls itself busy with its turn over.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unlisted: bool,
 }
@@ -106,7 +107,7 @@ impl Background {
             parts.push(self.names.join(", "));
         }
         if self.unlisted {
-            parts.push("what else runs is not known (its job would not list)".to_string());
+            parts.push("what else runs is not known".to_string());
         }
         parts.join(", ")
     }
