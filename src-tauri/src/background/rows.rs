@@ -679,8 +679,10 @@ pub fn lives() -> Vec<(String, crate::activity::Life)> {
 }
 
 /// Every helper's record, for the board power/ follows: between turns what
-/// its turns left is read afresh from its job first. Each read lapses the
-/// openings the window never settled too.
+/// its turns left is read afresh from its job first, to be shown: it is no
+/// activity, so a leftover that keeps starting others does not hold a
+/// power-off's quiet window open. Each read lapses the openings the window
+/// never settled too.
 pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::activity::Life)> {
     lapse_openings(std::time::Instant::now());
     let mut moved = false;
@@ -708,7 +710,8 @@ pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::a
     }
     // Its CLIs' asks on stdout nobody answered in time are refused, and those
     // that can no longer be answered go (ask.rs `expire_asks`).
-    moved |= expire_asks();
+    let expired = expire_asks();
+    moved |= expired;
     // Observe active turns too: the launcher may exit before the turn does.
     let jobs: Vec<_> = lock()
         .entries
@@ -736,8 +739,10 @@ pub(crate) fn lives_on(desktop: &crate::procs::Desktop) -> Vec<(String, crate::a
         }
     }
     refresh_outside(desktop, &mut moved);
-    if moved {
+    if expired {
         crate::activity::touch();
+    }
+    if moved {
         changed();
     }
     lock().entries.iter().map(|(id, e)| (id.clone(), life_of(e))).collect()

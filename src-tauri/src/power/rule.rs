@@ -545,35 +545,32 @@ mod tests {
         assert!(st.armed.is_none());
     }
 
+    /// What a helper's turns left in its job, of either CLI, holds neither the
+    /// PC nor a shutdown, by a real job: a server, or a job that will not list.
     #[cfg(windows)]
     #[test]
-    fn gui_alone_releases_the_hold_and_allows_shutdown_but_a_server_still_blocks_both() {
-        use crate::procs::testkit::{idler, job_of, suspended_gui, Kids};
-        use crate::provider::Provider;
-        for provider in [Provider::Claude, Provider::Codex] {
-            let mut kids = Kids(vec![suspended_gui()]);
-            let job = job_of(&kids.0[0]);
-            let read = || Summary::of(vec![crate::activity::after_turn_for_test(provider, job.clone())], at(0));
-            let gui = read();
-            assert_eq!(gui.sessions[0].life.status(), "idle");
-            assert_eq!(crate::procs::left_in(&job).unwrap().len(), 1, "raw job kept");
+    fn a_helpers_leftover_lets_the_pc_go_and_the_shutdown_fire() {
+        use crate::activity::{Background, Life, Phase, SessionLife};
+        use crate::procs::testkit::{idler, job_of, Kids};
+        let id = "rule-left-server";
+        let kids = Kids(vec![idler(30)]);
+        crate::background::with_job_for_test(id, job_of(&kids.0[0]));
+        let left = crate::background::life(id).unwrap();
+        assert_eq!((left.phase, left.background.shells), (Phase::Ended, 1), "{left:?}");
+        let unlisted = Life { phase: Phase::Ended, background: Background { unlisted: true, ..Default::default() }, ..Default::default() };
+        for life in [left, unlisted] {
+            let b = Summary::of(vec![SessionLife::of_helper(id, life)], at(0));
             let mut hold = State { holding: true, ..Default::default() };
-            advance(&mut hold, true, &gui, at(0));
-            assert_eq!(advance(&mut hold, true, &gui, at(HOLD_LINGER_MS)), [Effect::Hold(false)]);
+            advance(&mut hold, true, &b, at(0));
+            assert_eq!(advance(&mut hold, true, &b, at(HOLD_LINGER_MS)), [Effect::Hold(false)]);
             let mut st = armed(Action::Shutdown, 60);
-            assert_eq!(advance(&mut st, true, &gui, at(60_000)), [Effect::Countdown { quiet_for_s: 60 }]);
+            assert_eq!(advance(&mut st, true, &b, at(60_000)), [Effect::Countdown { quiet_for_s: 60 }]);
             let end = at(60_000 + COUNTDOWN_MS);
-            assert_eq!(advance(&mut st, true, &gui, end), [Effect::Due]);
+            assert_eq!(advance(&mut st, true, &b, end), [Effect::Due]);
             let (now, wall) = on_time(&st, end);
-            assert_eq!(confirm(&mut st, &read(), at(0), now, wall), Effect::Fire(Action::Shutdown));
-
-            kids.0.push(idler(30));
-            assert!(crate::procs::join(&job, kids.0[1].id()));
-            let server = read();
-            assert_eq!(server.sessions[0].life.status(), "background");
-            assert_eq!(advance(&mut State::default(), true, &server, at(0)), [Effect::Hold(true)]);
-            assert!(advance(&mut armed(Action::Shutdown, 60), true, &server, end).is_empty());
+            assert_eq!(confirm(&mut st, &b, at(0), now, wall), Effect::Fire(Action::Shutdown));
         }
+        crate::background::gone_for_test(id);
     }
 
     #[test]
@@ -850,16 +847,11 @@ mod tests {
     }
 
     /// A board of sessions that have given no evidence yet — just started, a
-    /// registry or rollout missing or unreadable, a job that will not list, a
-    /// helper taken up after a core restart whose old job nobody saw out —
-    /// keeps the PC awake and never lets a power-off count down, however long.
+    /// registry or rollout missing or unreadable — keeps the PC awake and
+    /// never lets a power-off count down, however long.
     #[test]
     fn missing_evidence_keeps_the_pc_awake_and_never_fires() {
-        use crate::activity::{Background, Life, Phase, SessionLife};
-        let mut lives = crate::activity::lives_without_evidence_for_test();
-        let restored_helper =
-            Life { phase: Phase::Ended, background: Background { unlisted: true, ..Default::default() }, ..Default::default() };
-        lives.push(SessionLife::of("restored", restored_helper));
+        let lives = crate::activity::lives_without_evidence_for_test();
         for one in lives.iter().cloned().map(|s| vec![s]).chain([lives.clone()]) {
             let mut st = armed(Action::Shutdown, 60);
             st.holding = false;

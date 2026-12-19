@@ -38,9 +38,6 @@ pub(super) struct Scan {
     pub(super) last_said: Option<String>,
     /// When that end was written.
     pub(super) last_said_at: Option<String>,
-    /// When the first turn of this process began, by its `task_started`
-    /// line's time (epoch ms): what in its job came before is the CLI's own.
-    pub(super) first_started_ms: Option<i64>,
     /// The last turn begun is dated before this process and nothing places
     /// it after the spawn (`Since::offset`): whether it is this process's, on
     /// now, or an earlier one's, gone with it, is not known (`working` None).
@@ -502,9 +499,6 @@ impl Scan {
                 // Not known to be one, it is not known to be over either.
                 self.working = sure.then_some(new);
                 self.doubt = !sure;
-                if new && self.first_started_ms.is_none() {
-                    self.first_started_ms = at_ms;
-                }
                 if new {
                     self.turn_started_ms = at_ms.or(self.turn_started_ms);
                 }

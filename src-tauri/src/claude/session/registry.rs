@@ -51,8 +51,8 @@ pub fn meta(pid: Option<u32>, resume: Option<&str>, cwd: &str, spawned_at_ms: u1
 /// Just the registry's status word for a live session — one small file, no
 /// transcript — for its lifecycle record, read every few seconds; with when
 /// the CLI last set it (`statusUpdatedAt`, ms), where it says, and how many
-/// background shells it names (`shell`, Claude Code 2.1.327 on: a list, an
-/// object or a count; absent with none).
+/// background shells run: its status is `shell`, in place of `idle`, while any
+/// does between turns (seen on 2.1.352), with no count, so that is one.
 pub fn status(
     pid: Option<u32>,
     resume: Option<&str>,
@@ -62,7 +62,9 @@ pub fn status(
 ) -> Option<(String, Option<u64>, u32)> {
     let dir = Path::new(account_path).join("sessions");
     let v = registry_entry(&dir, pid, resume, cwd, spawned_at_ms)?;
-    Some((v["status"].as_str()?.to_owned(), v["statusUpdatedAt"].as_u64(), crate::activity::listed(&v["shell"])))
+    let status = v["status"].as_str()?.to_owned();
+    let shells = u32::from(status == "shell");
+    Some((status, v["statusUpdatedAt"].as_u64(), shells))
 }
 
 /// The cwd the CLI reports for a live pty session — under `--worktree` that

@@ -66,20 +66,21 @@ fn is_usage_limit(error: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct Background {
     /// Commands left running: Claude Code's background shells (its registry's
-    /// `shell`, `Stop`'s `background_tasks`); a Codex chat's shells its rollout
-    /// names (`RolloutRead::shells`); a Codex chat's or a helper's processes in
-    /// its own job.
+    /// status `shell`, `Stop`'s `background_tasks`); a Codex chat's shells its
+    /// rollout names (`RolloutRead::shells`); for a helper, the processes its
+    /// turns left in its job, which hold no PC (`SessionLife::of_helper`).
     pub shells: u32,
     /// Claude Code's session crons (`Stop`'s `session_crons`): turns the CLI
     /// will start by itself.
     pub crons: u32,
     /// Subagents of its own at work.
     pub subagents: u32,
-    /// What runs, by name where Luna can tell ("tail.exe (pid 22104)").
+    /// What runs, by name where Luna can tell: a task's description, a Codex
+    /// command, a helper's leftover process ("tail.exe (pid 22104)").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
-    /// Its job would not list at the last look: what runs beside its turns is
-    /// not known, which counts as something running.
+    /// A helper's job would not list at the last look: what its turns left is
+    /// not known, which counts as something left.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unlisted: bool,
 }
@@ -133,8 +134,9 @@ pub struct Life {
 
 impl Life {
     /// Whether anything of the session goes on: a turn, a wait for an answer,
-    /// what it runs beside its turns, or a state not known. What keeps the PC
-    /// awake and holds a power-off back.
+    /// what it runs beside its turns, or a state not known. For a chat, what
+    /// keeps the PC awake and holds a power-off back; a helper's leftovers do
+    /// neither (`SessionLife::of_helper`), yet keep its core and its job.
     pub fn active(&self) -> bool {
         self.phase != Phase::Ended || self.background.any()
     }
@@ -193,9 +195,6 @@ pub struct RolloutRead {
     /// The last turn started and has neither completed nor aborted
     /// (`task_started` / `task_complete`, `turn_aborted`).
     pub working: bool,
-    /// When this process's first turn began, by its `task_started` line
-    /// (epoch ms).
-    pub first_started_ms: Option<u64>,
     /// How long the file is: it growing is activity.
     pub len: u64,
     /// Turns this process of the session has ended.

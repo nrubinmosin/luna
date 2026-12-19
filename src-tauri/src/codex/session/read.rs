@@ -909,7 +909,6 @@ pub fn rollout_read(live: &Live) -> Option<crate::activity::RolloutRead> {
     Some(crate::activity::RolloutRead {
         working,
         seen_turn: scan.working.is_some(),
-        first_started_ms: scan.first_started_ms.and_then(|t| u64::try_from(t).ok()),
         len,
         unreadable: false,
         completed: scan.completed,

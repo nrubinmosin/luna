@@ -470,14 +470,15 @@ can retire only on a fresh snapshot after the turn ends. Job footers
 snapshot the helper's job handle and turn count, read the processes outside
 the registry lock and validate both before delivering the notice.
 
-A hidden desktop app alone can be idle for power. Raw job occupancy
+Raw job occupancy
 still prevents automatic deletion and promotion, and keeps the helper
 eligible for an explicit stop. Cleanup and handoff use raw membership.
 The Unix keeper has no such exclusion.
 
 Between turns each remaining worker (`Leftover`, by name, pid and start)
-counts as a shell in `life_of`. It holds the PC awake and a power-off back,
-however long it does nothing. `luna_session_get` diagnostics show it as
+counts as a shell in `life_of`. Its CLI is gone, so it is a process some
+command detached: it holds neither the PC nor a power-off
+([ADR-0044](../adr/0044-the-cli-says-what-holds-the-pc.md)). `luna_session_get` diagnostics show it as
 `leftRunning`, and autoDelete waits for it.
 A stop between turns sweeps the job and holds the helper (`Entry::ending_left`),
 so a send queues rather than start a CLI in a job being emptied. A turn whose

@@ -81,7 +81,7 @@
 | [0028](adr/0028-writes-into-a-helper-come-from-above.md) | Only the sessions above a helper write into it; the person moves it | Accepted, amended by 0030 |
 | [0029](adr/0029-dependencies-move-by-hand.md) | Move every pin in the project's own commits; Dependabot only alerts | Superseded in part by 0030 |
 | [0030](adr/0030-scope-of-0-20.md) | Release 0.20 is a smaller Luna in a native GPUI window | Accepted, amended by 0036 and 0038 |
-| [0031](adr/0031-one-lifecycle-record-per-session.md) | Keep one lifecycle record per session, from the CLIs' own signals | Accepted |
+| [0031](adr/0031-one-lifecycle-record-per-session.md) | Keep one lifecycle record per session, from the CLIs' own signals | Accepted, amended by 0044 |
 | [0032](adr/0032-codex-helpers-on-app-server.md) | Run each Codex helper turn as one `codex app-server`, steered and stopped through it | Accepted |
 | [0033](adr/0033-helper-role-layers-appended.md) | Give leads and helpers their role layers in the system prompt, not as memory | Rejected |
 | [0034](adr/0034-luna-default-permission-mode.md) | Luna supplies a permission mode when the CLI config leaves it unset | Accepted |
@@ -90,6 +90,7 @@
 | [0038](adr/0038-edit-cli-account-settings-in-luna.md) | Edit CLI account settings in Luna | Accepted |
 | [0039](adr/0039-docker-environments.md) | Run sessions in Docker environments, each with a Luna core inside | Proposed, amended by 0040 |
 | [0040](adr/0040-one-window-for-all-targets.md) | Connect one window to This PC and all running environments | Proposed |
+| [0044](adr/0044-the-cli-says-what-holds-the-pc.md) | Only what a session's CLI says it runs holds the PC, never its processes | Accepted |
 
 New decisions start from the [template](adr/0000-template.md).
 

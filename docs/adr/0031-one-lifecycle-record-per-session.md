@@ -1,6 +1,7 @@
 # ADR-0031: Keep one lifecycle record per session, from the CLIs' own signals
 
-- **Status:** Accepted
+- **Status:** Accepted; [ADR-0044](0044-the-cli-says-what-holds-the-pc.md)
+  replaces what it says of a session's job and leftovers as evidence
 - **Date:** 2026-11-20
 
 ## Context

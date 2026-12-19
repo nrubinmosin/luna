@@ -75,11 +75,6 @@ pub fn created_ms(_pid: u32) -> Option<u64> {
     None
 }
 
-/// Whether `ProcRead::started_ms` is epoch milliseconds, comparable with a
-/// CLI's own times: on Windows. Elsewhere it is the OS's own count, comparable
-/// only with another process's.
-pub const STARTS_IN_EPOCH_MS: bool = cfg!(windows);
-
 /// One process, as read now: a pid and when it was created, which tells it
 /// from another that took the pid since.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -153,11 +148,10 @@ pub fn left_in(job: &Job) -> Option<Vec<(ProcRead, String)>> {
     Some(listed(Some(job), None)?.into_iter().filter(|(_, name)| !is_furniture(name)).collect())
 }
 
-/// What a terminal session's job holds besides its CLI (`root`), for its
-/// lifecycle record: each process with its name, the CLIs' own helpers left
-/// out, before the GUI exclusions. Which of it came up with the
-/// CLI and which a turn started is the record's to tell (activity/). None when
-/// the job cannot be listed.
+/// What a job holds besides the process `root`: each process with its name, the
+/// CLIs' own helpers left out, before the GUI exclusions. None when the job
+/// cannot be listed.
+#[cfg(any(not(windows), test))]
 pub fn in_job(job: Option<&Job>, root: Option<u32>) -> Option<Vec<(ProcRead, String)>> {
     Some(listed(job, root)?.into_iter().filter(|(_, name)| !is_furniture(name)).collect())
 }

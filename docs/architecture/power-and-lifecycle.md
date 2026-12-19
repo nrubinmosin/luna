@@ -21,7 +21,7 @@ off when everything is done, and how its own processes start, update and end.
 | `activity/mod.rs` | each terminal session's track and record, the turn count (`turns_ended`, `keep_count`), the views (`TurnState`, `SessionLife`, `Summary`) |
 | `activity/hooks.rs` | the hooks of either CLI's chats, applied to the record at once |
 | `codex/hooks.rs` | Luna's status hooks for a Codex chat, as `-c` overrides, each trusted by a `hooks.state` entry of its hash |
-| `activity/reconcile.rs` | the 5 s read of the disk and the jobs, the board power/ follows |
+| `activity/reconcile.rs` | the 5 s read of the disk, the board power/ follows |
 | `background/rows.rs` | a helper's record (`life_of`), every helper's (`lives`) |
 | `procs/` | Job Object per session, its members and their start times, leftovers; `win.rs`, `unix.rs` |
 | `keeper/` | off Windows: the `--keep-ties` process, job records, `end_last_ties`, `end_tree` |
@@ -40,12 +40,14 @@ One `activity::Life` per session ([ADR-0031](../adr/0031-one-lifecycle-record-pe
 | `phase` | `running` (a turn runs), `asking` (a turn, or a subagent of it, is held on a question or permission), `ended` (no turn runs), `unknown` (nothing read yet, or what was read does not say) |
 | `outcome`, `error` | between turns, how the last one ended: `ok`, `failed`, `usageLimit`, with the CLI's error word, or `stopped` with the reason Luna stopped it (a helper's: `luna_session_stop`, Stop, a send with `interrupt`) |
 | `turnStartedMs` | while a turn runs or asks, when it began |
-| `background` | what runs beside the turns: `shells`, `crons`, `subagents`, and `names` where Luna can tell ("tail.exe (pid 22104)") |
+| `background` | what runs beside the turns: `shells`, `crons`, `subagents`, and `names` where Luna can tell (a task's description, a Codex command, a helper's leftover "tail.exe (pid 22104)") |
 | `turnsEnded` | turns ended, across respawns and resumes; only grows (`keep_count`, `count_at_least`) |
 
 `Life::active` is the one liveness test: any phase but `ended`, or anything in
-`background`. **Unknown is active.** Nothing is measured: no CPU, no I/O, no
-output. The one screen Luna reads is Codex's approval dialog, while the
+`background`. **Unknown is active.** A chat that is active holds the PC; a
+helper does only while its phase is not `ended` (`SessionLife::of_helper`).
+Nothing is measured: no CPU, no I/O, no output, and no process is looked at for
+a chat ([ADR-0044](../adr/0044-the-cli-says-what-holds-the-pc.md)). The one screen Luna reads is Codex's approval dialog, while the
 rollout says a turn runs (below). What a CLI does not say is not seen.
 
 ### Where each CLI's record comes from
@@ -87,10 +89,13 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   on that error, not a question. A turn whose end no hook said (a `Stop`
   missed, a start hook missed, no hooks at all) counts as its record goes from
   a turn to none; a registry left busy after a `Stop` begins and ends none.
-  Its shells are what its job holds that its turns started (below), and what
-  its last `Stop` and its registry name (2.1.327): a `Stop` count goes once a
-  look finds nothing in the job and a registry read that names none; a
-  registry that does not read leaves it (a background agent is in no job).
+  Its shells are what its last `Stop` and its registry say: the registry's
+  status is `shell`, in place of `idle`, while a background shell runs between
+  turns. A background task that ends starts a turn, whose `Stop` lists what is
+  left; one ended by hand starts none, so a `Stop`'s tasks also go once the
+  registry, set after that `Stop`, says `idle`. A registry that does not read,
+  or gives no time, leaves them. Tasks are named by the model's description,
+  never by their command, as the names go to the log.
 - **Codex, a chat.** Luna's status hooks and its rollout. The hooks
   (`codex/hooks.rs`), given at launch as `-c hooks.<Event>` and trusted one by
   one for that run by a `-c hooks.state` entry naming each by its key and the
@@ -148,9 +153,8 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   `CommandExecution` item of that `process_id` completes), of this process's
   lines only, and only off the output of a call that runs a command (an
   `exec_command` call, or a cell whose script calls it), matched by its call
-  id; named by their command, counted beside what its job holds. One stands
-  until its end is written, whatever the job shows (a remote executor's
-  process is in no job of Luna's), or until the CLI's exit: its `SessionEnd`
+  id; named by their command. One stands
+  until its end is written, or until the CLI's exit: its `SessionEnd`
   turns the record `unknown` (active) until the first read taken after it
   (`exited_ms`, `settle_exit`), which takes the claims it shows as the exited
   process's and lets the rollout's own word on the turn stand. A claim is never
@@ -159,33 +163,19 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   process exits. A result printed by a call
   made before an end starts nothing; one made after it is a new process, the
   id reused.
-- **Both CLIs' chats: the job.** Every read lists what the session's job
-  holds besides its CLI and the CLIs' own helpers `codex-code-mode-host`
-  and `conhost`. Until the first prompt of a CLI process goes in, all of it
-  is the CLI's own furniture, its MCP servers (`Track::furniture`, snapshot at
-  every read until then, and last at the first of: a person's Enter on a
-  draft, Luna's text sent, Claude Code's `UserPromptSubmit`
-  (`activity::submitting`); never at a later hook, a `PostToolUse` whose
-  prompt's hook was missed, nor at a read once a turn is seen); where start times are epoch ms
-  (Windows) what was born before the first turn's own start (the hook's time,
-  the rollout's `task_started`) is furniture too. After the Windows desktop
-  app exclusion below, the rest are shells, by name,
-  for as long as they are there, whatever the CLI version says. A job that will
-  not list is `background.unlisted`: not known, active. Off Windows the job is
-  the keeper's (`keeper::listed`): the CLI and what hangs from it by parent,
-  group or session, and what carries the session's mark (`LUNA_JOB`, set on a
-  chat's CLI at its spawn as on a helper's turns: `keeper::marked`).
-- **Windows desktop apps in chats and helpers.** `procs/work.rs` excludes
+- **Not the job, for either CLI's chats.** What a chat's processes are is not
+  read: a process its CLI does not name is the CLI's own (an MCP server,
+  Claude Code's resident `rg --ant-search-server`) or one a command detached,
+  and neither is the chat's work.
+- **Windows desktop apps in a helper's job.** `procs/work.rs` excludes
   GUI images (PE32 or PE32+ Subsystem 2), owners of visible non-console
-  top-level windows and their descendants from the job evidence and its
-  activity signature. `ConsoleWindowClass` and `PseudoConsoleWindow` can
+  top-level windows and their descendants from a helper's leftovers. `ConsoleWindowClass` and `PseudoConsoleWindow` can
   belong to the client. A console build or server in its own window still
   counts. `pythonw`, `javaw`, `wscript`, `cscript` and `mshta` cannot start
   an excluded tree. The same applies to `devenv.exe` with `/build`,
   `/rebuild`, `/clean` or `/deploy` (either `/` or `-` prefix), or when
   its command line cannot be read.
-  This keeps changes among an app's workers from resetting quiet time.
-  The CLI root and furniture cannot seed a tree. The filter leaves CLI
+  The CLI root cannot seed a tree. The filter leaves CLI
   reports, raw membership, cleanup and handoff alone. Linux and macOS
   retain the keeper's listing without this filter.
 
@@ -209,8 +199,10 @@ rollout says a turn runs (below). What a CLI does not say is not seen.
   else its message (`codex::session::limit_of_message`); a Claude Code helper's off its stream's
   stand-in `assistant` message's `error`, `rate_limit` as a chat's
   `StopFailure` says it). Between turns, every process its turns
-  left after filtering its job (`procs::Work`) is a shell, active for as long as it is
-  there; there is no hold to run out. Re-read at every read of the records
+  left after filtering its job (`procs::Work`) is a shell of its record for as
+  long as it is there. It is shown, told to its parent and ended by Stop, and
+  keeps the core and autoDelete waiting; it holds no PC and no power-off, and
+  its changes do not restart the quiet window. Re-read at every read of the records
   (`lives`) and at a turn's end; a job that will not list is
   `background.unlisted`, and so is a turn whose process could not be put in
   the job (`procs::adopt` or, on Windows, `join` refused: `Entry::outside`),
@@ -231,7 +223,7 @@ Every consumer reads the record, and none keeps a verdict of its own:
 
 | Consumer | Its view |
 | --- | --- |
-| The power rule and keep-awake | `Summary.busy`: sessions active; `last_activity`: the one monotonic activity stamp (below) |
+| The power rule and keep-awake | `Summary.busy`: chats active and helpers in a turn (`SessionLife::busy`); `last_activity`: the one monotonic activity stamp (below) |
 | `luna_session_wait`, `read`, the notices ("NOT done yet", "[idle; send to resume]") | `TurnState::of`: `turn` (`Life::turn`; unknown reads busy), `busy` (turn not over), `turns_ended`, `children_busy` (`Background::any`) |
 | The rows' status (`sessions_meta`) | `Life::status` as the power board reads it: `busy`, `waiting`, `background` (turn over, work of its own beside it), `idle`; the disk's own word until a record exists; a live session with nothing on disk yet answers the record's word alone (unknown reads `busy`), not no meta |
 | `luna_session_get` diagnostics' `leftRunning` | the background's names, else its counts |

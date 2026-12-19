@@ -7,17 +7,19 @@
 //! - Claude Code: its hooks (hub.rs hands each over, `on_hook`) — a turn begun,
 //!   held on a question or permission, over (`Stop`, with the background tasks
 //!   and session crons it leaves), failed (`StopFailure`) — and its registry
-//!   file `sessions/<pid>.json` (status, `shell`), which settles a hook missed.
+//!   file `sessions/<pid>.json` (its status: `shell` is idle with a
+//!   background shell running), which settles a hook missed.
 //! - Codex: Luna's status hooks (codex/hooks.rs; the same `on_hook`) — a turn
 //!   begun, held on a permission, over (`Stop`, `Interrupt`) — its rollout's
 //!   turn boundaries (`task_started`, `task_complete`, `turn_aborted`) and the
-//!   shells it says a turn left running, its subagents' rollouts, and the
-//!   shells in the session's own job.
-//! - A helper (background/): its turn's process and stream-json events, and
-//!   what is left in its job; `background::lives` makes its record.
+//!   shells it says a turn left running, and its subagents' rollouts.
+//! - A helper (background/): its turn's process and stream-json events;
+//!   `background::lives` makes its record. What its turns left in its job is
+//!   shown and can be stopped, and holds no PC (`SessionLife::of_helper`).
 //!
-//! Nothing is measured: no CPU, no I/O, no screen. What a CLI does not say is
-//! not known, and not known counts as active.
+//! Nothing is measured and no process is looked at: a process its CLI does not
+//! name (one a command detached, the CLI's own) is none of a chat's work. A
+//! turn no CLI has spoken of is not known, and not known counts as active.
 //!
 //! This module holds the records and their views. The rest is split by where a
 //! signal comes from:
@@ -70,7 +72,6 @@ pub enum Turn {
 /// from it (`refold`) at every hook and every read.
 #[derive(Default)]
 struct Track {
-    work: crate::procs::Work,
     /// Codex: its rollout is read beside its hooks, and is its turn count.
     codex: bool,
     /// The hook's word, once any hook has spoken for this session.
@@ -93,7 +94,10 @@ struct Track {
     /// session crons. Stands until the next `Stop`, `SessionEnd` or respawn.
     stop_tasks: u32,
     stop_crons: u32,
-    /// Background shells the registry says run (`shell`), as last read.
+    /// Those tasks in the CLI's own words, for the log and the power chip.
+    stop_names: Vec<String>,
+    /// Background shells the registry says run (its status `shell`), as last
+    /// read: at least one, as it gives no count.
     registry_shells: u32,
     /// When the registry last set its status word (`statusUpdatedAt`), as last
     /// read: a registry newer than a hook is the later word.
@@ -123,29 +127,6 @@ struct Track {
     /// Codex: an approval dialog on its screen while its rollout says a turn
     /// runs.
     dialog: bool,
-    /// What its job holds besides its CLI, as last listed (`procs::in_job`);
-    /// None before the first read. Both CLIs: a background shell is in it
-    /// whatever the CLI says of it.
-    job: Option<Vec<(crate::procs::ProcRead, String)>>,
-    /// Its job would not list at the last read: what runs beside its turns is
-    /// not known, which counts as something running.
-    unlisted: bool,
-    /// What was in its job before its first turn (`turned`): the CLI's own
-    /// furniture, its MCP servers. Snapshot at every look until then, and
-    /// last as its first prompt goes in (`submitting`), never after, per CLI
-    /// process.
-    furniture: std::collections::HashSet<crate::procs::ProcRead>,
-    /// The CLI process (by its spawn time) whose first prompt has gone in,
-    /// its furniture taken then: no look adds to it after.
-    furnished_for: u128,
-    /// A turn of this CLI process has begun, by any signal: a hook, the
-    /// rollout, the turn count.
-    turned: bool,
-    /// When its first turn began as the CLI says (Claude Code's first turn
-    /// hook, Codex's first `task_started`), epoch ms: what its job holds born
-    /// before it is furniture too, where start times are epoch ms
-    /// (`procs::STARTS_IN_EPOCH_MS`).
-    first_turn_ms: Option<u64>,
     /// What the inputs were at the last read, by hash: a change is activity
     /// (`State::last_activity`).
     signature: u64,
@@ -262,7 +243,8 @@ pub struct SessionLife {
     pub turn: Turn,
     /// What it runs beside its turn, by name or count.
     pub procs: Vec<String>,
-    /// Active (`Life::active`): it keeps the PC awake and a power-off back.
+    /// It keeps the PC awake and a power-off back: a chat that is active
+    /// (`Life::active`), a helper in a turn (`of_helper`).
     pub busy: bool,
     /// The error its last turn ended on, a usage limit or another: over, and
     /// going nowhere by itself.
@@ -276,11 +258,24 @@ pub struct SessionLife {
 
 impl SessionLife {
     pub fn of(id: &str, life: Life) -> SessionLife {
+        let busy = life.active();
+        SessionLife::with(id, life, busy)
+    }
+
+    /// A helper's: it holds the PC while its turn runs or asks. Its CLI is
+    /// gone between turns, so what is still in its job then is what a command
+    /// detached, which is shown but holds nothing.
+    pub fn of_helper(id: &str, life: Life) -> SessionLife {
+        let busy = life.phase != Phase::Ended;
+        SessionLife::with(id, life, busy)
+    }
+
+    fn with(id: &str, life: Life, busy: bool) -> SessionLife {
         SessionLife {
             id: id.to_string(),
             turn: life.turn(),
             procs: shown(&life.background),
-            busy: life.active(),
+            busy,
             stalled: match (life.phase, life.outcome) {
                 (Phase::Ended, Some(Outcome::UsageLimit)) => Some(life.error.clone().unwrap_or_else(|| "usage limit".into())),
                 (Phase::Ended, Some(Outcome::Failed)) => Some(life.error.clone().unwrap_or_else(|| "error".into())),
@@ -301,7 +296,7 @@ impl SessionLife {
 #[derive(Clone, Serialize, PartialEq, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
-    /// Sessions active (`Life::active`), unknown ones included.
+    /// Sessions that hold the PC (`SessionLife::busy`), unknown ones included.
     pub busy: usize,
     /// Of those, the ones held on a question or a permission.
     pub waiting: usize,
@@ -568,28 +563,6 @@ fn settle_asked(t: &mut Track) {
     }
 }
 
-/// What a session's job holds that its turns started: everything listed but
-/// what was there before its first turn (`furniture`) and, where start times
-/// are epoch ms, what was born before that turn began. None while the job will
-/// not list.
-fn shells_of(t: &Track) -> Option<Vec<String>> {
-    if t.unlisted {
-        return None;
-    }
-    let Some(job) = t.job.as_ref() else { return Some(Vec::new()) };
-    if !t.turned {
-        return Some(Vec::new());
-    }
-    let before_turns =
-        |r: &crate::procs::ProcRead| crate::procs::STARTS_IN_EPOCH_MS && t.first_turn_ms.is_some_and(|first| r.started_ms < first);
-    Some(
-        job.iter()
-            .filter(|(r, _)| !t.furniture.contains(r) && !before_turns(r))
-            .map(|(r, name)| format!("{name} (pid {})", r.pid))
-            .collect(),
-    )
-}
-
 /// Folds what the track holds into its record.
 fn refold(t: &mut Track, now: u64) {
     let (mut phase, outcome, error) = if t.codex {
@@ -602,29 +575,22 @@ fn refold(t: &mut Track, now: u64) {
     if t.agents.values().any(|asks| *asks) && phase != Phase::Running {
         phase = Phase::Asking;
     }
-    if matches!(phase, Phase::Running | Phase::Asking) {
-        t.turned = true;
-    }
-    let shells = shells_of(t);
-    let listed = shells.as_ref().map_or(0, |s| s.len() as u32);
-    // Codex: the shells its rollout says a turn left running, by name, but
-    // those taken as gone.
-    let named: Vec<String> = match (&t.rollout, t.codex) {
+    // What the CLI says runs beside the turn. Codex: the shells its rollout
+    // says a turn left running, by name, but those taken as gone. Claude Code:
+    // the tasks its last `Stop` named.
+    let names: Vec<String> = match (&t.rollout, t.codex) {
         (Some(r), true) => {
             r.shells.iter().filter(|(id, _, at)| !t.shells_gone.contains(&(id.clone(), *at))).map(|(_, name, _)| name.clone()).collect()
         }
-        _ => Vec::new(),
+        (_, true) => Vec::new(),
+        _ => t.stop_names.clone(),
     };
     let background = Background {
-        // What its job shows, and what the CLI says itself runs beside the
-        // turn: Claude Code's registry `shell` and its last `Stop`'s tasks,
-        // which hold until a look at the job and the registry finds none;
-        // the shells Codex's rollout names, until one's end is written.
-        shells: if t.codex { listed.max(named.len() as u32) } else { listed.max(t.registry_shells).max(t.stop_tasks) },
+        shells: if t.codex { names.len() as u32 } else { t.registry_shells.max(t.stop_tasks) },
         crons: t.stop_crons,
         subagents: t.agents.values().filter(|asks| !**asks).count() as u32,
-        names: named.into_iter().chain(shells.clone().unwrap_or_default()).collect(),
-        unlisted: shells.is_none(),
+        names,
+        unlisted: false,
     };
     match phase {
         Phase::Running | Phase::Asking => {
@@ -861,9 +827,9 @@ mod tests {
         assert!(t.life.active());
     }
 
-    /// Codex: the rollout's boundaries and the shells in its job.
+    /// Codex: the rollout's boundaries.
     #[test]
-    fn a_codex_record_follows_its_rollout_and_its_job() {
+    fn a_codex_record_follows_its_rollout() {
         let mut t = Track { codex: true, ..Default::default() };
         refold(&mut t, 1_000);
         assert_eq!(t.life.phase, Phase::Unknown, "no rollout yet: not known");
@@ -871,17 +837,26 @@ mod tests {
         refold(&mut t, 2_000);
         assert_eq!((t.life.phase, t.life.turn_started_ms), (Phase::Running, Some(2_000)));
         t.rollout = Some(RolloutRead { seen_turn: true, completed: 1, ..Default::default() });
-        t.job = Some(vec![(crate::procs::ProcRead { pid: 9, started_ms: 5 }, "node.exe".into())]);
         refold(&mut t, 3_000);
-        assert_eq!((t.life.phase, t.life.background.shells), (Phase::Ended, 1));
-        assert!(t.life.active(), "a shell left in its job");
-        assert_eq!(t.life.background.names, ["node.exe (pid 9)"]);
-        t.job = Some(Vec::new());
-        refold(&mut t, 4_000);
-        assert!(!t.life.active());
-        t.unlisted = true;
-        refold(&mut t, 5_000);
-        assert!(t.life.active(), "a job that would not list: not known");
+        assert_eq!((t.life.phase, t.life.active()), (Phase::Ended, false));
+    }
+
+    /// A helper holds the PC in a turn, one held on a question included, and
+    /// not for what its turns left in its job, which its record still shows
+    /// and which still keeps its core.
+    #[test]
+    fn a_helpers_leftovers_are_shown_and_hold_no_pc() {
+        let left = Background { shells: 1, names: vec!["node.exe (pid 7)".into()], ..Default::default() };
+        let unlisted = Background { unlisted: true, ..Default::default() };
+        for background in [left, unlisted] {
+            let life = Life { phase: Phase::Ended, background, ..Default::default() };
+            let s = SessionLife::of_helper("h", life.clone());
+            assert!(!s.busy && s.life.active() && s.life.status() == "background", "{s:?}");
+            assert!(SessionLife::of("chat", life).busy, "a chat's is what its CLI named");
+        }
+        for phase in [Phase::Running, Phase::Asking, Phase::Unknown] {
+            assert!(SessionLife::of_helper("h", Life { phase, ..Default::default() }).busy, "{phase:?}");
+        }
     }
 
     #[test]

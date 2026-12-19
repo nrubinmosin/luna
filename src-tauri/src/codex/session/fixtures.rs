@@ -57,7 +57,6 @@ impl From<Scan> for Scanned {
             failed,
             last_said,
             last_said_at,
-            first_started_ms: _,
             doubt: _,
             shells,
             last_end_ms,

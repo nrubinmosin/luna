@@ -137,7 +137,6 @@ pub struct ActivityProbe {
     pub account_path: String,
     pub account_dir: Option<String>,
     pub claude_thread: Option<Arc<std::sync::Mutex<String>>>,
-    pub job: Option<Arc<crate::procs::Job>>,
 }
 
 impl ActivityProbe {
@@ -171,7 +170,6 @@ fn activity_probe(id: &str, s: &Session) -> ActivityProbe {
         account_path: s.account_path.clone(),
         account_dir: s.account_dir.clone(),
         claude_thread: s.claude_thread.clone(),
-        job: s.job.clone(),
     }
 }
 

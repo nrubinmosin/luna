@@ -20,8 +20,9 @@ pub enum HookEvent {
     Idle,
     /// `Stop` that lists background tasks (`background_tasks`: shells,
     /// background agents) or session crons (`session_crons`) still there: the
-    /// turn is over, the session's work is not.
-    IdleWith { tasks: u32, crons: u32 },
+    /// turn is over, the session's work is not. With the tasks by name, where
+    /// it gives one.
+    IdleWith { tasks: u32, crons: u32, names: Vec<String> },
     /// `StopFailure`: the turn is over because the API refused it — a usage
     /// limit, a lost login. No `Stop` follows.
     Failed(&'static str),
@@ -72,6 +73,18 @@ pub fn listed(v: &serde_json::Value) -> u32 {
     }
 }
 
+/// The background tasks a `Stop` lists, each by the model's own description
+/// of it, else its kind. Never its command, which may hold a secret and would
+/// go to the log.
+fn task_names(v: &serde_json::Value) -> Vec<String> {
+    let name = |t: &serde_json::Value| {
+        let word = |key: &str| t[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let name = word("description").or_else(|| word("type"))?;
+        Some(name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect())
+    };
+    v.as_array().map(|tasks| tasks.iter().filter_map(name).collect()).unwrap_or_default()
+}
+
 impl HookEvent {
     pub fn parse(body: &str) -> Option<HookEvent> {
         let v: serde_json::Value = serde_json::from_str(body).ok()?;
@@ -97,7 +110,7 @@ impl HookEvent {
             "PostToolUse" | "PostToolUseFailure" => Some(HookEvent::Busy),
             "Stop" => match (listed(&v["background_tasks"]), listed(&v["session_crons"])) {
                 (0, 0) => Some(HookEvent::Idle),
-                (tasks, crons) => Some(HookEvent::IdleWith { tasks, crons }),
+                (tasks, crons) => Some(HookEvent::IdleWith { tasks, crons, names: task_names(&v["background_tasks"]) }),
             },
             // A permission prompt is up, or a question the model put.
             "PermissionRequest" => Some(HookEvent::Waiting),
@@ -150,23 +163,11 @@ pub fn on_hook_about(chat_id: &str, ev: HookEvent, subject: Option<String>) {
             }
         }
     }
-    // The first prompt, if no submit into its pane was seen to go in first:
-    // what its job holds now came up with its CLI. Only then: by a later hook
-    // (a `PostToolUse` with the prompt's own hook missed) a tool may have
-    // started a shell, which is no furniture.
-    if ev == HookEvent::Submitted {
-        submitting(chat_id);
-    }
-    let starts = matches!(ev, HookEvent::Busy | HookEvent::Submitted | HookEvent::Waiting);
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let st = &mut *st;
     let t = track(&mut st.tracks, &mut st.ended, chat_id);
     if let Some(p) = provider {
         t.codex = p == Provider::Codex;
-    }
-    if starts && !t.turned {
-        t.first_turn_ms.get_or_insert(now);
-        t.turned = true;
     }
     if t.codex {
         hear_codex(t, &ev, subject, now);
@@ -176,47 +177,6 @@ pub fn on_hook_about(chat_id: &str, ev: HookEvent, subject: Option<String>) {
     // A hook is the CLI at work, whatever it says: a turn that began and ended
     // between two reads starts a power-off's quiet window over all the same.
     stamp(st);
-}
-
-/// A prompt is about to go into a terminal session's CLI: a person's Enter on
-/// a draft, Luna's text sent, or the CLI's own `UserPromptSubmit`, whichever
-/// comes first. Its first one for a CLI process takes the last look at the
-/// CLI's own furniture (its MCP servers) in its job, before any turn could
-/// start a shell there; none after adds to it (`Track::furnished_for`). Takes
-/// the session map and lists the job: not to be called with either held.
-pub fn submitting(chat_id: &str) {
-    let Some(p) = crate::pty::manager().probe(chat_id) else { return };
-    let done = |t: &Track| furnished(t, p.spawned_at_ms);
-    if state().lock().unwrap_or_else(|e| e.into_inner()).tracks.get(chat_id).is_some_and(done) {
-        return;
-    }
-    // Read before the lock, as a read of the job takes a moment and the
-    // hook waits.
-    let before = crate::procs::in_job(p.job.as_deref(), p.pid);
-    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let st = &mut *st;
-    furnish(track(&mut st.tracks, &mut st.ended, chat_id), p.spawned_at_ms, before);
-}
-
-/// Whether the furniture of the CLI process spawned at `spawned_at_ms` is
-/// taken: its first prompt went in, or a turn of it began.
-pub(super) fn furnished(t: &Track, spawned_at_ms: u128) -> bool {
-    t.furnished_for == spawned_at_ms || (t.turned && t.spawned_at_ms == spawned_at_ms)
-}
-
-/// The furniture of the CLI process spawned at `spawned_at_ms`, as its first
-/// prompt goes in: what its job holds then, on top of what the looks before
-/// found. A job that will not list adds nothing, and nothing is added after.
-pub(super) fn furnish(t: &mut Track, spawned_at_ms: u128, job: Option<Vec<(crate::procs::ProcRead, String)>>) {
-    if furnished(t, spawned_at_ms) {
-        return;
-    }
-    // A process no read has folded yet: what was furniture was the last one's.
-    if t.spawned_at_ms != 0 && t.spawned_at_ms != spawned_at_ms {
-        t.furniture.clear();
-    }
-    t.furniture.extend(job.into_iter().flatten().map(|(r, _)| r));
-    t.furnished_for = spawned_at_ms;
 }
 
 /// What a Codex chat's hook says beyond the turn's word (`fold_codex`): a
@@ -280,9 +240,9 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
             t.read_counted = false;
         }
         HookEvent::Idle | HookEvent::IdleWith { .. } => {
-            (t.stop_tasks, t.stop_crons) = match ev {
-                HookEvent::IdleWith { tasks, crons } => (tasks, crons),
-                _ => (0, 0),
+            (t.stop_tasks, t.stop_crons, t.stop_names) = match ev {
+                HookEvent::IdleWith { tasks, crons, names } => (tasks, crons, names),
+                _ => (0, 0, Vec::new()),
             };
             t.hook = Some(Turn::Idle);
             // `Stop`: a turn is over, whether or not any read saw it run;
@@ -309,6 +269,7 @@ pub(super) fn apply(t: &mut Track, ev: HookEvent, now: u64) {
             t.hook = Some(Turn::Idle);
             t.agents.clear();
             (t.stop_tasks, t.stop_crons) = (0, 0);
+            t.stop_names.clear();
         }
         HookEvent::AgentAtWork(_) | HookEvent::AgentWaiting(_) | HookEvent::AgentDone(_) => return,
     }
@@ -350,10 +311,14 @@ mod tests {
         // Claude Code 2.1.327's `Stop` lists what runs on beside the turn.
         assert_eq!(ev("Stop", r#","background_tasks":[],"session_crons":[]"#), Some(HookEvent::Idle));
         assert_eq!(
-            ev("Stop", r#","background_tasks":[{"task_id":"b1","task_type":"local_bash"},{"task_id":"a2"}],"session_crons":[{"id":"c1"}]"#),
-            Some(HookEvent::IdleWith { tasks: 2, crons: 1 })
+            ev(
+                "Stop",
+                r#","background_tasks":[{"id":"b1","type":"shell","status":"running","description":"Sleep  25 seconds","command":"sleep 25"},{"id":"a2","type":"monitor"},{"id":"x"}],"session_crons":[{"id":"c1"}]"#
+            ),
+            Some(HookEvent::IdleWith { tasks: 3, crons: 1, names: vec!["Sleep 25 seconds".into(), "monitor".into()] }),
+            "as 2.1.353 sends it: named by description, never by command"
         );
-        assert_eq!(ev("Stop", r#","background_tasks":3"#), Some(HookEvent::IdleWith { tasks: 3, crons: 0 }), "a count as given");
+        assert_eq!(ev("Stop", r#","background_tasks":3"#), Some(HookEvent::IdleWith { tasks: 3, crons: 0, names: Vec::new() }), "a count as given");
         assert_eq!(ev("SessionEnd", ""), Some(HookEvent::Gone));
         assert_eq!(ev("Notification", r#","notification_type":"permission_prompt""#), Some(HookEvent::Waiting));
         assert_eq!(ev("Notification", r#","notification_type":"idle_prompt""#), None);

@@ -64,7 +64,6 @@ pub fn read_rollout(bytes: &[u8], since_ms: i64) -> RolloutRead {
         failed,
         last_said,
         last_said_at,
-        first_started_ms: _,
         doubt: _,
         shells,
         last_end_ms,

@@ -13,9 +13,7 @@ If Luna loses contact, cannot check Docker or detects a different guest
 build, it shows the reason and waits. If a newer Luna manages your
 environments, reopen Luna with that version or later. Restore the connection or use
 **Refresh** when the environment is idle. A stopped container or an
-orderly guest exit clears the hold once Luna verifies it. Linux guests
-have no Windows GUI exception. A process left running there still counts
-after the turn ends.
+orderly guest exit clears the hold once Luna verifies it.
 
 At the end of the countdown Luna checks all targets again and briefly
 blocks new work, including answers. Typing in a guest pane during this
@@ -38,19 +36,16 @@ A session is active while any of these holds, as its CLI itself says:
   start to its end.
 - **A turn waits for an answer:** a permission or a question, yours or, for a
   background helper, its agent's to answer.
-- **Something runs beside its turns:** a process its turns started that is
-  still in the session's job (a build, a dev server, a background shell,
-  with the Windows exception below), a scheduled `/loop` (Claude Code
+- **Something its CLI runs beside its turns:** a command the CLI runs in the
+  background (a build, a dev server, a wait), a scheduled `/loop` (Claude Code
   lists them as its turn ends), or a subagent at work. It stays active for as
-  long as that is there, however long it does nothing: a forgotten `tail -F`
-  or an unused server keeps it active until you stop it. What the CLI brought
-  up with itself before its first turn (its MCP servers) does not count.
+  long as the CLI says so, however long it does nothing: a forgotten `tail -F`
+  or an unused server keeps it active until you stop it. The power panel names
+  it.
 - **Luna cannot tell**: a session just started; a Codex chat before its first
   turn (Codex writes nothing Luna reads until then), or one whose conversation
   file cannot be found or read; a Claude Code chat whose session file cannot
-  be told from another chat's in the same folder; a job whose processes cannot
-  be listed; a background helper taken up after Luna's core restarted, when
-  what its turns left under the old core was not seen to end. Not known counts
+  be told from another chat's in the same folder. Not known counts
   as active: a Codex chat opened and never used keeps the PC awake until it is
   closed or has had a turn.
 
@@ -60,28 +55,18 @@ limit (or another API error: a lost login, a billing problem) is not active: it
 goes nowhere by itself.
 
 A Codex turn held on an approval dialog reads as waiting for you, as Luna's
-own hooks in that chat say, or its screen where they do not run. A process that left the session's job altogether is
-not seen through the job.
+own hooks in that chat say, or its screen where they do not run.
 
-**Windows desktop apps.** Opening Docker Desktop, an IDE or a browser in a
-turn can leave it running for hours. Luna ignores an application and the
-processes it starts when counting work in a chat or helper's job. A Windows
-GUI executable qualifies even when hidden. So does a process seen owning a
-visible top-level window outside a console. A console program with only a
-tray icon cannot be identified by process ID that way. Uncertain ancestry
-counts as work.
+**Luna does not look at processes.** Only what the CLI itself reports counts,
+so nothing a CLI starts for its own use keeps the PC on. Neither does a process
+a command detached: `nohup npm run dev &`, `Start-Process cargo build`, Docker
+Desktop, an IDE or a browser. If the PC should wait for a command, have the
+agent run it in the background of its CLI (Claude Code's background Bash, a
+Codex command left running), not detached from it.
 
-**Console work still counts in its own window.** This includes a build
-started with `Start-Process cargo build`, a server in `start cmd /k npm run dev`
-and a server left running with `nohup`. Luna also treats `pythonw`, `javaw`,
-`wscript`, `cscript` and `mshta` as console work because they can run scripts
-unattended. Visual Studio (`devenv.exe`) counts as console work with
-`/build`, `/rebuild`, `/clean` or `/deploy`. A leading `-` also works.
-
-A server started **by the desktop app** goes with that app. A shell waiting
-for the app still counts. Claude Code's registry shells and Stop tasks and
-Codex's rollout shells still count under their own rules. Linux and macOS
-have no desktop app exception.
+A background helper is active while its turn runs or waits for an answer. Its
+CLI exits after each turn, so what is still there then was detached: Luna shows
+it as left running and Stop ends it, but it does not keep the PC on.
 
 ## Keep the PC awake while sessions work
 
@@ -118,8 +103,7 @@ the rule waits on. Once no
 session has been active for the whole chosen window, counted from the arming at
 the earliest, it counts down a minute with a notification, and a click on the
 chip cancels. Any activity during the window or the count (a turn starting, even
-one over within seconds, an agent's call coming and going, a process starting or
-ending in a session's job outside an ignored app tree) cancels the count, leaves the rule armed and starts
+one over within seconds, an agent's call coming and going) cancels the count, leaves the rule armed and starts
 the window over, and at the end of the minute Luna looks once more before it
 acts: better not to shut down than to shut down under work. The window and the
 minute are measured on a clock that the PC's time being set does not move; a
