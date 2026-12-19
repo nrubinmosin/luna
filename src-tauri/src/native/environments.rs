@@ -21,7 +21,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, LazyLock, Mutex, OnceLock,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Workspace {
     serial: u64,
@@ -42,7 +42,12 @@ impl Workspace {
 }
 
 enum Maintenance {
-    Running { expected_shutdown: bool },
+    /// A replacement (Update, Refresh, Recover) breaks the link on purpose,
+    /// as a shutdown does, but the guest comes back by itself.
+    Running {
+        expected_shutdown: bool,
+        replacing: bool,
+    },
     // The coordinator may have deleted the registration before losing
     // the reply. Keep the writer and UI sealed until a fresh List.
     ConfirmingRemoval(Vec<oneshot::Sender<()>>),
@@ -54,6 +59,9 @@ struct Links {
     stopped: HashSet<EnvironmentId>,
     workspaces: HashMap<EnvironmentId, Workspace>,
     busy: HashMap<EnvironmentId, Maintenance>,
+    /// Until when a replaced guest may still be coming back. Its failed
+    /// attempts to connect are not shown before then.
+    settling: HashMap<EnvironmentId, Instant>,
     /// Ignore an inspection overtaken by maintenance or a newer snapshot.
     changes: u64,
 }
@@ -72,11 +80,85 @@ fn links() -> std::sync::MutexGuard<'static, Links> {
 }
 
 fn expected_shutdown(all: &Links, id: &EnvironmentId) -> bool {
-    matches!(all.busy.get(id), Some(Maintenance::Running { expected_shutdown: true }))
+    matches!(all.busy.get(id), Some(Maintenance::Running { expected_shutdown: true, .. }))
+}
+
+/// A replacement hides every state but `up` while it runs. After it
+/// succeeded only a failed connection is hidden: a core of another build
+/// found then is news.
+fn replacement_quiet(all: &Links, id: &EnvironmentId, state: &str) -> bool {
+    state != "up"
+        && match all.busy.get(id) {
+            Some(Maintenance::Running { replacing: true, .. }) => true,
+            _ => state == "down" && all.settling.get(id).is_some_and(|end| Instant::now() < *end),
+        }
 }
 
 fn publish_guest_state(all: &Links, target: &Target, payload: &Value) -> bool {
-    payload["state"] == "up" || !matches!(target, Target::Docker(id) if expected_shutdown(all, id))
+    let state = payload["state"].as_str().unwrap_or_default();
+    state == "up" || !matches!(target, Target::Docker(id) if expected_shutdown(all, id) || replacement_quiet(all, id, state))
+}
+
+/// How long after a successful replacement a guest that is not up yet
+/// shows as connecting before its real state is told.
+const SETTLE: Duration = Duration::from_secs(60);
+
+/// The replacement succeeded: its old link is gone, or was before it began,
+/// and the new one is not up yet. Say so without an error, and hold back
+/// failed attempts until `end`.
+fn settle_replacement(all: &mut Links, id: &EnvironmentId, old: Option<&Arc<GuestLink>>, grace: Duration) -> Instant {
+    let end = Instant::now() + grace;
+    all.settling.insert(id.clone(), end);
+    if let Some(w) = all.workspaces.get_mut(id) {
+        let broken = match &w.link {
+            Some(link) => old.is_some_and(|old| Arc::ptr_eq(link, old)),
+            None => w.offline.state == "down",
+        };
+        if broken {
+            // Counted on from the link itself: the window drops a state whose
+            // revision is behind the one it shows.
+            let revision = w.state().revision + 1;
+            w.link = None;
+            w.offline = LinkState { state: "starting", revision, ..Default::default() };
+        }
+    }
+    end
+}
+
+/// The settling time is over. Returns the state to tell again, if the guest
+/// is still not up and no newer replacement took over. With no status from
+/// Docker there is no new link either, and connecting is no longer true.
+fn expire_settling(all: &mut Links, id: &EnvironmentId, end: Instant) -> Option<LinkState> {
+    if all.settling.get(id) != Some(&end) {
+        return None;
+    }
+    all.settling.remove(id);
+    let w = all.workspaces.get_mut(id)?;
+    if w.link.is_none() && w.offline.state == "starting" {
+        w.disconnect("down", "The environment has not come back yet. Luna keeps checking.");
+    }
+    Some(w.state()).filter(|state| state.state != "up")
+}
+
+fn settle_later(id: EnvironmentId, end: Instant) {
+    std::thread::spawn(move || {
+        std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        let mut all = links();
+        if expire_settling(&mut all, &id, end).is_some() {
+            if let (Some(inbox), Some(w)) = (INBOX.get(), all.workspaces.get(&id)) {
+                announce(inbox, &id, w);
+            }
+        }
+    });
+}
+
+/// What a window that asks may be told: a hidden state shows as connecting.
+fn shown_state(all: &Links, id: &EnvironmentId, state: LinkState) -> LinkState {
+    if replacement_quiet(all, id, state.state) {
+        LinkState { state: "starting", revision: state.revision, ..Default::default() }
+    } else {
+        state
+    }
 }
 
 #[test]
@@ -89,13 +171,123 @@ fn expected_shutdown_mutes_only_its_target_until_the_outcome() {
         let mut all = Links::default();
         assert!(publish_guest_state(&all, &target, &down));
         let shutdown = matches!(action, Action::Stop | Action::Remove);
-        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown: shutdown });
+        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown: shutdown, replacing: false });
         assert_eq!(publish_guest_state(&all, &target, &down), !shutdown);
         assert!(publish_guest_state(&all, &other, &down));
         assert!(publish_guest_state(&all, &target, &json!({"state":"up"})));
         all.busy.remove(&id);
         assert!(publish_guest_state(&all, &target, &down));
     }
+}
+
+#[test]
+fn a_replacement_hides_the_link_breaking_and_shows_trouble_once_the_grace_is_over() {
+    let (inbox, _rx) = luna_window::mailbox();
+    let id = EnvironmentId::try_from("e".repeat(32)).unwrap();
+    let other_id = EnvironmentId::try_from("f".repeat(32)).unwrap();
+    let (target, other) = (Target::Docker(id.clone()), Target::Docker(other_id.clone()));
+    let state = |state: &str| json!({"state":state,"error":"Unable to verify guest control"});
+    let mut all = Links::default();
+    let old = GuestLink::new(id.clone());
+    let mut w = workspace(&id, &inbox, "work".into(), 1);
+    w.link = Some(old.clone());
+    all.workspaces.insert(id.clone(), w);
+    // While it runs, nothing but up is shown, for its environment only.
+    all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown: false, replacing: true });
+    for hidden in ["down", "mismatch", "starting"] {
+        assert!(!publish_guest_state(&all, &target, &state(hidden)), "{hidden}");
+        assert!(publish_guest_state(&all, &other, &state(hidden)), "{hidden}");
+    }
+    assert!(publish_guest_state(&all, &target, &state("up")));
+    let asked = |all: &Links| shown_state(all, &id, all.workspaces[&id].state());
+    all.workspaces.get_mut(&id).unwrap().link = None;
+    all.workspaces.get_mut(&id).unwrap().offline =
+        LinkState { state: "down", error: Some("lost".into()), revision: 7, ..Default::default() };
+    assert_eq!((asked(&all).state, asked(&all).error, asked(&all).revision), ("starting", None, 7));
+    all.workspaces.get_mut(&id).unwrap().link = Some(old.clone());
+    // After a success it shows as connecting, without an error.
+    all.busy.remove(&id);
+    let end = settle_replacement(&mut all, &id, Some(&old), Duration::from_secs(60));
+    let connecting = all.workspaces[&id].state();
+    assert_eq!((connecting.state, connecting.error), ("starting", None));
+    assert!(all.workspaces[&id].link.is_none());
+    assert!(!publish_guest_state(&all, &target, &state("down")));
+    assert!(publish_guest_state(&all, &other, &state("down")));
+    // Only failed attempts are hidden: a mismatch found now is news.
+    assert!(publish_guest_state(&all, &target, &state("mismatch")));
+    assert!(publish_guest_state(&all, &target, &state("up")));
+    // Once the time is over, the real state is told again, unless it is up.
+    all.workspaces.get_mut(&id).unwrap().offline =
+        LinkState { state: "down", error: Some("lost".into()), revision: 9, ..Default::default() };
+    assert!(expire_settling(&mut all, &id, end + Duration::from_secs(1)).is_none(), "another replacement owns the entry");
+    let told = expire_settling(&mut all, &id, end).unwrap();
+    assert_eq!((told.state, told.error.as_deref()), ("down", Some("lost")));
+    assert!(publish_guest_state(&all, &target, &state("down")));
+    // Docker says nothing of the guest all that time, so no new link starts.
+    let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
+    assert_eq!((all.workspaces[&id].state().state, all.workspaces[&id].state().revision), ("starting", 10));
+    let told = expire_settling(&mut all, &id, end).unwrap();
+    assert_eq!((told.state, told.error.is_some(), told.revision), ("down", true, 11));
+    let end = settle_replacement(&mut all, &id, None, Duration::ZERO);
+    all.workspaces.get_mut(&id).unwrap().offline = LinkState { state: "up", ..Default::default() };
+    assert!(expire_settling(&mut all, &id, end).is_none());
+}
+
+#[test]
+fn a_successful_replacement_says_connecting_over_whatever_the_window_showed() {
+    let native_link = corelink::test_link::TestLink::new();
+    let (inbox, _rx) = luna_window::mailbox();
+    // The link had reconnected before, so its revision is far ahead.
+    let id = || EnvironmentId::try_from(crate::secret::random_hex(16)).unwrap();
+    let linked = |id: &EnvironmentId| {
+        let attachment = corelink::Attachment { generation: 0, incarnation: "a".repeat(32), container: String::new() };
+        GuestLink::for_attachment(id.clone(), attachment, 9, false)
+    };
+    let needs_recovery = LinkState { state: "down", error: Some("Needs recovery in Settings.".into()), revision: 4, ..Default::default() };
+    let stopped = LinkState { state: "stopped", revision: 4, ..Default::default() };
+    for (link, offline, expected) in
+        [(true, LinkState::default(), ("starting", 10)), (false, needs_recovery, ("starting", 5)), (false, stopped, ("stopped", 4))]
+    {
+        native_link.connect(None);
+        let revision = native().revision.unwrap();
+        let id = id();
+        let mut w = workspace(&id, &inbox, "work".into(), 1);
+        w.link = link.then(|| linked(&id));
+        w.offline = offline;
+        links().workspaces.insert(id.clone(), w);
+        // The listing after it is refused at once by a core of another
+        // release; the state is told before.
+        let _ = maintain(revision, revision, id.clone(), false, false, true, || Ok(Value::Null));
+        let mut all = links();
+        let now = all.workspaces.remove(&id).unwrap().state();
+        assert_eq!((now.state, now.revision), expected);
+        assert!(expected.0 == "stopped" || now.error.is_none());
+        assert!(all.settling.remove(&id).is_some());
+    }
+}
+
+#[test]
+fn a_replacement_that_ends_before_its_grace_is_over_shows_the_real_state_again() {
+    let id = EnvironmentId::try_from("a".repeat(32)).unwrap();
+    let target = Target::Docker(id.clone());
+    let down = json!({"state":"down","error":"Unable to verify guest control"});
+    let mut all = Links::default();
+    let end = settle_replacement(&mut all, &id, None, Duration::from_secs(60));
+    assert!(!publish_guest_state(&all, &target, &down));
+    // A second replacement starts over; an operation that fails settles nothing.
+    all.settling.remove(&id);
+    assert!(publish_guest_state(&all, &target, &down));
+    assert!(expire_settling(&mut all, &id, end).is_none());
+    let link = corelink::test_link::TestLink::new();
+    link.connect(None);
+    let revision = native().revision.unwrap();
+    let result = maintain(revision, revision, id.clone(), false, false, true, || {
+        assert!(!publish_guest_state(&links(), &target, &down));
+        Err("refused".into())
+    });
+    assert_eq!(result.unwrap_err(), "refused");
+    assert!(publish_guest_state(&links(), &target, &down));
+    assert!(!links().settling.contains_key(&id));
 }
 
 fn wake() {
@@ -320,9 +512,12 @@ fn connect(inbox: &Mailbox, id: &EnvironmentId, w: &mut Workspace, attachment: c
                 return true;
             }
             if name == event::CORE_STATE {
-                let all = links();
+                let mut all = links();
                 if !all.workspaces.values().any(|w| w.serial == serial && w.link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &read))) {
                     return false;
+                }
+                if let (Target::Docker(id), "up") = (&origin.target, payload["state"].as_str().unwrap_or_default()) {
+                    all.settling.remove(id);
                 }
                 if !publish_guest_state(&all, &origin.target, &payload) {
                     return true;
@@ -585,7 +780,7 @@ fn refused_removal_preserves_the_reader_and_acknowledged_chat_list() {
     workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
     let target = Target::Docker(id.clone());
     let down = json!({"state":"down","error":"Unable to verify guest control"});
-    let result = maintain(revision, revision, id.clone(), true, true, || {
+    let result = maintain(revision, revision, id.clone(), true, true, false, || {
         assert!(!publish_guest_state(&links(), &target, &down));
         Err("busy".into())
     });
@@ -607,7 +802,7 @@ fn refused_stop_releases_disconnect_muting() {
     let target = Target::Docker(id.clone());
     let down = json!({"state":"down"});
     assert!(publish_guest_state(&links(), &target, &down));
-    let result = maintain(revision, revision, id, false, true, || {
+    let result = maintain(revision, revision, id, false, true, false, || {
         assert!(!publish_guest_state(&links(), &target, &down));
         Err("busy".into())
     });
@@ -631,7 +826,7 @@ fn lost_removal_reply_waits_for_a_fresh_registry_before_thawing_or_retiring() {
         links().workspaces.insert(id.clone(), w);
         workspace_writer(id.as_str()).seq.record(&super::Save { generation: serial, seq: 7, text: String::new() });
         let stale = links().changes;
-        let result = maintain(revision, revision, id.clone(), true, true, || {
+        let result = maintain(revision, revision, id.clone(), true, true, false, || {
             native_link.lose();
             Err("reply lost".into())
         });
@@ -900,12 +1095,12 @@ fn refresh_offer(row: &mut Value, offer: Result<Value, String>) {
 
 fn update_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Request = serde_json::from_value(args).map_err(|e| format!("Invalid environment update: {e}"))?;
-    maintain(generation, request.expected_revision, request.id.clone(), false, false, || coordinate(Operation::Update { request }))
+    maintain(generation, request.expected_revision, request.id.clone(), false, false, true, || coordinate(Operation::Update { request }))
 }
 
 fn recover_for(generation: u64, args: Value) -> Result<Value, String> {
     let request: maintenance::Recover = serde_json::from_value(args).map_err(|e| format!("Invalid environment recovery: {e}"))?;
-    maintain(generation, request.expected_revision, request.id.clone(), false, false, || coordinate(Operation::Recover { request }))
+    maintain(generation, request.expected_revision, request.id.clone(), false, false, true, || coordinate(Operation::Recover { request }))
 }
 
 fn lifecycle_for(generation: u64, mut args: Value, action: Action) -> Result<Value, String> {
@@ -922,9 +1117,15 @@ fn lifecycle_for(generation: u64, mut args: Value, action: Action) -> Result<Val
         if let Some(why) = workspace_error {
             return Err(why.chars().take(500).collect());
         }
-        maintain(generation, request.expected_revision, id.clone(), matches!(action, Action::Remove | Action::Forget), shutdown, || {
-            coordinate(Operation::Lifecycle { action, request })
-        })
+        maintain(
+            generation,
+            request.expected_revision,
+            id.clone(),
+            matches!(action, Action::Remove | Action::Forget),
+            shutdown,
+            false,
+            || coordinate(Operation::Lifecycle { action, request }),
+        )
     })
 }
 
@@ -934,6 +1135,7 @@ fn maintain(
     id: EnvironmentId,
     removing: bool,
     expected_shutdown: bool,
+    replacing: bool,
     run: impl FnOnce() -> Result<Value, String>,
 ) -> Result<Value, String> {
     let inbox = INBOX.get();
@@ -945,13 +1147,15 @@ fn maintain(
         if all.busy.contains_key(&id) {
             return Err("The environment is under maintenance.".into());
         }
-        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown });
+        all.busy.insert(id.clone(), Maintenance::Running { expected_shutdown, replacing });
+        all.settling.remove(&id);
         all.changes += 1;
         all.workspaces.get(&id).and_then(|w| w.link.clone())
     };
     // Freeze writes, but keep the reader and its writer's acknowledgment
     // intact until the coordinator actually accepts the operation.
     let result = if removing { flush_removal(&id).and_then(|()| run()) } else { run() };
+    let mut settle_end = None;
     if removing && result.is_ok() {
         retire_workspace(&id);
     }
@@ -970,6 +1174,11 @@ fn maintain(
             if let Some(inbox) = inbox {
                 inbox.removed(Target::Docker(id.clone()));
             }
+        } else if result.is_ok() && replacing {
+            settle_end = Some(settle_replacement(&mut all, &id, before.as_ref(), SETTLE));
+            if let (Some(inbox), Some(w)) = (inbox, all.workspaces.get(&id)) {
+                announce(inbox, &id, w);
+            }
         } else if result.is_ok() {
             if let Some(w) = all.workspaces.get_mut(&id) {
                 // An explicit Attach already installed the new reader.
@@ -984,7 +1193,7 @@ fn maintain(
                     }
                 }
             }
-        } else if let (true, Some(inbox), Some(w)) = (expected_shutdown, inbox, all.workspaces.get(&id)) {
+        } else if let (true, Some(inbox), Some(w)) = (expected_shutdown || replacing, inbox, all.workspaces.get(&id)) {
             announce(inbox, &id, w);
         }
     }
@@ -992,6 +1201,9 @@ fn maintain(
         if let Some(old) = before {
             old.close();
         }
+    }
+    if let Some(end) = settle_end {
+        settle_later(id.clone(), end);
     }
     wake();
     let outcome = result?;
@@ -1040,7 +1252,7 @@ fn attach_for(generation: u64, args: Value) -> Result<Value, String> {
     }
     let Args { id, expected_revision } = serde_json::from_value(args).map_err(|e| format!("Invalid environment attachment: {e}"))?;
     let inbox = INBOX.get().ok_or("The window is closed.")?;
-    maintain(generation, expected_revision, id.clone(), false, false, || {
+    maintain(generation, expected_revision, id.clone(), false, false, false, || {
         let rows = list(Value::Null)?;
         let rows = rows["environments"].as_array().ok_or("Invalid environment registry.")?;
         let name = rows
@@ -1060,8 +1272,8 @@ fn attach_for(generation: u64, args: Value) -> Result<Value, String> {
 
 pub(super) fn guest_state(generation: u64) -> Result<Value, String> {
     let all = links();
-    let w = all.workspaces.values().find(|w| w.serial == generation).ok_or("the core attachment changed")?;
-    Ok(json!(w.state()))
+    let (id, w) = all.workspaces.iter().find(|(_, w)| w.serial == generation).ok_or("the core attachment changed")?;
+    Ok(json!(shown_state(&all, id, w.state())))
 }
 
 pub(super) fn native_outputs() -> Option<Arc<Outputs>> {
@@ -1128,7 +1340,7 @@ pub(super) fn close_guests() -> Vec<EnvironmentId> {
 }
 
 pub(super) fn flush_workspaces(within: Duration) -> Result<(), String> {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     let mut result = super::state_writer().flush(within);
     let writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
     for writer in writers.values() {

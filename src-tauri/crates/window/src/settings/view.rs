@@ -60,6 +60,10 @@ pub struct SettingsPanel {
     environment_check: Option<gpui::Task<()>>,
     environment_status_checks: Vec<gpui::Task<()>>,
     environment_offers_requested: bool,
+    /// The guest link revision an offer was last asked for, by environment:
+    /// a mismatch that arrives later asks once more, never in a loop.
+    offers_asked: HashMap<String, u64>,
+    guest_links: HashMap<String, (gpui::EntityId, Subscription)>,
     image_update: Option<(String, Option<UpdateProgress>)>,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
@@ -177,6 +181,8 @@ impl SettingsPanel {
             environment_check: None,
             environment_status_checks: Vec::new(),
             environment_offers_requested: false,
+            offers_asked: HashMap::new(),
+            guest_links: HashMap::new(),
             image_update: None,
             version: None,
             helpers: None,
@@ -259,6 +265,7 @@ impl SettingsPanel {
         self.environment_epoch += 1;
         self.environment_status_checks.clear();
         self.environment_offers_requested = false;
+        self.offers_asked.clear();
         let epoch = self.environment_epoch;
         let scope = Attachment::capture(&self.models.host);
         self.environment_check = Some(cx.spawn(async move |this, cx| {
@@ -394,7 +401,12 @@ impl SettingsPanel {
         }));
     }
 
-    fn refresh_environment_offers(&self, scope: Attachment, epoch: u64, cx: &mut Context<Self>) {
+    fn refresh_environment_offers(&mut self, scope: Attachment, epoch: u64, cx: &mut Context<Self>) {
+        // The core works out a mismatch's offer as it answers, so this
+        // question covers every link that is one now.
+        for (id, revision) in self.mismatches(cx) {
+            self.offers_asked.insert(id, revision);
+        }
         cx.spawn(async move |this, cx| {
             let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await;
             let _ = this.update(cx, |v, cx| {
@@ -406,11 +418,60 @@ impl SettingsPanel {
                         Ok(offers) => rows.merge_offers(offers),
                         Err(why) => rows.update_error = Some(why),
                     }
+                    v.ask_missing_offers(cx);
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// A Refresh or Update is offered only for a link that is a mismatch
+    /// when the offers are asked. One that turns into a mismatch later, or
+    /// was one before the offers came back, asks again, once per link state.
+    fn ask_missing_offers(&mut self, cx: &mut Context<Self>) {
+        if self.changing_environment || !self.environment_offers_requested {
+            return;
+        }
+        let missing = self.mismatches(cx).into_iter().any(|(id, revision)| {
+            self.offers_asked.get(&id) != Some(&revision)
+                && self
+                    .environments
+                    .as_ref()
+                    .is_some_and(|rows| rows.environments.iter().any(|row| row.id == id && row.offered_digest.is_none()))
+        });
+        if missing {
+            self.refresh_environment_offers(Attachment::capture(&self.models.host), self.environment_epoch, cx);
+        }
+    }
+
+    /// The rows whose guest link is a mismatch now, with its revision.
+    fn mismatches(&self, cx: &App) -> Vec<(String, u64)> {
+        let rows = self.environments.iter().flat_map(|rows| &rows.environments);
+        rows.filter(|row| self.environment_pending(&row.id, cx).is_none())
+            .filter_map(|row| {
+                let id = EnvironmentId::try_from(row.id.clone()).ok()?;
+                let link = crate::target_models(&Target::Docker(id), cx)?.core.read(cx).link().clone();
+                (link.state == LinkState::Mismatch).then(|| (row.id.clone(), link.revision))
+            })
+            .collect()
+    }
+
+    /// Hears of a guest link change only while Settings holds its rows.
+    fn watch_guest_links(&mut self, cx: &mut Context<Self>) {
+        let guests: HashMap<_, _> = self
+            .environments
+            .iter()
+            .flat_map(|rows| &rows.environments)
+            .filter_map(|row| {
+                let id = EnvironmentId::try_from(row.id.clone()).ok()?;
+                Some((row.id.clone(), crate::target_models(&Target::Docker(id), cx)?.core))
+            })
+            .collect();
+        self.guest_links.retain(|id, (entity, _)| guests.get(id).is_some_and(|core| core.entity_id() == *entity));
+        for (id, core) in guests {
+            self.guest_links.entry(id).or_insert_with(|| (core.entity_id(), cx.observe(&core, |v, _, cx| v.ask_missing_offers(cx))));
+        }
     }
 
     fn load_host(&mut self, cx: &mut Context<Self>) {
@@ -622,6 +683,13 @@ impl SettingsPanel {
             cmd::ENVIRONMENT_REMOVE => Some("Removing..."),
             _ => None,
         };
+        // The container is replaced, so the link breaks as expected.
+        let replacing = match command {
+            cmd::ENVIRONMENT_UPDATE if args["offeredDigest"] == args["expectedDigest"] => Some("Refreshing…"),
+            cmd::ENVIRONMENT_UPDATE => Some("Updating…"),
+            cmd::ENVIRONMENT_RECOVER => Some("Recovering…"),
+            _ => None,
+        };
         let scope = Attachment::for_target(&self.models.host);
         let workspace = EnvironmentId::try_from(id.to_owned()).ok().and_then(|id| crate::target_models(&Target::Docker(id), cx));
         let workspace_frozen = workspace.as_ref().is_some_and(|guest| guest.workspace.read(cx).frozen());
@@ -648,7 +716,7 @@ impl SettingsPanel {
         if workspace_frozen {
             let _ = ready.send(Err("The environment workspace is busy.".into()));
         } else if let Some(guest) = &workspace {
-            if let Some(label) = shutdown {
+            if let Some(label) = shutdown.or(replacing) {
                 guest.core.update(cx, |core, cx| {
                     core.expected_shutdown = Some(label);
                     cx.notify();
@@ -686,6 +754,13 @@ impl SettingsPanel {
                 Err(why) => Err(why),
             };
             if let Some(guest) = workspace {
+                if replacing.is_some() {
+                    // A failed operation shows its own error, and the link says what it is again.
+                    guest.core.update(cx, |core, cx| {
+                        core.expected_shutdown = None;
+                        cx.notify();
+                    });
+                }
                 if shutdown.is_some() && (command != cmd::ENVIRONMENT_REMOVE || reply.is_err()) {
                     guest.core.update(cx, |core, cx| {
                         core.expected_shutdown = None;
@@ -1148,6 +1223,8 @@ impl SettingsPanel {
     }
 
     fn refresh_guest_trust(&mut self, cx: &mut Context<Self>) {
+        self.watch_guest_links(cx);
+        self.ask_missing_offers(cx);
         let reads: HashMap<_, _> = self
             .environments
             .iter()
@@ -1694,7 +1771,10 @@ impl SettingsPanel {
                     ""
                 };
                 let legacy = matches!(row.provisioning, Some(super::Provisioning::LegacyLayout));
-                let attachment = if row.status == "Stopped" || legacy {
+                let replacing = progress.and_then(|_| guest.as_ref()?.core.read(cx).expected_shutdown);
+                let attachment = if let Some(label) = replacing {
+                    label
+                } else if row.status == "Stopped" || legacy {
                     ""
                 } else {
                     guest.as_ref().map_or("Not attached", |g| match g.core.read(cx).link().state {
@@ -1833,29 +1913,32 @@ impl SettingsPanel {
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
                 group_rows = group_rows.children(self.host_read_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 group_rows = group_rows.children(self.network_join_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
-                if pending.is_some() {
+                // A replacement breaks the link and its control on purpose.
+                if pending.is_some() || progress.is_some() {
                     continue;
                 }
+                let alert =
+                    |error: String| ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)).selector(|| "environment-alert".into());
                 let core = self.models.core.read(cx);
                 let failure = match core.environment_work.get(&row.id) {
                     Some(EnvironmentWork::Failed { reason, .. }) => Some(reason),
                     _ => row.lifecycle_failure.as_ref(),
                 };
                 if let Some(error) = failure {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                    group_rows = group_rows.child(alert(error.clone()));
                 }
                 if let Some(error) = &row.refresh_error {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · Refresh check failed: {error}", row.name)));
+                    group_rows = group_rows.child(alert(format!("Refresh check failed: {error}")));
                 }
                 if let Some(error) = guest.as_ref().and_then(|g| g.core.read(cx).link().error.as_ref())
                     && (row.status != "Stopped" || guest.as_ref().is_some_and(|g| g.core.read(cx).link().state == LinkState::Down))
                 {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                    group_rows = group_rows.child(alert(error.clone()));
                 }
                 if let Some(error) = control_error
                     && row.status != "Stopped"
                 {
-                    group_rows = group_rows.child(ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)));
+                    group_rows = group_rows.child(alert(error.clone()));
                 }
             }
         }

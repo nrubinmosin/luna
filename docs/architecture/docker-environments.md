@@ -535,6 +535,31 @@ the Settings row. The native command records Stop and Remove failures
 independently in the registry metadata, including a refusal before guest
 maintenance. Stop success or a verified stopped receipt clears a Stop
 failure. A new Remove attempt or deletion clears a Remove failure.
+Update, Refresh and Recover are an expected disconnect too, because they
+replace the container, but the guest comes back by itself. The coordinator
+waits up to 30 seconds for the target lock of such a request, retrying the
+whole `Target::open` on the `store::BUSY` refusal alone so no lock is held
+between tries, and stops for a Quit or when the requesting window's
+connection has closed. Stop, Remove and Start still refuse at once, and the request is
+checked against the record read after the wait. While a replacement runs,
+the native window publishes no guest state but `up` for that target (the
+`replacing` flag of the busy entry). After it succeeds the target shows
+as starting with no error, and for 60 seconds the new link's failed
+attempts (`down`) are withheld; `up` and a core mismatch pass at once, and
+an `up` ends the grace. What the registry read finds meanwhile, such as an
+unavailable engine, is told at once. When it lapses, or the operation fails, the link's
+real state is published again; a guest Docker has said nothing of by then
+is down. `guest_state` applies the same hiding
+for a window that asks. The monitor withholds that target's `controlError`
+for the same period, keyed by environment ID because an update changes the
+receipt and so replaces the observation, and publishes
+`environment://delivery` itself when the period ends, so a long observer
+backoff cannot delay it. Logs, power holds and other targets are unchanged.
+The window shows the operation's label through the guest's
+`expected_shutdown`, and the Settings row skips its alerts while its update
+runs. Settings watches each guest link while it holds the rows and asks for
+offers again, once per link revision, for a row that is a mismatch without
+an offer.
 Per-target native busy entries and the coordinator's
 target lock exclude competing maintenance. Quit still uses the coordinator's
 existing shutdown admission and recovery journals.

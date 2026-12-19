@@ -346,6 +346,9 @@ pub(super) struct Store {
     extra: Extra,
 }
 
+/// What a refused lock says. A caller that may wait for the target matches it.
+pub(super) const BUSY: &str = "another Docker environment operation is in progress";
+
 pub(super) struct StoreLock(File);
 
 impl StoreLock {
@@ -363,7 +366,7 @@ impl StoreLock {
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Err(std::fs::TryLockError::WouldBlock) => return Err("another Docker environment operation is in progress".into()),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(BUSY.into()),
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
             }
         }

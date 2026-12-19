@@ -7,7 +7,7 @@ use super::{
         Driver,
     },
     image,
-    store::{Store, Target},
+    store::{Store, Target, BUSY},
     update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor,
 };
 use serde::{Deserialize, Serialize};
@@ -375,6 +375,11 @@ impl Connection {
         self.run(op)
     }
 
+    /// Nobody waits for the answer any more: the window left, or Luna quits.
+    fn gone(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || frozen()
+    }
+
     fn run(&self, op: Operation) -> Result<Value, String> {
         match op {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
@@ -460,27 +465,30 @@ impl Connection {
                 Ok(Value::Null)
             }
             Operation::Lifecycle { action, request } => {
-                let notice = maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
-                    // A queued request cannot begin after its window has
-                    // disconnected. Once begun, List sees the busy target.
-                    if self.closed.load(Ordering::Acquire) {
-                        return Err(CHANGED.into());
-                    }
-                    lifecycle::run(target, action, &request, progress)
-                })?;
+                let notice =
+                    maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, Kind::Immediate, |target, progress| {
+                        // A queued request cannot begin after its window has
+                        // disconnected. Once begun, List sees the busy target.
+                        if self.closed.load(Ordering::Acquire) {
+                            return Err(CHANGED.into());
+                        }
+                        lifecycle::run(target, action, &request, progress)
+                    })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
             }
             Operation::Update { request } => {
-                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.gone() };
+                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
                     Driver::new()?.update(target, &request, progress)
                 })
                 .map(|_| Value::Null)
             }
             Operation::Recover { request } => {
-                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, |target, progress| {
+                let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.gone() };
+                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
                     Driver::new()?.recover_update(target, &request, progress)
                 })
                 .map(|_| Value::Null)
@@ -515,16 +523,50 @@ fn registered(id: &EnvironmentId) -> Result<super::EnvironmentRecord, String> {
     Driver::registered()?.into_iter().find(|r| r.id == *id).ok_or_else(|| "This Docker environment is not registered on This PC".into())
 }
 
+/// How long a user's Update, Refresh or Recover waits for a target another
+/// operation holds, before it is refused as busy.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+enum Kind<'a> {
+    /// Stop, Remove, Start: a busy target refuses at once.
+    Immediate,
+    /// The container is replaced, so the guest link breaks as expected
+    /// (monitor.rs `replacing`). A busy target is waited for, until the
+    /// request is abandoned or the wait ends.
+    Replacement { wait: std::time::Duration, abandoned: &'a dyn Fn() -> bool },
+}
+
+/// Retries the whole open, so no target lock is held between tries. Once
+/// abandoned during the wait, nothing is replaced.
+fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Result<Target, String> {
+    let Kind::Replacement { wait, abandoned } = kind else { return Target::open(root, id) };
+    let deadline = std::time::Instant::now() + *wait;
+    let mut waited = false;
+    loop {
+        match Target::open(root, id) {
+            Err(why) if why == BUSY && std::time::Instant::now() < deadline && !abandoned() => {
+                waited = true;
+                std::thread::sleep(BUSY_POLL.min(deadline.saturating_duration_since(std::time::Instant::now())));
+            }
+            Ok(_) if waited && abandoned() => return Err(CHANGED.into()),
+            result => return result,
+        }
+    }
+}
+
 fn maintain<T>(
     root: &std::path::Path,
     id: &EnvironmentId,
     revision: u64,
+    kind: Kind,
     run: impl FnOnce(Target, &dyn Fn(maintenance::Progress)) -> Result<T, String>,
 ) -> Result<T, String> {
     let _work = admit(&WORK, false)?.target(id);
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
-    let target = Target::open(root, id)?;
+    // The request is checked against the record the wait ended with.
+    let target = open_target(root, id, &kind)?;
     let _gate = Store::relay_gate(root, id, false)?;
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
     let state = targets.entry(id.clone()).or_default();
@@ -535,23 +577,35 @@ fn maintain<T>(
     state.busy = true;
     state.generation += 1;
     drop(targets);
-    struct Clear<'a>(&'a EnvironmentId);
+    struct Clear<'a> {
+        id: &'a EnvironmentId,
+        replacing: bool,
+        succeeded: std::cell::Cell<bool>,
+    }
     impl Drop for Clear<'_> {
         fn drop(&mut self) {
-            super::monitor::invalidate(self.0);
-            if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(self.0) {
+            super::monitor::invalidate(self.id);
+            if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(self.id) {
                 state.busy = false;
                 state.progress = None;
             }
+            if self.replacing {
+                super::monitor::replaced(self.id, self.succeeded.get());
+            }
         }
     }
-    let _clear = Clear(id);
+    let clear = Clear { id, replacing: matches!(kind, Kind::Replacement { .. }), succeeded: false.into() };
+    if clear.replacing {
+        super::monitor::replacing(id);
+    }
     super::monitor::invalidate(id);
-    run(target, &|phase| {
+    let result = run(target, &|phase| {
         if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
             state.progress = Some((revision, phase));
         }
-    })
+    });
+    clear.succeeded.set(result.is_ok());
+    result
 }
 
 fn pending_maintenance() -> Vec<EnvironmentId> {
@@ -957,7 +1011,7 @@ mod tests {
         let owner = Connection::default();
         let pending = owner.reserve(&id, "pending".into()).unwrap();
         let run = || {
-            maintain(root.path(), &id, 1, |_, _| {
+            maintain(root.path(), &id, 1, Kind::Immediate, |_, _| {
                 assert!(pending_maintenance().contains(&id));
                 assert!(owner.reserve(&id, "busy".into()).is_err());
                 Ok(())
@@ -970,6 +1024,74 @@ mod tests {
         run().unwrap();
         assert!(!pending_maintenance().contains(&id));
         assert!(owner.prepare(&id, pending, || panic!("maintenance invalidated the claim")).is_err());
+    }
+
+    #[test]
+    fn a_replacement_waits_for_a_busy_target_and_gives_up_at_the_end_of_the_wait() {
+        let _alone = crate::agents::stops_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        let held = Target::insert(root.path(), entry).unwrap();
+        let wait = |wait: std::time::Duration, abandoned: &dyn Fn() -> bool| {
+            maintain(root.path(), &id, 1, Kind::Replacement { wait, abandoned }, |target, _| Ok(target.entry.record.id.clone()))
+        };
+        // Never freed: refused with the same words as without a wait.
+        let started = std::time::Instant::now();
+        let refused = wait(std::time::Duration::from_millis(300), &|| false).unwrap_err();
+        assert_eq!(refused, BUSY);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        // A window that went away stops waiting at once.
+        let started = std::time::Instant::now();
+        assert_eq!(wait(std::time::Duration::from_secs(30), &|| true).unwrap_err(), BUSY);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // A target freed during the wait is taken, and the record read after it.
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                drop(held);
+            });
+            assert_eq!(wait(std::time::Duration::from_secs(20), &|| false).unwrap(), id);
+        });
+        // One whose window leaves during the wait replaces nothing.
+        let held = Mutex::new(Some(Target::open(root.path(), &id).unwrap()));
+        // Asked the first time, the window is there and the target comes free.
+        let left = || held.lock().unwrap().take().is_none();
+        assert_eq!(wait(std::time::Duration::from_secs(20), &left).unwrap_err(), CHANGED);
+        drop(Target::open(root.path(), &id).unwrap());
+        // Stop, Remove and Start never wait.
+        let held = Target::open(root.path(), &id).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(maintain(root.path(), &id, 1, Kind::Immediate, |_, _| Ok(())).unwrap_err(), BUSY);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        drop(held);
+    }
+
+    #[test]
+    fn only_a_replacement_hides_the_control_error_and_a_failure_shows_it_at_once() {
+        let _alone = crate::agents::stops_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        drop(Target::insert(root.path(), entry).unwrap());
+        let replace = |outcome: Result<(), String>| {
+            let kind = Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
+            maintain(root.path(), &id, 1, kind, |_, _| {
+                assert!(super::super::monitor::hushed(&id));
+                outcome
+            })
+        };
+        assert_eq!(replace(Err("failed".into())).unwrap_err(), "failed");
+        assert!(!super::super::monitor::hushed(&id));
+        replace(Ok(())).unwrap();
+        assert!(super::super::monitor::hushed(&id));
+        super::super::monitor::replaced(&id, false);
+        maintain(root.path(), &id, 1, Kind::Immediate, |_, _| {
+            assert!(!super::super::monitor::hushed(&id));
+            Ok(())
+        })
+        .unwrap();
+        assert!(!super::super::monitor::hushed(&id));
     }
 
     #[test]
