@@ -192,6 +192,16 @@ if test -n "$RYUK"; then
     docker logs "$RUN-ryuk" 2>&1 | tee /tmp/ryuk.log
     grep 'containers=1' /tmp/ryuk.log
 fi
+docker run --rm "${labels[@]}" --tmpfs /plain --tmpfs /data:size=64m,mode=1777 --mount type=tmpfs,target=/mount,tmpfs-size=1m,tmpfs-mode=700 \
+    "${base[@]}" -ec 'for at in /plain /data /mount; do grep -q " $at tmpfs " /proc/mounts; done; grep " /data tmpfs " /proc/mounts | grep -q size=65536k'
+if docker create "${labels[@]}" --tmpfs /data:suid "${base[@]}" >/tmp/error 2>&1; then exit 1; fi
+grep -F 'unsupported tmpfs option' /tmp/error
+docker run --rm "${labels[@]}" -v "$RUN-new:/new" --mount "type=volume,source=$RUN-other,target=/other" "${base[@]}" -c 'echo kept >/new/file'
+docker run --rm "${labels[@]}" -v "$RUN-new:/new:ro" "${base[@]}" -c 'cat /new/file' | grep -Fx kept
+test "$(docker volume ls -q | grep -Fxc -e "$RUN-new" -e "$RUN-other")" = 2
+docker volume rm "$RUN-new" "$RUN-other"
+if docker create "${labels[@]}" -v "$RUN-private:/private" "${base[@]}" >/tmp/error 2>&1; then exit 1; fi
+grep -F 'volume name is taken' /tmp/error
 if timeout 2 docker run --volume=/outside:/outside "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 125; fi
 if timeout 2 docker run --privileged "${labels[@]}" "${base[@]}" -c true; then exit 1; else test "$?" = 124; fi
 '@
@@ -210,7 +220,9 @@ if timeout 2 docker run --privileged "${labels[@]}" "${base[@]}" -c true; then e
         Invoke-Engine rm -f -v @ids | Out-Host
     }
     foreach ($id in @(Invoke-Engine network ls -q --no-trunc @filter)) { Invoke-Engine network rm $id | Out-Host }
-    foreach ($name in @(Invoke-Engine volume ls -q @filter)) { Invoke-Engine volume rm $name | Out-Host }
+    # A volume the proxy creates for a mount carries only Luna's labels.
+    $made = @(Invoke-Engine volume ls -q --filter "name=$run-") | Where-Object { $_ -in "$run-new", "$run-other" }
+    foreach ($name in @(Invoke-Engine volume ls -q @filter) + $made) { Invoke-Engine volume rm $name | Out-Host }
     if ($pulled) { Invoke-Engine image rm $ryuk | Out-Host }
     if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe }
 }

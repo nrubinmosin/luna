@@ -255,11 +255,13 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Request | Action |
 | --- | --- |
 | Unknown route, method, field, query option or API version, 64-hex name or reserved `luna-env-` or `luna-seed-` prefix at create or rename, client or inherited Luna label | Refuse |
-| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. List and inspect expose granted This PC networks with only owned endpoints. Forced volume removal answers 204. Refuse reserved volume creation. Refuse a container create that names such a volume with 403, since the Docker CLI takes a 404 there for a missing image |
+| Foreign container, exec, network or volume, unreceipted named or anonymous volume source, direct management, binary, work or IPC volume reference | Hide with 404 on lookup. List and inspect expose granted This PC networks with only owned endpoints. Forced volume removal answers 204. Refuse reserved volume creation. Refuse a container create that names a volume held elsewhere with 403, since the Docker CLI takes a 404 there for a missing image |
+| Named volume in a container create that the engine does not have | Create it as `POST /volumes/create` would, then the container |
 | Non-local volume, driver options, non-bridge network, arbitrary mount options, links, VolumesFrom, `container:` in PID, IPC, UTS, user or cgroup namespace settings | Refuse |
 | `container:` in `NetworkMode` | Allow an owned target with a non-host network namespace. Forward its full ID |
 | Cgroup parent, sysctls, masked or read-only path overrides, storage options, custom log driver, arbitrary annotations | Refuse |
-| `Tmpfs`, `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings, including Compose and Testcontainers requests using `--tmpfs` |
+| Tmpfs, as `HostConfig.Tmpfs` or a `tmpfs` mount | Allow at a clean absolute target with only `size`, `nr_inodes`, `mode`, `uid`, `gid`, `rw`, `ro`, `exec`, `noexec`, `nosuid` and `nodev`, or `SizeBytes` and `Mode`. Refuse any other option |
+| `Cgroup`, `ContainerIDFile`, non-default `Isolation`, `BlkioWeightDevice`, `BlkioDeviceReadBps`, `BlkioDeviceWriteBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteIOps` | Refuse nonempty settings |
 | Negative OomScoreAdj or Ulimits other than nofile up to 65,536 and nproc up to 4,096 | Refuse. Both limits must be nonnegative and soft cannot exceed hard |
 | Work bind, filtered socket bind | Rewrite |
 | Engine and runtime paths, unmapped bind sources, protected Windows folders and drive roots | Refuse |
@@ -273,6 +275,22 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Classic build on any image store | Allow after checking the options and output tags |
 | Image load and uploaded filesystem import | Allow after checking destination names. Refuse remote import and loads lacking `manifest.json` or containing `repositories` |
 | Image push, commit, image prune, build prune and engine-wide BuildKit calls | Refuse |
+
+The engine creates a missing named volume itself during a container create,
+with no label to tell whose it is. The proxy creates it first, with the
+environment's label and a stamp, and the receipt recorded before the call, so
+a lost answer does not leave it out of reach. It does so only
+for the final request, after any approval and the last check, with the
+receipts locked until the container create is answered. A name that belongs
+to anyone else by then is refused, and the container is not created. A
+volume made this way stays if the container create then fails. Another
+engine client can still replace a volume between the two calls, as it can
+before any start.
+
+A tmpfs lives in the container's mount namespace and names nothing on the
+host. Its pages are the container's memory, under its limit if it has one;
+the proxy sets none. `suid` and
+`dev` stay refused because Docker's defaults leave them off.
 
 Before container creation, inspect the image's `Config.Labels` for the
 reserved Luna prefix. A null config supplies no labels. Preserve the

@@ -452,10 +452,14 @@ which is held for approval. This route was checked in an environment on
 Docker VMM on 2026-12-19, with Playwright's screenshot of a server in the
 guest; on WSL 2 it has yet to be.
 
-Create a named volume with `docker volume create` before the first
-`docker run -v <name>:/path` that uses it. The proxy does not create one
-by itself. Volume names are shared with This PC and other environments,
-so choose one that is free.
+`docker run -v <name>:/path` creates the named volume if it does not exist,
+as Docker does elsewhere. Volume names are shared with This PC and other
+environments, so a name already used there is refused: choose another.
+
+A container can keep a folder in memory with `--tmpfs`, Compose's `tmpfs:`
+or `--mount type=tmpfs`. Its size, inode count, mode and owner can be set,
+along with `rw`, `ro`, `exec`, `noexec`, `nosuid` and `nodev`. Other options
+are refused.
 
 Docker and Compose can bind paths under /home/agent/projects, the starting
 folder. Compose accepts relative paths within projects and absolute paths

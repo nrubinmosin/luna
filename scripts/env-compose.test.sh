@@ -1,7 +1,7 @@
 # An ordinary Compose project through an environment's Docker proxy, with the
 # Compose the image ships: two networks, a published loopback port, a
-# healthcheck another service waits for, ten named volumes, and a recreated
-# container, which Compose renames before its first start.
+# healthcheck another service waits for, ten named volumes, a tmpfs, and a
+# recreated container, which Compose renames before its first start.
 # $1: a local image with /bin/sh and BusyBox or Bash, $2: the run's name,
 # $3...: labels (key=value) on everything made here.
 set -euo pipefail
@@ -31,10 +31,11 @@ services:
     volumes: [$(printf 'v%s:/v%s,' 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10)]
   app:
     image: $IMAGE
-    entrypoint: ["/bin/sh", "-c", "grep -q . /etc/resolv.conf && getent hosts db && echo reached; exec sleep 180"]
+    entrypoint: ["/bin/sh", "-c", "grep -q . /etc/resolv.conf && getent hosts db && grep -q ' /memory tmpfs ' /proc/mounts && echo reached; exec sleep 180"]
     stop_grace_period: 1s
     labels: *labels
     networks: [back]
+    tmpfs: ["/memory:size=16m"]
     depends_on: {db: {condition: service_healthy}}
 networks:
   front: {labels: *labels}

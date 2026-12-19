@@ -520,9 +520,8 @@ impl Response {
 pub fn explain(reason: &str) -> String {
     let advice = match reason {
         "resource not found" => "Only resources created in this environment are visible. Check the name or create a new resource here.",
-        crate::proxy::VOLUME_MISSING => {
-            "Create it with docker volume create before docker run. Volume names are shared with This PC, so choose a free one."
-        }
+        crate::proxy::VOLUME_TAKEN => "Volume names are shared with This PC and its other environments. Choose a free one.",
+        crate::model::TMPFS_OPTION => "Use only size, nr_inodes, mode, uid, gid, rw, ro, exec, noexec, nosuid and nodev.",
         crate::proxy::NETWORK_MISSING => "Create it first with docker network create, or check the name with docker network ls.",
         crate::proxy::NETWORK_UNPINNED => "Remove it and create it again. For Compose: docker compose up --force-recreate.",
         crate::model::GATEWAY_PRIORITY => "The environment speaks v1.45. Remove gw_priority from the network settings.",

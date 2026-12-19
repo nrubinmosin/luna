@@ -16,6 +16,8 @@ type Map<T> = BTreeMap<String, T>;
 type Strings = Vec<String>;
 pub const OWNER: &str = host_bind::WORKLOAD;
 pub const GATEWAY_PRIORITY: &str = "gateway priority needs Docker API v1.48";
+pub const TMPFS_OPTION: &str = "unsupported tmpfs option";
+pub const INVALID_NAME: &str = "invalid, reserved or ID-shaped name";
 
 macro_rules! object {
     ($name:ident {$($field:ident:$type:ty),* $(,)?})=>{
@@ -175,8 +177,10 @@ object!(Mount {
     ReadOnly: bool,
     Consistency: String,
     BindOptions: Bind,
-    VolumeOptions: VolumeOptions
+    VolumeOptions: VolumeOptions,
+    TmpfsOptions: TmpfsOptions
 });
+object!(TmpfsOptions { SizeBytes: i64, Mode: i64 });
 object!(Bind { Propagation: String, CreateMountpoint: bool, NonRecursive: bool, ReadOnlyNonRecursive: bool, ReadOnlyForceRecursive: bool });
 object!(VolumeOptions {
     NoCopy: bool,
@@ -256,7 +260,7 @@ pub fn identifier(s: &str) -> bool {
 }
 pub fn name(s: &str) -> Result<()> {
     if !identifier(s) || hex_id(s) || s.starts_with("luna-env-") || s.starts_with("luna-seed-") {
-        return deny("invalid, reserved or ID-shaped name");
+        return deny(INVALID_NAME);
     }
     Ok(())
 }
@@ -430,6 +434,20 @@ pub fn prefixed_hostname(value: &str, prefix: &str) -> bool {
         && value.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
+/// What a tmpfs may carry: its size, owner and mode. Everything else the
+/// kernel or Docker would take is refused, `suid` and `dev` above all.
+fn tmpfs_option(option: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match option.split_once('=') {
+        None => matches!(option, "rw" | "ro" | "exec" | "noexec" | "nosuid" | "nodev"),
+        Some(("size", v)) => digits(v.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G', '%']).unwrap_or(v)),
+        Some(("nr_inodes", v)) => digits(v.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(v)),
+        Some(("uid" | "gid", v)) => digits(v),
+        Some(("mode", v)) => matches!(v.len(), 1..=4) && v.bytes().all(|c| matches!(c, b'0'..=b'7')),
+        _ => false,
+    }
+}
+
 fn clean(path: &str) -> bool {
     path.starts_with('/') && !path.contains(['\0', '\\']) && !path[1..].split('/').any(|p| matches!(p, "" | ".." | "."))
 }
@@ -489,18 +507,23 @@ impl Mount {
             return deny("invalid mount options");
         }
         match text(&self.Type) {
-            "volume" if self.BindOptions.is_none() => {
+            "tmpfs" if self.BindOptions.is_none() && self.VolumeOptions.is_none() => {
+                let options = self.TmpfsOptions.as_ref();
+                if !source.is_empty()
+                    || options.is_some_and(|o| o.SizeBytes.unwrap_or(0) < 0 || !(0..=0o7777).contains(&o.Mode.unwrap_or(0)))
+                {
+                    return deny(TMPFS_OPTION);
+                }
+            }
+            "volume" if self.BindOptions.is_none() && self.TmpfsOptions.is_none() => {
                 if self.VolumeOptions.as_ref().is_some_and(|v| v.Subpath.is_some() || v.Labels.is_some() || v.DriverConfig.is_some()) {
                     return deny("volume options are restricted");
                 }
-                // A 404 here reads as a missing image to the Docker CLI,
-                // which then pulls it and reports that failure instead.
-                proxy.volume(source, receipts).map_err(|e| match e {
-                    Error::Missing => Error::Denied(crate::proxy::VOLUME_MISSING),
-                    e => e,
-                })?;
+                // A free name is created with the container, once the
+                // request is final (`Proxy::create_volumes`).
+                proxy.check_mounted_volume(source, receipts)?;
             }
-            "bind" if self.VolumeOptions.is_none() => {
+            "bind" if self.VolumeOptions.is_none() && self.TmpfsOptions.is_none() => {
                 if self.BindOptions.take().is_some_and(|b| {
                     !matches!(text(&b.Propagation), "" | "rprivate")
                         || b.NonRecursive == Some(true)
@@ -601,58 +624,40 @@ impl Host {
         {
             return deny("unsupported OOM adjustment or process limits");
         }
-        if self.MaskedPaths.is_some()
-            || self.ReadonlyPaths.is_some()
-            || options(&self.StorageOpt)
-            || options(&self.Sysctls)
-            || options(&self.Annotations)
-            || options(&self.Tmpfs)
-            || any(&self.Links)
-            || any(&self.VolumesFrom)
-            || !text(&self.CgroupParent).is_empty()
-            || !text(&self.Cgroup).is_empty()
-            || !text(&self.ContainerIDFile).is_empty()
-            || !matches!(text(&self.Isolation), "" | "default")
-            || !matches!(text(&self.VolumeDriver), "" | "local")
-            || self.LogConfig.as_ref().is_some_and(|l| !matches!(text(&l.Type), "" | "json-file" | "local" | "none") || options(&l.Config))
-            || any(&self.BlkioWeightDevice)
-            || any(&self.BlkioDeviceReadBps)
-            || any(&self.BlkioDeviceWriteBps)
-            || any(&self.BlkioDeviceReadIOps)
-            || any(&self.BlkioDeviceWriteIOps)
-        {
-            let host = serde_json::to_value(self)?;
-            let settings = [
-                "MaskedPaths",
-                "ReadonlyPaths",
-                "StorageOpt",
-                "Sysctls",
-                "Annotations",
-                "Tmpfs",
-                "Links",
-                "VolumesFrom",
-                "CgroupParent",
-                "Cgroup",
-                "ContainerIDFile",
-                "Isolation",
-                "VolumeDriver",
-                "LogConfig",
-                "BlkioWeightDevice",
-                "BlkioDeviceReadBps",
-                "BlkioDeviceWriteBps",
-                "BlkioDeviceReadIOps",
-                "BlkioDeviceWriteIOps",
-            ]
-            .into_iter()
-            .filter(|k| match &host[*k] {
-                Value::Null => false,
-                Value::String(s) => !s.is_empty() && !matches!(s.as_str(), "default" | "local"),
-                Value::Array(a) => !a.is_empty() || matches!(*k, "MaskedPaths" | "ReadonlyPaths"),
-                Value::Object(o) => !o.is_empty(),
-                _ => true,
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        for (target, options) in self.Tmpfs.iter().flatten() {
+            if !clean(target) {
+                return deny("a tmpfs needs an absolute path with no trailing slash");
+            }
+            if !options.is_empty() && !options.split(',').all(tmpfs_option) {
+                return deny(TMPFS_OPTION);
+            }
+        }
+        let log = |l: &Log| !matches!(text(&l.Type), "" | "json-file" | "local" | "none") || options(&l.Config);
+        let settings = [
+            ("MaskedPaths", self.MaskedPaths.is_some()),
+            ("ReadonlyPaths", self.ReadonlyPaths.is_some()),
+            ("StorageOpt", options(&self.StorageOpt)),
+            ("Sysctls", options(&self.Sysctls)),
+            ("Annotations", options(&self.Annotations)),
+            ("Links", any(&self.Links)),
+            ("VolumesFrom", any(&self.VolumesFrom)),
+            ("CgroupParent", !text(&self.CgroupParent).is_empty()),
+            ("Cgroup", !text(&self.Cgroup).is_empty()),
+            ("ContainerIDFile", !text(&self.ContainerIDFile).is_empty()),
+            ("Isolation", !matches!(text(&self.Isolation), "" | "default")),
+            ("VolumeDriver", !matches!(text(&self.VolumeDriver), "" | "local")),
+            ("LogConfig", self.LogConfig.as_ref().is_some_and(log)),
+            ("BlkioWeightDevice", any(&self.BlkioWeightDevice)),
+            ("BlkioDeviceReadBps", any(&self.BlkioDeviceReadBps)),
+            ("BlkioDeviceWriteBps", any(&self.BlkioDeviceWriteBps)),
+            ("BlkioDeviceReadIOps", any(&self.BlkioDeviceReadIOps)),
+            ("BlkioDeviceWriteIOps", any(&self.BlkioDeviceWriteIOps)),
+        ]
+        .into_iter()
+        .filter_map(|(name, refused)| refused.then_some(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+        if !settings.is_empty() {
             return Err(Error::Refusal(format!(
                 "Luna: unsupported host settings ({settings}). These options can change isolation or host resources. Remove them and use the environment defaults."
             )));
@@ -763,6 +768,12 @@ impl Create {
         Ok(())
     }
 
+    /// The named volumes the container mounts, the environment's own among them.
+    pub fn volumes(&self) -> BTreeSet<&str> {
+        let mounts = self.HostConfig.iter().flat_map(|host| host.Mounts.iter().flatten());
+        mounts.filter(|mount| text(&mount.Type) == "volume").map(|mount| text(&mount.Source)).collect()
+    }
+
     pub fn prepare(&mut self, proxy: &Proxy, receipts: &Receipts, foreign: &mut BTreeSet<String>) -> Result<Strings> {
         stamp(&mut self.Labels, &proxy.config.environment)?;
         if text(&self.Image).is_empty() {
@@ -804,7 +815,8 @@ impl Create {
         let resolve = |key: &str, foreign: &mut BTreeSet<String>| match key {
             "" | "default" | "bridge" => Ok(proxy.config.default_network.clone()),
             "none" | "host" => Ok(key.into()),
-            // As for a missing volume, the Docker CLI takes a 404 for a missing image.
+            // The Docker CLI takes a 404 here for a missing image, which it
+            // then pulls, reporting that failure instead.
             other => proxy.network_for_join(other, receipts, foreign).map_err(|e| match e {
                 Error::Missing => Error::Denied(crate::proxy::NETWORK_MISSING),
                 e => e,
