@@ -348,7 +348,7 @@ mod tests {
         o.mismatch = true;
         assert!(o.sample(2).is_err());
         o.mismatch = false;
-        for reason in [LOST, "Docker Desktop is unavailable.", "Guest control needs Refresh."] {
+        for reason in [LOST, "Docker Desktop is unavailable.", "Guest control needs Update or Refresh."] {
             o.reason = Some(reason);
             assert_eq!(o.sample(2).unwrap_err(), reason);
         }
