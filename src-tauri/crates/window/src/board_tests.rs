@@ -418,6 +418,26 @@ fn guest_board(cx: &mut TestAppContext, defer: bool) -> W<'_> {
 }
 
 #[gpui::test]
+fn guest_accounts_retry_immediately_when_connection_races_the_reply(cx: &mut TestAppContext) {
+    use crate::{Host, identity::GUEST_NOT_CONNECTED};
+    let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), down(1), json!([]), |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        *host.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+        host.defer(cmd::LIST_ACCOUNTS);
+    });
+    assert_eq!(w.host.calls_of(cmd::LIST_ACCOUNTS).len(), 1);
+    let mut connected = up();
+    connected["revision"] = json!(2);
+    w.mailbox.local(w.host.binding().target, event::CORE_STATE, connected);
+    w.cx.run_until_parked();
+    assert!(w.host.resolve(cmd::LIST_ACCOUNTS, Err(GUEST_NOT_CONNECTED.into())));
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(cmd::LIST_ACCOUNTS).len(), 2);
+    assert!(w.host.resolve(cmd::LIST_ACCOUNTS, Ok(demo::accounts())));
+    w.cx.run_until_parked();
+}
+
+#[gpui::test]
 fn queued_guest_install_survives_rebind_and_both_clis_are_rechecked(cx: &mut TestAppContext) {
     use crate::{Host, status::cmd::CLI_STATUS};
     let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {

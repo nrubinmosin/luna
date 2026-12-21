@@ -15,6 +15,40 @@ pub(super) const TERMINAL_MARK: &str = "LUNA_TERMINAL=1";
 // it directly keeps user contexts and DOCKER_HOST out of the trust decision.
 const PIPE: &str = "npipe:////./pipe/dockerDesktopLinuxEngine";
 
+/// An absent endpoint explains related relay failures. A busy pipe, an
+/// access refusal or any other probe error cannot establish this.
+pub(crate) fn desktop_engine_absent() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows::core::{w, HRESULT};
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+        use windows::Win32::System::Pipes::WaitNamedPipeW;
+        // SAFETY: this is the same local pipe as PIPE, in Win32 form.
+        unsafe { WaitNamedPipeW(w!(r"\\.\pipe\dockerDesktopLinuxEngine"), 1) }
+            .ok()
+            .is_err_and(|e| e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0))
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    false
+}
+
+pub(crate) fn wait_for_desktop_engine_stop() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        // Desktop can close its exec streams just before the engine pipe.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !desktop_engine_absent() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    false
+}
+
 pub(super) struct Docker {
     exe: PathBuf,
     config: PathBuf,

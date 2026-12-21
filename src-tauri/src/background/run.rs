@@ -39,6 +39,7 @@ pub(crate) fn start_on(
         calls: VecDeque::new(),
         error: None,
         cut_short: false,
+        interruption_warned: false,
         undelivered: Vec::new(),
         tied: false,
         resumable: false,
@@ -1063,6 +1064,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 e.observed.begin_turn();
                 e.error = None;
                 e.cut_short = false;
+                e.interruption_warned = false;
                 note_opening(e, prompt, &opening_line);
                 note(e, &format!("› {}", one_line(prompt)));
                 None

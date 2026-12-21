@@ -46,6 +46,8 @@ maintenance lock. A changed container ID ends that reader's retries. A dropped l
 failed UI handshake retries after 2, 4, 8, 16 and then 30 seconds. A stable
 connection of 30 seconds resets the delay. Maintenance cancels the wait for that target.
 Preparation failure or build mismatch requires user action.
+An account read that finds no guest connection waits for the link's next
+Up event. An Up event that arrives during a read queues another read.
 
 Settings publishes a registry-only list while the coordinator inspects
 Docker. A status read has a 45-second response deadline and retries
@@ -54,6 +56,8 @@ backing off to thirty. Retries ask only about unresolved rows. The core
 holds the per-registration inspection lock across Docker calls, including
 after a window deadline. Image offers are merged into
 matching rows separately, so a slow offer cannot replace inspected status.
+The status read verifies a pinned container with its full ID. When the
+name lookup already returns that ID, the next call inspects it directly.
 The Agents page uses the same registry to show every target. It reads and
 writes Codex roots and the automatic hook grant switch through the selected
 core's attachment and uses that target's folder picker. Root additions and

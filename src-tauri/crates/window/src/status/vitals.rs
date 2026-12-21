@@ -1658,9 +1658,12 @@ impl Vitals {
                 if epoch != this.epoch || !this.core_up(cx) {
                     return;
                 }
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match rows {
-                    Ok(rows) if scope.ensure_current().is_ok() => this.take_orphans(rows, id, scope, cx),
-                    Ok(_) => {}
+                    Ok(rows) => this.take_orphans(rows, id, scope, cx),
+                    Err(e) if e == Attachment::CHANGED => {}
                     Err(e) => log::warn!("orphan_sessions: {e}"),
                 }
             });

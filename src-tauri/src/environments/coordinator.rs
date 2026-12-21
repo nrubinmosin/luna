@@ -385,10 +385,9 @@ impl Connection {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
             Operation::LibraryInbox => crate::library::exchange::incoming(true),
             Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
-            Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => STATUS_READS.read(&id, || {
-                let _time = crate::diagnostics::time("background-command", "environment-status");
-                list(true, false, None, Some(&id))
-            }),
+            Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => {
+                STATUS_READS.read(&id, || list(true, false, None, Some(&id)))
+            }
             Operation::List { status: true, updates: true, .. } | Operation::List { status: true, refresh: Some(_), .. } => {
                 Err("Check environment status and image offers separately.".into())
             }
@@ -472,7 +471,11 @@ impl Connection {
                         if self.closed.load(Ordering::Acquire) {
                             return Err(CHANGED.into());
                         }
-                        lifecycle::run(target, action, &request, progress)
+                        let result = lifecycle::run(target, action, &request, progress);
+                        if result.is_ok() && matches!(action, Action::Start | Action::Stop) {
+                            super::monitor::expect_running(&request.id, action == Action::Start);
+                        }
+                        result
                     })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
@@ -612,7 +615,7 @@ fn maintain<T>(
     if clear.returning {
         super::monitor::returning(id);
     }
-    super::monitor::invalidate(id);
+    super::monitor::begin_maintenance(id);
     let result = run(target, &|phase| {
         if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
             state.progress = Some((revision, phase));
@@ -626,11 +629,22 @@ fn pending_maintenance() -> Vec<EnvironmentId> {
     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, s)| s.busy).map(|(id, _)| id.clone()).collect()
 }
 
+pub(super) fn target_busy(id: &EnvironmentId) -> bool {
+    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|state| state.busy)
+}
+
 type StatusResult = Result<Value, String>;
 type StatusWaiters = Vec<std::sync::mpsc::Sender<StatusResult>>;
 
 #[derive(Default)]
-struct StatusReads(Mutex<HashMap<EnvironmentId, StatusWaiters>>);
+struct StatusReads {
+    active: Mutex<HashMap<EnvironmentId, StatusWaiters>>,
+    slow: Mutex<HashMap<EnvironmentId, std::time::Instant>>,
+}
+
+// Each read revalidates the Docker engine and resource receipts. The
+// usual duration can span most of the window's ten-second polling tick.
+const SLOW_STATUS: std::time::Duration = std::time::Duration::from_secs(12);
 
 // The core owns each read through completion, including after a window
 // stops waiting for its reply. The control observer uses its own lane.
@@ -639,7 +653,7 @@ static STATUS_READS: LazyLock<StatusReads> = LazyLock::new(Default::default);
 impl StatusReads {
     fn read(&self, id: &EnvironmentId, inspect: impl FnOnce() -> StatusResult) -> StatusResult {
         let joined = {
-            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             match active.entry(id.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let (send, receive) = std::sync::mpsc::channel();
@@ -655,13 +669,46 @@ impl StatusReads {
         if let Some(joined) = joined {
             return joined.recv().map_err(|_| "The environment status check closed.")?;
         }
+        let started = std::time::Instant::now();
         let result = inspect();
-        let waiters = self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or_default();
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(started);
+        if self.report_slow(id, now, elapsed) {
+            crate::diagnostics::record("background-command", "environment-status", elapsed.as_millis() as u64);
+        }
+        let waiters = self.active.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or_default();
         for waiter in waiters {
             let _ = waiter.send(result.clone());
         }
         result
     }
+
+    fn report_slow(&self, id: &EnvironmentId, now: std::time::Instant, elapsed: std::time::Duration) -> bool {
+        let mut slow = self.slow.lock().unwrap_or_else(|e| e.into_inner());
+        // A removed or no longer polled environment eventually drops out.
+        slow.retain(|_, last| now.saturating_duration_since(*last) < std::time::Duration::from_secs(120));
+        if elapsed < SLOW_STATUS {
+            slow.remove(id);
+            return false;
+        }
+        slow.insert(id.clone(), now).is_none()
+    }
+}
+
+#[test]
+fn slow_environment_status_reports_once_until_it_recovers() {
+    use std::time::{Duration, Instant};
+    let reads = StatusReads::default();
+    let id = EnvironmentId::try_from("5".repeat(32)).unwrap();
+    let other = EnvironmentId::try_from("6".repeat(32)).unwrap();
+    let now = Instant::now();
+    let normal = Duration::from_secs(10);
+    assert!(!reads.report_slow(&id, now, normal));
+    assert!(reads.report_slow(&id, now, SLOW_STATUS));
+    assert!(!reads.report_slow(&id, now, SLOW_STATUS));
+    assert!(reads.report_slow(&other, now, SLOW_STATUS));
+    assert!(!reads.report_slow(&id, now, normal));
+    assert!(reads.report_slow(&id, now, SLOW_STATUS));
 }
 
 #[test]
@@ -681,7 +728,7 @@ fn overlapping_status_calls_share_the_in_flight_answer() {
         running.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
         let second = scope.spawn(|| active.read(&id, || Err("Duplicate inspection".into())));
         let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while active.0.lock().unwrap()[&id].is_empty() {
+        while active.active.lock().unwrap()[&id].is_empty() {
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

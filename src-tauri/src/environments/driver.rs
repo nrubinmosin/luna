@@ -64,6 +64,11 @@ pub(crate) enum RelayError {
     Unavailable(String),
 }
 
+pub(crate) enum OutageRecovery {
+    Running(Option<String>),
+    Stopped(Option<String>),
+}
+
 impl From<String> for RelayError {
     fn from(why: String) -> Self {
         Self::Unavailable(why)
@@ -76,11 +81,22 @@ impl From<String> for RelayError {
 pub(super) enum ObserveError {
     Launch(String),
     Control(String),
+    EngineUnavailable,
 }
+
+pub(super) const OBSERVATION_CHANGED: &str = "The environment changed.";
+pub(crate) const ENGINE_UNAVAILABLE: &str = "Docker Desktop Linux engine unavailable:";
+pub(super) const INVALID_ENGINE_INFO: &str = "Docker Desktop returned invalid engine information.";
+pub(super) const UNSUPPORTED_ENGINE: &str =
+    "unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory";
 
 impl From<String> for ObserveError {
     fn from(why: String) -> Self {
-        Self::Control(why)
+        if why.starts_with(ENGINE_UNAVAILABLE) {
+            Self::EngineUnavailable
+        } else {
+            Self::Control(why)
+        }
     }
 }
 
@@ -94,6 +110,30 @@ impl RelayCommand<'_> {
         Ok(entry)
     }
 
+    /// Once the same engine answers again, check the pinned guest without
+    /// starting it or attributing its exit to the engine outage.
+    pub(crate) fn inspect_after_outage(&self) -> Result<OutageRecovery, RelayError> {
+        let entry = self.current()?;
+        let engine = Engine::new(&self.driver.docker)?;
+        engine.check_entry(&entry)?;
+        let _inspection = Store::observing(&self.driver.root, &self.id)?;
+        self.current()?;
+        if !engine.has_container(&self.container)? {
+            return Err(RelayError::Changed);
+        }
+        let container = engine.inspect("container", &self.container)?;
+        if container["Id"] == self.container.as_str() && container["State"]["Status"] == "dead" {
+            return Ok(OutageRecovery::Stopped(Some("Docker reports the recorded guest container is dead".into())));
+        }
+        let state = verify_container(&entry, &self.container, false, &container)?;
+        if state != State::Running {
+            return Ok(OutageRecovery::Stopped(stopped_relay_fault(&container["State"])));
+        }
+        engine.existing(&entry)?;
+        update::verify_hash(&engine, &entry)?;
+        Ok(OutageRecovery::Running(relay_core_fault(engine.core_state(&entry)?).map(str::to_owned)))
+    }
+
     /// The attach-only relay cannot start a core. Inspect the pinned ID
     /// without competing with maintenance for the target lock. Recheck
     /// the committed receipt and journals after slow Docker calls.
@@ -104,6 +144,42 @@ impl RelayCommand<'_> {
         self.current()?;
         Ok(launch(command)?)
     }
+}
+
+fn stopped_relay_fault(state: &Value) -> Option<String> {
+    if state["OOMKilled"] == true {
+        return Some("Docker reports the guest container was killed after running out of memory".into());
+    }
+    let code = state["ExitCode"].as_i64()?;
+    // The pinned entrypoint runs sleep under Tini. During a Desktop outage,
+    // TERM and KILL are consistent with the engine shutting down containers.
+    (state["Status"] == "exited" && !matches!(code, 0 | 137 | 143)).then(|| format!("the guest container exited with code {code}"))
+}
+
+fn relay_core_fault(state: GuestState) -> Option<&'static str> {
+    match state {
+        GuestState::Idle => Some("no guest core is running"),
+        GuestState::Lost | GuestState::QuitPending => Some("the guest core's exit is unconfirmed"),
+        GuestState::Live | GuestState::Quit => None,
+    }
+}
+
+#[test]
+fn a_guest_exit_after_an_engine_outage_keeps_its_own_cause() {
+    for code in [0, 137, 143] {
+        assert_eq!(stopped_relay_fault(&serde_json::json!({"Status":"exited","ExitCode":code})), None);
+    }
+    assert_eq!(stopped_relay_fault(&serde_json::json!({"Status":"created","ExitCode":1})), None);
+    assert_eq!(
+        stopped_relay_fault(&serde_json::json!({"Status":"exited","ExitCode":42})).as_deref(),
+        Some("the guest container exited with code 42")
+    );
+    assert!(stopped_relay_fault(&serde_json::json!({"Status":"exited","ExitCode":137,"OOMKilled":true}))
+        .unwrap()
+        .contains("out of memory"));
+    assert_eq!(relay_core_fault(GuestState::Quit), None);
+    assert_eq!(relay_core_fault(GuestState::Idle), Some("no guest core is running"));
+    assert_eq!(relay_core_fault(GuestState::Lost), Some("the guest core's exit is unconfirmed"));
 }
 
 impl Driver {
@@ -496,7 +572,7 @@ impl Driver {
     }
 
     fn inspect_control(&self, entry: &Entry, discover: bool, active: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
-        let engine = Engine::new(&self.docker).map_err(|_| "Docker Desktop is unavailable.".to_owned())?;
+        let engine = Engine::new(&self.docker)?;
         let Some(running) = engine.running_receipt(entry)? else {
             if discover {
                 self.retire_inactive(&engine, entry, false)?;
@@ -515,7 +591,7 @@ impl Driver {
         let current = || -> Result<(), String> {
             let before = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
             if !Store::snapshot(&self.root)?.iter().any(|e| e.record.id == *id && serde_json::to_vec(e).ok().as_ref() == Some(&before)) {
-                return Err("The environment changed.".into());
+                return Err(OBSERVATION_CHANGED.into());
             }
             Ok(())
         };
@@ -569,6 +645,9 @@ impl Driver {
                     return Ok(None);
                 }
                 if let Err(why) = engine.welcome_admitted(entry, false, || super::monitor::claim_start(entry, state)) {
+                    if why.starts_with(ENGINE_UNAVAILABLE) {
+                        return Err(ObserveError::EngineUnavailable);
+                    }
                     if super::seed::Failure::reported(&why).is_some() {
                         super::monitor::refused(entry, state);
                     }
@@ -689,11 +768,9 @@ impl<'a> Engine<'a> {
     }
 
     fn identify(docker: &Docker) -> Result<String, String> {
-        let data = docker
-            .run(&["info", "--format", "{{json .}}"], Input::None, SHORT)
-            .map_err(|e| format!("Docker Desktop Linux engine unavailable: {e}"))?;
-        let info: Value = parse(&data)?;
-        let id = string(&info["ID"])?.to_owned();
+        let data = docker.run(&["info", "--format", "{{json .}}"], Input::None, SHORT).map_err(|e| format!("{ENGINE_UNAVAILABLE} {e}"))?;
+        let info: Value = parse(&data).map_err(|_| INVALID_ENGINE_INFO)?;
+        let id = string(&info["ID"]).map_err(|_| INVALID_ENGINE_INFO)?.to_owned();
         // Validate the Desktop engine and volume layout shared by VMM and
         // WSL 2. The daemon name and Linux kernel version are not identities.
         if id.len() > 128
@@ -702,7 +779,7 @@ impl<'a> Engine<'a> {
             || info["Architecture"] != "x86_64"
             || info["DockerRootDir"] != VOLUME_PARENT.trim_end_matches("/volumes/")
         {
-            return Err("unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory".into());
+            return Err(UNSUPPORTED_ENGINE.into());
         }
         Ok(id)
     }
@@ -1445,6 +1522,42 @@ mod tests {
         e.record.image_version = image::PROXY_IMAGE;
         e.sidecar = Some(crate::environments::store::Sidecar::new());
         e
+    }
+
+    #[test]
+    fn a_recovered_engine_can_confirm_the_pinned_relay_container_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut entry = current_fixture("work");
+        let container = "e".repeat(64);
+        entry.record.container_id = Some(container.clone());
+        entry.seed_id = Some("d".repeat(64));
+        entry.seeded = true;
+        entry.seed_removed = true;
+        entry.ready = true;
+        entry.control = true;
+        let id = entry.record.id.clone();
+        let engine_id = entry.record.engine_id.clone();
+        resume_volume(&mut entry, tmp.path());
+        let pinned = container.clone();
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&engine_id).to_string().into_bytes()),
+            ["container", "ls", ..] if args.contains(&format!("id={pinned}").as_str()) => Ok(Vec::new()),
+            _ => panic!("a recovery check must use the recorded container: {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().into(), docker };
+        assert!(matches!(driver.relay_command(&id, &container).inspect_after_outage(), Err(RelayError::Changed)));
+    }
+
+    #[test]
+    fn engine_info_failures_distinguish_unavailability_from_invalid_replies() {
+        let info = |answer: Result<Vec<u8>, String>| {
+            let docker = Docker::scripted(move |_| answer.clone());
+            Engine::new(&docker).map(drop).map_err(ObserveError::from)
+        };
+        assert!(matches!(info(Err("connection refused".into())), Err(ObserveError::EngineUnavailable)));
+        assert!(matches!(info(Ok(b"not JSON".to_vec())), Err(ObserveError::Control(why)) if why == INVALID_ENGINE_INFO));
+        let unsupported = serde_json::json!({"ID":"other","OperatingSystem":"Other"});
+        assert!(matches!(info(Ok(unsupported.to_string().into_bytes())), Err(ObserveError::Control(why)) if why == UNSUPPORTED_ENGINE));
     }
 
     pub(super) fn record_fixture_sidecar(e: &mut Entry) {

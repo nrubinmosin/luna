@@ -40,7 +40,7 @@ pub(crate) mod state_file;
 mod target;
 
 use crate::corecmd::{self, Lane};
-use luna_window::identity::{Binding, Qualified, Target};
+use luna_window::identity::{Binding, Qualified, Target, GUEST_NOT_CONNECTED};
 use luna_window::{Answer, Host, Mailbox, OutputSink, ThemePref};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -274,7 +274,7 @@ impl NativeHost {
                 // A start or answer cannot borrow a future hello. The
                 // workspace asks for its initial reads again on "up".
                 if binding.incarnation.is_none() && (corecmd::lane(&what).is_some() || what == "write_account_config_checked") {
-                    return Err("the environment core is not connected".into());
+                    return Err(GUEST_NOT_CONNECTED.into());
                 }
                 return match what.as_str() {
                     "core_state" => environments::guest_state(guest.generation),
@@ -937,6 +937,10 @@ pub(crate) fn drain_at_session_end() -> Result<(), String> {
 /// The window's app has begun to quit (`run`'s `on_quit`).
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn quitting() -> bool {
+    QUITTING.load(Ordering::Acquire)
+}
+
 /// What gpui logs, as an error, when the window's platform window is
 /// destroyed after its app is released: it sends the resize and move
 /// messages of its own teardown to callbacks that find no app (gpui's
@@ -944,13 +948,30 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// say nothing went wrong, so a quit does not log them; the same words
 /// before it do.
 fn is_teardown_noise(message: &str) -> bool {
-    QUITTING.load(Ordering::Acquire)
+    quitting()
         && message.ends_with(": app was released")
         && (message.starts_with("handling resize for window ") || message.starts_with("handling move for window "))
 }
 
 /// gpui's and the window's own warnings and errors, into Luna's log.
 struct ToLunaLog;
+
+// GPUI's Windows GetCursorPos call requires the input desktop. A locked
+// workstation or secure desktop may deny access until input returns.
+#[cfg(windows)]
+fn cursor_on_inaccessible_desktop(target: &str, message: &str) -> bool {
+    target.is_empty() && message.starts_with("unable to get cursor position: ") && message.ends_with("(0x80070005)")
+}
+
+#[cfg(windows)]
+#[test]
+fn cursor_filter_only_matches_access_denied_from_gpui() {
+    let message = "unable to get cursor position: Access is denied. (0x80070005)";
+    assert!(cursor_on_inaccessible_desktop("", message));
+    assert!(!cursor_on_inaccessible_desktop("other", message));
+    assert!(!cursor_on_inaccessible_desktop("", "unable to get cursor position: (0x80070006)"));
+    assert!(!cursor_on_inaccessible_desktop("", "unable to draw: Access is denied. (0x80070005)"));
+}
 
 impl log_facade::Log for ToLunaLog {
     fn enabled(&self, metadata: &log_facade::Metadata) -> bool {
@@ -961,12 +982,17 @@ impl log_facade::Log for ToLunaLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        if is_teardown_noise(&record.args().to_string()) {
+        let message = record.args().to_string();
+        if is_teardown_noise(&message) {
+            return;
+        }
+        #[cfg(windows)]
+        if record.level() == log_facade::Level::Error && cursor_on_inaccessible_desktop(record.target(), &message) {
             return;
         }
         let message = match record.target() {
-            "" => record.args().to_string(),
-            target => format!("{target}: {}", record.args()),
+            "" => message,
+            target => format!("{target}: {message}"),
         };
         match record.level() {
             log_facade::Level::Error => crate::log::error("window", &message),

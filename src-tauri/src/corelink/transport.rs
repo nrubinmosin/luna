@@ -13,8 +13,20 @@ const STDERR_MAX: usize = 4096;
 #[derive(Debug)]
 pub(super) enum AttachError {
     Changed,
+    StoppedAfterOutage(Option<String>),
     Unavailable(String),
+    Hello { message: String, reason: &'static str },
     Mismatch(Box<Welcome>),
+}
+
+impl From<crate::environments::driver::RelayError> for AttachError {
+    fn from(error: crate::environments::driver::RelayError) -> Self {
+        use crate::environments::driver::RelayError;
+        match error {
+            RelayError::Changed => Self::Changed,
+            RelayError::Unavailable(why) => Self::Unavailable(why),
+        }
+    }
 }
 
 /// Shared with the switching thread, which can close the local child while
@@ -145,18 +157,21 @@ impl Relay {
             .map_err(|e| AttachError::Unavailable(e.to_string()))?;
         let result = match receive.recv_timeout(within) {
             Ok(result) => result,
-            Err(_) => Err(AttachError::Unavailable("the Docker relay did not finish its hello in time".into())),
+            Err(_) => Err(AttachError::Hello {
+                message: "the Docker relay did not finish its hello in time".into(),
+                reason: "the relay hello timed out",
+            }),
         };
         if result.is_err() {
             self.close();
         }
         let _ = task.join();
         result.map_err(|error| match error {
-            AttachError::Unavailable(why) => {
+            AttachError::Hello { message, reason } => {
                 let bytes = self.diagnostics.lock().unwrap_or_else(|e| e.into_inner());
                 let detail: String =
                     String::from_utf8_lossy(&bytes).trim().chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect();
-                AttachError::Unavailable(if detail.is_empty() { why } else { format!("{why} ({detail})") })
+                AttachError::Hello { message: if detail.is_empty() { message } else { format!("{message} ({detail})") }, reason }
             }
             other => other,
         })
@@ -196,7 +211,14 @@ fn greet(reader: &mut impl Read, writer: &mut impl io::Write, guest: GuestIdenti
             _ => Err(io::Error::other("the guest core refused its hello")),
         }
     })();
-    let core = handshake.map_err(|e| AttachError::Unavailable(e.to_string()))?;
+    let core = handshake.map_err(|e| AttachError::Hello {
+        message: e.to_string(),
+        reason: match e.kind() {
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe => "the relay closed during hello",
+            io::ErrorKind::InvalidData => "the relay sent an invalid hello",
+            _ => "the relay hello failed",
+        },
+    })?;
     if !core.has_incarnation() || !guest.accepts(&core) || core.refused.is_some() {
         return Err(AttachError::Mismatch(Box::new(core)));
     }
@@ -251,7 +273,7 @@ mod tests {
         let (mut relay, r, w) = Relay::spawn(child_command(true)).unwrap();
         let start = std::time::Instant::now();
         let result = relay.hello(r, w, GuestIdentity::expected("0".repeat(32)), Duration::from_millis(100));
-        assert!(matches!(result, Err(AttachError::Unavailable(why)) if why.contains("in time")));
+        assert!(matches!(result, Err(AttachError::Hello { reason: "the relay hello timed out", .. })));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(relay.stop.0.lock().unwrap().is_none());
     }
@@ -265,7 +287,7 @@ mod tests {
         let guest_alive = matches!(guest.try_wait(), Ok(None));
         let _ = guest.kill();
         let _ = guest.wait();
-        assert!(matches!(result, Err(AttachError::Unavailable(why)) if !why.contains("in time")));
+        assert!(matches!(result, Err(AttachError::Hello { reason, .. }) if reason != "the relay hello timed out"));
         assert!(reaped && guest_alive);
     }
 

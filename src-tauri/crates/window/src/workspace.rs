@@ -498,7 +498,7 @@ impl Workspace {
             self.removing.clear();
             cx.notify();
         }
-        if up && self.accounts.is_none() {
+        if up && (self.accounts.is_none() || came_up && self.host.session_paths().is_guest()) {
             self.reload_accounts(cx);
         }
         if came_up {
@@ -663,10 +663,24 @@ impl Workspace {
                         this.poll(cx);
                     }
                     Err(e) => {
-                        this.accounts_again = false;
+                        let asked_again = std::mem::take(&mut this.accounts_again);
+                        let waiting = e == crate::identity::GUEST_NOT_CONNECTED && this.host.session_paths().is_guest();
+                        // The guest link's Up event restarts the read. Keep
+                        // the timer only if the connection closed ahead of
+                        // its state notification or the error was unrelated.
+                        if waiting {
+                            if this.core.read(cx).link().state != LinkState::Up {
+                                return;
+                            }
+                            if asked_again {
+                                return this.reload_accounts(cx);
+                            }
+                        }
                         let wait = this.accounts_wait;
                         this.accounts_wait = (wait * 2).min(ACCOUNTS_RETRY_MAX);
-                        log::warn!("list_accounts: {e}; asked again in {} ms", wait.as_millis());
+                        if !waiting {
+                            log::warn!("list_accounts: {e}; asked again in {} ms", wait.as_millis());
+                        }
                         this._accounts_retry = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(wait).await;
                             let _ = this.update(cx, |this, cx| this.reload_accounts(cx));

@@ -1,13 +1,14 @@
-//! The core: this same exe started as `--core`, with no window, where the
-//! sessions live so that the window can come and go without them.
+//! The core: this same exe started as `--core`, where the sessions live
+//! independently of the visible window. The Windows core has a hidden
+//! message window for session-end notifications.
 //!
 //! The window starts it (corelink.rs) and stays connected; the core outlives
 //! a window that crashes, hangs or is killed, and a window started after
 //! finds it again through `<data>/core/core.json`, which names its endpoint
 //! (endpoint/). Who may connect is the OS's to say (peer.rs): there is no
 //! token. One core per data dir — a lock file held for the core's life sees
-//! to that, and the OS lets go of it however the core ends. With no window
-//! and no session for a while, the core leaves by itself.
+//! to that, and the OS lets go of it however the core ends. With no connected
+//! window and no session for a while, the core leaves by itself.
 //!
 //! Everything that runs the sessions runs here: the ptys (pty/), the hooks'
 //! listener and the agents' MCP server (hub.rs, agents/), the sessions'
@@ -234,6 +235,10 @@ fn run(probe: bool) {
         crate::log::error("core", &format!("{why} The core starts no session or helper."));
     }
     crate::lifecycle::start_core();
+    #[cfg(windows)]
+    if !probe {
+        crate::sysmenu::watch_core_session_end();
+    }
     crate::checkout::sweep_ignore_repos(&dir);
     sweep_old_copies();
     keep_full_speed();
@@ -852,8 +857,7 @@ fn requests(
     // A frame dropped for its lane is logged once a connection, not once a
     // frame: the next would only say the same.
     let mut off_lane_logged = false;
-    loop {
-        let (kind, payload) = ipc::read_frame(stream)?;
+    while let Some((kind, payload)) = ipc::read_next_frame(stream)? {
         // A frame of a kind no client sends is no client of this core's: the
         // connection ends, as with a frame that does not parse.
         let Some(on) = frame_lane(kind) else {
@@ -1007,6 +1011,7 @@ fn requests(
             }
         }
     }
+    Ok(())
 }
 
 /// A disappearing window cannot hold Quit open. Once committed, report

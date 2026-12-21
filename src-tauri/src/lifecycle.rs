@@ -60,6 +60,7 @@ static RUN: Mutex<Option<Run>> = Mutex::new(None);
 static NOTED: AtomicU64 = AtomicU64::new(0);
 /// The next `Noted`'s token.
 static NEXT_NOTE: AtomicU64 = AtomicU64::new(1);
+static SHUTDOWN_WRITE_WARNED: AtomicBool = AtomicBool::new(false);
 /// This process is the core (coreproc.rs), not the window: its record, its
 /// watcher's line and its report of the previous run are its own.
 static CORE: AtomicBool = AtomicBool::new(false);
@@ -92,8 +93,16 @@ fn read() -> Option<Run> {
 /// Through a temporary file: a kill mid-write must not leave half a file for
 /// the next start to misread.
 fn save(run: &Run) {
-    let Ok(json) = serde_json::to_string(run) else { return };
-    let _ = crate::secret::write_private(&marker(), json.as_bytes());
+    let _ = save_at(run, &marker());
+}
+
+fn save_at(run: &Run, path: &std::path::Path) -> std::io::Result<()> {
+    let json = serde_json::to_vec(run)?;
+    crate::secret::write_private(path, &json)
+}
+
+fn shutdown_marker_failure(run: &Run, path: &std::path::Path, warned: &AtomicBool) -> Option<std::io::Error> {
+    save_at(run, path).err().filter(|_| !warned.swap(true, Ordering::Relaxed))
 }
 
 /// When this boot of the machine began, to tell "Luna was killed" from "the
@@ -246,7 +255,7 @@ fn describe_unannounced(prev: &Run, booted: Option<u64>) -> String {
         s.push_str(&format!(", its window frozen since {} ({}s before)", clock(prev.answered), frozen / 1000));
     }
     if booted.is_some_and(|b| b > prev.alive) {
-        s.push_str("; Windows has started again since, so the PC went down under it (power loss, a system crash or a forced restart)");
+        s.push_str("; the system booted again after its last heartbeat");
     } else {
         s.push_str("; see the watcher's line for how it ended, or if there is none the watcher went with it (\"End process tree\")");
     }
@@ -315,12 +324,14 @@ pub fn exiting(reason: &str) -> Option<Noted> {
     if NOTED.compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return None;
     }
-    crate::log::info("app", &format!("exiting: {reason}"));
     if let Some(run) = guard.as_mut() {
         run.exit = Some(reason.to_string());
         run.alive = now_ms();
-        save(run);
+        if let Some(error) = shutdown_marker_failure(run, &marker(), &SHUTDOWN_WRITE_WARNED) {
+            crate::log::warn("app", &format!("could not write the shutdown marker: {error}"));
+        }
     }
+    crate::log::info("app", &format!("exiting: {reason}"));
     Some(Noted(token))
 }
 
@@ -624,6 +635,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_shutdown_marker_write_warns_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run");
+        let run = Run { exit: Some("shutdown".into()), ..Run::default() };
+        let warned = AtomicBool::new(false);
+        assert!(shutdown_marker_failure(&run, &path, &warned).is_none());
+        assert!(!warned.load(Ordering::Relaxed));
+        let impossible = path.join("run");
+        assert!(shutdown_marker_failure(&run, &impossible, &warned).is_some());
+        assert!(shutdown_marker_failure(&run, &impossible, &warned).is_none());
+    }
+
+    #[test]
     fn a_freeze_before_the_end_is_named() {
         let s = describe_unannounced(&run(100_000, 10_000), Some(0));
         assert!(s.contains("frozen"), "{s}");
@@ -681,9 +705,9 @@ mod tests {
     static SERIAL: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn a_boot_after_the_last_sign_of_life_means_the_pc_went_down() {
-        assert!(describe_unannounced(&run(100_000, 100_000), Some(200_000)).contains("PC went down"));
-        assert!(!describe_unannounced(&run(100_000, 100_000), Some(50_000)).contains("PC went down"));
-        assert!(!describe_unannounced(&run(100_000, 100_000), None).contains("PC went down"));
+    fn a_boot_after_the_last_sign_of_life_is_reported() {
+        assert!(describe_unannounced(&run(100_000, 100_000), Some(200_000)).contains("the system booted again"));
+        assert!(!describe_unannounced(&run(100_000, 100_000), Some(50_000)).contains("the system booted again"));
+        assert!(!describe_unannounced(&run(100_000, 100_000), None).contains("the system booted again"));
     }
 }

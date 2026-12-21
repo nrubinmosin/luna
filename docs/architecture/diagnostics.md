@@ -45,7 +45,10 @@ and reports `unconfirmed` if there was an onset. Untagged redraws leave
 the run open. The onset identifies whether the run is waiting for output
 or paint. If a run with an onset is overtaken, detached, or expires,
 its end line names the stage as `abandoned`. Start and end records have
-rate limits independent of `key-to-paint`.
+rate limits independent of `key-to-paint`. A completed run names
+`waiting-for-cli-output` when the longest stage is the time between the
+PTY write and the next output read. The `pty_to_output_ms` field measures
+that gap for both CLIs, including any PTY scheduling delay.
 
 For This PC, both processes use the same host monotonic clock. For a guest,
 the core reports durations measured inside the guest, including output
@@ -57,16 +60,63 @@ timing is discarded without dropping valid terminal bytes.
 
 Slow inline commands, input locks, PTY and connection writes, queue waits,
 files saved by the native writer, and the Docker relay spawn under the link
-lock have their own activity labels. The log also records connection loss
-and reattachment, replay and output pressure, notices, and command deadlines.
+lock have their own activity labels. For settings, `file-lock` times opening
+and acquiring the cross-process lock. `file-save` times the private
+temporary file, write, flush and rename, including a directory flush on
+Unix. The settings cache lock is acquired after the write. Settings core
+calls run on workers. A slow save delays the caller's answer and can delay
+another settings writer, including a chat operation that requires a write.
+These timers report on completion. The window watchdog measures the event
+loop, so a worker that never returns does not produce a settings timing.
+The log also records connection loss and reattachment, replay and output
+pressure, notices, and command deadlines.
 Environment attachment begin, chunk and publish waits of 500 ms or more
 are recorded by operation. Failed and canceled transfers give a fixed
-reason. Background timings cover the shared status read for each
-environment, Stop, Remove, Update, Open in Terminal, Paste from, and
-Library review and exchange. These records omit paths, filenames,
-and settings keys.
-The existing logs retain failed drawing and device loss on Windows, and
-messages with their original detail.
+reason. An environment status read of 12 seconds or more records one
+`background-command` diagnostic per environment until a faster read
+completes or polling stops for two minutes. Overlapping readers share
+the same check. Stop, Remove, Update, Open in Terminal, Paste from, and
+Library review and exchange retain their own background timings. These
+records omit paths, filenames, and settings keys.
+
+The core treats EOF at a request-frame boundary as a disconnected client.
+A partial frame is a fault outside a known local close. A malformed native
+response warns once and fails the pending callers before reattaching. On
+Windows the reader waits up to 250 ms before reattaching after transport
+closure, giving the session-end notice time to explain the closure.
+The detached Windows core has a hidden
+window just for session-end messages. It records confirmed Windows
+shutdown before returning the message so the OS can proceed with teardown.
+Failure to write the shutdown marker warns once.
+An unannounced end still warns, including after a subsequent boot.
+
+If the Docker Linux engine endpoint disappears near a guest relay closure,
+an INFO record gives both observations. The host core's fleet monitor
+records unavailability at INFO and emits one WARN after the grace period
+if it still expects a guest to be running. When the same engine answers
+again, the open attachment checks the pinned guest. A missing container
+gets the same terminal warning as a replaced attachment. Exit codes 137
+and 143 are consistent with Desktop stopping containers during the outage.
+Docker-reported OOM, other abnormal exits, and an unconfirmed guest core
+still warn. Guest protocol errors and unexplained closures still produce
+fault records.
+
+The window warns once per environment and distinct attachment failure
+until it connects again, across successive Attach attempts. Terminal
+failures warn immediately. Retried failures warn on the
+first failed retry at least 15 seconds after that reason first appeared.
+A failed hello can take the first warning to about 46 seconds from the
+first attempt.
+Guest control also checks its 15-second grace on retry. With exponential
+backoff the warning can first appear around 30 seconds. Maintenance and
+the 60-second settling period quiet control admission contention. Malformed
+control replies, invalid engine information, and unsupported engines still
+warn. Engine outages clear the first-contact timer. A disconnected guest's account read
+resumes when its link comes up.
+
+The Windows log bridge omits GPUI's access-denied cursor lookup on an
+inaccessible input desktop. Failed drawing and device loss retain their
+original detail.
 
 The watchdog and the core's existing activity tick take cumulative CPU
 readings. On an incident, the writer compares a fresh reading with a baseline

@@ -49,14 +49,13 @@ fn gsync_off() {
     let spawned = std::thread::Builder::new().name("luna-gsync".into()).spawn(|| {
         use crate::desktop::gsync::{self, Outcome};
         let said = match gsync::ensure(&crate::paths::data_dir(), gsync::may_write()) {
-            Outcome::NoNvidia => return,
+            Outcome::NoNvidia | Outcome::Kept(_) => return,
             Outcome::ReadOnly => "G-SYNC is not off for this exe in NVIDIA's profiles; the test build leaves them as they are".to_owned(),
             Outcome::Elevated(why) => format!("NVIDIA's profiles are left as they are: {why}"),
             Outcome::Off(profile) => format!("G-SYNC is off for Luna in the NVIDIA profile \"{profile}\""),
             Outcome::Theirs(profile) => format!("Luna's exe has an NVIDIA profile of its own, \"{profile}\"; left as it is"),
             Outcome::Made(profile) => format!("G-SYNC turned off for Luna in its own NVIDIA profile \"{profile}\""),
             Outcome::Added(profile) => format!("this exe's path added to Luna's NVIDIA profile \"{profile}\""),
-            Outcome::Kept(profile) => format!("Luna's NVIDIA profile \"{profile}\" is as it was set or as it was changed since"),
             Outcome::Gone(profile) => format!("Luna's NVIDIA profile \"{profile}\" was removed; it is not made again"),
             Outcome::SetIn(profile) => {
                 format!("G-SYNC is off in the NVIDIA profile \"{profile}\", set there on the person's yes; not set again")

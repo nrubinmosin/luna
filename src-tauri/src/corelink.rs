@@ -106,6 +106,7 @@ struct Conn {
     same_release: bool,
     close: Mutex<Option<Close>>,
     diagnostic_end: OnceLock<&'static str>,
+    stopping: AtomicBool,
 }
 
 /// How many bytes of frames may wait for the writer: keystrokes and a paste
@@ -161,6 +162,7 @@ impl Conn {
                 same_release,
                 close: Mutex::new(None),
                 diagnostic_end: OnceLock::new(),
+                stopping: AtomicBool::new(false),
             }
         })
     }
@@ -200,8 +202,7 @@ impl Conn {
         let _ = self.diagnostic_end.set(cause);
     }
 
-    fn log_end(&self, fallback: &'static str) {
-        let cause = self.diagnostic_end.get().copied().unwrap_or(fallback);
+    fn log_end(&self, cause: &'static str) {
         let kind = if self.target == luna_window::identity::Target::ThisPc { "native-link-ended" } else { "guest-link-ended" };
         crate::diagnostics::record(kind, cause, self.serial);
     }
@@ -233,9 +234,13 @@ fn writer(mut stream: impl Write, frames: std::sync::mpsc::Receiver<Vec<u8>>, co
     for frame in frames {
         let _time = crate::diagnostics::time("link-write", "connection-writer");
         if let Err(e) = stream.write_all(&frame).and_then(|_| stream.flush()) {
-            crate::log::warn("core", &format!("writing to the core failed: {e}"));
+            let cause = crate::diagnostics::io_kind(e.kind());
             if let Some(conn) = conn.upgrade() {
-                conn.note_end(crate::diagnostics::io_kind(e.kind()));
+                // Readers attribute a closed transport before reporting it.
+                if !transport_closed(cause) {
+                    crate::log::warn("core", &format!("writing to the core failed: {e}"));
+                }
+                conn.note_end(cause);
                 conn.fail_pending(&format!("the core is not reachable: {e}"));
                 conn.close();
             }
@@ -401,11 +406,14 @@ fn connect() {
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    link = rejoin(generation);
+                    link = rejoin(generation, false);
                     continue;
                 };
                 let reader = crate::native::native_reader(conn.serial);
-                hold(stream, conn, up, reader);
+                let ended = hold(stream, &conn, up, reader);
+                if ended == NativeEnd::Expected {
+                    return;
+                }
                 {
                     let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
                     if GENERATION.load(Ordering::SeqCst) != generation || RESTARTING.load(Ordering::SeqCst) {
@@ -413,12 +421,12 @@ fn connect() {
                     }
                     *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
-                link = rejoin(generation);
+                link = rejoin(generation, ended == NativeEnd::InvalidResponse);
                 rejoined = true;
             }
             // Not over a restart that began while the way back was tried.
             let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
-            if GENERATION.load(Ordering::SeqCst) == generation && !RESTARTING.load(Ordering::SeqCst) {
+            if GENERATION.load(Ordering::SeqCst) == generation && !RESTARTING.load(Ordering::SeqCst) && !window_ending() {
                 crate::log::warn("core", "the core went away");
                 set(LinkState { state: "down", core: None, error: None, ..Default::default() });
             }
@@ -463,7 +471,7 @@ fn make_current(conn: &Arc<Conn>, rejoined: bool) -> bool {
 /// gone stays gone until the user restarts it (CoreBanner), never behind their
 /// back. Going back, the window says it is starting, so its panes start over
 /// and each reattaches from the scrollback (core.store.ts).
-fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
+fn rejoin(generation: u64, invalid_response: bool) -> Option<(Stream, Welcome)> {
     let _attaching = ATTACHING.lock().unwrap_or_else(|e| e.into_inner());
     if GENERATION.load(Ordering::Acquire) != generation {
         return None;
@@ -471,11 +479,46 @@ fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
     let Found::Current(found) = discover().filter(Found::running)? else { return None };
     match hello(&found, "ui") {
         Ok((stream, core)) if core.fingerprint == env!("LUNA_CORE_FP") => {
-            crate::log::warn("core", "the core let this window go and is still running; going back to it");
+            if invalid_response {
+                crate::log::info("core", "rejoining the running core after an invalid response");
+            } else {
+                crate::log::warn("core", "the core let this window go and is still running; going back to it");
+            }
             Some((stream, core))
         }
         _ => None,
     }
+}
+
+fn window_ending() -> bool {
+    crate::native::quitting() || crate::sysmenu::session_ending()
+}
+
+fn transport_closed(cause: &str) -> bool {
+    matches!(cause, "eof" | "broken-pipe" | "connection-reset" | "connection-aborted")
+}
+
+fn expected_link_end(cause: &str, stopping: bool, exiting: bool) -> bool {
+    (transport_closed(cause) || cause == "truncated-frame") && (stopping || exiting)
+}
+
+#[test]
+fn partial_frames_are_expected_only_while_closing_locally() {
+    for cause in ["eof", "broken-pipe", "truncated-frame"] {
+        assert!(expected_link_end(cause, true, false));
+        assert!(expected_link_end(cause, false, true));
+        assert!(!expected_link_end(cause, false, false));
+    }
+    for cause in ["invalid-frame", "timeout"] {
+        assert!(!expected_link_end(cause, true, true));
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NativeEnd {
+    Expected,
+    InvalidResponse,
+    Lost,
 }
 
 /// Reads the core's frames until its end of the connection closes: the core
@@ -484,10 +527,12 @@ fn rejoin(generation: u64) -> Option<(Stream, Welcome)> {
 /// `up` is the link revision of the `up` that began this connection: the
 /// power rule's states carry it (`status::event::stamp`), so the window can
 /// tell a late state of a core since replaced from the new core's.
-fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_window::Mailbox, luna_window::identity::Binding)>) {
+fn hold(mut stream: impl Read, conn: &Conn, up: u64, reader: Option<(luna_window::Mailbox, luna_window::identity::Binding)>) -> NativeEnd {
     let cause = loop {
-        let (kind, payload) = match ipc::read_frame(&mut stream) {
-            Ok(frame) => frame,
+        let (kind, payload) = match ipc::read_next_frame(&mut stream) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break conn.diagnostic_end.get().copied().unwrap_or("eof"),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break "truncated-frame",
             Err(error) => break crate::diagnostics::io_kind(error.kind()),
         };
         match kind {
@@ -502,7 +547,14 @@ fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_wi
                 }
             }
             ipc::RES => {
-                let Ok(res) = serde_json::from_slice::<Res>(&payload) else { continue };
+                let Ok(res) = serde_json::from_slice::<Res>(&payload) else {
+                    // There is no trustworthy request ID in a malformed
+                    // response. Close the link and release all its callers.
+                    crate::log::warn("core", "invalid response from the core; closing the connection");
+                    conn.fail_pending("the core sent an invalid response");
+                    conn.close();
+                    break "invalid-response";
+                };
                 let mut pending = conn.pending.lock().unwrap_or_else(|e| e.into_inner());
                 let waiting = pending.as_mut().and_then(|p| p.remove(&conn.key(res.id)));
                 drop(pending);
@@ -516,7 +568,6 @@ fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_wi
             _ => {}
         }
     };
-    conn.log_end(cause);
     if let Some((inbox, origin)) = reader {
         inbox.retire(&origin);
     }
@@ -525,6 +576,34 @@ fn hold(mut stream: impl Read, conn: Arc<Conn>, up: u64, reader: Option<(luna_wi
     for (_, tx) in waiting.into_iter().flatten() {
         let _ = tx.send(Err("the core stopped".into()));
     }
+    // Windows can close the core's pipe before delivering WM_ENDSESSION
+    // to the window. Wait on this link thread, after releasing its callers.
+    #[cfg(windows)]
+    if expected_link_end(cause, true, false) && !conn.stopping.load(Ordering::Acquire) && !window_ending() {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if expected_link_end(cause, conn.stopping.load(Ordering::Acquire), window_ending()) {
+        NativeEnd::Expected
+    } else if cause == "invalid-response" {
+        NativeEnd::InvalidResponse
+    } else {
+        conn.log_end(cause);
+        NativeEnd::Lost
+    }
+}
+
+#[test]
+fn malformed_native_response_releases_all_pending_callers() {
+    let conn = Conn::over(io::sink(), None);
+    let (a, first) = channel();
+    let (b, second) = channel();
+    conn.pending.lock().unwrap().as_mut().unwrap().extend([(conn.key(1), a), (conn.key(2), b)]);
+    let frame = [1, 0, 0, 0, ipc::RES, b'{'];
+    assert_eq!(hold(frame.as_slice(), &conn, 0, None), NativeEnd::InvalidResponse);
+    for call in [first, second] {
+        assert_eq!(call.try_recv().unwrap().unwrap_err(), "the core sent an invalid response");
+    }
+    assert!(conn.ended());
 }
 
 #[cfg(luna_test)]
@@ -1339,7 +1418,9 @@ fn stop_native(all: Option<Vec<crate::environments::EnvironmentId>>) -> bool {
     {
         let _taking = TAKING.lock().unwrap_or_else(|e| e.into_inner());
         GENERATION.fetch_add(1, Ordering::SeqCst);
-        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(conn) = CURRENT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            conn.stopping.store(true, Ordering::Release);
+        }
     }
     // Through the core's own endpoint, which lets in this user's unconfined
     // processes alone (and an administrator, to stop it): `luna --stop-core`
@@ -1662,7 +1743,7 @@ mod tests {
         let frame = ipc::encode(ipc::EVENT, &Event { event: luna_window::event::PTY_EXIT.into(), payload: json!({"id":"same"}) }).unwrap();
         let frames = frame.repeat(256);
         let mut stream = frames.as_slice();
-        hold(&mut stream, current(), up, Some(reader));
+        hold(&mut stream, &current(), up, Some(reader));
         assert!(stream.is_empty());
         assert!(link.rejoin(core_id(1)));
         let replacement = native_binding();

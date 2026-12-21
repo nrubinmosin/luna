@@ -134,6 +134,8 @@ struct Entry {
     /// Its last turn was stopped by the core going, not ended by the CLI:
     /// what the caller is told of it says so.
     cut_short: bool,
+    /// The interrupted turn has already been reported as staying stopped.
+    interruption_warned: bool,
     /// Text that was queued behind a turn the core's going stopped: it never
     /// reached the CLI. Kept, across cores too, until a caller has been told
     /// (agents/ `undelivered_shown`) or a turn of `resume` has taken it.

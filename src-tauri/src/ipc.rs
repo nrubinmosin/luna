@@ -315,15 +315,46 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
 
 /// A frame of at most `max` bytes, refused before its payload is read.
 pub fn read_frame_within(r: &mut impl Read, max: usize) -> io::Result<(u8, Vec<u8>)> {
+    read_next_frame_within(r, max)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+/// A stream can end between frames. A partial header or body is a fault.
+pub(crate) fn read_next_frame(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    read_next_frame_within(r, MAX_FRAME)
+}
+
+pub(crate) fn read_next_frame_within(r: &mut impl Read, max: usize) -> io::Result<Option<(u8, Vec<u8>)>> {
     let mut head = [0u8; 5];
-    r.read_exact(&mut head)?;
+    loop {
+        match r.read(&mut head) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                r.read_exact(&mut head[n..])?;
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
     let len = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
     if len > max {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame too large"));
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
-    Ok((head[4], payload))
+    Ok(Some((head[4], payload)))
+}
+
+#[test]
+fn between_frames_is_orderly_but_partial_frames_are_errors() {
+    let frame = encode(REQ, &"test").unwrap();
+    assert!(read_next_frame(&mut &[][..]).unwrap().is_none());
+    for n in 1..frame.len() {
+        assert_eq!(read_next_frame(&mut &frame[..n]).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+    let mut stream = frame.as_slice();
+    assert_eq!(read_next_frame(&mut stream).unwrap().unwrap().0, REQ);
+    assert!(read_next_frame(&mut stream).unwrap().is_none());
 }
 
 pub fn send<T: Serialize>(w: &mut impl Write, kind: u8, msg: &T) -> io::Result<()> {

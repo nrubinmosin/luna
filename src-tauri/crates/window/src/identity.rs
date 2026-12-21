@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // The longest owned volume has a `-projects` suffix and fits one Docker path component.
 pub const MAX_ENVIRONMENT_NAME: usize = 255 - "-projects".len();
+pub const GUEST_NOT_CONNECTED: &str = "the environment core is not connected";
 
 #[derive(Clone, Hash, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]

@@ -376,6 +376,11 @@ impl From<String> for PreflightError {
 // A name may veto the operation, never supply a missing receipt.
 fn present(engine: &Engine<'_>, e: &Entry, seed: bool, id: Option<&str>) -> Result<bool, PreflightError> {
     let named = engine.container_named(&container_name(e, seed))?;
+    // The name lookup already returned the full pinned ID. This is
+    // enough to veto volume removal, and preflight inspects that ID.
+    if named.is_some() && named.as_deref() == id {
+        return Ok(true);
+    }
     let found = match id {
         Some(id) if engine.has_container(id)? => Some(id),
         _ => None,

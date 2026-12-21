@@ -332,7 +332,7 @@ fn completed(sample: &mut Sample, pending: PendingPaint, paint: u64) -> [Option<
 
 fn slowest(remote: bool, stages: Stages) -> &'static str {
     let links = if remote { ["environment-link", "output-batch"] } else { ["window-to-core", "output-to-window"] };
-    ["window-queue", links[0], "core-to-pty", "pty-to-output", links[1], "window-to-paint"]
+    ["window-queue", links[0], "core-to-pty", "waiting-for-cli-output", links[1], "window-to-paint"]
         .into_iter()
         .zip(stages)
         .filter_map(|(name, time)| time.map(|time| (name, time)))
@@ -484,7 +484,7 @@ mod tests {
         for (case, expected, delays) in [
             (0, "window-to-core", [5_998_000, 1_000, 1_000]),
             (1, "core-to-pty", [1_000, 5_998_000, 1_000]),
-            (2, "pty-to-output", [1_000, 1_000, 5_998_000]),
+            (2, "waiting-for-cli-output", [1_000, 1_000, 5_998_000]),
         ] {
             let start = 1_000_000 + case * 10_000_000;
             TIME.store(start, Relaxed);

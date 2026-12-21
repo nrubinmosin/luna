@@ -219,7 +219,7 @@ Smaller modules:
 | `http.rs` | Luna's own requests (CLI downloads, usage and model lookups, the OAuth refresh): a blocking face over reqwest, rustls on ring against the OS's trust store, no proxy, each call's timeouts its own. Its clients live until exit; on Linux they read the trust roots when made, so a CA added to or removed from the system's store takes effect at Luna's next start (Windows and macOS ask the OS on each handshake) |
 | `runtime.rs` | Luna's own tokio runtime, started on first use and kept until exit, two workers for reqwest's connections and the timers: `spawn_blocking` for the sync work an async command hands off, `block_on` for the futures sync code waits on (reqwest's, http.rs), from a thread of its own or a `spawn_blocking` one; inside a runtime it panics |
 | `log.rs`, `agentlog.rs` | `luna.log`; `agents.jsonl` |
-| `sysmenu.rs` | the end of the Windows session (WM_ENDSESSION): the window's writers drained, the reason logged, the message passed on to gpui |
+| `sysmenu.rs` | Windows session end (WM_ENDSESSION). The app drains its writers and passes the message to GPUI. The detached core records the reason through its own hidden message window. |
 | `identity.rs` | the names each flavor goes by (identifier, product, publisher), shared with build.rs |
 
 Rust paths are relative to `src-tauri/src/`. Security boundaries are in the

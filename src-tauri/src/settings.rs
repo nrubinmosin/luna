@@ -624,8 +624,12 @@ pub(crate) fn update_checked(f: impl FnOnce(&mut Settings) -> Result<(), String>
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let lock = crate::secret::open_private(&path.with_extension("json.lock")).map_err(|e| format!("settings lock: {e}"))?;
-    lock.lock().map_err(|e| format!("settings lock: {e}"))?;
+    let _lock = {
+        let _time = crate::diagnostics::time("file-lock", "settings");
+        let lock = crate::secret::open_private(&path.with_extension("json.lock")).map_err(|e| format!("settings lock: {e}"))?;
+        lock.lock().map_err(|e| format!("settings lock: {e}"))?;
+        lock
+    };
 
     let mut s = read(&path)?;
     f(&mut s)?;
@@ -642,10 +646,12 @@ fn save(
     seen: &LegacyNotices,
     log: impl FnMut(&str) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let _time = crate::diagnostics::time("file-save", "settings");
     notice_legacy_choices(settings, seen, log).map_err(|e| format!("Could not log the old library folder instructions: {e}"))?;
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    crate::secret::write_private_synced(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    {
+        let _time = crate::diagnostics::time("file-save", "settings");
+        crate::secret::write_private_synced(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
     settings.library.removed_folder_instructions.clear();
     Ok(())
 }

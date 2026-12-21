@@ -1127,7 +1127,9 @@ pub fn ensure(data: &Path, write: bool) -> Outcome {
         };
         let test = crate::paths::is_test();
         let outcome = ensure_in(&session, &store, &app, write, test, &new_profile(test));
-        crate::log::info("window", &format!("NVIDIA profiles for {app}: {}", session.trail.text()));
+        if !matches!(outcome, Outcome::Kept(_)) {
+            crate::log::info("window", &format!("NVIDIA profiles for {app}: {}", session.trail.text()));
+        }
         outcome
     })();
     // With no record (nothing made, or nothing to make), no lock file stays.

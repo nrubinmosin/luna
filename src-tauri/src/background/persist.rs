@@ -84,6 +84,8 @@ pub(super) struct Saved {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) promoting_since: Option<u64>,
     pub(super) cut_short: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) interruption_warned: bool,
     pub(super) ties: crate::agents::Ties,
     #[serde(default)]
     pub(super) observed: Observed,
@@ -311,6 +313,7 @@ fn snapshot_entry(id: &str, e: &Entry, #[cfg(windows)] job_session: crate::procs
         opening_id: e.opening_id.clone().filter(|_| e.session.is_none()),
         promoting_since: e.promoting.then_some(e.promoting_since),
         cut_short: e.cut_short,
+        interruption_warned: e.interruption_warned,
         observed: e.observed.clone(),
         ties: Default::default(),
         retired_switch: None,
@@ -354,6 +357,7 @@ pub fn restore(#[cfg(target_os = "linux")] mut retired: Option<Retired>) {
     let saved = retired.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_else(read);
     #[cfg(not(target_os = "linux"))]
     let saved = read();
+    let restored = !saved.is_empty();
     let mut back = Vec::new();
     #[cfg(windows)]
     let mut picked_up = Vec::new();
@@ -384,7 +388,7 @@ pub fn restore(#[cfg(target_os = "linux")] mut retired: Option<Retired>) {
         // The agent layer's record of whose it is (`Known::parent`) is the one.
         s.spec.parent = ties.parent.clone();
         let token = crate::agents::tie_back(&s.id, s.spec.provider, &s.spec.folder, &s.spec.account_path, ties);
-        let (id, running, seen_out) = (s.id.clone(), s.running, s.tied || s.left_seen_out);
+        let (id, seen_out) = (s.id.clone(), s.tied || s.left_seen_out);
         let mut e = taken_up(s);
         e.spec.token = token;
         seen_when_taken_up(&mut e, seen_out);
@@ -396,12 +400,19 @@ pub fn restore(#[cfg(target_os = "linux")] mut retired: Option<Retired>) {
                 note_left(&mut e, read);
             }
         }
+        let stopped = e.cut_short;
         lock().entries.insert(id.clone(), e);
-        back.push(format!("{}{}", crate::agents::label(&id), if running { " (stopped mid-turn)" } else { "" }));
+        if !stopped {
+            back.push(crate::agents::label(&id));
+        } else if !crate::agents::resumes_on_restart(&id) {
+            warn_interrupted(&id, "automatic resume is off");
+        }
     }
     RESTORED.store(true, std::sync::atomic::Ordering::SeqCst);
     if !back.is_empty() {
-        crate::log::warn("background", &format!("took up {} helper(s) the last core left: {}", back.len(), back.join(", ")));
+        crate::log::info("background", &format!("took up {} helper(s) the last core left: {}", back.len(), back.join(", ")));
+    }
+    if restored {
         changed();
     }
     #[cfg(windows)]
@@ -493,39 +504,79 @@ pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Vec<crate::procs::K
 /// `resumeOnRestart`: each starts its next turn by itself. Off this thread,
 /// and only once the hub listens: a turn's MCP config names its port.
 pub fn resume_stopped() {
-    let (ids, unsure): (Vec<(String, bool)>, Vec<(String, bool)>) = lock()
+    let candidates: Vec<_> = lock()
         .entries
         .iter()
         .filter(|(_, e)| e.cut_short && e.run.is_none())
-        .filter(|(_id, _entry)| {
+        .map(|(id, e)| {
             #[cfg(target_os = "linux")]
-            if blocks_guest_account(&_entry.spec.account_path) {
-                crate::log::warn(
-                    "background",
-                    &format!("{}: not resumed because a previous helper exit is unconfirmed", crate::agents::label(_id)),
-                );
-                return false;
-            }
-            true
+            let blocked = blocks_guest_account(&e.spec.account_path);
+            #[cfg(not(target_os = "linux"))]
+            let blocked = false;
+            (id.clone(), e.resumable, blocked)
         })
-        .map(|(id, e)| (id.clone(), e.resumable))
-        .partition(|(_, sure)| *sure);
-    for (id, _) in unsure.iter().filter(|(id, _)| crate::agents::resumes_on_restart(id)) {
-        crate::log::warn(
-            "background",
-            &format!("{}: not resumed: nothing says the last core's turn ended, and a second could overlap it", crate::agents::label(id)),
-        );
+        .collect();
+    let mut ids = Vec::new();
+    let mut warned = false;
+    for (id, resumable, blocked) in candidates {
+        if !crate::agents::resumes_on_restart(&id) {
+            warned |= warn_interrupted(&id, "automatic resume is off");
+        } else if blocked || !resumable {
+            warned |= warn_interrupted(&id, "a previous helper exit is unconfirmed");
+        } else {
+            ids.push(id);
+        }
     }
-    let ids: Vec<String> = ids.into_iter().map(|(id, _)| id).collect();
-    let ids: Vec<String> = ids.into_iter().filter(|id| crate::agents::resumes_on_restart(id)).collect();
+    if warned {
+        save();
+    }
     if ids.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new().name("luna-bg-resume".into()).spawn(move || {
-        for id in ids {
+    let pending = ids.clone();
+    if let Err(e) = std::thread::Builder::new().name("luna-bg-resume".into()).spawn(move || {
+        for id in pending {
             resume(&id);
         }
-    });
+    }) {
+        for id in ids {
+            warn_interrupted(&id, &format!("could not start automatic resume: {e}"));
+        }
+        save();
+    }
+}
+
+fn mark_interruption(entry: &mut Entry) -> bool {
+    entry.cut_short && entry.run.is_none() && !std::mem::replace(&mut entry.interruption_warned, true)
+}
+
+#[test]
+fn an_interrupted_helper_warns_once_across_restores_until_another_turn() {
+    let mut entry = taken_up(with_lines(true));
+    assert!(mark_interruption(&mut entry));
+    assert!(!mark_interruption(&mut entry));
+    let saved = snapshot_entry(
+        "helper",
+        &entry,
+        #[cfg(windows)]
+        crate::procs::JobSession::current(),
+    );
+    let bytes = serde_json::to_vec(&saved).unwrap();
+    assert!(!mark_interruption(&mut taken_up(serde_json::from_slice(&bytes).unwrap())));
+    let mut saved: Saved = serde_json::from_slice(&bytes).unwrap();
+    saved.running = true;
+    assert!(mark_interruption(&mut taken_up(saved)));
+    entry.cut_short = false;
+    assert!(!mark_interruption(&mut entry));
+}
+
+fn warn_interrupted(id: &str, why: &str) -> bool {
+    if lock().entries.get_mut(id).is_some_and(mark_interruption) {
+        crate::log::warn("background", &format!("{}: stopped mid-turn and did not resume: {why}", crate::agents::label(id)));
+        true
+    } else {
+        false
+    }
 }
 
 /// Starts the turn that carries on from one a core's going stopped. Its
@@ -547,8 +598,15 @@ pub(super) fn resume(id: &str) {
         let (doubtful, sure): (Vec<Queued>, Vec<Queued>) = std::mem::take(&mut e.undelivered).into_iter().partition(|q| q.maybe_reached);
         // Or a turn it was sent meanwhile has gone on already, and been told.
         // Or it is being opened as a chat, which takes the conversation up.
-        if e.run.is_some() || e.held_back() || !e.cut_short || !e.resumable || (unnamed && sure.is_empty()) {
+        if e.run.is_some() || e.held_back() || !e.cut_short || !e.resumable {
             e.undelivered = [sure, doubtful].concat();
+            return;
+        }
+        if unnamed && sure.is_empty() {
+            e.undelivered = [sure, doubtful].concat();
+            drop(r);
+            warn_interrupted(id, "there is no saved conversation or opening message");
+            save();
             return;
         }
         if !room {
@@ -565,24 +623,35 @@ pub(super) fn resume(id: &str) {
         reservation_of(e, Some(unnamed))
     };
     // Its senders asked again, as for any batch (`settle_batch`).
-    let Some(Batch { text, turns_ended: count, carried }) = settle_batch(id, reserved) else { return };
+    let Some(Batch { text, turns_ended: count, carried }) = settle_batch(id, reserved) else {
+        warn_interrupted(id, "the resume batch could not start");
+        save();
+        return;
+    };
     save();
     crate::agents::resumed(id, count);
     match run_turn(id, &text) {
         Ok(()) => {
-            if let Some(e) = lock().entries.get_mut(id) {
+            let resumed = lock().entries.get_mut(id).is_some_and(|e| {
+                if e.cut_short {
+                    return false;
+                }
                 note(e, "resumed by itself after a core stopped its turn");
+                true
+            });
+            if resumed {
+                crate::log::info(
+                    "background",
+                    &format!(
+                        "{}: resumed by itself after a core stopped its turn, {carried} undelivered message(s) with it",
+                        crate::agents::label(id)
+                    ),
+                );
             }
-            crate::log::warn(
-                "background",
-                &format!(
-                    "{}: resumed by itself after a core stopped its turn, {carried} undelivered message(s) with it",
-                    crate::agents::label(id)
-                ),
-            );
         }
         Err(why) => {
-            crate::log::warn("background", &format!("{}: could not resume by itself: {why}", crate::agents::label(id)));
+            warn_interrupted(id, &why);
+            save();
         }
     }
     changed();
@@ -783,6 +852,7 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         calls: VecDeque::new(),
         error: None,
         cut_short: stopped,
+        interruption_warned: s.interruption_warned && !s.running,
         undelivered,
         tied: false,
         resumable,
@@ -1266,6 +1336,7 @@ mod tests {
             opening_id: None,
             promoting_since: None,
             cut_short: false,
+            interruption_warned: false,
             ties: Default::default(),
             observed: Default::default(),
             retired_switch: None,
@@ -1618,6 +1689,7 @@ mod tests {
                 opening_id: None,
                 promoting_since: None,
                 cut_short: false,
+                interruption_warned: false,
                 observed: Default::default(),
                 ties: Default::default(),
                 retired_switch: None,

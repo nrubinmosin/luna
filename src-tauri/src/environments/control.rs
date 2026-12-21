@@ -22,7 +22,8 @@ const VERSION: u16 = NAMED_REFUSAL;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Update or Refresh.";
-const INVALID: &str = "Invalid guest control response.";
+pub(super) const INVALID: &str = "Invalid guest control response.";
+pub(super) const CLOSED: &str = "The guest control relay closed.";
 const REFUSED: &str = "luna relay: maintenance refused: ";
 
 #[derive(Serialize, Deserialize)]
@@ -222,7 +223,7 @@ fn invalid() -> io::Error {
 }
 
 fn receive<T: serde::de::DeserializeOwned>(reader: &mut impl Read, expected: u8) -> io::Result<T> {
-    let (kind, body) = ipc::read_frame_within(reader, LIMIT)?;
+    let (kind, body) = ipc::read_next_frame_within(reader, LIMIT)?.ok_or(io::ErrorKind::BrokenPipe)?;
     if kind != expected {
         return Err(invalid());
     }
@@ -501,7 +502,7 @@ impl Link {
                 .map_err(|e| e.to_string())?;
             let result = work(&mut self.writer, &mut self.reader);
             done.send(()).map_err(|_| "The guest control link timed out.")?;
-            result.map_err(|_| INVALID.to_owned())
+            result.map_err(|e| if e.kind() == io::ErrorKind::BrokenPipe { CLOSED } else { INVALID }.to_owned())
         })
     }
 
