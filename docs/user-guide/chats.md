@@ -430,6 +430,9 @@ resolved target in the pane. Long targets wrap. If the preview takes more
 lines than fit, scroll the wheel over the link while holding the key.
 Relative paths use the session's start folder, including a worktree known at launch,
 regardless of a later `cd`.
+A token counts as a path if it contains a slash or backslash, has a file
+name extension, is a dotfile like `.env`, or is a local `file://` URI.
+Plain words and dotted version numbers are not links.
 Quotes can enclose a path with spaces. Luna recognizes
 `path:line:column` and terminal hyperlinks to local files.
 
