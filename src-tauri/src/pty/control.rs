@@ -5,7 +5,7 @@
 use super::probe::{meta_from_disk, probe_of, Probe};
 use super::screen::{draft_after, paste_lapsed, typed_by_person};
 use super::start::claude_instructions_dir;
-use super::{manager, now_ms, GuestUi, Input, PtyManager, Session, READER_WAIT};
+use super::{manager, now_ms, GuestUi, Input, PendingKeys, PtyManager, Session, READER_WAIT};
 use crate::provider::Provider;
 use portable_pty::PtySize;
 use serde::Serialize;
@@ -25,10 +25,11 @@ use std::sync::Arc;
 /// before.
 #[cfg(test)]
 pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<(), String> {
-    write_for(id, data, reply, None)
+    write_for(id, data, reply, None, None)
 }
 
-pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>) -> Result<(), String> {
+pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>, undo: Option<bool>) -> Result<(), String> {
+    let undo = undo == Some(true) && data.is_empty();
     let reply = reply == Some(true) && terminal_reply(&data);
     // A terminal query response is not a keystroke. A guest cannot send
     // input through a closing lease, even while another guest replies.
@@ -47,7 +48,7 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
     } else {
         None
     };
-    if !reply && typed_by_person(&data) {
+    if !reply && (undo || typed_by_person(&data)) {
         crate::activity::touch();
     }
     let state = manager();
@@ -66,12 +67,13 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
         let _time = crate::diagnostics::time("lock-wait", "pty-held-keys");
         s.held_keys.lock().unwrap_or_else(|e| e.into_inner())
     };
+    let keys = PendingKeys { data, undo };
     if let Some(held) = held.as_mut() {
-        held.push(data);
+        held.push(keys);
         return Ok(());
     }
     drop(held);
-    take_keys(s, data)
+    take_keys(s, keys)
 }
 
 /// The longest terminal answer taken as one (`terminal_reply`): a color is 26
@@ -134,7 +136,7 @@ pub(super) fn terminal_reply(data: &str) -> bool {
 
 /// A person's keys into the session, noted for `typed_ago_ms` and
 /// `has_draft`.
-fn take_keys(s: &Session, data: String) -> Result<(), String> {
+fn take_keys(s: &Session, PendingKeys { data, undo }: PendingKeys) -> Result<(), String> {
     // Keys, not what the terminal reports by itself (focus, mouse), which
     // arrives as escape sequences on the same path.
     // A paste and Esc-led keys of a person's count too: before the CLI
@@ -144,7 +146,7 @@ fn take_keys(s: &Session, data: String) -> Result<(), String> {
     let last = s.typed_ms.load(Ordering::Relaxed);
     let now = now_ms();
     s.draft.store(paste_lapsed(s.draft.load(Ordering::Relaxed), last, now), Ordering::Relaxed);
-    if typed_by_person(&data) {
+    if undo || typed_by_person(&data) {
         s.typed_ms.store(now, Ordering::Relaxed);
     }
     let draft = draft_after(s.draft.load(Ordering::Relaxed), &data);
@@ -153,8 +155,12 @@ fn take_keys(s: &Session, data: String) -> Result<(), String> {
         s.stashing.store(true, Ordering::Relaxed);
     }
     // Queueing, so the command returns at once however busy the pty is.
+    let key = crate::diagnostics::keys::take();
+    if undo {
+        return s.input_tx.send(Input::Undo(key));
+    }
     let data = data.into_bytes();
-    s.input_tx.send(match crate::diagnostics::keys::take() {
+    s.input_tx.send(match key {
         Some(key) => Input::Traced(data, key),
         None => Input::Bytes(data),
     })
@@ -1881,6 +1887,7 @@ pub(super) mod tests {
                 Ok(Launch {
                     guard: None,
                     account_sign_in: false,
+                    codex_trust_key: None,
                     provider: Provider::Claude,
                     cwd,
                     account_path: "acc".into(),
@@ -3170,7 +3177,7 @@ pub(super) mod tests {
         let hold = manager().hold_keys(id).expect("a hold");
         write("abc").unwrap();
         write("\x1b[?6c").unwrap();
-        assert_eq!(held(), Some(vec!["abc".to_string()]), "the answer went past the hold, the text did not");
+        assert_eq!(held(), Some(vec![PendingKeys { data: "abc".into(), undo: false }]), "the answer went past the hold, the text did not");
         assert_eq!(counts(), (0, 0));
         drop(hold);
         assert_eq!(held(), None);

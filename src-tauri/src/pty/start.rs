@@ -898,6 +898,7 @@ pub async fn ensure_claude_session(
         Ok(Launch {
             provider: Provider::Claude,
             account_sign_in,
+            codex_trust_key: None,
             cwd: folder,
             account_path,
             args,
@@ -965,6 +966,7 @@ pub async fn ensure_codex_session(
                 guard: None,
                 provider: Provider::Codex,
                 account_sign_in: true,
+                codex_trust_key: None,
                 cwd: folder,
                 account_path,
                 args,
@@ -1107,6 +1109,7 @@ pub async fn ensure_codex_session(
             guard,
             provider: Provider::Codex,
             account_sign_in: false,
+            codex_trust_key: trust_key.map(str::to_owned),
             cwd: launch_folder.to_owned(),
             account_path,
             args,

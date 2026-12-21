@@ -119,11 +119,17 @@ impl Io {
     }
 
     pub fn write_timed(&self, data: &str, trace: Option<(u64, bool)>) -> bool {
-        self.takes_input() && self.write_as(data, false, None, trace)
+        self.takes_input() && self.write_as(data, false, None, trace, false)
+    }
+
+    pub fn write_undo(&self, trace: Option<(u64, bool)>) -> bool {
+        // An older core can ignore the request. There are no fallback bytes
+        // it could send as a key.
+        self.takes_input() && self.write_as("", false, None, trace, true)
     }
 
     pub fn write_generation(&self, data: &str, generation: u64) -> bool {
-        self.takes_input() && self.write_as(data, false, Some(generation), None)
+        self.takes_input() && self.write_as(data, false, Some(generation), None, false)
     }
 
     /// A reply to the program's query (a size, a color, the device's
@@ -132,22 +138,25 @@ impl Io {
     /// runs, input or not.
     pub fn reply(&self, relay: Option<u64>, data: &str) {
         if self.relay() == relay {
-            self.write_as(data, true, None, None);
+            self.write_as(data, true, None, None, false);
         }
     }
 
-    fn write_as(&self, data: &str, reply: bool, generation: Option<u64>, trace: Option<(u64, bool)>) -> bool {
-        if !self.live.get() || data.is_empty() {
+    fn write_as(&self, data: &str, reply: bool, generation: Option<u64>, trace: Option<(u64, bool)>, undo: bool) -> bool {
+        if !self.live.get() || (data.is_empty() && !undo) {
             return false;
         }
-        let args = if reply {
+        let args = if undo {
+            json!({ "id": self.id, "data": "", "undo": true })
+        } else if reply {
             json!({ "id": self.id, "data": data, "reply": true })
         } else if let Some(generation) = generation {
             json!({ "id": self.id, "data": data, "generation": generation })
         } else {
             json!({ "id": self.id, "data": data })
         };
-        let trace = trace_route(data, trace).map_or(0, |(route, remote)| crate::diagnostics::keys::begin(route, remote));
+        let trace = if undo { trace } else { trace_route(data, trace) };
+        let trace = trace.map_or(0, |(route, remote)| crate::diagnostics::keys::begin(route, remote));
         crate::diagnostics::keys::sending(trace, || match self.host.borrow().send(cmd::WRITE_SESSION, args) {
             Ok(()) => true,
             Err(e) => {

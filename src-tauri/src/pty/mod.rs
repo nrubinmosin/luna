@@ -31,6 +31,7 @@ pub(crate) use spawn::test_output_wire;
 #[cfg(any(test, luna_test))]
 mod stand_in;
 mod start;
+mod undo;
 
 pub(crate) use control::{
     delete_session, kill_orphan, kill_session, kill_tree, orphan_live, orphan_sessions, resize_session, stop_all_sessions,
@@ -70,7 +71,14 @@ use std::sync::{Arc, Mutex};
 enum Input {
     Bytes(Vec<u8>),
     Traced(Vec<u8>, crate::diagnostics::keys::Key),
+    Undo(Option<crate::diagnostics::keys::Key>),
     Resize(PtySize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PendingKeys {
+    data: String,
+    undo: bool,
 }
 
 impl Input {
@@ -78,6 +86,7 @@ impl Input {
     fn len(&self) -> u64 {
         match self {
             Input::Bytes(b) | Input::Traced(b, _) => b.len() as u64,
+            Input::Undo(_) => 2,
             Input::Resize(_) => 0,
         }
     }
@@ -325,7 +334,7 @@ struct Session {
     draft: Arc<AtomicU64>,
     /// A person's keys, kept back while Luna types into the composer around
     /// their draft (see `hold_keys`); None the rest of the time.
-    held_keys: Arc<Mutex<Option<Vec<String>>>>,
+    held_keys: Arc<Mutex<Option<Vec<PendingKeys>>>>,
     /// The person has pressed Claude Code's Ctrl+S, and a draft of theirs may
     /// be stashed, to come back unasked (see `has_draft`).
     stashing: Arc<AtomicBool>,
@@ -479,9 +488,29 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Writes input to the pty, whole, and flushes it.
-fn write_input(writer: &mut impl std::io::Write, bytes: &[u8]) -> std::io::Result<()> {
-    writer.write_all(bytes).and_then(|()| writer.flush())
+/// A Unix chat has no shell to resume a suspended CLI. Filter input from
+/// both the window and Luna before starting a trace or writing to the PTY.
+fn filter_suspend(bytes: &mut Vec<u8>, unix: bool, account_sign_in: bool) {
+    if unix && !account_sign_in && bytes.contains(&0x1a) {
+        bytes.retain(|&b| b != 0x1a);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pty_input_discards_suspend_from_keys_and_pasted_text_in_unix_chats() {
+    for (bytes, clean) in [
+        (b"\x1a".as_slice(), b"".as_slice()),
+        (b"a\x1ab".as_slice(), b"ab".as_slice()),
+        (b"\x1b[200~a\x1ab\x1b[201~".as_slice(), b"\x1b[200~ab\x1b[201~".as_slice()),
+        (b"\x1f\x1bz".as_slice(), b"\x1f\x1bz".as_slice()),
+    ] {
+        for (unix, sign_in, expected) in [(true, false, clean), (true, true, bytes), (false, false, bytes), (false, true, bytes)] {
+            let mut chunk = bytes.to_vec();
+            filter_suspend(&mut chunk, unix, sign_in);
+            assert_eq!(chunk, expected);
+        }
+    }
 }
 
 /// Whether two paths name the same folder, slashes and a trailing separator

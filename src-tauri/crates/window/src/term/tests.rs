@@ -786,8 +786,8 @@ impl Pane<'_> {
 #[gpui::test]
 fn keys_with_modifiers_and_cursor_modes(cx: &mut TestAppContext) {
     let mut p = open(cx);
-    p.cx.simulate_keystrokes("up enter tab shift-tab backspace escape f5 ctrl-left alt-b ctrl-z");
-    assert_eq!(p.take(), "\x1b[A\r\t\x1b[Z\x7f\x1b\x1b[15~\x1b[1;5D\x1bb\x1a");
+    p.cx.simulate_keystrokes("up enter tab shift-tab backspace escape f5 ctrl-left alt-b");
+    assert_eq!(p.take(), "\x1b[A\r\t\x1b[Z\x7f\x1b\x1b[15~\x1b[1;5D\x1bb");
     // Alt+Left as the page sends it: a word left.
     p.cx.simulate_keystrokes("alt-left");
     assert_eq!(p.take(), if cfg!(target_os = "macos") { "\x1bb" } else { "\x1b[1;5D" });
@@ -803,6 +803,36 @@ fn keys_with_modifiers_and_cursor_modes(cx: &mut TestAppContext) {
     // Printable keys go through the input handler as text.
     p.cx.simulate_keystrokes("a shift-b 1");
     assert_eq!(p.take(), "aB1");
+}
+
+fn guest_undo(cx: &mut TestAppContext, provider: Provider) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    let p = open_on(cx, host, provider, LinkState::Up, demo::attached("", 1));
+    p.cx.simulate_keystrokes("ctrl-z ctrl-shift-z ctrl-alt-z");
+    let writes = p.host.sends_of(cmd::WRITE_SESSION);
+    assert_eq!(writes, vec![json!({"id": "s1", "data": "", "undo": true}); 2]);
+}
+
+#[gpui::test]
+fn ctrl_z_requests_claude_undo_in_a_linux_guest(cx: &mut TestAppContext) {
+    guest_undo(cx, Provider::Claude);
+}
+
+#[gpui::test]
+fn ctrl_z_requests_codex_undo_in_a_linux_guest(cx: &mut TestAppContext) {
+    guest_undo(cx, Provider::Codex);
+}
+
+#[gpui::test]
+fn ctrl_z_on_this_pc_follows_its_terminal_system(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.cx.simulate_keystrokes("ctrl-z ctrl-shift-z");
+    assert_eq!(p.take(), if cfg!(windows) { "\x1a\x1a" } else { "" });
+    let writes = p.host.sends_of(cmd::WRITE_SESSION);
+    assert_eq!(writes.len(), 2);
+    assert!(writes.iter().all(|w| w["undo"].as_bool().unwrap_or(false) == cfg!(unix)));
 }
 
 #[gpui::test]

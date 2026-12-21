@@ -43,6 +43,14 @@ pub struct Modes {
     /// turns BS into a Ctrl+Backspace key event; a Unix program sees BS as
     /// a plain Backspace or Ctrl+H.
     pub windows_console: bool,
+    /// Only Unix chats request composer undo for Ctrl+Z.
+    pub unix_chat: bool,
+}
+
+impl Modes {
+    pub fn requests_undo(self, bytes: &[u8]) -> bool {
+        self.unix_chat && bytes == b"\x1a"
+    }
 }
 
 /// One key press as gpui reports it: `key` is gpui's key name ("a", "enter",
@@ -81,6 +89,9 @@ pub fn encode(k: &Key, modes: Modes) -> Option<Vec<u8>> {
     };
     if m.ctrl {
         let c = ctrl_byte(base, m.shift)?;
+        if c == 0x1a && modes.unix_chat && m.alt {
+            return None;
+        }
         let mut out = Vec::with_capacity(2);
         if m.alt {
             out.push(0x1b);
@@ -387,6 +398,19 @@ mod tests {
         assert_eq!(key(",", CTRL), None);
     }
 
+    #[test]
+    fn both_ctrl_z_chords_request_undo_only_in_unix_chats() {
+        let chat = Modes { unix_chat: true, ..Default::default() };
+        for mods in [CTRL, CTRL_SHIFT] {
+            let bytes = enc("z", None, mods, chat).unwrap();
+            assert!(chat.requests_undo(&bytes));
+            assert!(!Modes::default().requests_undo(&bytes));
+        }
+        assert_eq!(enc("z", None, CTRL_ALT, chat), None);
+        assert_eq!(enc("z", None, ALL, chat), None);
+        assert_eq!(key("z", CTRL_ALT), s(b"\x1b\x1a"));
+    }
+
     /// The window's scale keys (keys.rs) send nothing here, so the window
     /// takes nothing from a CLI by taking them: Ctrl+=, Ctrl++, Ctrl+- and
     /// Ctrl+0. Ctrl+_ (Ctrl+Shift+-), Claude Code's undo, still sends 0x1f.
@@ -415,6 +439,8 @@ mod tests {
         assert_eq!(paste("a\nb", false), "a\rb");
         assert_eq!(paste("a\r\nb\x1b[201~x", true), "\x1b[200~a\rb[201~x\x1b[201~");
         assert_eq!(paste("a\x03b", true), "\x1b[200~ab\x1b[201~");
+        assert_eq!(paste("a\x1ab", true), "\x1b[200~ab\x1b[201~");
+        assert_eq!(paste("a\x1ab", false), "ab");
         // Unframed too: no ESC to type keys, no ^C or ^D to act as them.
         assert_eq!(paste("a\x03b\x1b[2J\x04", false), "ab[2J");
         // Tab and the line ends stay; the rest of C0, DEL (Backspace) and

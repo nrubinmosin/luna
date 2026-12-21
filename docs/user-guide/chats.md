@@ -437,6 +437,13 @@ dragging to select in Luna's terminal, then press **Ctrl+C** (**Cmd+C** on
 macOS). In an environment, use this selection method for text you plan to
 paste into a shell so you can see exactly what you selected.
 
+When the chat runs on Linux or macOS, **Ctrl+Z** and **Ctrl+Shift+Z** use
+the CLI's composer undo shortcut when Luna can verify it. Claude Code uses
+Ctrl+_ and supported Codex versions use Alt+Z. Both chords do nothing when
+the CLI's version or keybindings leave the undo shortcut uncertain. This
+applies to Docker chats even when the Luna window runs on Windows. Windows
+chats and sign-in terminals use the CLI's native keys.
+
 ## Opening a file from a chat
 
 Hold **Ctrl** (**Cmd** on macOS) and point to a file path in the terminal.

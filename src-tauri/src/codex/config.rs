@@ -108,6 +108,56 @@ fn loaded_layers(account_path: &str, folder: &str, trust_key: Option<&str>) -> R
     Ok(files)
 }
 
+/// Check every layer the session could read, including a project the user
+/// may trust at the prompt. Luna does not pass a Codex config profile.
+pub(crate) fn alt_z_undo(account: &str, folder: &str, trust_key: Option<&str>) -> bool {
+    let Ok(layers) = loaded_layers(account, folder, trust_key) else { return false };
+    layers.into_iter().map(|(path, _)| path).chain(managed_layers()).all(|file| read(&file).is_ok_and(|doc| keeps_alt_z_undo(&doc)))
+}
+
+fn keeps_alt_z_undo(doc: &DocumentMut) -> bool {
+    if doc.get("profile").is_some() {
+        return false;
+    }
+    let Some(tui) = doc.get("tui") else { return true };
+    let Some(tui) = tui.as_table_like() else { return false };
+    let Some(keymap) = tui.get("keymap") else { return true };
+    let Some(contexts) = keymap.as_table_like() else { return false };
+    contexts.iter().all(|(context, actions)| {
+        actions.as_table_like().is_some_and(|actions| {
+            actions.iter().all(|(action, binding)| {
+                let is_undo = context == "composer" && action == "undo";
+                let keeps = |binding: &str| {
+                    if is_undo {
+                        is_alt_z(binding)
+                    } else {
+                        !binding.split_whitespace().any(is_alt_z)
+                    }
+                };
+                if let Some(binding) = binding.as_str() {
+                    keeps(binding)
+                } else if let Some(bindings) = binding.as_array() {
+                    if is_undo {
+                        bindings.iter().any(|b| b.as_str().is_some_and(keeps)) && bindings.iter().all(|b| b.as_str().is_some())
+                    } else {
+                        bindings.iter().all(|b| b.as_str().is_some_and(keeps))
+                    }
+                } else {
+                    false
+                }
+            })
+        })
+    })
+}
+
+fn is_alt_z(key: &str) -> bool {
+    // Codex normalizes the stroke before assigning it (tui_keymap.rs).
+    let mut parts = key.trim().split('-').filter(|part| !part.is_empty());
+    parts.next().is_some_and(|m| m.eq_ignore_ascii_case("alt") || m.eq_ignore_ascii_case("option"))
+        && parts.next().is_some_and(|k| k.eq_ignore_ascii_case("z"))
+        && parts.next().is_none()
+}
+
 /// Whether the installed CLI's bundled catalog can describe this launch.
 /// A custom catalog, endpoint or unresolved layer leaves that to Codex.
 pub(crate) fn uses_openai_catalog(account_path: &str, folder: &str) -> bool {
@@ -547,6 +597,57 @@ pub fn string_at(doc: &DocumentMut, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_undo_recognizes_normalized_alt_z_in_undo_and_conflicting_bindings() {
+        let allowed = |action: &str, binding: &str| {
+            let doc = format!("[tui.keymap.composer]\n{action} = '{binding}'\n").parse().unwrap();
+            keeps_alt_z_undo(&doc)
+        };
+        for key in ["alt-z", "option-z", "ALT-Z", "OpTiOn-Z", " --option--Z-- "] {
+            assert!(allowed("undo", key), "{key}");
+            assert!(!allowed("submit", key), "{key}");
+            assert!(!allowed("submit", &format!("ctrl-x\u{a0}{key}")), "{key} in a chord");
+        }
+        for key in ["opt-z", "meta-z", "shift-alt-z", "alt-alt-z"] {
+            assert!(!allowed("undo", key), "{key}");
+        }
+    }
+
+    #[test]
+    fn codex_undo_checks_account_project_and_managed_layers() {
+        use_empty_machine_layers_for_test();
+        let project = crate::golden::project();
+        let root = Path::new(&project);
+        let account = root.join("account");
+        let project_config = root.join(".codex/config.toml");
+        let managed = root.join("managed.toml");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        managed_at(Some(managed.clone()));
+        let allowed = || alt_z_undo(account.to_str().unwrap(), &project, None);
+        assert!(allowed());
+
+        for file in [account.join("config.toml"), project_config, managed] {
+            for (text, expected) in [
+                ("[tui.keymap.composer]\nsubmit = 'ctrl-enter'\n", true),
+                ("[tui.keymap.composer]\nundo = ['f7', 'alt-z']\n", true),
+                ("[tui.keymap.composer]\nundo = 'f7'\n", false),
+                ("[tui.keymap.composer]\nundo = []\n", false),
+                ("[tui.keymap.composer]\nsubmit = 'alt-z'\n", false),
+                ("[tui.keymap.global]\nleader = 'alt-z'\n", false),
+                ("[tui.keymap.chat]\ninterrupt_turn = ['ctrl-x alt-z']\n", false),
+                ("tui.keymap = 'unknown'\n", false),
+                ("profile = 'work'\n", false),
+                ("[broken", false),
+            ] {
+                std::fs::write(&file, text).unwrap();
+                assert_eq!(allowed(), expected, "{}: {text}", file.display());
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+        managed_at(None);
+    }
 
     #[test]
     fn bundled_catalog_requires_a_resolved_openai_config() {

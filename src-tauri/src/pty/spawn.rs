@@ -4,11 +4,11 @@
 
 use super::control::end_leftovers;
 use super::screen::{as_key_events, backlog_at, drawn_screen, render_screen, Drawn, Modes, Scrollback, Sent};
-use super::{manager, now_ms, write_input, Input, InputTx, ReaderEnd, Session, READER_WAIT};
+use super::{filter_suspend, manager, now_ms, Input, InputTx, ReaderEnd, Session, READER_WAIT};
 use crate::provider::Provider;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Serialize;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -187,6 +187,7 @@ pub(super) struct Launch {
     pub(super) guard: Option<crate::environments::guard::Launch>,
     pub(super) provider: Provider,
     pub(super) account_sign_in: bool,
+    pub(super) codex_trust_key: Option<String>,
     /// Where the process starts: the project folder, `--worktree` and all, or
     /// a worktree the CLI made earlier that a resumed session goes back to.
     pub(super) cwd: String,
@@ -475,7 +476,21 @@ pub(super) async fn spawn(
     let Some(launch) = capture::keep(&id, launch) else {
         return Ok(Attached::fresh(generation, permission, skills_unhidden));
     };
-    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, mut applied, guard, .. } = launch;
+    let Launch {
+        provider,
+        account_sign_in,
+        codex_trust_key,
+        cwd,
+        account_path,
+        args,
+        envs,
+        resume,
+        describe,
+        reserved,
+        mut applied,
+        guard,
+        ..
+    } = launch;
 
     // portable-pty starts a process whose cwd is not there in the user
     // profile instead, without a word: a chat whose worktree had been removed
@@ -519,7 +534,13 @@ pub(super) async fn spawn(
     };
     // Claude Code at a version seen to say so is watched for its worktree's
     // removal on its way out (removal.rs).
-    let watch_removal = super::removal::watched(provider, crate::cli::session_version(&id).as_deref());
+    let cli_version = crate::cli::session_version(&id);
+    let watch_removal = super::removal::watched(provider, cli_version.as_deref());
+    let undo = if cfg!(unix) && !account_sign_in && !is_fixture {
+        super::undo::Undo::at_launch(provider, cli_version.as_deref(), &account_path, &cwd, codex_trust_key, &args)
+    } else {
+        None
+    };
     // An exiting Claude process removes its registry entry. Give a fresh
     // conversation a UUID we can still resolve when no hook or poll saw it.
     let claude_thread = (provider == Provider::Claude).then(|| {
@@ -664,13 +685,19 @@ pub(super) async fn spawn(
             for msg in input_rx {
                 let len = msg.len();
                 match msg {
-                    Input::Bytes(_) | Input::Traced(..) if writable => {
+                    Input::Bytes(_) | Input::Traced(..) | Input::Undo(_) if writable => {
                         let _time = crate::diagnostics::time("pty-write", "pty-writer");
-                        let (chunk, key) = match msg {
+                        let (mut chunk, key) = match msg {
                             Input::Bytes(chunk) => (chunk, None),
                             Input::Traced(chunk, key) => (chunk, Some(key)),
+                            Input::Undo(key) => (undo.as_ref().and_then(super::undo::Undo::key).unwrap_or_default().to_vec(), key),
                             Input::Resize(_) => unreachable!(),
                         };
+                        filter_suspend(&mut chunk, cfg!(unix), account_sign_in);
+                        if chunk.is_empty() {
+                            input_waiting.release(len);
+                            continue;
+                        }
                         // Key events only where ConPTY reads them (see `as_key_events`).
                         let chunk = if cfg!(windows) && provider == Provider::Codex { as_key_events(&chunk) } else { chunk };
                         let traced = key.is_some_and(|key| key_output.begin(key, crate::diagnostics::keys::monotonic_us()));
@@ -678,7 +705,7 @@ pub(super) async fn spawn(
                         if traced {
                             slow_test_write();
                         }
-                        let wrote = write_input(&mut writer, &chunk);
+                        let wrote = writer.write_all(&chunk).and_then(|()| writer.flush());
                         if traced {
                             key_output.written(wrote.is_ok().then(crate::diagnostics::keys::monotonic_us));
                         }
@@ -687,7 +714,7 @@ pub(super) async fn spawn(
                             writable = false;
                         }
                     }
-                    Input::Bytes(_) | Input::Traced(..) => {}
+                    Input::Bytes(_) | Input::Traced(..) | Input::Undo(_) => {}
                     Input::Resize(size) => {
                         if let Err(e) = master.resize(size) {
                             crate::log::warn("pty", &format!("resize of {id} failed: {e}"));

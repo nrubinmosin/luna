@@ -1176,11 +1176,13 @@ impl TermPane {
     /// The modes keys are encoded by, as the program has them now.
     fn key_modes(&self) -> keys::Modes {
         let mode = self.mode();
+        let windows_console = self.scope.session_paths().windows();
         keys::Modes {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
             app_keypad: mode.contains(TermMode::APP_KEYPAD),
             newline: mode.contains(TermMode::LINE_FEED_NEW_LINE),
-            windows_console: self.scope.session_paths().windows(),
+            windows_console,
+            unix_chat: !windows_console && self.login_scope.is_none(),
         }
     }
 
@@ -1192,9 +1194,24 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
+        self.type_in_as(text, key, false, cx)
+    }
+
+    fn type_key(&mut self, key: &keys::Key, cx: &mut Context<Self>) {
+        let modes = self.key_modes();
+        if let Some(bytes) = keys::encode(key, modes) {
+            if modes.requests_undo(&bytes) {
+                self.type_in_as("", true, true, cx);
+            } else {
+                self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
+            }
+        }
+    }
+
+    fn type_in_as(&mut self, text: &str, key: bool, undo: bool, cx: &mut Context<Self>) -> bool {
         let changed = self.follow_input();
         let trace = (key && self.shown).then(|| (self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc)));
-        let sent = self.io.write_timed(text, trace);
+        let sent = if undo { self.io.write_undo(trace) } else { self.io.write_timed(text, trace) };
         if changed {
             cx.notify();
         }
@@ -1301,21 +1318,25 @@ impl TermPane {
         if !self.queue.is_empty() {
             self.enqueue(Queued::Key(HeldKey::of(&key)), cx);
         } else if let Some(bytes) = keys::encode(&key, self.key_modes()) {
-            let copy = selected
-                && !ev.is_held
-                && !ev.prefer_character_input
-                && mods == (Mods { ctrl: true, ..Mods::NONE })
-                && ks.key
-                    == match self.spec.provider {
-                        Provider::Claude => "c",
-                        Provider::Codex => "o",
-                    }
-                && window.is_some_and(|window| self.can_osc_copy(window, cx));
-            if copy {
-                self.parser.arm_copy();
-            }
-            if !self.type_in(&String::from_utf8_lossy(&bytes), true, cx) && copy {
-                self.cancel_osc_copy();
+            if self.key_modes().requests_undo(&bytes) {
+                self.type_in_as("", true, true, cx);
+            } else {
+                let copy = selected
+                    && !ev.is_held
+                    && !ev.prefer_character_input
+                    && mods == (Mods { ctrl: true, ..Mods::NONE })
+                    && ks.key
+                        == match self.spec.provider {
+                            Provider::Claude => "c",
+                            Provider::Codex => "o",
+                        }
+                    && window.is_some_and(|window| self.can_osc_copy(window, cx));
+                if copy {
+                    self.parser.arm_copy();
+                }
+                if !self.type_in(&String::from_utf8_lossy(&bytes), true, cx) && copy {
+                    self.cancel_osc_copy();
+                }
             }
         }
         true
@@ -1549,9 +1570,7 @@ impl TermPane {
                     self.type_in(&text, key, cx);
                 }
                 Some(Queued::Key(key)) => {
-                    if let Some(bytes) = keys::encode(&key.key(), self.key_modes()) {
-                        self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
-                    }
+                    self.type_key(&key.key(), cx);
                 }
                 Some(Queued::Attachment(Some(paths))) => self.paste_attachment(paths, cx),
                 _ => {}

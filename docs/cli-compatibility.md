@@ -24,6 +24,41 @@ The binary inspection used throwaway containers without accounts. Local
 Linux and macOS desktop delivery and copying through the full Luna relay
 were not tested live.
 
+## Ctrl+Z in a chat
+
+| CLI | What the CLI does with Ctrl+Z and its undo key |
+| --- | --- |
+| Claude Code 2.1.353 | In a Linux Docker chat, Ctrl+Z printed the suspension prompt and returned the PTY to cooked mode. The CLI stayed in sleeping state and its tools continued. SIGCONT brought back raw mode. Ctrl+_ (byte `0x1f`) restored a deleted word in the Linux PTY probe. The [interactive mode reference](https://code.claude.com/docs/en/interactive-mode#keyboard-shortcuts) lists suspend as Unix-only and gives no Windows action for Ctrl+Z. |
+| Codex 0.178.0 | In the Linux PTY probe, Alt+Z (ESC then `z`) restored a deleted word. Ctrl+Z put the terminal in cooked mode for the suspend handoff while the session leader slept. An early SIGCONT restored raw mode. The [tagged event stream](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/tui/event_stream.rs) handles suspend on Unix only. The [default keymap](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/tui/src/keymap.rs) binds composer undo to Ctrl+Z on Windows. The [0.170.0 keymap](https://github.com/openai/codex/blob/rust-v0.170.0/codex-rs/tui/src/keymap.rs) lacks the Unix composer undo binding that first appears in [0.171.0](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/tui/src/keymap.rs). |
+
+The probe ran the release binaries directly in a new Linux PTY session
+without a shell, real credentials, or network access.
+
+In Linux and macOS chats, the core resolves both Ctrl+Z chords to composer
+undo. Claude Code uses Ctrl+_ when its account's `keybindings.json` preserves
+the default [`chat:undo` binding](https://code.claude.com/docs/en/keybindings#chat-actions).
+Claude Code reloads that file asynchronously, so a recent edit can leave
+the binding in memory different from the one Luna reads.
+Codex uses Alt+Z in the checked releases from 0.171.0 through 0.179.0 when the
+config files Luna reads preserve that binding. Those include the account,
+system, file-based managed and possible project layers. Codex can also load
+macOS managed preferences and enterprise cloud config fragments outside
+those files, which can change the active keymap.
+Luna does not select a Codex config profile. An unknown version, unreadable
+config, changed undo binding, or unverified project layers in a new Codex
+worktree suppress the shortcut. The core checks at launch and again before
+writing undo, and drops raw Ctrl+Z from other Unix chat input.
+
+The Codex lockfiles from 0.169.0 through 0.179.0 pin three crossterm revisions.
+All decode ESC and `z` in the same read as Alt+Z. The
+[0.169.0 and 0.170.0 pin](https://github.com/openai-oss-forks/crossterm/blob/ed1cdab335221515706178d68495bba2aed1924f/src/event/source/unix/tty.rs)
+can emit Escape at the end of a short ordinary TTY read. The
+[0.171.0–0.174.0 pin](https://github.com/openai-oss-forks/crossterm/blob/37ca4a27a9424ec5dbe6451f48c339d7b45f8d63/src/event/source/unix/tty.rs)
+and [0.175.0–0.179.0 pin](https://github.com/openai-oss-forks/crossterm/blob/dba8a0c326f197ff20ad2653cbecd736eb8374d0/src/event/source/unix/pending_escape.rs)
+buffer a lone ESC for 20 ms on that path. If the suffix arrives before
+Escape is emitted, the decoder still sees Alt+Z. Luna sends both bytes in
+one PTY write, as in the Linux probe.
+
 ## Environment terminal image paths
 
 The Docker image contains neither provider executable. The environment
