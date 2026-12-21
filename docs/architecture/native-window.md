@@ -260,8 +260,9 @@ state as corelink serializes it to the window's DTO (`dto.rs`), the output
 routing and the theme's writer.
 
 What the native window keeps between runs is in `<data>/window.json`
-(the theme, title bar effect, notification sound, and new chat's boxes), written by the
-host; the core's `settings.json` is not the window's. It is the one place
+(the theme, editor command, notification sound, G-SYNC notice preference,
+and new chat's boxes), written by the host. The core has its own
+`settings.json`. It is the one place
 these are kept: Settings shows and writes them, and the notifications and
 the new-chat dialog read them (`Workspace::prefs`). One thread writes the
 theme and one the preferences (native.rs `Writer`): each choice replaces one
@@ -284,35 +285,6 @@ taken), so no change of its is made over a copy older than the import.
 Quitting waits for the
 chat list's writer first (2 s at most), then for the theme's, the place's,
 the preferences' and the draft's together (2 s at most for all four).
-
-### Frosted title bar
-
-The window paints one opaque scene. On Windows 11 22H2 and later, opting in
-asks the vendored Windows backend for a Desktop Acrylic system backdrop.
-Two DirectComposition visuals share the opaque swap chain, clipped at the
-title bar's physical bottom edge as laid out by GPUI. The title visual has
-75% opacity. The body keeps alpha ignored, including when a Present hook
-changes the backbuffer. One scene and one present drive both visuals.
-
-The window keeps its custom controls and leaves the DWM frame unextended.
-The host sends the title bar's physical height only when it changes. The
-renderer commits both clip edges before presenting when the glass shrinks
-or turns off, and after presenting when the glass grows or turns on.
-A later scene primitive that covers the title band forces the opaque
-visual for that frame, so menus, tooltips, and dialog scrims stay opaque.
-A failed clip commit retries with the opaque visual.
-If the active clip is unknown, the renderer restores the opaque visual
-before it presents again.
-
-The window listens for changes to transparency effects, contrast, power,
-and remote session state while the setting is on. It caches the local
-session check until a WTS notification or device reset. Turning the setting
-off restores the system backdrop default. The renderer restores the
-opaque visual if the policy or composition setup denies glass. Device
-recovery rebuilds the visuals from the requested state. macOS keeps its opaque
-root. GPUI's blur there is window-wide and would require adapting the root's
-backing paint and handling Reduce Transparency to expose only the title bar.
-Linux keeps its opaque root across compositors.
 
 ## Desktop services
 
@@ -1452,8 +1424,9 @@ unavailable file gets a Reload prompt while the viewer keeps its snapshot.
 Reload repeats the path admission on the explicit click. The Open
 folder button checks the named file's parent with the held directory walk
 before passing that parent pathname to the desktop file manager.
-When a command is saved in General's Editor field, the header shows Open
-in editor even when the file cannot be previewed. The binary-file body
+The header shows Open in editor even when the file cannot be previewed.
+On Windows a blank General editor command uses System32's Notepad for
+files on This PC. On macOS and Linux the action requires a saved command. The binary-file body
 offers the same action next to Open folder, with Copy path as an extra
 action beyond the mockup. A click sends only the path to the host. The host
 reads the saved command and repeats the held walk through the regular file
@@ -1744,7 +1717,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | Module | Shows | Commands |
 | --- | --- | --- |
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
-| `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
+| `settings/` | General (editor, scale, sound, G-SYNC status), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
 | `accounts/` | target selector, account cards grouped by provider, usage, sign-in and per-account settings editor. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
@@ -2645,5 +2618,5 @@ work:
   folders in the native window on macOS and Linux awaits platform testing.
 - Library uses the desktop host's platform folder picker and file opener.
   Its native placement and preview controls are shared across platforms.
-- Settings shows the NVIDIA G-SYNC prompt preference on Windows. The
-  Frosted title bar switch depends on the desktop host's capability check.
+- Settings shows NVIDIA G-SYNC status where the Windows host detects the
+  driver. It reads the effective setting off the window thread.

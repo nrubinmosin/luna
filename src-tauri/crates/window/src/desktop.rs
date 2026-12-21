@@ -33,12 +33,6 @@ pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 /// What the window asks of the desktop beside the host's commands. Every
 /// `Host` is one.
 pub trait Desktop: Send + Sync + 'static {
-    /// The desktop supports the optional frosted title bar.
-    fn supports_frosted_title_bar(&self) -> bool;
-
-    /// Set the title bar's bottom edge in physical pixels, or zero to turn it off.
-    fn set_frosted_title_bar(&self, window: &Window, height: u32);
-
     /// A tray is there to bring the window back from: closing the window
     /// hides it rather than quit.
     fn has_tray(&self) -> bool;
@@ -242,12 +236,13 @@ pub mod cmd {
     /// Sent. A quit that goes ahead needs no word: the app's quit is it.
     pub const QUIT_REFUSED: &str = "quit_refused";
 
-    /// `{ profile }`: G-SYNC turned off in that NVIDIA profile, the one
-    /// `event::GSYNC_OFFER` named, on the person's yes; answers `{ profile }`.
-    /// The host acts only where its exe resolves to that profile by its name.
+    /// Reads the effective G-SYNC setting and whether Luna can change it.
+    pub const GSYNC_STATUS: &str = "gsync_status";
+    /// `{ profile, own? }`: the person's yes to turn G-SYNC off. The host
+    /// rechecks which profile applies and returns a fresh `GsyncStatus`.
     pub const GSYNC_TURN_OFF: &str = "gsync_turn_off";
 
-    pub const CALLED: &[&str] = &[UPDATE_CHECK, UPDATE_DOWNLOAD, UPDATE_INSTALL, GSYNC_TURN_OFF];
+    pub const CALLED: &[&str] = &[UPDATE_CHECK, UPDATE_DOWNLOAD, UPDATE_INSTALL, GSYNC_STATUS, GSYNC_TURN_OFF];
     pub const SENT: &[&str] = &[TRAY_AWAKE, QUIT_REFUSED];
 }
 
@@ -261,13 +256,50 @@ pub mod event {
     /// `{ text }`: G-SYNC is not off for Luna's exe in NVIDIA's driver
     /// profiles, and why (src/desktop/gsync.rs): a notice line until its OK.
     pub const GPU_HINT: &str = "desktop://gpu-hint";
-    /// `{ profile, exe }`: NVIDIA's driver takes no profile of Luna's for its
+    /// `{ profile, exe, apps }`: NVIDIA's driver takes no profile of Luna's for its
     /// exe, as the profile `profile` holds its name `exe`: a notice asks
     /// whether to turn G-SYNC off there (`cmd::GSYNC_TURN_OFF`), unless the
     /// person said not to ask (`Prefs::gsync_ask`).
     pub const GSYNC_OFFER: &str = "desktop://gsync-offer";
 
     pub const ALL: &[&str] = &[OPEN_CHAT, UPDATE_PROGRESS, GPU_HINT, GSYNC_OFFER];
+}
+
+/// The effective NVIDIA setting for Luna's exe, and the action Settings
+/// can offer. A shared profile is matched by the exe's bare name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum GsyncStatus {
+    NoNvidia,
+    Off,
+    Available { profile: String, shared: Option<GsyncProfileApps> },
+    Unavailable { reason: String },
+    Unreadable,
+}
+
+/// The applications affected by a change to an entire NVIDIA profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum GsyncProfileApps {
+    #[default]
+    Unknown,
+    Names(Vec<String>),
+    Count(u32),
+}
+
+impl GsyncProfileApps {
+    pub(crate) fn scope(&self, profile: &str) -> String {
+        let profile = crate::kit::text::visible(profile);
+        let scope = format!("Turning it off affects every program in the NVIDIA profile \"{profile}\"");
+        match self {
+            Self::Unknown => format!("{scope}."),
+            Self::Names(names) => {
+                let names = names.iter().map(|name| crate::kit::text::visible(name)).collect::<Vec<_>>().join(", ");
+                format!("{scope} ({names}).")
+            }
+            Self::Count(count) => format!("{scope} ({count} programs)."),
+        }
+    }
 }
 
 /// `update_check`'s answer.
@@ -711,39 +743,9 @@ fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     }
 }
 
-pub fn supports_frosted_title_bar() -> bool {
-    #[cfg(windows)]
-    {
-        gpui_windows::supports_frosted_title_bar()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-pub fn set_frosted_title_bar(window: &Window, height: u32) {
-    #[cfg(windows)]
-    if let Some(hwnd) = hwnd(window) {
-        // SAFETY: this is the current GPUI window on its own thread.
-        unsafe { gpui_windows::set_frosted_title_bar(hwnd, height) };
-    }
-    #[cfg(not(windows))]
-    let _ = (window, height);
-}
-
-#[cfg(all(windows, luna_test))]
-pub(crate) fn frosted_title_bar_active(window: &Window) -> bool {
-    // SAFETY: this is the current GPUI window on its own thread.
-    hwnd(window).is_some_and(|hwnd| unsafe { gpui_windows::frosted_title_bar_active(hwnd) })
-}
-
-/// The fake host's desktop (demo.rs): what it was asked, and what it answers.
 #[cfg(any(test, feature = "shots"))]
 #[derive(Default)]
 pub struct FakeDesktop {
-    pub frosted: std::sync::atomic::AtomicBool,
-    pub title_heights: std::sync::Mutex<Vec<u32>>,
     pub tray: std::sync::atomic::AtomicBool,
     pub reduce_motion: std::sync::atomic::AtomicBool,
     pub notices: std::sync::Mutex<Vec<Notice>>,
@@ -759,14 +761,6 @@ pub struct FakeDesktop {
 
 #[cfg(any(test, feature = "shots"))]
 impl Desktop for crate::demo::FakeHost {
-    fn supports_frosted_title_bar(&self) -> bool {
-        self.desktop.frosted.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn set_frosted_title_bar(&self, _window: &Window, height: u32) {
-        self.desktop.title_heights.lock().unwrap().push(height);
-    }
-
     fn has_tray(&self) -> bool {
         self.desktop.tray.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -994,7 +988,7 @@ mod tests {
 
     #[test]
     fn the_desktops_names_are_the_ones_luna_uses() {
-        assert_eq!(cmd::CALLED, ["update_check", "update_download", "update_install", "gsync_turn_off"]);
+        assert_eq!(cmd::CALLED, ["update_check", "update_download", "update_install", "gsync_status", "gsync_turn_off"]);
         assert_eq!(cmd::SENT, ["tray_awake", "quit_refused"]);
         for e in event::ALL {
             assert!(crate::event::wants(e), "{e} is not taken");

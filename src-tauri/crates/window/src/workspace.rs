@@ -43,7 +43,7 @@
 //! - What another slice adds (the new-chat, quick-chat and delete dialogs)
 //!   comes in through `Seams`.
 
-use crate::desktop::{CoreId, Notice, OpenChat};
+use crate::desktop::{CoreId, GsyncProfileApps, GsyncStatus, Notice, OpenChat};
 use crate::dialogs::{cmd as dialogs_cmd, rows::HELD_AS_HELPER};
 use crate::dto::LinkState;
 use crate::host::{Answer, Host, cmd};
@@ -125,10 +125,12 @@ pub struct StateNotice {
 /// The host's word that NVIDIA's driver takes no profile of Luna's for its
 /// exe, as the profile `profile` holds its name `exe`
 /// (`desktop::event::GSYNC_OFFER`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct GsyncOffer {
     pub profile: String,
     pub exe: String,
+    #[serde(default)]
+    pub apps: GsyncProfileApps,
 }
 
 /// What the host's answer said of the chat list's file, this run only.
@@ -297,6 +299,7 @@ struct Saver {
 pub struct ThemeTaken(pub crate::dto::ThemePref);
 
 impl gpui::EventEmitter<ThemeTaken> for Workspace {}
+impl gpui::EventEmitter<GsyncStatus> for Workspace {}
 
 /// The workspace the app's quit flushes (`flush`).
 struct Current(WeakEntity<Workspace>);
@@ -921,11 +924,8 @@ impl Workspace {
         if let Some(text) = &self.gpu_hint {
             out.push(n("gpu", text.clone(), false, true));
         }
-        if let Some(GsyncOffer { profile, exe }) = self.gsync_offer.as_ref().filter(|_| self.gsync_asks()) {
-            let text = format!(
-                "NVIDIA's \"{profile}\" profile holds {exe}, so Luna can't turn G-SYNC off for itself alone. Turn it off in that \
-                 profile? It also applies to any other program named {exe}."
-            );
+        if let Some(GsyncOffer { profile, exe, apps }) = self.gsync_offer.as_ref().filter(|_| self.gsync_asks()) {
+            let text = format!("NVIDIA's \"{profile}\" profile holds {exe}. Turn G-SYNC off in that profile? {}", apps.scope(profile));
             let choices = vec![("turn-off", "Turn off"), ("not-now", "Not now"), ("never", "Don't ask again")];
             out.push(StateNotice { choices, ..n("gsync", text, false, false) });
         }
@@ -1304,7 +1304,7 @@ impl Workspace {
 
     /// A notice's button of its own (`StateNotice::choices`): the G-SYNC
     /// offer's Turn off, Not now (this run) and Don't ask again (kept in
-    /// the preferences, which Settings turns back on).
+    /// the preferences).
     pub fn choose(&mut self, key: &str, what: &str, cx: &mut Context<Self>) {
         match (key, what) {
             ("gsync", "turn-off") => self.gsync_turn_off(cx),
@@ -1327,10 +1327,18 @@ impl Workspace {
     /// exe still resolves to it; the notice goes, and where the host could
     /// not, why takes its place as the G-SYNC hint.
     fn gsync_turn_off(&mut self, cx: &mut Context<Self>) {
-        let Some(GsyncOffer { profile, exe }) = self.gsync_offer.take() else { return };
+        let Some(GsyncOffer { profile, exe, .. }) = self.gsync_offer.take() else { return };
         let answer = self.host.call(crate::desktop::cmd::GSYNC_TURN_OFF, json!({ "profile": profile }));
         cx.spawn(async move |this, cx| {
-            let Err(why) = answer.await else { return };
+            let why = match answer.await {
+                Ok(value) => {
+                    if let Ok(status) = serde_json::from_value::<GsyncStatus>(value) {
+                        let _ = this.update(cx, |_, cx| cx.emit(status));
+                    }
+                    return;
+                }
+                Err(why) => why,
+            };
             let _ = this.update(cx, |w, cx| {
                 w.gpu_hint = Some(format!(
                     "G-SYNC could not be turned off in NVIDIA's \"{profile}\" profile ({why}). If the screen stutters while Luna is \
@@ -1340,6 +1348,12 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn clear_gsync_offer(&mut self, cx: &mut Context<Self>) {
+        self.gsync_offer = None;
+        self.gpu_hint = None;
+        cx.notify();
     }
 
     /// A notice's OK.

@@ -302,7 +302,6 @@ impl Scene {
     /// The host, and the inbox it feeds.
     pub fn host(&self) -> (Arc<FakeHost>, Mailbox, Inbox) {
         let host = FakeHost::new();
-        host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
         if matches!(
             self.name,
@@ -392,6 +391,16 @@ impl Scene {
         crate::viewer::demo::answer(&host, self.name);
         if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
             host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));
+        }
+        match self.name {
+            "settings-editor" => host.answer(
+                crate::desktop::cmd::GSYNC_STATUS,
+                json!({
+                    "state": "available", "profile": "Luna", "shared": { "kind": "names", "value": ["luna.exe", "game-launcher.exe"] },
+                }),
+            ),
+            "settings-editor-default" => host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "off" })),
+            _ => {}
         }
         if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
             host.respond(cmd::PANE_REPOSITORY, move |arg| {

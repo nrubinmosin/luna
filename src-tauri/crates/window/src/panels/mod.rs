@@ -284,13 +284,12 @@ pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut Ap
 pub struct Prefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
-    pub frosted_title_bar: bool,
     pub editor: String,
     pub new_chat: NewChatStart,
     /// Where NVIDIA's driver takes no profile of Luna's for its exe, as
     /// another profile holds its name, the window asks whether to turn
     /// G-SYNC off there (`desktop::event::GSYNC_OFFER`): its Don't ask again
-    /// turns this off, Settings back on.
+    /// turns this off. Settings can still turn G-SYNC off.
     pub gsync_ask: bool,
 }
 
@@ -304,7 +303,7 @@ pub struct NewChatStart {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
+        Prefs { sound: true, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -849,12 +848,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 v.clone().update(cx, |v, cx| v.set_prefs(|p| p.sound = on, cx));
                 true
             }
-            Some(("gsync-ask", on)) => {
-                let on = on == "on";
-                v.clone().update(cx, |v, cx| v.set_prefs(|p| p.gsync_ask = on, cx));
-                true
-            }
-            Some(("frosted-title-bar", value @ ("on" | "off"))) => v.clone().update(cx, |v, cx| v.set_frosted_title_bar(value == "on", cx)),
             Some(("copy-on-select", value)) if crate::settings::COPY_ON_SELECT.iter().any(|(k, _)| *k == value) => {
                 v.clone().update(cx, |v, cx| v.set_copy_on_select(value, cx));
                 true

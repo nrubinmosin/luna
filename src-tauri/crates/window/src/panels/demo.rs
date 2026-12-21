@@ -178,6 +178,7 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::LIBRARY_CHECK_SYSTEM, Value::Null);
     host.answer(cmd::LIBRARY_SYSTEM_COMPARE, json!({ "luna": "You are a lead.\n", "yours": "You are a lead. Report in English.\n" }));
 
+    host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "noNvidia" }));
     host.answer(cmd::APP_VERSION, json!("0.20.0"));
     host.answer(cmd::WINDOW_PREFS, json!({ "sound": true, "newChat": { "worktree": true, "tools": false } }));
     host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "C:\\Users\\me\\luna-accounts", "isDefault": true }));
@@ -316,6 +317,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
         ("settings-environments-trouble", vec!["panel settings"]),
         ("settings-editor", vec!["panel settings"]),
+        ("settings-editor-default", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),
         ("settings-agents-browser", vec!["panel settings", "page agents", "environment trust-folder work"]),

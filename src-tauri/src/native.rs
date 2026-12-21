@@ -69,6 +69,7 @@ const OWN: &[(&str, Command)] = &[
     ("update_check", desktop::update_check),
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
+    ("gsync_status", desktop::gsync_status),
     ("gsync_turn_off", desktop::gsync_turn_off),
 ];
 
@@ -553,6 +554,7 @@ fn update_settings(change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> 
 fn update_settings_at(file: &std::path::Path, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
     let mut kept = read_kept_at(file).map_err(|e| format!("{} could not be read, and is not written over: {e}", file.display()))?;
     change(&mut kept);
+    kept.remove("frostedTitleBar");
     kept.insert("version".into(), SETTINGS_VERSION.into());
     let json = serde_json::to_vec_pretty(&kept).map_err(|e| e.to_string())?;
     crate::secret::write_private_synced(file, &json).map_err(|e| e.to_string())
@@ -1557,6 +1559,31 @@ mod tests {
         assert!(serde_json::from_str::<WindowSettings>("{\"theme\":\"sepia\"}").is_err());
         assert_eq!(serde_json::from_str::<WindowSettings>("{}").unwrap().theme, ThemePref::System);
         assert!(set_window_theme(json!({ "theme": "sepia" })).unwrap_err().starts_with("bad arguments"));
+    }
+
+    #[test]
+    fn window_json_drops_the_retired_title_bar_setting_on_write_and_keeps_other_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("window.json");
+        let legacy = br#"{
+            "version": 2, "frostedTitleBar": true, "theme": "dark", "sound": false,
+            "editor": "", "newChat": { "worktree": false, "tools": true }, "gsyncAsk": false
+        }"#;
+        crate::secret::write_private(&file, legacy).unwrap();
+        let before = read_kept_at(&file).unwrap();
+        assert_eq!(before["frostedTitleBar"], true);
+        update_settings_at(&file, |_| {}).unwrap();
+        let after = read_kept_at(&file).unwrap();
+        let mut expected = before;
+        expected.remove("frostedTitleBar");
+        assert_eq!(after, expected);
+        let settings: WindowSettings = serde_json::from_value(Value::Object(after)).unwrap();
+        assert_eq!(settings.theme, ThemePref::Dark);
+        assert!(!settings.prefs.sound);
+        assert_eq!(settings.prefs.editor, "");
+        assert!(!settings.prefs.new_chat.worktree);
+        assert!(settings.prefs.new_chat.tools);
+        assert!(!settings.prefs.gsync_ask);
     }
 
     /// A write keeps what it does not change, says this build wrote it, and

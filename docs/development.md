@@ -235,7 +235,7 @@ release builds), unattended windows (the test build's and the shots'
 background mode), frames on demand (no redraw on every vsync), frames
 through input (a window presents on every vsync for a second after the
 person's input, for variable-refresh monitors), an opaque swap chain, and
-the optional frosted title bar. `scripts/windows-tests.ps1` builds the
+Draw and Present diagnostics. `scripts/windows-tests.ps1` builds the
 vendored crate's unit tests explicitly because it sits outside the
 workspace, and runs them on Windows locally and in CI. It skips upstream
 tests that write to the system clipboard or credential store, and a

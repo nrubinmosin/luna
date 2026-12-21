@@ -3,7 +3,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(super) fn saved_command(file: &Path) -> Result<String, String> {
-    let mut kept = super::super::private_kept_at(file).map_err(|_| "The saved editor command could not be read privately.")?;
+    let mut kept = match super::super::private_kept_at(file) {
+        Ok(kept) => kept,
+        #[cfg(windows)]
+        Err(_) => {
+            static LOG_FALLBACK: std::sync::Once = std::sync::Once::new();
+            LOG_FALLBACK.call_once(|| {
+                crate::log::warn(
+                    "window",
+                    "The editor setting in window.json could not be read privately. Open in editor is using Notepad.",
+                );
+            });
+            return Ok(String::new());
+        }
+        #[cfg(not(windows))]
+        Err(_) => return Err("The saved editor command could not be read privately.".into()),
+    };
     Ok(kept.remove("editor").and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default())
 }
 
@@ -126,6 +141,9 @@ fn spawn(command: Command) -> io::Result<()> {
 
 fn command(setting: &str, file: &Path, resolve: impl FnOnce(&Path) -> Result<PathBuf, String>) -> Result<Command, String> {
     let setting = setting.trim();
+    #[cfg(windows)]
+    let setting = if setting.is_empty() { "notepad" } else { setting };
+    #[cfg(not(windows))]
     if setting.is_empty() {
         return Err("Set an editor in Settings first.".into());
     }
@@ -167,6 +185,10 @@ fn arguments(setting: &str) -> Result<Vec<String>, String> {
 }
 
 fn resolve(program: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    if ["notepad", "notepad.exe"].iter().any(|name| program.as_os_str().eq_ignore_ascii_case(name)) {
+        return windows_program(&system_notepad()?);
+    }
     let resolved = if program.is_absolute() {
         program.to_owned()
     } else {
@@ -179,6 +201,25 @@ fn resolve(program: &Path) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let resolved = windows_program(&resolved)?;
     Ok(resolved)
+}
+
+#[cfg(windows)]
+fn system_notepad() -> Result<PathBuf, String> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0; 260];
+    // SAFETY: the API writes at most the length of the supplied buffer.
+    let mut len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    if len >= buffer.len() {
+        buffer.resize(len, 0);
+        // SAFETY: same buffer contract as above.
+        len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+    }
+    if len == 0 || len >= buffer.len() {
+        return Err("The Windows system directory could not be found.".into());
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])).join("notepad.exe"))
 }
 
 #[cfg(windows)]
@@ -235,6 +276,24 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
+    fn editor_blank_uses_the_system_notepad_only_on_windows() {
+        let file = Path::new("notes.txt");
+        #[cfg(windows)]
+        {
+            let notepad = system_notepad().unwrap();
+            assert!(notepad.is_absolute());
+            assert!(notepad.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\notepad.exe"), "{notepad:?}");
+            for setting in ["", "  ", "notepad", "NOTEPAD.EXE"] {
+                let cmd = command(setting, file, resolve).unwrap();
+                assert_eq!(cmd.get_program(), notepad.as_os_str());
+                assert_eq!(cmd.get_args().collect::<Vec<_>>(), [file.as_os_str()]);
+            }
+        }
+        #[cfg(not(windows))]
+        assert_eq!(command(" ", file, resolve).unwrap_err(), "Set an editor in Settings first.");
+    }
+
+    #[test]
     fn editor_argv_puts_file_last_as_one_argument() {
         let file = if cfg!(windows) { Path::new(r"C:\project\draft and notes.md") } else { Path::new("/project/draft and notes.md") };
         let command = command(r#"code --reuse-window --profile "My profile""#, file, |p| Ok(p.to_owned())).unwrap();
@@ -262,7 +321,7 @@ mod tests {
         if owns_its_files {
             assert_eq!(saved_command(&settings).unwrap(), "code");
         } else {
-            assert!(saved_command(&settings).is_err());
+            assert_eq!(saved_command(&settings).unwrap(), "");
         }
         std::fs::remove_file(&settings).unwrap();
         std::fs::write(&settings, json).unwrap();
@@ -273,6 +332,14 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(Command::new("icacls").arg(&settings).args(["/grant", "*S-1-1-0:(R)"]).output().unwrap().status.success());
+        #[cfg(windows)]
+        {
+            let setting = saved_command(&settings).unwrap();
+            assert!(setting.is_empty());
+            let command = command(&setting, Path::new("notes.txt"), resolve).unwrap();
+            assert_eq!(command.get_program(), system_notepad().unwrap().as_os_str());
+        }
+        #[cfg(unix)]
         assert!(saved_command(&settings).is_err());
         assert_eq!(read_kept_at(&settings).unwrap()["sound"], false);
         assert!(!read_kept_at(&settings).unwrap().contains_key("editor"));

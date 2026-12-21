@@ -9,7 +9,7 @@ press and focus states.
   radius and tone ladders for both themes, the Motion table (property,
   duration, easing) and where each separation comes from.
 - `shell.html`: navigation (every panel from Menu), the sidebar, a chat pane's
-  title bar, the status bar's account pills, the frosted title bar.
+  title bar and the status bar's account pills.
 - `settings.html`, `accounts.html`, `library.html`, `viewer.html`: those
   panels.
 - `properties.html`: one session's properties (identity, launch, state,

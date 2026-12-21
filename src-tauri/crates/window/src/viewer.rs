@@ -296,8 +296,12 @@ impl Viewer {
         self.open_elsewhere(cmd::OPEN_TEXT_FILE_FOLDER, "Could not open the folder.", cx);
     }
 
+    fn has_editor(&self, view: &FileView, cx: &Context<Self>) -> bool {
+        !self.workspace.read(cx).prefs().editor.trim().is_empty() || (cfg!(windows) && !view.scope.session_paths().is_guest())
+    }
+
     fn open_editor(&mut self, cx: &mut Context<Self>) {
-        if !self.workspace.read(cx).prefs().editor.trim().is_empty() {
+        if self.view.as_ref().is_some_and(|view| self.has_editor(view, cx)) {
             self.open_elsewhere(cmd::OPEN_TEXT_FILE_EDITOR, "Could not open in editor.", cx);
         }
     }
@@ -346,11 +350,12 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(view) = &mut self.view else { return div() };
+        let Some(view) = &self.view else { return div() };
         let p = self.shell.read(cx).palette();
         let tips = kit::tips_on(window);
         let paths = view.scope.session_paths();
-        let show_editor = !self.workspace.read(cx).prefs().editor.trim().is_empty();
+        let show_editor = self.has_editor(view, cx);
+        let view = self.view.as_mut().expect("viewer is open");
         let mut header = div()
             .flex()
             .flex_none()

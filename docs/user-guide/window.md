@@ -38,8 +38,9 @@ window cannot open, for example when no usable graphics device is available,
 Luna reports the error and where to find its log. An existing core keeps
 running its sessions.
 
-**G-SYNC and other variable refresh.** Luna draws only when something
-changes. On a monitor with variable refresh (NVIDIA G-SYNC, AMD FreeSync)
+## G-SYNC and other variable refresh
+
+Luna draws only when something changes. On a monitor with variable refresh (NVIDIA G-SYNC, AMD FreeSync)
 that follows a window's frames, the whole monitor would then slow down to
 Luna's pace, its lowest refresh, and everything on it would stutter, most of
 all with Luna maximized. So, on Windows with an NVIDIA driver, Luna turns
@@ -70,30 +71,35 @@ for a game of that name) holds `luna.exe`, which is why Luna's exe is
 (a copy you renamed `luna.exe`, say), it cannot have a profile of its own
 and asks in a line at the top of the window: NVIDIA's "Luna" profile holds
 `luna.exe`, so Luna can't turn G-SYNC off for itself alone; turn it off in
-that profile? That setting then also applies to any other program of that
-name, such as that game.
+that profile? That setting applies to every program in the named NVIDIA
+profile, including programs with other exe names.
 
 - **Turn off** sets "G-SYNC - Application State" to Force Off in that
   profile, and nothing else: no other setting, no program added or removed.
-  Luna remembers what the setting was before. It does this once: if you
-  change the setting there afterwards, Luna leaves your choice alone and
-  does not ask again. Uninstalling Luna puts the setting back as it was (the
-  driver's default, or the value you had set) as long as it is still the
-  Force Off Luna set; if you changed it since, it stays as you left it.
+  Luna remembers the change and leaves later choices in the NVIDIA Control
+  Panel alone. Uninstall leaves the shared profile as it is. To change it
+  again, use the NVIDIA Control Panel's **Program Settings** for that profile.
 - **Not now** asks again the next time Luna starts.
-- **Don't ask again** stops asking. **Settings**, **General**, **Ask to turn
-  G-SYNC off** asks again (at the next start, or at once if the offer is
-  still up).
+- **Don't ask again** hides the notice on future starts. You can still
+  turn G-SYNC off in **Settings → General → Display**.
+
+The **NVIDIA G-SYNC** row reads the current setting for Luna. If you changed
+Luna's own profile, **Turn off** can reapply Force Off there. When the driver
+uses a shared profile, the row tells you which profile the change affects.
+If Luna already changed that shared profile, Settings gives the manual
+Fixed Refresh steps.
+Luna hides the row when there is no NVIDIA driver. A test build or a Luna
+running as administrator can show the status.
 
 If NVIDIA's driver does not let Luna change the setting at all, Luna says so
-in a line at the top of the window; it may want administrator rights. Then,
+in Settings and may show a notice at the top of the window. Then,
 or if you would rather leave NVIDIA's "Luna" profile alone, or if the screen
 still stutters while Luna is open, set it yourself: in the NVIDIA Control Panel, open **Manage 3D
 settings**, **Program Settings**, add Luna's exe from the folder Luna is
 installed in (`rm-luna.exe`, or the name the window's line gives), set
 **Monitor Technology** to **Fixed Refresh**, click **Apply**, and restart
 Luna. If the Control Panel then shows a profile of NVIDIA's for it, the
-setting applies to every program of that name. Choosing "Enable for
+setting applies to every program in that profile. Choosing "Enable for
 full screen mode" instead of "windowed and full screen mode" under **Set up
 G-SYNC** helps too. With another graphics card or driver, turn variable
 refresh off for `rm-luna.exe` in its own settings (AMD Software: a profile

@@ -14,7 +14,7 @@ fn file(name: &str) -> String {
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn editor_button_only_shows_when_configured_and_dispatches_only_on_click(cx: &mut TestAppContext) {
+fn editor_button_defaults_on_windows_and_dispatches_only_on_click(cx: &mut TestAppContext) {
     let scene = crate::demo::scenes().into_iter().find(|s| s.name == "viewer-markdown").unwrap();
     let (host, _, inbox) = scene.host();
     host.fail(cmd::OPEN_TEXT_FILE_EDITOR, Some("Editor not found."));
@@ -25,7 +25,7 @@ fn editor_button_only_shows_when_configured_and_dispatches_only_on_click(cx: &mu
     let path = file("README.md");
     cx.update(|window, cx| viewer.update(cx, |v, cx| v.open(path.clone(), None, window, cx)));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("viewer-open-editor").is_none());
+    assert_eq!(cx.debug_bounds("viewer-open-editor").is_some(), cfg!(windows));
     cx.update(|_, cx| {
         workspace.update(cx, |w, cx| {
             w.take_prefs(crate::panels::Prefs { editor: "code".into(), ..w.prefs().clone() }, cx);
@@ -46,7 +46,7 @@ fn editor_button_only_shows_when_configured_and_dispatches_only_on_click(cx: &mu
         })
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("viewer-open-editor").is_none());
+    assert_eq!(cx.debug_bounds("viewer-open-editor").is_some(), cfg!(windows));
 }
 
 #[cfg(debug_assertions)]

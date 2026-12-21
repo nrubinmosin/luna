@@ -140,7 +140,6 @@ pub(super) fn save_account_config_with(a: Value, call: impl FnOnce(Value) -> Res
 pub(crate) struct WindowPrefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
-    pub frosted_title_bar: bool,
     pub editor: String,
     /// How the new-chat dialog's boxes start in a folder with no start of
     /// its own.
@@ -162,7 +161,7 @@ pub(crate) struct NewChatStart {
 
 impl Default for WindowPrefs {
     fn default() -> Self {
-        WindowPrefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
+        WindowPrefs { sound: true, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -468,17 +467,6 @@ mod tests {
     use super::*;
 
     use serde_json::json;
-
-    #[test]
-    fn frosted_title_bar_defaults_off_and_round_trips() {
-        let legacy: WindowPrefs = serde_json::from_value(json!({ "sound": false })).unwrap();
-        assert!(!legacy.frosted_title_bar);
-        for enabled in [false, true] {
-            let prefs: WindowPrefs = serde_json::from_value(json!({ "frostedTitleBar": enabled })).unwrap();
-            assert_eq!(serde_json::to_value(prefs).unwrap()["frostedTitleBar"], json!(enabled));
-        }
-        assert!(serde_json::from_value::<WindowPrefs>(json!({ "frostedTitleBar": "on" })).is_err());
-    }
 
     #[test]
     fn editor_setting_defaults_empty_and_round_trips() {

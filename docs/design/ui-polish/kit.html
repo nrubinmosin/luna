@@ -54,10 +54,6 @@
 .row.fz,.li.fz,.fzh{background:var(--raise)}
 .row.fz .d{color:var(--text2)}
 .cols2{display:grid;grid-template-columns:1fr 1fr;gap:10px;padding:4px}
-.wall{position:relative;border-radius:10px;overflow:hidden;padding:18px 18px 22px;
- background:radial-gradient(60% 90% at 12% 18%,#d65d0e 0%,transparent 60%),radial-gradient(55% 80% at 82% 24%,#458588 0%,transparent 62%),radial-gradient(60% 90% at 55% 100%,#b8bb26 0%,transparent 60%),#3c3836}
-.wall .winbar{height:34px;border-radius:8px 8px 0 0;display:flex;align-items:center;gap:8px;padding:0 0 0 12px;position:relative;z-index:2}
-.wall .winbody{height:72px;background:var(--ground);border-radius:0 0 8px 8px;padding:10px 12px;color:var(--text2)}
 .term{background:var(--term);border-radius:6px;padding:8px 10px;min-height:150px;display:flex;flex-direction:column;gap:2px;box-shadow:inset 0 2px 6px var(--sh2)}
 .ct td:nth-child(n+3){white-space:nowrap}
 .src td:first-child{white-space:nowrap}
@@ -72,7 +68,7 @@
 <div><b>1. Look: Mac OS X Aqua in Gruvbox hard.</b> Every pill and gel button is an Aqua lozenge built from the recipe that existing faithful recreations share (anatomy and sources below): an almost opaque body (95%) that is deep at the top edge, steps to a deeper band at the half-way mark and lightens toward the bottom; a white gloss capsule over the top half with a crisp lower edge; a soft bright caustic pooling inside the bottom; a darker rim; a tight drop shadow plus one tinted with the gel's own color. Never flat. Selection and primary #076678 on #fbf1c7 (blue gel). Status fills ok #b8bb26, attention #fabd2f, info #8ec07c, error #fb4934. Providers: Claude Code orange gel #fe8019, Codex neutral gray gel #bdae93 / #a89984. Blue belongs to Luna itself, so no provider uses it.</div>
 <div style="margin-top:4px"><b>2. Tone ladder (alternating, so each level reads against the one below).</b> Dark: ground #1d2021 → region #282828 → card #32302f → controls. Light: mock-page desk #d5c4a1 → window ground #f9f5d7 (bg0_h) → region #ebdbb2 (bg1) → card, pane and terminal #fbf1c7 (bg0) → controls (neutral gel bg3 → bg2, wells bg1). Numbers below in "Contrast and depth".</div>
 <div style="margin-top:4px"><b>3. One font:</b> JetBrains Mono 12 px, labels bold, secondary text dim.</div>
-<div style="margin-top:4px"><b>4. No hard layout separators.</b> No 1 px full-contrast border or rule between areas. Separate with spacing, tonal elevation, soft drop shadow, inset shadow (wells), a frosted bar, or a fade line (<code>.fade</code>). Controls (gels, fields, tracks) carry their own thin rim, darker than their body.</div>
+<div style="margin-top:4px"><b>4. No hard layout separators.</b> No 1 px full-contrast border or rule between areas. Separate with spacing, tonal elevation, soft drop shadow, inset shadow (wells), or a fade line (<code>.fade</code>). Controls (gels, fields, tracks) carry their own thin rim, darker than their body.</div>
 <div style="margin-top:4px"><b>5. Rounded everywhere.</b> Window 8 (the OS) → region 14 → pane / card 10 → inner well, row, header, prompt block 6 → control 5 → pill 999. Inner radius = outer − padding where a child hugs its parent's corner.</div>
 <div style="margin-top:4px"><b>6. Alive, not busy.</b> Every interactive thing answers the pointer within 120–200 ms; nothing loops except the working-dot pulse and the cursor blink. All motion off under <code>prefers-reduced-motion</code>.</div>
 </div></div>
@@ -205,15 +201,6 @@
 </div>
 <div class="note">30 × 22 px, radius 6, thin glyphs (stroke 1.3) in the text color. Hover = a plain tonal step (bg2, text brightens); press = bg3. Close hovers in the red accent #cc241d with a #fbf1c7 glyph (6.9:1) and presses #9d0006. Order is minimize, maximize / restore, close, close outermost, as on Windows and Linux desktops. No gel, no gloss: window chrome stays quiet so the gel buttons in the content keep the attention.</div></div>
 
-<div class="card"><h3>Frosted glass bar <span class="dim" style="font-weight:400">.glass: translucent ground, backdrop blur, glossy top line, soft shadow below</span></h3>
-<div class="pad">
- <div class="wall">
-  <div class="winbar glass"><b>Luna</b><span class="pill cc">team-claude</span><span class="pill cx">team-codex</span><span class="grow"></span><span class="wc"><button class="wb" title="Minimize"><svg viewBox="0 0 10 10"><path d="M1 5h8"/></svg></button><button class="wb" title="Maximize"><svg viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" rx="1"/></svg></button><button class="wb x" title="Close"><svg viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7"/></svg></button></span></div>
-  <div class="winbody">Window content, opaque. The bar above is 74% of the ground color over a 18 px blur of the wallpaper (saturation 1.5), so the colors behind the window glow through.</div>
- </div>
- <div class="note" style="margin:8px 0 0">Only the title bar is glass. The window itself is transparent behind that bar; the body and the status bar stay opaque so text is never read over a busy background. <b>Open question for the gpui build:</b> backdrop blur needs OS support (Mica / Acrylic on Windows 11, vibrancy on macOS); without it, fall back to the same bar at 100% opacity.</div>
-</div></div>
-
 <div class="card"><h3>Terminal prompt block <span class="dim" style="font-weight:400">.pbox: the CLI's input area is one soft rounded block (dark: bg0 on bg0_h; light: bg1 on the bg0 terminal)</span></h3>
 <div class="pad">
  <div class="term">
@@ -333,7 +320,7 @@
 
 <div class="card"><h3>Where separation comes from</h3>
 <table class="t"><tr><th style="width:230px">Place</th><th>Technique</th></tr>
-<tr><td>Title bar vs board</td><td>Frosted glass bar with a glossy top line and a soft shadow below; the board is an inset rounded region</td></tr>
+<tr><td>Title bar vs board</td><td>Opaque title bar with a soft shadow below. The board is an inset rounded region</td></tr>
 <tr><td>Pane vs pane</td><td>4 px gap on the board, soft shadow on each pane; pane = card tone (light: warm bg0 on the bg1 board)</td></tr>
 <tr><td>Pane title bar vs terminal</td><td>4 px gap; header is a gradient capsule, terminal is an inset well (light: same bg0 as the pane, separated by the inset shadow)</td></tr>
 <tr><td>Prompt block vs terminal</td><td>Tonal step (dark bg0 on bg0_h; light bg1 on bg0) and rounded corners; no border</td></tr>

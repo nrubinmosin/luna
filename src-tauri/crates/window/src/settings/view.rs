@@ -4,7 +4,7 @@ use super::{
     COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentGrantsChanged, EnvironmentSettled, EnvironmentWork, Environments,
     HelperSettings, Page, RolledBack, UpdateProgress,
 };
-use crate::desktop::{Pick, PickKind};
+use crate::desktop::{GsyncStatus, Pick, PickKind, cmd as desktop_cmd};
 use crate::dto::LinkState;
 use crate::host::Attachment;
 use crate::identity::{EnvironmentId, Target};
@@ -51,6 +51,8 @@ pub struct SettingsPanel {
     jump: Option<Jump>,
     editor: Entity<InputState>,
     editor_loaded: bool,
+    gsync: GsyncStatus,
+    gsync_busy: bool,
     environment_name: Entity<InputState>,
     environments: Option<Environments>,
     // An event can arrive while a slower Docker status read is in flight.
@@ -108,7 +110,8 @@ fn slot(p: Provider) -> usize {
 
 impl SettingsPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
-        let editor = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. code --reuse-window"));
+        let editor =
+            cx.new(|cx| InputState::new(window, cx).placeholder(if cfg!(windows) { "notepad" } else { "e.g. code --reuse-window" }));
         let environment_name = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. work"));
         let subs = vec![
             cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| {
@@ -152,6 +155,10 @@ impl SettingsPanel {
             // Luna's update is the status bar's (`Vitals`): the page shows it
             // as it stands there.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
+            cx.subscribe(&models.workspace, |v, _, status: &GsyncStatus, cx| {
+                v.gsync = status.clone();
+                cx.notify();
+            }),
             // The window's scale is the window state's (scale.rs).
             cx.observe(&models.workspace, |_, _, cx| cx.notify()),
             cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, _, cx| match event {
@@ -173,6 +180,8 @@ impl SettingsPanel {
             jump: None,
             editor,
             editor_loaded: false,
+            gsync: GsyncStatus::NoNvidia,
+            gsync_busy: false,
             environment_name,
             environments: None,
             delivery: Default::default(),
@@ -256,9 +265,39 @@ impl SettingsPanel {
     /// Every setting, as the window opens.
     fn load(&mut self, cx: &mut Context<Self>) {
         self.load_host(cx);
+        self.check_gsync(None, cx);
         if self.models.core.read(cx).link().state == LinkState::Up {
             self.load_core(cx);
         }
+    }
+
+    fn check_gsync(&mut self, turn_off: Option<(String, bool)>, cx: &mut Context<Self>) {
+        if self.gsync_busy {
+            return;
+        }
+        let changing = turn_off.is_some();
+        let answer = match turn_off {
+            Some((profile, own)) => self.models.host.call(desktop_cmd::GSYNC_TURN_OFF, json!({ "profile": profile, "own": own })),
+            None => self.models.host.call(desktop_cmd::GSYNC_STATUS, json!({})),
+        };
+        self.gsync_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = match answer.await {
+                Ok(value) => serde_json::from_value(value).unwrap_or(GsyncStatus::Unreadable),
+                Err(why) if changing => GsyncStatus::Unavailable { reason: format!("Luna could not turn G-SYNC off ({why}).") },
+                Err(_) => GsyncStatus::Unreadable,
+            };
+            let _ = this.update(cx, |v, cx| {
+                if status == GsyncStatus::Off {
+                    v.models.workspace.update(cx, |w, cx| w.clear_gsync_offer(cx));
+                }
+                v.gsync = status;
+                v.gsync_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_environments(&mut self, cx: &mut Context<Self>) {
@@ -1557,17 +1596,8 @@ impl Render for SettingsPanel {
 }
 
 impl SettingsPanel {
-    pub(crate) fn set_frosted_title_bar(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
-        if !self.models.host.supports_frosted_title_bar() {
-            return false;
-        }
-        self.set_prefs(|prefs| prefs.frosted_title_bar = enabled, cx);
-        true
-    }
-
     fn general(&self, p: &Palette, tips: bool, width: f32, cx: &Context<Self>) -> Div {
         let prefs = self.models.workspace.read(cx).settled_prefs();
-        let supports_glass = self.models.host.supports_frosted_title_bar();
         let pct = self.models.workspace.read(cx).state.ui_scale;
         let steps = scale::STEPS
             .iter()
@@ -1590,18 +1620,6 @@ impl SettingsPanel {
                 scale::current() * 100.
             ));
         }
-        let glass = prefs.is_some_and(|p| p.frosted_title_bar);
-        let glass_control = supports_glass.then(|| {
-            ui::switch(
-                "settings-frosted-title-bar",
-                p,
-                glass,
-                prefs.is_some(),
-                self.act(cx, move |v, _, cx| {
-                    v.set_frosted_title_bar(!glass, cx);
-                }),
-            )
-        });
         let steps = ui::segmented("settings-ui-scale", p, steps, true);
         let scale = if width < COMPACT_BELOW {
             // All ten steps fit beneath the description on a small window.
@@ -1629,7 +1647,11 @@ impl SettingsPanel {
                 p,
                 tips,
                 "Editor",
-                "Command used by Open in editor. Leave blank to hide the action.",
+                if cfg!(windows) {
+                    "Command used by Open in editor. Leave blank to use Notepad."
+                } else {
+                    "Command used by Open in editor. Leave blank to hide the action."
+                },
                 div()
                     .flex()
                     .items_center()
@@ -1649,21 +1671,6 @@ impl SettingsPanel {
                     )),
             ))
             .child(scale)
-            .child(
-                ui::setting_row(
-                    "settings-frosted-row",
-                    p,
-                    tips,
-                    "Frosted title bar",
-                    if supports_glass {
-                        "Let the blurred desktop show through the title bar."
-                    } else {
-                        "Available on Windows 11 version 22H2 or later."
-                    },
-                    div().children(glass_control),
-                )
-                .when(!supports_glass, |d| d.selector(|| "settings-frosted-title-bar-unavailable".into())),
-            )
             .child(group(p, "Notifications"))
             .child(ui::setting_row(
                 "settings-sound-row",
@@ -1679,22 +1686,42 @@ impl SettingsPanel {
                     self.act(cx, |v, _, cx| v.set_prefs(|x| x.sound = !x.sound, cx)),
                 ),
             ))
-            .when(cfg!(windows), |d| {
-                d.child(group(p, "Display").child(ui::badge(p, Some(p.info), "Windows only"))).child(ui::setting_row(
-                    "settings-gsync-row",
+            .children(self.gsync_row(p, tips, cx))
+    }
+
+    fn gsync_row(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Option<Div> {
+        const GUIDE: &str = "See G-SYNC in the user guide's The window and panes.";
+        let mut button = None;
+        let detail = match &self.gsync {
+            GsyncStatus::NoNvidia => return None,
+            GsyncStatus::Off => "G-SYNC is off for Luna.".to_owned(),
+            GsyncStatus::Available { profile, shared } => {
+                let profile = profile.clone();
+                let own = shared.is_none();
+                let detail = shared.as_ref().map_or_else(
+                    || "G-SYNC is not off for Luna.".to_owned(),
+                    |apps| format!("G-SYNC is not off for Luna. {}", apps.scope(&profile)),
+                );
+                button = Some(ui::button(
+                    "settings-gsync-turn-off",
                     p,
-                    tips,
-                    "Ask to turn G-SYNC off",
-                    "Where another program's NVIDIA profile holds Luna's exe name, Luna asks before turning G-SYNC off there.",
-                    ui::switch(
-                        "settings-gsync-ask",
-                        p,
-                        prefs.is_none_or(|x| x.gsync_ask),
-                        prefs.is_some(),
-                        self.act(cx, |v, _, cx| v.set_prefs(|x| x.gsync_ask = !x.gsync_ask, cx)),
-                    ),
-                ))
-            })
+                    if self.gsync_busy { "Turning off…" } else { "Turn off" },
+                    !self.gsync_busy,
+                    self.act(cx, move |v, _, cx| v.check_gsync(Some((profile.clone(), own)), cx)),
+                ));
+                detail
+            }
+            GsyncStatus::Unavailable { reason } => format!("{reason} {GUIDE}"),
+            GsyncStatus::Unreadable => format!("Luna could not read its G-SYNC setting. {GUIDE}"),
+        };
+        Some(div().child(group(p, "Display")).child(ui::setting_row(
+            "settings-gsync-row",
+            p,
+            tips,
+            "NVIDIA G-SYNC",
+            detail,
+            div().children(button),
+        )))
     }
 
     fn environment_rows(&self, p: &Palette, tips: bool, width: f32, cx: &Context<Self>) -> Div {

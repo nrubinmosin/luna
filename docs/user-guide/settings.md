@@ -155,7 +155,7 @@ controls. The guest's own Claude Code and Codex updates remain separate.
 
 | Section | Settings |
 | --- | --- |
-| General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), Frosted title bar (Windows 11), notification sound, and prompts to turn off G-SYNC (Windows with an NVIDIA driver). See [The window and panes](window.md). |
+| General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), notification sound, and G-SYNC status (Windows with an NVIDIA driver). See [The window and panes](window.md). |
 | Chats | Git worktree (offered by the new-chat dialog only in a folder in git) and Luna tools, as the new-chat dialog starts them; copy on select, for Claude Code and Codex chats (Off, On, As the account has it) |
 | Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders for This PC and each environment. |
 | Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback. See [Updates](updates.md). |
@@ -184,17 +184,12 @@ and all environments. Zoom shortcuts change the whole window from any board.
   installing an editor, restart Luna or enter the full path. On Windows,
   include the extension on a full path, for example `...\bin\code.cmd`.
   Bare names on PATH also support `.cmd` and `.bat` launchers.
-  Press **Save** or Enter to apply the setting. Save a blank field to hide
-  the button, which is hidden by default. Luna adds the viewed file's path
-  as the final argument.
-- **Frosted title bar** is off by default. Windows 11 22H2 and later can blur
-  the desktop through the title bar. The rest of the window stays opaque.
-  Windows uses an opaque bar when contrast themes, Remote Desktop, or Battery
-  Saver are active, or when transparency effects are off. Luna keeps your
-  choice and reapplies it when the effect is available again. A menu,
-  tooltip, or dialog that covers the title bar keeps it opaque while open.
-  On earlier Windows versions, macOS, and Linux, General shows the Windows
-  11 availability note in place of the setting.
+  Press **Save** or Enter to apply the setting. A blank field uses Windows
+  Notepad for files on This PC. On macOS and Linux, a blank field hides the
+  button. Luna adds the viewed file's path as the final argument.
+- **NVIDIA G-SYNC** shows whether G-SYNC is off for Luna and offers **Turn off**
+  when Luna can change the setting. See [the manual steps](window.md#g-sync-and-other-variable-refresh)
+  if Luna cannot change it.
 - **Copy on select** (both CLIs): Off by default. A Codex chat is told at
   every start (`never` or `always`); Off and On are written into each Claude
   Code account's `.claude.json` before its next chat starts, where it differs.
@@ -206,8 +201,9 @@ Gone: the cap on helpers' privilege and a helper's default mode,
 the waiting marker, Codex hooks without asking, the wait guard, the worktree fetch and delete defaults, auto-handoff for leads, the
 CLIs' channels, Use, marks, known-good list and Keep it. Long work says where
 it is in words (Checking..., Downloading 0.171.0: 50%), and a time is the clock
-time it happened. Auto-tile is on the title bar ([the window](window.md)). The editor command, title bar effect, sound, and the new chat's boxes are kept in
-`window.json` in Luna's data folder; the window scale is kept with the chat
+time it happened. Auto-tile is on the title bar ([the window](window.md)). The editor command,
+sound, G-SYNC notice preference, and the new chat's boxes are kept in
+`window.json` in Luna's data folder. The window scale is kept with the chat
 list (`window\chats.json`), and Ctrl+=, Ctrl+- and Ctrl+0 change it too
 (Cmd on macOS).
 

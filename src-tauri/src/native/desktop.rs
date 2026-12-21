@@ -45,8 +45,9 @@ static TRAY_UP: AtomicBool = AtomicBool::new(false);
 /// database. Where it stays on, one line in the log and one in the window;
 /// where another profile holds the exe's name, the window asks whether to
 /// turn it off there (`event::GSYNC_OFFER`, `gsync_turn_off`).
-fn gsync_off() {
-    let spawned = std::thread::Builder::new().name("luna-gsync".into()).spawn(|| {
+fn check_gsync_on_start() {
+    static CHECKED: OnceLock<()> = OnceLock::new();
+    CHECKED.get_or_init(|| {
         use crate::desktop::gsync::{self, Outcome};
         let said = match gsync::ensure(&crate::paths::data_dir(), gsync::may_write()) {
             Outcome::NoNvidia | Outcome::Kept(_) => return,
@@ -58,14 +59,14 @@ fn gsync_off() {
             Outcome::Added(profile) => format!("this exe's path added to Luna's NVIDIA profile \"{profile}\""),
             Outcome::Gone(profile) => format!("Luna's NVIDIA profile \"{profile}\" was removed; it is not made again"),
             Outcome::SetIn(profile) => {
-                format!("G-SYNC is off in the NVIDIA profile \"{profile}\", set there on the person's yes; not set again")
+                format!("G-SYNC was turned off in the NVIDIA profile \"{profile}\" on the person's yes")
             }
-            Outcome::Ask { profile, exe } => {
+            Outcome::Ask { profile, exe, apps } => {
                 crate::log::info(
                     "window",
                     &format!("the NVIDIA profile \"{profile}\" holds {exe}, so Luna has no profile of its own; the window asks"),
                 );
-                crate::emit::to_ui(event::GSYNC_OFFER, json!({ "profile": profile, "exe": exe }));
+                crate::emit::to_ui(event::GSYNC_OFFER, json!({ "profile": profile, "exe": exe, "apps": apps }));
                 return;
             }
             Outcome::NotOff(why) => {
@@ -77,30 +78,28 @@ fn gsync_off() {
         };
         crate::log::info("window", &said);
     });
-    if let Err(e) = spawned {
-        crate::log::warn("window", &format!("the G-SYNC check did not start: {e}"));
-    }
 }
 
-/// `gsync_turn_off` `{ profile }`: the person's yes to the window's offer,
-/// Force Off set in that profile (desktop/gsync.rs `turn_off`, which acts
-/// only where the exe resolves to it by its name). Answers `{ profile }`.
+pub(super) fn gsync_status(_args: Value) -> Result<Value, String> {
+    check_gsync_on_start();
+    Ok(json!(crate::desktop::gsync::status(&crate::paths::data_dir())))
+}
+
+/// The person's yes in Settings or the notice. The driver rechecks which
+/// profile applies before writing.
 pub(super) fn gsync_turn_off(args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Args {
         profile: String,
+        #[serde(default)]
+        own: bool,
     }
-    let Args { profile } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    let Args { profile, own } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
     use crate::desktop::gsync::{self, Outcome};
-    match gsync::turn_off(&crate::paths::data_dir(), &profile) {
-        Ok(Outcome::SetIn(profile)) => {
-            crate::log::info("window", &format!("G-SYNC turned off in the NVIDIA profile \"{profile}\" on the person's yes"));
-            Ok(json!({ "profile": profile }))
-        }
-        Ok(Outcome::Off(profile)) => {
-            crate::log::info("window", &format!("G-SYNC is off in the NVIDIA profile \"{profile}\" already; nothing changed"));
-            Ok(json!({ "profile": profile }))
-        }
+    check_gsync_on_start();
+    let data = crate::paths::data_dir();
+    match gsync::turn_off(&data, &profile, own) {
+        Ok(Outcome::SetIn(_) | Outcome::Off(_)) => Ok(json!(gsync::status(&data))),
         Ok(other) => Err(format!("unexpected: {other:?}")),
         Err(why) => {
             crate::log::warn("window", &format!("G-SYNC not turned off in the NVIDIA profile \"{profile}\": {why}"));
@@ -115,7 +114,9 @@ pub(super) fn gsync_turn_off(args: Value) -> Result<Value, String> {
 /// instance was claimed before anything started (lib.rs `run`).
 pub(super) fn start(mailbox: Mailbox) {
     let _ = WINDOW.set(mailbox);
-    gsync_off();
+    if let Err(e) = std::thread::Builder::new().name("luna-gsync".into()).spawn(check_gsync_on_start) {
+        crate::log::warn("window", &format!("the G-SYNC check did not start: {e}"));
+    }
     crate::desktop::on_bring_up(|| {
         request(Request::Show);
     });
@@ -324,14 +325,6 @@ fn placement_writer() -> &'static Arc<Writer<window_state::WindowState>> {
 }
 
 impl luna_window::Desktop for NativeHost {
-    fn supports_frosted_title_bar(&self) -> bool {
-        luna_window::desktop::supports_frosted_title_bar()
-    }
-
-    fn set_frosted_title_bar(&self, window: &luna_window::desktop::Window, height: u32) {
-        luna_window::desktop::set_frosted_title_bar(window, height);
-    }
-
     fn has_tray(&self) -> bool {
         TRAY_UP.load(Ordering::SeqCst)
     }

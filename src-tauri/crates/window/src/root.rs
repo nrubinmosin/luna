@@ -254,7 +254,6 @@ impl Render for LunaWindow {
         let board = StyleRefinement::default().h_full().flex_1().min_w_0();
         let status = StyleRefinement::default().w_full().h(status::height()).flex_none();
         let controls = &self.title_bar.read(cx).controls;
-        let frosted = self.primary.workspace.read(cx).prefs().frosted_title_bar && self.primary.host.supports_frosted_title_bar();
         let mut notices = Vec::new();
         let mut reported = Vec::new();
         for (index, (_, models)) in targets.iter().enumerate() {
@@ -283,7 +282,7 @@ impl Render for LunaWindow {
             .border_color(p.raise)
             .child(self.title_bar.clone().cached(bar))
             // Uncached: the bar's control areas, in every frame (title_bar.rs).
-            .child(title_bar::ControlAreas { controls: controls.clone(), host: self.primary.host.clone(), frosted })
+            .child(title_bar::ControlAreas(controls.clone()))
             .child(self.banner.clone())
             .when(unavailable, |body| {
                 body.child(
@@ -391,11 +390,6 @@ impl Render for LunaWindow {
             .text_size(scale::text())
             .text_color(p.text)
             .child(body)
-            .map(|root| {
-                #[cfg(windows)]
-                let root = root.children(frosted.then(|| controls.frosted_marker()));
-                root
-            })
             .child(overlays)
     }
 }

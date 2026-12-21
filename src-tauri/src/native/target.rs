@@ -62,6 +62,7 @@ fn owns_desktop(cmd: &str) -> bool {
             | "window_state"
             | "flush_window_state"
             | "save_window_state"
+            | "gsync_status"
             | "gsync_turn_off"
     )
 }
