@@ -181,7 +181,7 @@ can type into it and answer its model's questions with `scope: "all"`
   helper whose chat was deleted. A long line wraps, and the helper's read-only
   view says the same above its conversation.
 - Each of your chats has a number of places for the sessions at work under
-  it, its helpers' helpers included: 16 unless you change it in Settings →
+  it, its helpers' helpers included: 32 unless you change it in Settings →
   Agents → Helpers (1 to 64). Only a helper at work takes a place: a
   turn running or waiting on a question, and a spawn under way. A helper
   between turns takes none, even with a background command it left running,

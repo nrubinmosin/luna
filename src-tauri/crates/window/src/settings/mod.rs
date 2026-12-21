@@ -408,7 +408,7 @@ pub struct HelperSettings {
 
 impl Default for HelperSettings {
     fn default() -> Self {
-        HelperSettings { max_helpers: 16, min: 1, max: 64, delegate_auto_compact_tokens: 0 }
+        HelperSettings { max_helpers: 32, min: 1, max: 64, delegate_auto_compact_tokens: 0 }
     }
 }
 

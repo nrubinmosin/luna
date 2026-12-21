@@ -183,7 +183,7 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::WINDOW_PREFS, json!({ "sound": true, "newChat": { "worktree": true, "tools": false } }));
     host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "C:\\Users\\me\\luna-accounts", "isDefault": true }));
     host.answer(cmd::SET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
-    let helpers = json!({ "maxHelpers": 16, "min": 1, "max": 64,
+    let helpers = json!({ "maxHelpers": 32, "min": 1, "max": 64,
         "delegateAutoCompactTokens": 0, "leadHandoff": { "on": true, "threshold": 60 } });
     for c in [cmd::HELPER_SETTINGS, cmd::SET_MAX_HELPERS] {
         host.answer(c, helpers.clone());

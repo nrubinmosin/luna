@@ -44,7 +44,7 @@ the background; or the dev caller, which stands in for the person):
 - `luna_notification_send` and `luna_power_set` go only from a person's chat
   (`mcp/dispatch.rs` `persons_chat_only`).
 
-Places are the person's to set (`Settings::max_helpers`; 1 to 64, 16 by
+Places are the person's to set (`Settings::max_helpers`; 1 to 64, 32 by
 default, since 0.20, when only a session at work came to take one: a turn
 running or asking, or not known, never one between turns). `luna_session_get`
 with `include: ["places"]` gives the capacity for the caller’s line. A refusal names only what the caller can delete,

@@ -201,7 +201,7 @@ an unknown session or the caller itself is left to the tool's own refusal.
 
 Tool depth is 1 (a helper's helpers get no tools). A line, a person's chat and
 every session under it, has as many places for sessions at work as Settings →
-Helpers says (`Settings::max_helpers`, 16 by default, held to 1–64 by
+Helpers says (`Settings::max_helpers`, 32 by default, held to 1–64 by
 `max_descendants`); see Places below. The full matrix with code references is in the
 [threat model](../security/threat-model.md#5-mcp-authorization-matrix).
 

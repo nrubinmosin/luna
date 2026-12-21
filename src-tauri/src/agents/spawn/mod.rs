@@ -27,7 +27,7 @@ use std::time::Instant;
 /// (`Settings::max_helpers`), and the range they may set it in: each place is
 /// a turn running, its CLI process and its tokens. A value past the range, in
 /// a file written by hand, is held to it where it is read.
-pub(crate) const HELPERS_DEFAULT: u32 = 16;
+pub(crate) const HELPERS_DEFAULT: u32 = 32;
 pub(crate) const HELPERS_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 
 /// The most sessions one line may have at work under its top chat, as the
@@ -669,7 +669,7 @@ mod tests {
         let read: crate::settings::Settings = serde_json::from_str(r#"{"maxHelpers": 0}"#).unwrap();
         assert_eq!(read.max_helpers.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()), 1, "never none");
         let read: crate::settings::Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(read.max_helpers, 16, "a file that never set it");
+        assert_eq!(read.max_helpers, 32, "a file that never set it");
         assert_eq!(HELPERS_RANGE, 1..=64);
         // A file written before the settings for helpers' modes went still reads.
         let read: crate::settings::Settings =
