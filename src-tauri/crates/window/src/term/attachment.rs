@@ -358,6 +358,7 @@ impl TermPane {
     }
 
     pub(super) fn attachment_link_lost(&mut self) {
+        self.cancel_osc_copy();
         self.cancel_attachment("link-lost");
     }
 

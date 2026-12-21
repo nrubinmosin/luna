@@ -90,6 +90,204 @@ fn open(cx: &mut TestAppContext) -> Pane<'_> {
     open_with(cx, Provider::Claude, LinkState::Up, demo::attached("", 1))
 }
 
+mod osc_copy {
+    use super::*;
+
+    const OFFER: &[u8] = b"\x1b]52;c;c2VsZWN0aW9u\x07";
+
+    fn guest(cx: &mut TestAppContext, provider: Provider) -> Pane<'_> {
+        let host = FakeHost::new();
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.reconnect(1);
+        let mut p = open_on(cx, host, provider, LinkState::Up, demo::attached("", 1));
+        p.cx.update(|window, _| window.activate_window());
+        p.settle();
+        p
+    }
+
+    fn select_for_cli(p: &mut Pane<'_>) {
+        p.output(b"\x1b[?1002h\x1b[?1006h");
+        let (from, to) = (p.at(0.0, 0.0), p.at(4.0, 0.0));
+        let none = Modifiers::none();
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    }
+
+    #[gpui::test]
+    fn osc_copy_requires_a_local_copy_gesture_and_cannot_answer_a_query(cx: &mut TestAppContext) {
+        use crate::host::Host as _;
+
+        let mut p = guest(cx, Provider::Claude);
+        p.output(OFFER);
+        p.host.send(cmd::WRITE_SESSION, json!({"id": "s1", "generation": 1, "data": "\x03"})).unwrap();
+        p.output(OFFER);
+        assert_eq!(p.take(), "\x03");
+        assert!(p.clipboard_text().is_none(), "input routed by the core does not grant clipboard access");
+        p.cx.simulate_input("type");
+        p.clipboard(Clip::Text("paste".into()));
+        p.cx.simulate_keystrokes("ctrl-v enter");
+        p.output(OFFER);
+        assert_eq!(p.take(), "typepaste\r");
+        assert!(p.clipboard_text().is_none());
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.output(OFFER);
+        assert_eq!(p.take(), "\x03");
+        assert!(p.clipboard_text().is_none(), "an interrupt cannot open a grant");
+        select_for_cli(&mut p);
+        p.take();
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.output(b"\x1b]52;c;?\x07");
+        assert_eq!(p.take(), "\x03");
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        select_for_cli(&mut p);
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.output(OFFER);
+        assert_eq!(p.clipboard_text().as_deref(), Some("selection"));
+        assert_eq!(
+            p.view.read_with(p.cx, |view, _| view.copy_hint.as_ref().map(|(text, _)| text.clone())).as_deref(),
+            Some("Copied 9 characters, 1 line · selection")
+        );
+        p.output(OFFER);
+        assert_eq!(p.host.desktop.written.lock().unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    fn osc_copy_only_the_first_offer_in_the_codex_gesture_window_can_win(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Codex);
+        p.cx.simulate_keystrokes("ctrl-o");
+        assert_eq!(p.take(), "\x0f");
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        select_for_cli(&mut p);
+        p.cx.simulate_input("type");
+        p.cx.simulate_keystrokes("ctrl-o");
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "intervening input invalidates the remembered selection");
+        select_for_cli(&mut p);
+        p.cx.simulate_keystrokes("ctrl-o");
+        // PTY bytes have no producer identity. A tool can win the single
+        // write while a genuine gesture is outstanding.
+        p.output(b"tool output\x1b]52;c;Zm9yZ2Vk\x1b\\");
+        p.output(OFFER);
+        assert_eq!(*p.host.desktop.written.lock().unwrap(), ["forged"]);
+    }
+
+    #[gpui::test]
+    fn osc_copy_arms_on_a_cli_drag_release_and_preserves_shift_copy(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Claude);
+        p.output(b"\x1b[?1002h\x1b[?1006hhello world");
+        let (from, to) = (p.at(-0.3, 0.0), p.at(4.3, 0.0));
+        let none = Modifiers::none();
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_up(from, MouseButton::Left, none);
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, none);
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "press and release alone are not a reported drag");
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        p.cx.simulate_mouse_up(to, MouseButton::Left, none);
+        p.output(OFFER);
+        assert_eq!(p.clipboard_text().as_deref(), Some("selection"));
+        let shift = Modifiers::shift();
+        p.cx.simulate_mouse_down(from, MouseButton::Left, shift);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, shift);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, shift);
+        p.output(OFFER);
+        assert_eq!(p.host.desktop.written.lock().unwrap().len(), 1);
+        p.cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(p.clipboard_text().as_deref(), Some("hello"));
+    }
+
+    #[gpui::test]
+    fn osc_copy_double_click_requires_cli_mouse_reporting(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Claude);
+        p.output(b"hello world");
+        let position = p.at(2.0, 0.0);
+        for reporting in [false, true] {
+            if reporting {
+                p.output(b"\x1b[?1002h\x1b[?1006h");
+            }
+            p.cx.simulate_event(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+                first_mouse: false,
+            });
+            p.cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            p.output(OFFER);
+            assert_eq!(p.clipboard_text().as_deref(), reporting.then_some("selection"));
+        }
+    }
+
+    #[gpui::test]
+    fn osc_copy_is_revoked_on_focus_loss_before_receipt_or_publication(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Claude);
+        select_for_cli(&mut p);
+        p.cx.deactivate_window();
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        p.cx.update(|window, _| window.activate_window());
+        p.settle();
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "activation alone grants nothing");
+
+        select_for_cli(&mut p);
+        let host = p.host.clone();
+        p.cx.update(|window, cx| {
+            host.output("s1", OFFER);
+            window.blur(cx);
+        });
+        p.settle();
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+
+        let view = p.view.clone();
+        p.cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        p.settle();
+        // The pane can approve the launch and lose focus before the
+        // clipboard worker asks for publication.
+        let now = std::time::Instant::now();
+        let mut input = super::super::osc_copy::CopyInput::default();
+        input.arm(now);
+        let (permit, text) = input.receive(OFFER, now).unwrap();
+        p.cx.update(|window, cx| {
+            view.update(cx, |pane, cx| {
+                assert!(pane.can_osc_copy(window, cx));
+                pane.copy_from_guest(permit, text, window, cx);
+            });
+            window.blur(cx);
+        });
+        p.settle();
+        assert!(p.clipboard_text().is_none());
+    }
+
+    #[gpui::test]
+    fn osc_copy_ignores_this_pc_and_guest_backlogs(cx: &mut TestAppContext) {
+        {
+            let mut p = open(cx);
+            p.cx.update(|window, _| window.activate_window());
+            select_for_cli(&mut p);
+            p.cx.simulate_keystrokes("ctrl-c");
+            p.output(OFFER);
+            assert!(p.clipboard_text().is_none());
+        }
+        let mut p = guest(cx, Provider::Claude);
+        select_for_cli(&mut p);
+        p.reattach(demo::attached_at(std::str::from_utf8(OFFER).unwrap(), 1, OFFER.len() as u64, ""));
+        assert!(p.clipboard_text().is_none());
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "reattach revoked the old grant");
+    }
+}
+
 mod attachments {
     use super::*;
     use crate::guest_attachment::{CHUNK, COMMAND, Item, paths};

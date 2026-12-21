@@ -300,6 +300,7 @@ and the fake host over `FakeDesktop`:
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
 | `read_attachment_clipboard()` | `Pending<Clip>`: text, file paths or PNG bytes for an environment terminal's paste |
 | `write_clipboard_text(text)` | `Pending<()>` |
+| `write_clipboard_text_if(text, allowed)` | `Pending<bool>`: publish only while the request is current |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |
 | `placement(displays, min)` / `keep_placement(p)` | where the window opens / keeps it (`Placement { bounds, maximized }`, logical pixels) |
 
@@ -1643,6 +1644,43 @@ writes that file instead (native/desktop.rs `test_clip`), so a smoke run
 never touches the clipboard of the person at the machine; an image or
 nothing there reads as the text `[test clipboard: image key]`, since the
 real key would have the CLI read the person's clipboard.
+
+For an environment chat, the live output sink also recognizes a direct
+OSC 52 clipboard write (`term/osc_copy.rs`). A successfully reported left
+drag across cells or multiple-click release opens one 250 ms grant in
+the focused pane of the active window. Luna infers selection from the
+mouse reports because the CLI sends no selection state. A fresh Claude
+Code Ctrl+C or Codex Ctrl+O can open another grant only after such a
+release and before other local input. Focus or attachment loss clears
+that evidence. Native Shift selection uses the direct grid copy path.
+
+The scanner follows the live stream across chunks, including OSC framing
+before the gesture. Backlogs, held output and chunks straddling the
+attach point advance framing with clipboard writes disabled. An escape
+left open there must end before a new gesture can grant a write. A
+clipboard request spends the grant even when its
+payload is invalid. The scanner discards a malformed OSC through its
+terminator and never treats embedded bytes as a fresh clipboard request.
+The clipboard limit is 133,336 encoded bytes and 100,000 decoded UTF-8
+bytes. The terminal parser retains its general 64 KiB OSC cap. The
+clipboard path normalizes CRLF to LF, removes one trailing LF and rejects
+other controls except tab and LF, along with bidi controls and the
+specified invisible format and separator characters. Clipboard queries
+receive no answer. Alacritty's OSC 52 handling remains disabled.
+
+The worker obtains a fresh UI focus observation and checks the attachment
+before opening the clipboard. After opening it on Windows, or obtaining the pasteboard on
+macOS, a nonblocking guard checks revocation and expiry
+immediately before clearing the old contents. Windows also checks the OS
+foreground window. The UI observation must be younger than 25 ms at the
+final check. A focus change between that observation and publication can
+still race, as can OS scheduling after the last check. The worker never
+waits for the UI with the Windows clipboard open.
+
+Any guest process able to write the pane's PTY can substitute its own
+text during the grant. The existing status strip shows the copied
+character and line counts and up to 48 characters of the sanitized
+first line. [Threat model R17](../security/threat-model.md#8-accepted-risks)
 
 **Drawing** (`element.rs`): background quads merged per run of equal color;
 box drawing and block elements (U+2500-259F) as geometry, from each

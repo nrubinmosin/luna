@@ -282,6 +282,7 @@ off the host's setting through a guest adapter.
 | STRIDE | Guest UI attachment threat | Status |
 | --- | --- | --- |
 | S, E, I | A guest initiates a desktop clipboard or file read | The terminal's local paste and drop handlers are the entry points. The command is Call-only and direction remains window to guest. It requires a matching guest UI hello, and the core refuses it on ordinary and shutdown-only connections. MCP has no such tool. A same-UID guest process able to claim the guest UI role can store its own bytes in its guest. It gains no desktop read. |
+| T, E, I | Guest output replaces the desktop clipboard or asks for its contents through OSC 52 | The focused environment pane grants one write for 250 ms on a reported selection release or on a copy key after that release and before other local input. The live sink carries unfinished escape framing across reattach and consumes the grant even for an invalid clipboard request. The worker checks attachment before opening the clipboard, then checks focus evidence, revocation and expiry at publication. This PC and replay output are ineligible, and queries receive no reply. See R17 for substitution, focus and relay races. |
 | T, E | A reply inserts a false path or control sequence, or a stale action goes into a different chat | The window checks the request binding and every path against its expected chat, batch and sanitized filename. Its transfer belongs to the chat on the board and that live process generation through focus changes. The core publishes only the batch whose declared bytes arrived. The window sends the verified paths through the ordered input lane with the original generation, which the core checks at the PTY. No filename can supply a terminal control character. Provider image recognition is the CLI's. Tests reject a forged path, a traversal name and an old generation, and fence a late answer after reconnect. |
 | T, I, D | A path redirects writes, an upload fills storage or failed chunks leave partial files | The core uses held directories, refuses link and mount traversal and creates private directories and files. One chunk per window transfer is outstanding, and one worker with a bounded queue isolates disk work from keystrokes. Begin has a deadline and cancellation can revoke a queued request. Cancel, disconnect, expiry and startup sweep staging. Cancel can remove a published batch before the window sends its paste. The 1 GiB and 1,024-batch quotas apply to published batches by location and name, including guest edits. Successful publication triggers eviction, and active staging can temporarily take extra space. The scan skips foreign entries, including non-UTF-8 names, and logs without identifying them. The same guest UID can modify or consume its own storage. Tests exercise linked and public folders, malformed entries, quotas, incomplete chunks, cancellation, relay EOF and PTY echo while disk work stalls. |
 
@@ -1703,6 +1704,25 @@ comparison and replacement (B5).
   to stall. This is accepted for an explicit viewer click. The held root
   anchors the walk, and polling uses the parent held by the read. Terminal
   hover touches no filesystem.
+- **R17. A guest can substitute text during a copy gesture.** Any process
+  in the guest that can write the pane's PTY can win the single write in
+  its 250 ms grant. A throwaway Docker guest with the same runc flags
+  mounted devpts with `gid=5,mode=620,ptmxmode=666`. An agent-opened slave
+  was owned by UID 1000 and GID 5 with mode 0620, giving another process
+  running as the same agent UID owner write access. A guest impersonating
+  its core can attribute output to another pane in that environment. The
+  receiving pane still needs its own fresh grant. Mouse reports let Luna
+  infer a selection, while a CLI or input outside Luna can clear it
+  without reporting that change. The pane strip shows the copied
+  character and line counts and a clipped, sanitized first line.
+  Windows checks the foreground window at publication. Pane focus on
+  both platforms and application focus on macOS rely on a UI observation
+  younger than 25 ms at the final guard. Focus can still change after
+  that observation or while publication runs. A relay loss following the
+  pre-open attachment check can also race publication if the window has
+  yet to process the loss and revoke the grant. The freshness and grant
+  deadlines still apply. Native Shift selection copies the visible grid
+  directly.
 
 ## 9. Supply chain
 

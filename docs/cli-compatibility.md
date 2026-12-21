@@ -8,6 +8,22 @@ means seen across the versions Luna has shipped with and not tied to one.
 When a CLI update breaks something, add the observation here with the version,
 and check the other CLI for the same behavior (AGENTS.md, "Both providers").
 
+## Environment terminal clipboard text
+
+| CLI | Observed behavior |
+| --- | --- |
+| Claude Code 2.1.353 | On Luna 0.30.3 in a Docker chat, a selection reported an OSC 52 send and the Windows clipboard stayed unchanged. A drag in the Linux x64 binary's fullscreen view in a throwaway PTY emitted `ESC ] 52 ; c ; <base64> BEL` about 1.7 ms after mouse release. Ctrl+C copies a CLI selection when there is one. On This PC the operator observed a direct Windows copy. The Linux binary includes native clipboard helpers, and the macOS binary includes a `pbpaste` check. The terminal fallback can still fail if a local copy needs OSC 52. [Claude Code clipboard troubleshooting](https://code.claude.com/docs/en/troubleshooting) |
+| Codex 0.179.0 | The Linux x64 binary contains `ESC ] 52 ; c ; <base64> BEL`. The tagged code uses it when the native copy fails and limits it to 100,000 raw bytes. Ctrl+O copies the latest completed response. Native copying uses the platform clipboard, including Linux and macOS where available. A fallback to OSC 52 encounters the same refusal on This PC. [Codex clipboard implementation](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/clipboard_copy.rs), [Codex copy commands](https://learn.chatgpt.com/docs/developer-commands?surface=cli) |
+
+Luna admits a direct 100,000-byte UTF-8 clipboard write from a focused
+environment chat for one reported mouse selection or a subsequent copy
+key before other local input. The pane shows the copied counts and a
+clipped first line so a substitution by guest PTY output is easier to
+spot. Typing keys and slash commands do not grant clipboard access.
+The binary inspection used throwaway containers without accounts. Local
+Linux and macOS desktop delivery and copying through the full Luna relay
+were not tested live.
+
 ## Environment terminal image paths
 
 The Docker image contains neither provider executable. The environment

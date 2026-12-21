@@ -8,8 +8,8 @@
 use super::{NativeHost, Writer};
 use crate::desktop::{clipboard, dialog, notify, tray, updater, window_state};
 use luna_window::desktop::{
-    event, Clip, CoreId, LocalPending, Notice, Offer, OnDisplay, Parent, Pending, Pick, PickKind, Placement, Rect, Screen, UpdateCheck,
-    CORE_CHANGED,
+    event, Clip, ClipboardCheck, CoreId, LocalPending, Notice, Offer, OnDisplay, Parent, Pending, Pick, PickKind, Placement, Rect, Screen,
+    UpdateCheck, CORE_CHANGED,
 };
 use luna_window::{Host, Mailbox, Request};
 use serde::Deserialize;
@@ -395,15 +395,21 @@ impl luna_window::Desktop for NativeHost {
         })
     }
 
-    fn write_clipboard_text(&self, text: String) -> Pending<()> {
+    fn write_clipboard_text_if(&self, text: String, allowed: ClipboardCheck) -> Pending<bool> {
         let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
+        let approve = move || futures::executor::block_on(allowed()).ok().flatten();
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
-            return off_thread("write the test clipboard", move || test_clip::write(&file, &text));
+            return off_thread("write the test clipboard", move || {
+                if !approve().is_some_and(|guard| guard()) {
+                    return Ok(false);
+                }
+                test_clip::write(&file, &text).map(|()| true)
+            });
         }
         off_thread("write the clipboard", move || {
             let _time = crate::diagnostics::time("clipboard", "write");
-            clipboard::write_text(&text)
+            clipboard::write_text_if(&text, &approve)
         })
     }
 

@@ -29,6 +29,7 @@
 //! comes after it, nor is a long one parsed under one hold of the lock.
 
 use super::colors::TermPalette;
+use super::osc_copy::{CopyInput, Permit};
 use crate::dto::{BacklogPart, MAX_REATTACHES};
 use crate::host::{OutputCharge, OutputSink};
 use alacritty_terminal::event::{Event, EventListener};
@@ -73,8 +74,8 @@ pub const REPLIES_MAX: usize = 1 << 20;
 /// against `REPLIES_MAX`.
 const REPLY_COST: usize = 64;
 
-/// The longest OSC payload passed on: a title, a link, a color are far
-/// shorter, and the program may set no clipboard (OSC 52).
+/// The longest OSC payload passed to Alacritty. Clipboard writes are
+/// bounded separately on the raw live sink.
 pub const OSC_MAX: usize = 64 << 10;
 
 /// The most a synchronized update buffers before it is drawn anyway: all of
@@ -87,6 +88,7 @@ pub type Shared = Arc<FairMutex<Term<Listener>>>;
 pub enum UiMsg {
     /// New output parsed: draw.
     Wake,
+    Copy(Permit, String),
     /// A reply to the program's query, and what it counts against
     /// `REPLIES_MAX` until the pane has taken it (`Parser::took_reply`).
     Reply(Event, usize, Option<u64>),
@@ -143,7 +145,7 @@ impl Budget {
 }
 
 /// The Term's events to the pane: only the replies to the program's queries
-/// (the title is the core's to read, the program sets no clipboard, nothing
+/// (the title is the core's to read, clipboard writes use the live sink, nothing
 /// rings or blinks). While `quiet`, they are dropped: those in a replayed
 /// backlog were answered when they were new.
 #[derive(Clone)]
@@ -269,6 +271,7 @@ struct SinkState {
     /// its output with none missing and none twice, so a chunk elsewhere is
     /// said in the log.
     next: Option<u64>,
+    copy: CopyInput,
 }
 
 /// A chunk of output held, and where its text starts in the session's, if
@@ -313,6 +316,7 @@ impl OutputSink for Sink {
     fn dropped(&self, bytes: usize, offset: Option<u64>, relay: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.relay == relay && state.jobs.is_some() {
+            state.copy.cancel();
             state.next = offset.and_then(|at| at.checked_add(bytes as u64));
             // Other panes may have filled the target's allowance while
             // this parser sleeps. Wake it once for the drop notice.
@@ -343,15 +347,18 @@ impl OutputSink for Sink {
         }
         if let Some(at) = offset {
             if let Some(next) = s.next.filter(|n| *n != at) {
+                s.copy.cancel();
                 let what = if at > next { "missing" } else { "twice" };
                 log::warn!("terminal output: a chunk at {at} where {next} was next, some of it {what}");
             }
             s.next = Some(at + data.len() as u64);
         }
         if !Budget::take(&self.budget.output, &self.budget.output_dropped, data.len(), OUTPUT_MAX) {
+            s.copy.cancel();
             return true;
         }
         if self.budget.pieces.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < PIECES_MAX).then_some(n + 1)).is_err() {
+            s.copy.cancel();
             Budget::release(&self.budget.output, data.len());
             self.budget.output_dropped.fetch_add(data.len(), Ordering::AcqRel);
             return true;
@@ -379,6 +386,7 @@ impl OutputSink for Sink {
                 }
                 // Nothing more is parsed until the pane starts over.
                 Cut::Gap => {
+                    s.copy.reset();
                     Budget::release(&self.budget.output, data.len());
                     Budget::release(&self.budget.pieces, 1);
                     s.end = None;
@@ -389,7 +397,18 @@ impl OutputSink for Sink {
             },
         };
         let trace = timing.map_or(0, |timing| crate::diagnostics::keys::arrived(self.route, timing));
-        jobs.send(Job::Live(data[from..].to_vec(), relay, charge, trace)).is_ok()
+        if jobs.send(Job::Live(data[from..].to_vec(), relay, charge, trace)).is_err() {
+            return false;
+        }
+        // A chunk that straddles the attach point can carry on an escape
+        // from the replay. Only its new bytes advance framing, with writes
+        // disabled for the whole chunk.
+        if from != 0 {
+            s.copy.replay(&data[from..]);
+        } else if let Some((permit, text)) = s.copy.receive(data, Instant::now()) {
+            let _ = self.tx.unbounded_send(UiMsg::Copy(permit, text));
+        }
+        true
     }
 }
 
@@ -406,7 +425,8 @@ impl Parser {
         let history_truncated = Arc::new(AtomicBool::new(false));
         let (jobs, work) = channel();
         let woken = Arc::new(AtomicBool::new(false));
-        let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
+        let state =
+            SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None, copy: CopyInput::default() };
         static NEXT_ROUTE: AtomicU64 = AtomicU64::new(1);
         let route = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
         let sink = Arc::new(Sink { route, state: Mutex::new(state), budget: budget.clone(), tx });
@@ -458,6 +478,17 @@ impl Parser {
         self.sink.route
     }
 
+    pub(super) fn arm_copy(&self) {
+        let mut state = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.is_none() {
+            state.copy.arm(Instant::now());
+        }
+    }
+
+    pub(super) fn cancel_copy(&self) {
+        self.sink.state.lock().unwrap_or_else(|e| e.into_inner()).copy.cancel();
+    }
+
     /// The pane took a wake and is about to draw what was parsed.
     pub fn took_wake(&self) {
         self.woken.store(false, Ordering::Release);
@@ -473,6 +504,7 @@ impl Parser {
     /// went away): the attach's number.
     pub fn hold_at(&self, relay: Option<u64>) -> u64 {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.copy.reset();
         if s.relay != relay {
             crate::diagnostics::keys::detach(self.route());
             let _ = self.jobs.send(Job::Boundary);
@@ -530,14 +562,17 @@ impl Parser {
         log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
         if let Some(replay) = before {
+            s.copy.replay(&replay.backlog);
             let _ = self.jobs.send(Job::Replay(replay));
         }
         if !live.is_empty() {
+            s.copy.replay(&live);
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
             self.budget.pieces.fetch_add(1, Ordering::AcqRel);
             let _ = self.jobs.send(Job::Live(live, s.relay, None, 0));
         }
         for (chunk, charge) in kept {
+            s.copy.replay(&chunk);
             let _ = self.jobs.send(Job::Live(chunk, s.relay, charge, 0));
         }
         true
@@ -563,10 +598,16 @@ impl Parser {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         let held = s.held.take().unwrap_or_default();
         if let Some(job) = before {
+            match &job {
+                Job::Quiet(bytes) => s.copy.replay(bytes),
+                Job::Replay(replay) => s.copy.replay(&replay.backlog),
+                _ => {}
+            }
             let _ = self.jobs.send(job);
         }
         if keep_held {
             for chunk in held {
+                s.copy.replay(&chunk.data);
                 let _ = self.jobs.send(Job::Live(chunk.data, s.relay, chunk.charge, 0));
             }
         } else {
@@ -628,6 +669,7 @@ impl Drop for Parser {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         s.jobs = None;
         s.held = None;
+        s.copy.reset();
     }
 }
 
@@ -985,6 +1027,75 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn osc_copy_never_scans_held_output_or_a_sequence_started_before_the_gesture() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        let offer = b"\x1b]52;c;eA==\x07";
+        parser.hold_at(None);
+        parser.arm_copy();
+        assert!(sink.bytes(offer, Some(0)));
+        assert!(parser.attach_at(None, Vec::new(), 0));
+        assert!(sink.bytes(b"\x1b]52;c;", Some(offer.len() as u64)));
+        parser.arm_copy();
+        assert!(sink.bytes(b"eA==\x07", Some(offer.len() as u64 + 7)));
+        parser.settle();
+        while let Ok(message) = messages.try_recv() {
+            assert!(!matches!(message, UiMsg::Copy(..)));
+        }
+        parser.arm_copy();
+        assert!(sink.bytes(offer, Some(offer.len() as u64 + 12)));
+        assert!(std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(_, text) if text == "x")));
+    }
+
+    #[test]
+    fn osc_copy_an_open_replayed_osc_blocks_offers_until_its_terminator() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        let mut backlog = b"before\x1b]0;title\x1b[3".to_vec();
+        let end = backlog.len() as u64;
+        // The layout parser separates its last escape. Keep the enclosing
+        // OSC across that split in the clipboard scanner.
+        let live = backlog.split_off(unfinished_escape(&backlog));
+        let replay = Replay { backlog, modes: String::new(), alternate: None, parts: Vec::new(), fullscreen: false };
+        parser.hold_at(None);
+        assert!(parser.attach_at(Some(replay), live, end));
+        assert!(sink.bytes(b"3tail", Some(end - 1)));
+        parser.arm_copy();
+        let offer = b"\x1b]52;c;eA==\x07";
+        assert!(sink.bytes(offer, Some(end + 4)));
+        parser.settle();
+        assert!(!std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(..))));
+        parser.arm_copy();
+        assert!(sink.bytes(offer, Some(end + 4 + offer.len() as u64)));
+        assert!(std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(_, text) if text == "x")));
+    }
+
+    #[test]
+    fn osc_copy_legacy_replay_carries_open_control_strings() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        parser.hold_at(None);
+        parser.replay(Replay {
+            backlog: b"before\x1bPunfinished".to_vec(),
+            modes: String::new(),
+            alternate: None,
+            parts: Vec::new(),
+            fullscreen: false,
+        });
+        let offer = b"\x1b]52;c;eA==\x07";
+        for _ in 0..2 {
+            parser.arm_copy();
+            assert!(sink.bytes(offer, None));
+        }
+        parser.settle();
+        assert!(!std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(..))));
+        assert!(sink.bytes(b"\x1b\\", None));
+        parser.arm_copy();
+        assert!(sink.bytes(offer, None));
+        assert!(std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(_, text) if text == "x")));
+    }
 
     #[test]
     fn a_target_drop_counts_only_on_the_receiving_pane_and_connection() {

@@ -26,6 +26,11 @@ use std::time::Duration;
 /// An answer from the desktop, made off the window's thread.
 pub type Pending<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
+/// The worker requests approval before opening the clipboard, then checks
+/// the returned guard immediately before changing its contents.
+pub type ClipboardCheck = Box<dyn Fn() -> Pending<Option<ClipboardGuard>> + Send>;
+pub type ClipboardGuard = Box<dyn Fn() -> bool + Send>;
+
 /// An answer awaited on the window's thread: a dialog, which on macOS runs
 /// there.
 pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
@@ -61,7 +66,14 @@ pub trait Desktop: Send + Sync + 'static {
     }
 
     /// Puts `text` on the clipboard in place of what was there.
-    fn write_clipboard_text(&self, text: String) -> Pending<()>;
+    fn write_clipboard_text(&self, text: String) -> Pending<()> {
+        let written = self.write_clipboard_text_if(text, Box::new(|| Box::pin(async { Ok(Some(Box::new(|| true) as ClipboardGuard)) })));
+        Box::pin(async move { written.await.map(|_| ()) })
+    }
+
+    /// Check authority on the worker, at the clipboard write. False means
+    /// the request was revoked before publication.
+    fn write_clipboard_text_if(&self, text: String, allowed: ClipboardCheck) -> Pending<bool>;
 
     /// A folder or a file picked in the system's dialog, modal to `parent`;
     /// None if the person cancels.
@@ -736,7 +748,7 @@ fn hide(window: &mut Window, cx: &mut App) {
 
 /// The window's own handle, where it has one (the test platform's has none).
 #[cfg(windows)]
-fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+pub(crate) fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)),
         _ => None,
@@ -752,7 +764,7 @@ pub struct FakeDesktop {
     pub clip: std::sync::Mutex<Clip>,
     /// While Some, a read waits here until the test answers it.
     pub reads: std::sync::Mutex<Option<Vec<futures::channel::oneshot::Sender<Clip>>>>,
-    pub written: std::sync::Mutex<Vec<String>>,
+    pub written: Arc<std::sync::Mutex<Vec<String>>>,
     pub picks: std::sync::Mutex<Vec<Pick>>,
     pub picked: std::sync::Mutex<Option<PathBuf>>,
     pub placement: std::sync::Mutex<Option<Placement>>,
@@ -782,6 +794,17 @@ impl Desktop for crate::demo::FakeHost {
         }
         let clip = self.desktop.clip.lock().unwrap().clone();
         Box::pin(async move { Ok(clip) })
+    }
+
+    fn write_clipboard_text_if(&self, text: String, allowed: ClipboardCheck) -> Pending<bool> {
+        let clipboard = self.desktop.written.clone();
+        Box::pin(async move {
+            let written = allowed().await?.is_some_and(|guard| guard());
+            if written {
+                clipboard.lock().unwrap().push(text);
+            }
+            Ok(written)
+        })
     }
 
     fn write_clipboard_text(&self, text: String) -> Pending<()> {

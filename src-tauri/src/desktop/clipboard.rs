@@ -48,14 +48,17 @@ pub fn read_attachment(_allow_attachment: bool) -> Result<Clip, String> {
 }
 
 /// Puts `text` on the clipboard, in place of what was there.
-pub fn write_text(text: &str) -> Result<(), String> {
+pub fn write_text_if(text: &str, approve: &dyn Fn() -> Option<luna_window::desktop::ClipboardGuard>) -> Result<bool, String> {
     #[cfg(windows)]
-    return win::write_text(text);
+    return win::write_text(text, approve);
     #[cfg(target_os = "macos")]
-    return mac::write_text(text);
+    return mac::write_text(text, approve);
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = text;
+        if !approve().is_some_and(|guard| guard()) {
+            return Ok(false);
+        }
         Err("no clipboard on this platform".into())
     }
 }
@@ -551,7 +554,7 @@ mod win {
         }
     }
 
-    pub fn write_text(text: &str) -> Result<(), String> {
+    pub fn write_text(text: &str, approve: &dyn Fn() -> Option<luna_window::desktop::ClipboardGuard>) -> Result<bool, String> {
         let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
         // Made and filled before the clipboard is touched: a failure here
         // leaves what is there as it was.
@@ -572,6 +575,12 @@ mod win {
             // SAFETY: not taken by the clipboard.
             let _ = unsafe { GlobalFree(Some(global)) };
         };
+        // The authorization can wait for GPUI. Never hold the clipboard
+        // open across that wait.
+        let Some(allowed) = approve() else {
+            free();
+            return Ok(false);
+        };
         let owner = match Owner::new() {
             Ok(owner) => owner,
             Err(e) => {
@@ -587,6 +596,12 @@ mod win {
                 return Err(e);
             }
         };
+        // Opening can retry. Authority must still hold when we replace the
+        // old contents.
+        if !allowed() {
+            free();
+            return Ok(false);
+        }
         // SAFETY: the clipboard is open on this thread, owned by `owner`.
         unsafe {
             if let Err(e) = EmptyClipboard() {
@@ -598,7 +613,7 @@ mod win {
                 return Err(e.to_string());
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -683,14 +698,19 @@ mod mac {
         }
     }
 
-    pub fn write_text(text: &str) -> Result<(), String> {
+    pub fn write_text(text: &str, approve: &dyn Fn() -> Option<luna_window::desktop::ClipboardGuard>) -> Result<bool, String> {
+        let text = NSString::from_str(text);
+        let Some(allowed) = approve() else { return Ok(false) };
         // SAFETY: as in `read`.
         #[allow(unused_unsafe)]
         unsafe {
             let pb = NSPasteboard::generalPasteboard();
+            if !allowed() {
+                return Ok(false);
+            }
             pb.clearContents();
-            if pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) {
-                Ok(())
+            if pb.setString_forType(&text, NSPasteboardTypeString) {
+                Ok(true)
             } else {
                 Err("the pasteboard refused the text".into())
             }
@@ -701,6 +721,11 @@ mod mac {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoked_osc_copy_leaves_the_clipboard_alone() {
+        assert_eq!(write_text_if("never published", &|| None), Ok(false));
+    }
 
     #[test]
     fn attachment_clipboard_counts_file_items_and_preserves_text_on_a_bad_list() {

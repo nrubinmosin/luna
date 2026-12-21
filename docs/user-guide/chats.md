@@ -422,6 +422,21 @@ movement. Files paste as quoted paths. In a Docker chat, Luna copies
 pictures and files into the environment before pasting their paths.
 See [The terminal](window.md#the-terminal) for transfer progress and limits.
 
+In a Docker chat, drag to select in the CLI's fullscreen view. If the CLI
+copies on selection, Luna puts up to 100,000 UTF-8 bytes on your clipboard.
+After a reported selection and before other input, you can also press
+**Ctrl+C** in Claude Code or **Ctrl+O** in Codex. Codex uses **Ctrl+O** to
+copy its latest reply. Keep the pane focused until the copy completes.
+
+Guest output can substitute the text during that brief copy window. The
+pane shows the character and line counts and a clipped first line of what
+reached the clipboard. Check the strip before pasting.
+
+For a long selection or when a CLI copy does not arrive, hold **Shift** while
+dragging to select in Luna's terminal, then press **Ctrl+C** (**Cmd+C** on
+macOS). In an environment, use this selection method for text you plan to
+paste into a shell so you can see exactly what you selected.
+
 ## Opening a file from a chat
 
 Hold **Ctrl** (**Cmd** on macOS) and point to a file path in the terminal.

@@ -44,6 +44,7 @@ mod attachment;
 mod keys;
 pub(crate) mod links;
 mod mouse;
+mod osc_copy;
 mod parser;
 pub mod paste;
 #[cfg(luna_test)]
@@ -54,7 +55,7 @@ pub mod bench;
 #[cfg(test)]
 mod tests;
 
-use crate::desktop::Clip;
+use crate::desktop::{Clip, ClipboardGuard, Pending};
 use crate::dto::LinkState;
 use crate::host::{Attachment, cmd};
 use crate::models::Models;
@@ -87,9 +88,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
-#[cfg(feature = "shots")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 actions!(terminal, [Copy, CopyOrInterrupt, Paste]);
@@ -269,6 +268,12 @@ struct Marked {
     selected: Range<usize>,
 }
 
+struct ReportedSelection {
+    start: (usize, usize),
+    multiple_click: bool,
+    dragged: bool,
+}
+
 pub struct TermPane {
     models: Models,
     spec: SessionSpec,
@@ -330,6 +335,11 @@ pub struct TermPane {
     pastes: u64,
     attachment: Option<attachment::Status>,
     selecting: bool,
+    /// Start cell of a left selection reported to the CLI, and whether it
+    /// grew into a drag or multiple click.
+    reported_selection: Option<ReportedSelection>,
+    cli_selection: bool,
+    copy_hint: Option<(String, Task<()>)>,
     /// Buttons pressed while the program reports the mouse, by
     /// `button_index`, so overlapping presses release the right one.
     pressed: [bool; 3],
@@ -393,10 +403,15 @@ impl TermPane {
             cx.subscribe(&models.core, |this, _, _: &crate::models::NewEpoch, cx| this.on_core(cx)),
             cx.on_focus_in(&focus, window, |this, _, cx| this.report_focus(true, cx)),
             cx.on_focus_out(&focus, window, |this, _, _, cx| this.report_focus(false, cx)),
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.cancel_osc_copy();
+                }
+            }),
         ];
         models.panes.borrow_mut().push(cx.weak_entity());
         let cli_installed = models.status.read(cx).clis().iter().find(|s| s.provider == Some(spec.provider)).map(|s| s.version.is_some());
-        let events = cx.spawn(async move |this, cx| pump(this, rx, cx).await);
+        let events = cx.spawn_in(window, async move |this, cx| pump(this, rx, cx).await);
         let (retry_tx, retry_rx) = futures::channel::mpsc::unbounded();
         cx.spawn(async move |this, cx| retry_sizes(this, retry_rx, cx).await).detach();
         let scope = login_scope.clone().unwrap_or_else(|| Attachment::capture(&models.host));
@@ -432,6 +447,9 @@ impl TermPane {
             pastes: 0,
             attachment: None,
             selecting: false,
+            reported_selection: None,
+            cli_selection: false,
+            copy_hint: None,
             pressed: [false; 3],
             last_cell: None,
             link_start_folder,
@@ -596,6 +614,7 @@ impl TermPane {
         if self.phase == Phase::Closing {
             return;
         }
+        self.cancel_osc_copy();
         let scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
         if !self.scope.same(&scope) || scope.ensure_current().is_err() {
             self.attachment_link_lost();
@@ -818,6 +837,7 @@ impl TermPane {
     /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on {
+            self.cancel_osc_copy();
             crate::diagnostics::keys::detach(self.parser.route());
         }
         self.shown = on;
@@ -1018,6 +1038,7 @@ impl TermPane {
     /// Its own spawn exited: said in the pane, and the chat rests
     /// (`Workspace::on_exit`).
     fn exited(&mut self, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         self.cancel_attachment("session-ended");
         self.io.set_live(false);
         self.attaching = None;
@@ -1065,10 +1086,11 @@ impl TermPane {
         cx.notify();
     }
 
-    fn on_msgs(&mut self, batch: Vec<UiMsg>, cx: &mut Context<Self>) {
+    fn on_msgs(&mut self, batch: Vec<UiMsg>, window: &Window, cx: &mut Context<Self>) {
         let (mut redraw, mut gap) = (false, false);
         for msg in batch {
             match msg {
+                UiMsg::Copy(permit, text) => self.copy_from_guest(permit, text, window, cx),
                 // Of this start's attach, and the session runs.
                 UiMsg::Gap(round) => gap |= round == self.round && matches!(self.phase, Phase::Live(_)),
                 UiMsg::Wake => {
@@ -1125,6 +1147,7 @@ impl TermPane {
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
     fn send_input(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
+        self.cancel_osc_copy();
         if !self.accepts_input(cx) {
             return false;
         }
@@ -1193,6 +1216,7 @@ impl TermPane {
     /// keys (docs/cli-compatibility.md, 2.1.325).
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
         if !focused {
+            self.cancel_osc_copy();
             crate::diagnostics::keys::detach(self.parser.route());
         }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
@@ -1214,9 +1238,9 @@ impl TermPane {
         ws.boards(cx).home_chat() == Some(&ws.place(&self.spec.id, cx))
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let _input = crate::diagnostics::keys::input_time(0);
-        if self.take_key(ev, cx) {
+        if self.take_key(ev, Some(window), cx) {
             cx.stop_propagation();
         }
     }
@@ -1226,7 +1250,7 @@ impl TermPane {
     /// all.
     pub(crate) fn forward_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
-        if !self.take_key(ev, cx)
+        if !self.take_key(ev, None, cx)
             && let Some(text) = ev.keystroke.key_char.as_deref().filter(|_| !ev.keystroke.modifiers.control)
         {
             self.send_input(text, true, cx);
@@ -1235,7 +1259,9 @@ impl TermPane {
 
     /// A key the terminal sends, sent: false for one it leaves to others
     /// (text, which comes through the IME, or one it has no encoding for).
-    fn take_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    fn take_key(&mut self, ev: &KeyDownEvent, window: Option<&Window>, cx: &mut Context<Self>) -> bool {
+        let selected = self.cli_selection && mouse::reporting(self.mode());
+        self.cancel_osc_copy();
         let ks = &ev.keystroke;
         if !ev.prefer_character_input && is_paste_key(ks) {
             if !ev.is_held || !self.scope.session_paths().is_guest() {
@@ -1275,7 +1301,22 @@ impl TermPane {
         if !self.queue.is_empty() {
             self.enqueue(Queued::Key(HeldKey::of(&key)), cx);
         } else if let Some(bytes) = keys::encode(&key, self.key_modes()) {
-            self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
+            let copy = selected
+                && !ev.is_held
+                && !ev.prefer_character_input
+                && mods == (Mods { ctrl: true, ..Mods::NONE })
+                && ks.key
+                    == match self.spec.provider {
+                        Provider::Claude => "c",
+                        Provider::Codex => "o",
+                    }
+                && window.is_some_and(|window| self.can_osc_copy(window, cx));
+            if copy {
+                self.parser.arm_copy();
+            }
+            if !self.type_in(&String::from_utf8_lossy(&bytes), true, cx) && copy {
+                self.cancel_osc_copy();
+            }
         }
         true
     }
@@ -1286,6 +1327,7 @@ impl TermPane {
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         if let Some(text) = self.selection() {
             self.write_clipboard(text, cx);
         }
@@ -1293,10 +1335,98 @@ impl TermPane {
 
     /// `text` onto the host's clipboard, off the window's thread.
     fn write_clipboard(&self, text: String, cx: &mut Context<Self>) {
+        self.parser.cancel_copy();
         let written = self.scope.write_clipboard_text(text);
         cx.background_spawn(async move {
             if let Err(e) = written.await {
                 log::warn!("copy: {e}");
+            }
+        })
+        .detach();
+    }
+
+    fn can_osc_copy(&self, window: &Window, cx: &App) -> bool {
+        self.shown
+            && self.login_scope.is_none()
+            && self.scope.session_paths().is_guest()
+            && window.is_window_active()
+            && self.focus.is_focused(window)
+            && self.accepts_input(cx)
+    }
+
+    fn cancel_osc_copy(&mut self) {
+        self.parser.cancel_copy();
+        self.reported_selection = None;
+        self.cli_selection = false;
+    }
+
+    fn copy_from_guest(&self, permit: osc_copy::Permit, text: String, window: &Window, cx: &mut Context<Self>) {
+        if !permit.valid_at(Instant::now()) || !self.can_osc_copy(window, cx) {
+            return;
+        }
+        // Focus-out notifications are delivered at draw time. The desktop
+        // worker obtains a short-lived focus observation before opening the
+        // clipboard. Publication itself must use a nonblocking guard.
+        let (check, mut checks) = futures::channel::mpsc::unbounded::<oneshot::Sender<Option<Instant>>>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(answer) = checks.next().await {
+                let allowed = cx
+                    .update(|window, cx| this.upgrade().filter(|pane| pane.read(cx).can_osc_copy(window, cx)).map(|_| Instant::now()))
+                    .ok()
+                    .flatten();
+                let _ = answer.send(allowed);
+            }
+        })
+        .detach();
+        let background = cx.background_executor().clone();
+        let scope = self.scope.clone();
+        #[cfg(windows)]
+        let hwnd = crate::desktop::hwnd(window).map(|hwnd| hwnd.0 as isize);
+        let allowed = Box::new(move || -> Pending<Option<ClipboardGuard>> {
+            if !permit.valid_at(Instant::now()) {
+                return Box::pin(async { Ok(None) });
+            }
+            let (answer, response) = oneshot::channel();
+            if check.unbounded_send(answer).is_err() {
+                return Box::pin(async { Ok(None) });
+            }
+            let timeout = Box::pin(background.timer(permit.remaining()));
+            let permit = permit.clone();
+            let scope = scope.clone();
+            Box::pin(async move {
+                let Either::Left((Ok(Some(observed)), _)) = futures::future::select(response, timeout).await else { return Ok(None) };
+                if scope.ensure_current().is_err() {
+                    return Ok(None);
+                }
+                let guard: ClipboardGuard = Box::new(move || {
+                    #[cfg(windows)]
+                    if hwnd.is_some_and(|hwnd| {
+                        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+                        // SAFETY: this reads the current HWND without changing focus.
+                        (unsafe { GetForegroundWindow() }).0 as isize != hwnd
+                    }) {
+                        return false;
+                    }
+                    permit.can_publish(observed, Instant::now())
+                });
+                Ok(guard().then_some(guard))
+            })
+        });
+        let summary = osc_copy::summary(&text);
+        let written = self.models.host.write_clipboard_text_if(text, allowed);
+        cx.spawn(async move |this, cx| {
+            if written.await == Ok(true) {
+                let _ = this.update(cx, |pane, cx| {
+                    let dismiss = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(4)).await;
+                        let _ = this.update(cx, |pane, cx| {
+                            pane.copy_hint = None;
+                            cx.notify();
+                        });
+                    });
+                    pane.copy_hint = Some((summary, dismiss));
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -1309,6 +1439,7 @@ impl TermPane {
             cx.propagate();
             return;
         };
+        self.cancel_osc_copy();
         self.write_clipboard(text, cx);
         self.parser.term.lock().selection = None;
         cx.notify();
@@ -1323,6 +1454,7 @@ impl TermPane {
     }
 
     fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         if !self.accepts_input(cx) {
             return;
         }
@@ -1397,6 +1529,7 @@ impl TermPane {
             Queued::Attachment(Some(_)) => self.io.takes_input(),
             _ => true,
         }) {
+            self.cancel_osc_copy();
             match self.queue.pop_front() {
                 Some(Queued::Paste { clip: Some(Some(clip)), guest_busy, .. }) => match (clip, guest_busy) {
                     (Clip::Files(paths), Some(busy)) => {
@@ -1450,6 +1583,7 @@ impl TermPane {
     /// Files dropped: their paths, quoted, as a paste, after any paste still
     /// reading the clipboard.
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         let target = self.models.host.session_paths();
         if target.is_guest() {
             self.start_attachment(attachment::Source::Files(paths.to_vec()), false, cx);
@@ -1540,13 +1674,12 @@ impl TermPane {
         self.link_preview_scroll.as_ref().filter(|(scrolled, _)| scrolled == link).map_or(0, |(_, offset)| *offset)
     }
 
-    fn report(&mut self, button: mouse::Button, action: mouse::Action, mods: Mods, col: usize, row: usize) {
-        if let Some(text) = mouse::encode(self.mode(), button, action, mods, col, row) {
-            self.io.write(&text);
-        }
+    fn report(&self, button: mouse::Button, action: mouse::Action, mods: Mods, col: usize, row: usize) -> bool {
+        mouse::encode(self.mode(), button, action, mods, col, row).is_some_and(|text| self.io.write(&text))
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         self.focus(window, cx);
         if ev.button == MouseButton::Left
             && let Some(link) = self.file_at(ev.position, ev.modifiers)
@@ -1560,7 +1693,11 @@ impl TermPane {
         // Shift bypasses the program's mouse mode, for selecting.
         if mouse::reporting(self.mode()) && !ev.modifiers.shift {
             let Some((i, button)) = button_index(ev.button) else { return };
-            self.report(button, mouse::Action::Press, mods, col, row);
+            let sent = self.report(button, mouse::Action::Press, mods, col, row);
+            if button == mouse::Button::Left && self.scope.session_paths().is_guest() {
+                self.reported_selection =
+                    sent.then_some(ReportedSelection { start: (col, row), multiple_click: ev.click_count > 1, dragged: false });
+            }
             self.pressed[i] = true;
             self.last_cell = Some((col, row));
             return;
@@ -1590,7 +1727,15 @@ impl TermPane {
                 .find_map(|(b, down)| down.then_some(b));
             if self.last_cell != Some((col, row)) && mouse::wants(mode, mouse::Action::Motion, held.is_some()) {
                 let button = held.unwrap_or(mouse::Button::None);
-                self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row);
+                if self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row) {
+                    if button == mouse::Button::Left
+                        && let Some(selection) = self.reported_selection.as_mut()
+                    {
+                        selection.dragged = selection.start != (col, row);
+                    } else if self.cli_selection {
+                        self.cancel_osc_copy();
+                    }
+                }
                 self.last_cell = Some((col, row));
             }
             return;
@@ -1621,7 +1766,25 @@ impl TermPane {
             // turned off since the press: encode drops what was not asked for.)
             let cell = self.cell_at(ev.position).map(|(col, row, _)| (col, row)).or(self.last_cell);
             if let Some((col, row)) = cell {
-                self.report(button, mouse::Action::Release, mods_of(&ev.modifiers), col, row);
+                let copy = button == mouse::Button::Left
+                    && self
+                        .reported_selection
+                        .take()
+                        .is_some_and(|selection| selection.multiple_click || (selection.dragged && selection.start != (col, row)))
+                    && !ev.modifiers.shift
+                    && mouse::reporting(self.mode())
+                    && self.can_osc_copy(window, cx);
+                if copy {
+                    self.parser.arm_copy();
+                }
+                let sent = self.report(button, mouse::Action::Release, mods_of(&ev.modifiers), col, row);
+                if copy {
+                    if sent {
+                        self.cli_selection = true;
+                    } else {
+                        self.cancel_osc_copy();
+                    }
+                }
             }
             return;
         }
@@ -1640,6 +1803,7 @@ impl TermPane {
     }
 
     fn scroll_wheel(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         let g = self.geom.get();
         if g.line_h <= px(0.) {
             return;
@@ -1726,7 +1890,7 @@ impl TermPane {
 /// The parser's messages to the pane, `UI_BATCH` at most in one update of
 /// it; after a full one the rest of the window's thread (input, frames)
 /// runs before the next.
-async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>, cx: &mut gpui::AsyncApp) {
+async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>, cx: &mut gpui::AsyncWindowContext) {
     while let Some(first) = rx.next().await {
         let mut batch = vec![first];
         while batch.len() < UI_BATCH
@@ -1735,7 +1899,7 @@ async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>
             batch.push(more);
         }
         let full = batch.len() >= UI_BATCH;
-        if this.update(cx, |view, cx| view.on_msgs(batch, cx)).is_err() {
+        if !matches!(cx.update(|window, cx| this.update(cx, |view, cx| view.on_msgs(batch, window, cx))), Ok(Ok(()))) {
             break;
         }
         if full {
@@ -1830,22 +1994,24 @@ impl Render for TermPane {
         let shell = self.models.shell.read(cx).palette();
         let palette = self.palette(cx);
         let attachment = self.attachment_strip(cx);
-        let strip = self.waiting(cx).map(|said| {
-            div()
-                .id("term-waiting")
-                .selector(|| "term-waiting".into())
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .px(u(8.))
-                .py(u(2.))
-                .bg(shell.info)
-                .text_color(shell.on_status)
-                .border_b_1()
-                .border_color(shell.frame)
-                .child(SharedString::from(said))
-        });
+        let strip =
+            self.waiting(cx).map(str::to_owned).or_else(|| self.copy_hint.as_ref().map(|(summary, _)| summary.clone())).map(|said| {
+                div()
+                    .id("term-waiting")
+                    .selector(|| "term-waiting".into())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .px(u(8.))
+                    .py(u(2.))
+                    .truncate()
+                    .bg(shell.info)
+                    .text_color(shell.on_status)
+                    .border_b_1()
+                    .border_color(shell.frame)
+                    .child(SharedString::from(said))
+            });
         // Waiting for the CLI's first download, or told it failed, with Retry.
         let for_cli = self.cli_wait(cx).map(|(said, failed)| {
             let retry = failed.then(|| {
