@@ -215,6 +215,7 @@ impl SystemText {
     /// What it is, as the page says it.
     pub fn what(&self) -> &'static str {
         match self.name.as_str() {
+            "environment" => "For sessions in Docker environments only.",
             "role-lead" => {
                 "What a lead (a helper started with Luna's tools, able to start helpers of its own) is told of its role, read as an instructions file of its own at every turn."
             }

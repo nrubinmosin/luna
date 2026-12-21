@@ -174,12 +174,18 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
 ## Role layers
 
 What a session is told of its role (ADR-0026, `library/role.rs`), after its
-account's file, in this order: Luna's default for its role (the system texts
-`role-lead`, `role-helper`; a chat has none, `role_text_name`), the library's
-entries for its role (`role_entries`), then its constraints (agents/spawn
-`Constraint`), each under a heading of its own (`compose_layers`). A chat
-with no entries for chats needs no role layer file,
-`--append-system-prompt-file`, or `-c developer_instructions`.
+account's file, goes under these headings in order.
+
+1. In a Docker guest, the `environment` system text and the
+   [environment facts](docker-environments.md#session-environment-facts).
+   Even an empty override leaves the facts in place.
+2. The system text `role-lead` or `role-helper`, when the role has one.
+3. The library's entries for its role (`role_entries`).
+4. Its constraints (agents/spawn `Constraint`).
+
+A chat on This PC with no entries for chats needs no session layers. All
+Docker chats use the same path for the environment layer, including quick
+chats and resumed conversations.
 
 - **Claude Code:** written at every start and every helper turn to
   `hooks/<id>/CLAUDE.md` (owner-only, `secret::write_private`,
@@ -231,11 +237,10 @@ with no entries for chats needs no role layer file,
   for the pointer, or the file will not write. The overview marks every entry given
   per session that could not be given at all, for some role on some Codex
   account (`codex_overflows`, shown as the entry's problem). Codex sends
-  the value at a thread's start and after a compaction; `codex resume` and
-  a helper's `thread/resume` rebuild the context from the rollout, so a changed
-  value reaches a running thread only then. A helper's `codex app-server` takes
-  them in its thread's request, which has no command line to fit: whole, never
-  spilled.
+  the value at a thread's start and after a compaction. `codex resume` and
+  a helper's `thread/resume` rebuild context from the rollout and can retain
+  its previous developer message until compaction. A helper's `codex app-server`
+  gets the full layers in its thread request, outside the command-line budget.
 - The system texts are read before the background lock (`background/run.rs`
   `spawn_turn`, `role_texts`): reading an override reads a file of the
   person's, which nothing under that lock should wait on.

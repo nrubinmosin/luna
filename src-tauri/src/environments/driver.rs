@@ -312,7 +312,7 @@ impl Driver {
         Ok(Entry {
             migration: None,
             sidecar: Some(super::store::Sidecar::new()),
-            extra: Default::default(),
+            extra: super::seed::environment_capability(&core_hash),
             record,
             image_id,
             core_hash,
@@ -435,7 +435,7 @@ impl Driver {
         engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
         // A crash before readiness can still leave an inspectable core.
         e.control = true;
-        e.seed_version = super::seed::VERSION;
+        super::seed::record_environment_seed(&mut e);
         checkpoint(&mut store, &e)?;
         interrupt("after-exe-install")?;
         update::verify_hash(engine, &e)?;
@@ -1123,7 +1123,7 @@ impl<'a> Engine<'a> {
             (String::new(), Vec::new())
         } else {
             seed_supported(e)?;
-            super::seed::Envelope::frame(&e.record.id).map_err(|why| why.message())?
+            super::seed::Envelope::frame(e, &crate::paths::data_dir()).map_err(|why| why.message())?
         };
         let hello = Hello {
             proto: ipc::PROTO,
@@ -1135,9 +1135,11 @@ impl<'a> Engine<'a> {
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
         let mut args = relay_args(id, &exe).to_vec();
+        let name = format!("{}={}", super::facts::NAME_ENV, e.record.name.as_str());
         if probe {
             args[6] = "relay-check";
         } else {
+            args.splice(4..4, ["--env", name.as_str()]);
             args.push(&start_id);
         }
         self.check_current()?;
@@ -1167,7 +1169,7 @@ impl<'a> Engine<'a> {
 
 fn seed_supported(e: &Entry) -> Result<(), String> {
     e.require_current()?;
-    if e.seed_version != super::seed::VERSION {
+    if !super::seed::supported(e.seed_version) {
         return Err(super::seed::Failure::Refresh.message().into());
     }
     Ok(())
@@ -1805,7 +1807,8 @@ mod tests {
             ["exec", "-u", "agent", _, _, "inspect"] => {
                 Ok(if state.load(Ordering::SeqCst) == 2 { b"lost\n".to_vec() } else { b"idle\n".to_vec() })
             }
-            ["exec", "-i", "-u", "agent", _, _, "relay-seeded", start] => {
+            ["exec", "-i", "-u", "agent", "--env", name, _, _, "relay-seeded", start] => {
+                assert_eq!(*name, format!("LUNA_ENVIRONMENT_NAME={}", fixture.record.name.as_str()));
                 assert_eq!(start.len(), 32);
                 match launches.fetch_add(1, Ordering::SeqCst) {
                     0 => Err(crate::environments::seed::Failure::Apply.message().into()),

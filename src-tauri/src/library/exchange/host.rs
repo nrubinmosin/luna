@@ -927,7 +927,7 @@ pub(super) fn changed() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(crate) fn outbound(target: &str, cursor: &mut Cursor) -> Result<Vec<u8>> {
+pub(crate) fn outbound(target: &str, cursor: &mut Cursor, environment_text: bool) -> Result<Vec<u8>> {
     if target == LOCAL {
         return Err(INVALID.into());
     }
@@ -943,7 +943,7 @@ pub(crate) fn outbound(target: &str, cursor: &mut Cursor) -> Result<Vec<u8>> {
             || cursor.generation != generation
             || !offer.decisions.is_empty()
         {
-            let manifest = source(dirs)?.1;
+            let manifest = source(dirs)?.1.for_peer(environment_text);
             cursor.skipped = manifest.skipped.iter().cloned().collect();
             let revision = manifest.revision();
             if revision != cursor.revision || !offer.decisions.is_empty() {

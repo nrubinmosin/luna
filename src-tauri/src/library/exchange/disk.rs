@@ -52,7 +52,7 @@ impl Vault {
     pub fn for_export(data: &Dir) -> Result<Option<Self>> {
         let Some(dir) = folder(data, "library-conflicts", false)? else { return Ok(None) };
         let vault = Self(dir);
-        if vault.get::<Option<WriteIntent>>(INTENT)?.is_some() {
+        if vault.has_intent()? {
             return Err(CHANGED.into());
         }
         Ok(Some(vault))
@@ -63,7 +63,7 @@ impl Vault {
     }
     pub fn prune(&self, live: &BTreeSet<&str>) -> Result<()> {
         // Never sweep the two copies needed to finish an interrupted move.
-        if self.get::<Option<WriteIntent>>(INTENT)?.is_some() {
+        if self.has_intent()? {
             return Ok(());
         }
         for (name, kind) in self.0.entries()? {
@@ -102,6 +102,11 @@ impl Vault {
             Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
         }
     }
+
+    fn has_intent(&self) -> Result<bool> {
+        Ok(self.get::<Option<WriteIntent>>(INTENT)?.is_some() || self.get::<Option<WriteIntent>>(ENVIRONMENT_INTENT)?.is_some())
+    }
+
     pub fn put(&self, key: &str, state: &impl Serialize) -> Result<()> {
         let bytes = serde_json::to_vec(state)?;
         if bytes.len() > MAX_WIRE {
@@ -811,6 +816,7 @@ struct WriteIntent {
     backup: String,
 }
 const INTENT: &str = "install.json";
+const ENVIRONMENT_INTENT: &str = "install-environment.json";
 
 pub(super) fn replace(
     dirs: &Dirs,
@@ -841,21 +847,25 @@ pub(super) fn replace(
         new: digest(value),
         backup: crate::secret::random_hex(16),
     };
-    vault.put(INTENT, &op)?;
-    finish(root, vault, op)
+    // Older builds can recover the shared intent without knowing this item.
+    let intent = if key == ENVIRONMENT_TEXT_KEY { ENVIRONMENT_INTENT } else { INTENT };
+    vault.put(intent, &op)?;
+    finish(root, vault, intent, op)
 }
 
 pub(super) fn recover(dirs: &Dirs, root: &Dir, vault: &Vault) -> Result<()> {
-    if let Some(op) = vault.get::<Option<WriteIntent>>(INTENT)? {
-        if op.source != incarnation(dirs, root)? {
-            return Err(CHANGED.into());
+    for intent in [INTENT, ENVIRONMENT_INTENT] {
+        if let Some(op) = vault.get::<Option<WriteIntent>>(intent)? {
+            if op.source != incarnation(dirs, root)? || intent == ENVIRONMENT_INTENT && op.key != ENVIRONMENT_TEXT_KEY {
+                return Err(CHANGED.into());
+            }
+            finish(root, vault, intent, op)?;
         }
-        finish(root, vault, op)?;
     }
     Ok(())
 }
 
-fn finish(root: &Dir, vault: &Vault, op: WriteIntent) -> Result<()> {
+fn finish(root: &Dir, vault: &Vault, intent: &str, op: WriteIntent) -> Result<()> {
     let (kind, name) = item(&op.key)?;
     if !hex(&op.backup, 32) {
         return Err(INVALID.into());
@@ -895,7 +905,7 @@ fn finish(root: &Dir, vault: &Vault, op: WriteIntent) -> Result<()> {
             }
             sync(parent)?;
         }
-        vault.put(INTENT, &None::<WriteIntent>)
+        vault.put(intent, &None::<WriteIntent>)
     };
     // A rename has one intent for both names. Before the backup exists
     // even identical bytes (including a case-only move) are still at
@@ -948,7 +958,7 @@ fn finish(root: &Dir, vault: &Vault, op: WriteIntent) -> Result<()> {
     if digest(read_one(root, &op.key)?.as_ref()) != op.new {
         return Err(CHANGED.into());
     }
-    vault.put(INTENT, &None::<WriteIntent>)?;
+    vault.put(intent, &None::<WriteIntent>)?;
     // A hidden repository or temporary file is not part of the transfer.
     if keep_backup {
         return sync(parent);

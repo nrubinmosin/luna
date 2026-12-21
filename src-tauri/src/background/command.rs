@@ -1062,6 +1062,27 @@ mod tests {
     }
 
     #[test]
+    fn environment_leads_and_helpers_get_current_facts_on_both_clis() {
+        use crate::environments::facts::with_test_facts;
+        for provider in [Provider::Claude, Provider::Codex] {
+            for tools in [false, true] {
+                let id = format!("golden-bg-environment-{}-{tools}", provider.as_str());
+                let mut e = entry(provider);
+                e.spec.tools = tools;
+                let r = Redact::for_chat(&id);
+                let layers = |t: Turn| t.instructions.or(t.role).unwrap();
+                let local = layers(turn(&e, &id, &r));
+                assert!(!local.contains("# Environment facts"));
+                let first = with_test_facts("E:/first", || layers(turn(&e, &id, &r)));
+                assert!(first.starts_with("# Docker environment") && first.contains("E:/first"), "{first}");
+                e.session = Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".into());
+                let later = with_test_facts("E:/second", || layers(turn(&e, &id, &r)));
+                assert!(later.contains("E:/second") && !later.contains("E:/first"), "{later}");
+            }
+        }
+    }
+
+    #[test]
     fn delegate_auto_compaction_goes_to_every_start_and_resume_and_off_passes_nothing() {
         const WINDOW: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
         const LIMIT: &str = "model_auto_compact_token_limit";

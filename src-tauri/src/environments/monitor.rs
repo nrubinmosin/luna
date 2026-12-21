@@ -563,6 +563,13 @@ fn invalidate_observation(id: &EnvironmentId, maintenance: bool) {
     }
 }
 
+pub(super) fn facts_changed(id: &EnvironmentId) {
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)).filter(|target| target.report().connected) {
+        let _ = target.send(Command::Wake);
+    }
+}
+
 // Scoped to this coordinator process and immutable container receipt.
 // A replacement gets a first contact. A rollback to a seen container
 // retains its history even if the worker has been replaced.
@@ -775,6 +782,9 @@ fn poll(
     match link {
         Some(link) => {
             let status = link.status()?;
+            if !status.sealed {
+                link.environment_facts(entry)?;
+            }
             if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);

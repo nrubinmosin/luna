@@ -784,9 +784,8 @@ pub async fn ensure_claude_session(
         // A login session is no chat: no tools, so no notes either.
         let tools = tools.unwrap_or(false) && !login;
         let notes = tools.then(crate::agents::notes_dir).filter(|notes| std::fs::create_dir_all(notes).is_ok());
-        // Its role layers (library/role.rs): the library's instructions for
-        // its folder or for chats, nothing of Luna's. No constraints: a chat
-        // is the person's.
+        // The guest environment layer and the library's instructions for its
+        // folder or for chats. A chat has no role default or constraints.
         let role = (!login).then(|| crate::library::role_texts(crate::library::Role::Chat));
         let layers = role.as_ref().and_then(|t| crate::library::role_layers(t, &skills, &[]));
         // A chat is the person's: one whose layers will not write starts
@@ -1830,6 +1829,27 @@ mod tests {
         );
         assert_eq!(s.resume, None);
         let _ = std::fs::remove_dir_all(&account);
+    }
+
+    #[test]
+    fn environment_chats_get_current_facts_on_both_clis() {
+        use crate::environments::facts::with_test_facts;
+        const CLAUDE_ID: &str = "golden-claude-environment";
+        const CODEX_ID: &str = "golden-codex-environment";
+        let claude = || ClaudeAsk::chat().start(CLAUDE_ID, &Redact::for_chat(CLAUDE_ID));
+        let codex = || CodexAsk::chat().start(CODEX_ID, &Redact::for_chat(CODEX_ID));
+        assert!(claude().instructions.is_none());
+        assert!(codex().role.is_none());
+        for folder in ["E:/first", "E:/second"] {
+            with_test_facts(folder, || {
+                let start = claude();
+                assert!(start.args.windows(2).any(|pair| pair == claude_launch::FRESH_PROMPT));
+                let claude = start.instructions.unwrap();
+                let codex = codex().role.unwrap();
+                assert_eq!(claude.trim(), codex.trim());
+                assert!(claude.starts_with("# Docker environment") && claude.contains(folder), "{claude}");
+            });
+        }
     }
 
     #[test]

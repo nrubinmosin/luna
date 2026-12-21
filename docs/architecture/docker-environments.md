@@ -95,7 +95,7 @@ receipt revalidation and spawn.
 
 After OS peer verification, a dedicated opening frame selects the
 `guest-control` role. `environments/control.rs` checks the guest identity
-and negotiates versions 1 through 4 independently of the app release.
+and negotiates versions 1 through 5 independently of the app release.
 Version 1 retains status and maintenance across builds. Version 2
 negotiates power and Library support independently. Version 3 adds live
 settings. Version 4 adds `SealForStop` and lets it and `Stop` name a
@@ -133,6 +133,35 @@ before control support can use only its recorded maintenance contract's
 fixed stop verb during migration. A failed control handshake never
 selects that path. Unknown state holds the native core open
 ([lifetime rules](power-and-lifecycle.md)).
+
+### Session environment facts
+
+Control v5 sends `EnvironmentFacts` on the observer's first poll and when
+the snapshot changes. The observer reads the local registry for the
+inspected environment ID and sends its name and Host-read folders. A saved
+edit wakes the connected observer, which also checks at each live heartbeat.
+It sends an explicit unknown list if it cannot read the registry or that
+grant. The guest retains any last good list. Earlier peers continue using
+their negotiated operations. Absent environment text in a legacy manifest
+carries no deletion instruction. The newer guest keeps the environment
+item's sync metadata and install intent apart from the legacy Library
+journals so a rolled-back reader can sync other items without knowing this key.
+
+The extended seed applies the Library override and the facts before helper
+restoration and discovery. The registry still records seed version 4, with
+the extension's capability tied to the installed core hash in an extra
+field. An older host sends the original v4 envelope and a guest keeps
+installed environment text and cached facts. The seeded launch supplies the environment
+name as a fallback. The guest checks the ID, size, and connection order
+of each snapshot. It retains a private
+copy in `core/environment-facts.json` for starts while the host is away,
+including across a guest core restart. A missing or unreadable cache leaves
+the list unknown until the first successful delivery. Paths are
+quoted with one path per line. Drive-letter paths use forward slashes.
+Characters that require escaping are labeled as display only. The frame, path length and count
+are bounded, with a count of omitted folders. The rendered facts go to
+[Role layers](library.md#role-layers). The proxy authorizes operations
+against the host registry and does not consult the guest cache.
 
 ## Discovery and seeded starts
 
@@ -173,7 +202,7 @@ Refresh.
 Creation, Start, Prepare and discovery share the launch transaction.
 
 1. The native core projects the shared Luna settings into an envelope.
-   Seed v4 binds the coordinator, environment, random start ID, settings
+   The seed binds the coordinator, environment, random start ID, settings
    sequence and hash, and the required Library revision. It sends the
    envelope over stdin in chunks up to 64 KiB before the guest hello.
    Older seeds require Refresh.

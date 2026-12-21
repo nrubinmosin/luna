@@ -337,7 +337,8 @@ impl Fixture {
                     r.actions.push("start new".into());
                     Ok(vec![])
                 }
-                ["exec", "-i", "-u", "agent", NEW, _, "relay-check"] | ["exec", "-i", "-u", "agent", OLD | NEW, _, "relay-seeded", _] => {
+                ["exec", "-i", "-u", "agent", NEW, _, "relay-check"]
+                | ["exec", "-i", "-u", "agent", "--env", _, OLD | NEW, _, "relay-seeded", _] => {
                     let mut welcome = Welcome::of_this_process(0);
                     welcome.refused = None;
                     welcome.guest = Some(GuestIdentity::expected(old.record.id.clone().into()));
@@ -526,7 +527,8 @@ fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
         .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
         .unwrap();
     assert!(f.actions().iter().any(|a| a == "inspect stop"));
-    assert_eq!(f.saved().seed_version, crate::environments::seed::VERSION);
+    assert_eq!(f.saved().seed_version, seed::VERSION);
+    assert!(seed::environment_seed(&f.saved()));
     f.driver.prepare(&f.request.id, NEW, || Ok(())).unwrap();
 }
 

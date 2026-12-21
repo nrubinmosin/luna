@@ -307,6 +307,12 @@ Luna needs no extra grant for Claude Code helpers.
 
 ## Codex
 
+Codex 0.179.0 could not initialize its Linux bubblewrap sandbox under the
+default Docker environment profile. A read-only helper failed during thread
+open while loading `AGENTS.md`. The pinned image reproduced the namespace
+denial with `codex sandbox linux -- /usr/bin/true`, and the reported session
+worked with `danger-full-access`. [Luna issue #205](https://github.com/nrubinmosin/luna/issues/205)
+
 ### Flags and launch (all)
 
 | Observation | What Luna does |

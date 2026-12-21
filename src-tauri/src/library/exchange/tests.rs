@@ -11,10 +11,10 @@ fn snapshot(f: &Fixture) -> Manifest {
     source(&f.dirs).unwrap().1
 }
 fn deliver(f: &Fixture, manifest: Manifest, decisions: Vec<Ack>) -> Option<Return> {
-    guest::update(&f.dirs, &Offer { manifest: Some(manifest), decisions, ..Default::default() }).unwrap().edits.pop()
+    guest::update(&f.dirs, &Offer { manifest: Some(manifest), decisions, ..Default::default() }, true).unwrap().edits.pop()
 }
 fn guest_save(f: &Fixture) -> Return {
-    guest::update(&f.dirs, &Offer::default()).unwrap().edits.pop().unwrap()
+    guest::update(&f.dirs, &Offer::default(), true).unwrap().edits.pop().unwrap()
 }
 fn stage(q: &mut Queue, v: &Vault, edit: Return) -> String {
     let id = identity("target", &edit.op.id);
@@ -172,7 +172,7 @@ fn mcp_library_environment_caps_pending_before_the_first_exchange() {
     assert_eq!(pending.len(), SESSION_PENDING);
     assert_eq!(current.items.len(), SESSION_PENDING);
     let offer = Offer { manifest: Some(Manifest::empty()), ..Default::default() };
-    let receipt = guest::update(&guest.dirs, &offer).unwrap();
+    let receipt = guest::update(&guest.dirs, &offer, true).unwrap();
     assert_eq!(receipt.edits.len(), SESSION_PENDING);
     assert!(receipt.edits.iter().all(|edit| edit.op.attribution.as_ref().unwrap().reasons == [author()]));
 }
@@ -212,7 +212,7 @@ fn proposed_addition_cannot_be_paired_with_a_same_content_deletion() {
     fs::remove_dir_all(guest.dirs.skills().join("old")).unwrap();
     guest::propose(&guest.dirs, write("skills/new", None, "SKILL.md", &bytes), author()).unwrap();
 
-    let receipt = guest::update(&guest.dirs, &Offer::default()).unwrap();
+    let receipt = guest::update(&guest.dirs, &Offer::default(), true).unwrap();
     assert_eq!(receipt.edits.len(), 2);
     assert!(receipt.edits.iter().all(|edit| edit.op.from.is_none()));
     let vault = Vault::open(&pc.dirs).unwrap();
@@ -229,7 +229,8 @@ fn proposed_addition_cannot_be_paired_with_a_same_content_deletion() {
     let view = Queue::view(&queue.pending[&id], &snapshot(&pc));
     assert!(queue.decide(&pc.dirs, &vault, &id, &view, true).unwrap());
     let acks = queue.acks["target"].values().cloned().collect();
-    let receipt = guest::update(&guest.dirs, &Offer { manifest: Some(snapshot(&pc)), decisions: acks, ..Default::default() }).unwrap();
+    let receipt =
+        guest::update(&guest.dirs, &Offer { manifest: Some(snapshot(&pc)), decisions: acks, ..Default::default() }, true).unwrap();
     assert_eq!(receipt.edits.len(), 1);
     assert_eq!(receipt.edits[0].op.key, "skills/old");
     assert_eq!(fs::read_to_string(guest.dirs.skills().join("new/SKILL.md")).unwrap(), bytes);
@@ -276,6 +277,69 @@ fn guest_patch_keeps_local_files_and_reports_partial_writes() {
     assert!(deletion.bytes.is_none());
     assert!(skill.join("empty").is_dir());
     assert_eq!(fs::read_to_string(skill.join(".git/config")).unwrap(), "local metadata");
+}
+
+#[test]
+fn environment_text_is_only_offered_to_peers_that_recognize_it() {
+    let pc = fixture("environment-text");
+    let originals = pc.dirs.root.join(ENVIRONMENT_TEXT_KEY);
+    fs::create_dir_all(&originals).unwrap();
+    fs::write(originals.join("TEXT.md"), "Environment override").unwrap();
+    let manifest = snapshot(&pc);
+    assert!(manifest.clone().for_peer(true).items.contains_key(ENVIRONMENT_TEXT_KEY));
+    let legacy = manifest.for_peer(false);
+    assert!(!legacy.items.contains_key(ENVIRONMENT_TEXT_KEY));
+    assert!(!legacy.hashes.contains_key(ENVIRONMENT_TEXT_KEY));
+    legacy.validate().unwrap();
+}
+
+#[test]
+fn legacy_host_leaves_the_environment_override_and_still_syncs_other_items() {
+    let pc = fixture("legacy-environment-pc");
+    let guest = fixture("legacy-environment-guest");
+    let originals = pc.dirs.root.join(ENVIRONMENT_TEXT_KEY);
+    fs::create_dir_all(&originals).unwrap();
+    fs::write(originals.join("TEXT.md"), "Environment override").unwrap();
+    assert!(deliver(&guest, snapshot(&pc), vec![]).is_none());
+    pc.instructions("notes", "A legacy host can still edit this.");
+    let legacy = snapshot(&pc).for_peer(false);
+    let revision = legacy.revision();
+    let offer = Offer { manifest: Some(legacy), ..Default::default() };
+    let receipt = guest::update(&guest.dirs, &offer, false).unwrap();
+    assert_eq!(receipt.revision, revision);
+    let override_path = guest.dirs.root.join(ENVIRONMENT_TEXT_KEY).join("TEXT.md");
+    assert_eq!(fs::read_to_string(&override_path).unwrap(), "Environment override");
+    assert_eq!(fs::read_to_string(guest.dirs.instructions_file("notes")).unwrap(), "A legacy host can still edit this.");
+    fs::write(&override_path, "Environment edit").unwrap();
+    assert_eq!(guest_save(&guest).op.key, ENVIRONMENT_TEXT_KEY);
+    let receipt = guest::update(&guest.dirs, &offer, false).unwrap();
+    assert!(receipt.edits.is_empty());
+    assert_eq!(receipt.outstanding, 0);
+    assert_eq!(fs::read_to_string(&override_path).unwrap(), "Environment edit");
+    assert_eq!(guest_save(&guest).op.key, ENVIRONMENT_TEXT_KEY);
+}
+
+#[test]
+fn an_interrupted_environment_install_leaves_the_legacy_intent_free() {
+    let f = fixture("environment-install-intent");
+    let dir = f.dirs.root.join(ENVIRONMENT_TEXT_KEY);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("TEXT.md");
+    fs::write(&path, "Old environment text").unwrap();
+    let (root, previous) = source(&f.dirs).unwrap();
+    let vault = Vault::open(&f.dirs).unwrap();
+    let replacement = Content(BTreeMap::from([(String::new(), STANDARD.encode("New environment text"))]));
+    FAIL_PUBLISH.set(true);
+    let error = replace(&f.dirs, &root, &vault, ENVIRONMENT_TEXT_KEY, None, &previous.hashes[ENVIRONMENT_TEXT_KEY], Some(&replacement))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Injected publish failure");
+    assert!(!path.exists(), "publication failed after the previous text moved aside");
+    assert!(vault.get::<Option<Value>>("install.json").unwrap().is_none());
+    assert!(vault.get::<Option<Value>>("install-environment.json").unwrap().is_some());
+
+    recover(&f.dirs, &root, &vault).unwrap();
+    assert_eq!(snapshot(&f).items[ENVIRONMENT_TEXT_KEY], replacement);
+    assert!(vault.get::<Option<Value>>("install-environment.json").unwrap().is_none());
 }
 
 #[test]
@@ -1062,7 +1126,7 @@ fn accepting_a_move_edited_after_the_first_scan_keeps_the_destination() {
     assert!(host.items.contains_key("skills/b"));
     assert!(deliver(&g, host.clone(), q.acks["target"].values().cloned().collect()).is_none());
     assert_eq!(snapshot(&g).items, host.items);
-    assert!(guest::update(&g.dirs, &Offer::default()).unwrap().edits.is_empty());
+    assert!(guest::update(&g.dirs, &Offer::default(), true).unwrap().edits.is_empty());
 }
 
 #[test]
@@ -1078,7 +1142,7 @@ fn excluded_host_skill_does_not_hide_other_reviews() {
     for name in ["big", "other"] {
         g.skill(name, "edited");
     }
-    for edit in guest::update(&g.dirs, &Offer::default()).unwrap().edits {
+    for edit in guest::update(&g.dirs, &Offer::default(), true).unwrap().edits {
         stage(&mut q, &v, edit);
     }
     v.put(JOURNAL, &q).unwrap();

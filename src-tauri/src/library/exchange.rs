@@ -31,6 +31,7 @@ const PAGE: usize = 128;
 const MAX_FILES: usize = 4096;
 const MAX_PATH: usize = 768;
 const SESSION_PENDING: usize = 8;
+const ENVIRONMENT_TEXT_KEY: &str = "system/environment";
 const SESSION_LIMIT: &str =
     "This session already has 8 Library proposals awaiting review. Wait for a decision or revise one of those proposals.";
 
@@ -220,6 +221,15 @@ pub(crate) struct Manifest {
     skipped: BTreeSet<String>,
 }
 impl Manifest {
+    fn for_peer(mut self, environment_text: bool) -> Self {
+        if !environment_text {
+            self.hashes.remove(ENVIRONMENT_TEXT_KEY);
+            self.items.remove(ENVIRONMENT_TEXT_KEY);
+            self.skipped.remove(ENVIRONMENT_TEXT_KEY);
+        }
+        self
+    }
+
     fn from_items(source: String, items: BTreeMap<String, Content>) -> Self {
         let hashes = items.iter().map(|(k, c)| (k.clone(), hash(c))).collect();
         Self { source, hashes, items, skipped: Default::default() }
@@ -370,9 +380,17 @@ struct ExportPage {
     edits: Vec<Return>,
 }
 
-pub(crate) fn snapshot() -> std::result::Result<Manifest, String> {
+pub(crate) fn snapshot(environment_text: bool) -> std::result::Result<Manifest, String> {
     let _guard = super::lock()?;
-    source(&Dirs::current()).map(|(_, m)| m).map_err(|e| format!("Cannot verify the Library source. {e}"))
+    source(&Dirs::current())
+        .map(|(_, manifest)| {
+            let mut manifest = manifest.for_peer(environment_text);
+            if !environment_text {
+                manifest.skipped.insert(ENVIRONMENT_TEXT_KEY.into());
+            }
+            manifest
+        })
+        .map_err(|e| format!("Cannot verify the Library source. {e}"))
 }
 
 // Turn trackers and the pane manager hold their own locks. Coalesce

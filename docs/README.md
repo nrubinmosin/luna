@@ -91,6 +91,7 @@
 | [0039](adr/0039-docker-environments.md) | Run sessions in Docker environments, each with a Luna core inside | Proposed, amended by 0040 |
 | [0040](adr/0040-one-window-for-all-targets.md) | Connect one window to This PC and all running environments | Proposed |
 | [0044](adr/0044-the-cli-says-what-holds-the-pc.md) | Only what a session's CLI says it runs holds the PC, never its processes | Accepted |
+| [0045](adr/0045-environment-facts-and-library-rules.md) | Luna describes the environment and the library provides rules | Accepted |
 
 New decisions start from the [template](adr/0000-template.md).
 

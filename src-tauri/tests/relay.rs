@@ -109,6 +109,10 @@ impl Guest {
     }
 
     fn connection(&self, gated: bool) -> Relay {
+        self.connection_with_seed(gated, seed())
+    }
+
+    fn connection_with_seed(&self, gated: bool, mut envelope: Value) -> Relay {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let id = format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let mut cmd = self.command(&self.dir.join("luna"));
@@ -124,7 +128,6 @@ impl Guest {
         }
         let mut relay = Relay::new(cmd);
         if self.volume.is_some() {
-            let mut envelope = seed();
             envelope["startId"] = json!(id);
             relay.frame(9, envelope);
         }
@@ -811,7 +814,30 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
         assert!(!log.contains("starting luna core") && !log.contains("verified guest settings"));
         assert_eq!(fs::read_to_string(&settings).unwrap(), persisted.to_string());
     }
-    let mut relay = guest.connection(false);
+    // The first chat can launch as soon as discovery appears. Its facts and
+    // override must already be seeded, before any control link has connected.
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let mut envelope = seed();
+    let facts = |folder: &str| {
+        json!({
+            "id": envelope["environment"], "name": "cold-start", "host_read": {"folders": [folder], "omitted": 0}
+        })
+    };
+    let core = guest.dir.join("core");
+    fs::create_dir_all(&core).unwrap();
+    guest.own(&core, 0o700);
+    let cache = core.join("environment-facts.json");
+    fs::write(&cache, facts("E:/stale").to_string()).unwrap();
+    guest.own(&cache, 0o600);
+    envelope["facts"] = facts("E:/fresh");
+    let key = "system/environment";
+    let content = json!({"": STANDARD.encode("Seeded environment override.")});
+    let hash = |value: &Value| format!("{:x}", Sha256::digest(serde_json::to_vec(value).unwrap()));
+    envelope["library"]["hashes"][key] = json!(hash(&content));
+    envelope["library"]["items"][key] = content;
+    envelope["snapshot"]["desired"]["library"] = json!(hash(&json!([envelope["library"]["source"], envelope["library"]["hashes"], []])));
+    let mut relay = guest.connection_with_seed(false, envelope);
     relay.hello();
     assert!(relay.response(1)["refused"].is_null());
     let log = fs::read_to_string(guest.dir.join("luna.log")).unwrap();
@@ -874,6 +900,7 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
     relay.response(26);
     let role = fs::read_to_string(guest.dir.join("hooks/guest-library/CLAUDE.md")).unwrap();
     assert!(role.contains("Edited guest marker") && !role.contains("Outside marker"), "{role}");
+    assert!(role.contains("Seeded environment override.") && role.contains("E:/fresh") && !role.contains("E:/stale"), "{role}");
     assert_eq!(fs::read_to_string(foreign.join("notes.md")).unwrap(), "Outside marker");
     assert_eq!(fs::read_to_string(instructions.join("notes.md")).unwrap(), "Edited guest marker");
     assert_eq!(

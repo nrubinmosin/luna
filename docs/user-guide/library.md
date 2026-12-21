@@ -211,20 +211,21 @@ Beside its account's instructions file, every session Luna starts is told of
 its role in layers of its own, at the level of an instructions file, which
 outweighs a note on a prompt and survives a compaction:
 
-1. what Luna says of its role, a [system text](#system-texts) you may change,
+1. In a Docker environment, the [environment system text](#system-texts)
+   and the facts Luna supplies about that environment.
+2. what Luna says of its role, a [system text](#system-texts) you may change,
    for a lead or a helper only: that its task comes from another agent, to answer it in the language and
    form the task asks for, to stop background work nothing needs, to keep
    caveats beside their claims, to send nothing outward and to change nothing
    machine-wide unless the task says so; a lead also that it owns what its
    helpers report;
-2. the library's instructions for its role, in name order;
-3. its **constraints**: what the agents above it asked of every session under
+3. the library's instructions for its role, in name order;
+4. its **constraints**: what the agents above it asked of every session under
    them when they spawned it, word for word ([agents](agents.md#spawning-options)).
 
-A chat of yours gets no role text and no constraints: what shapes it is your
-library alone (the instructions and skills written for chats)
-and the **Luna tools** box. A chat the library gives nothing per session is
-started with no layers at all.
+Role defaults and constraints apply to leads and helpers. A chat on
+**This PC** starts without session layers when it has no additional
+instructions for chats.
 
 Claude Code reads them from a file of Luna's, written again at every start and
 every turn of a helper: a lead or a helper as the `CLAUDE.md` of a folder of
@@ -240,7 +241,8 @@ in its data folder (`role-layers/`) and `developer_instructions` tells the
 session to read it first and again after a compaction; the session's applied
 list names the file. A Codex chat whose config's own `developer_instructions`
 leave no room even for that pointer starts without the layers, and its panel
-says so; a lead or helper is not started. The Library window marks each
+says so. Codex leads and helpers receive the full text in the thread request.
+The Library window marks each
 instructions file that could not be given to some Codex account for that
 reason. The same goes for a Claude Code session whose file Luna
 cannot write (a locked file, a full disk): a chat starts without its layers and
@@ -390,6 +392,17 @@ owned. With a new ledger, Luna can adopt copies that match the library.
 Some texts in the library are no entries of yours to lay out but Luna's own,
 which you may override, each with one file for every session it is served to:
 
+- **`environment`** is for Docker environments only. Luna adds it to chats
+  (including quick chats), leads, and helpers on either provider. To replace the
+  built-in text, save plain Markdown up to 8 KB in
+  `system/environment/TEXT.md`. Luna adds the environment name and the
+  **Host-read folders** list from **Settings → Environments** separately.
+  An empty override leaves those facts in place. Luna keeps the last list
+  it received while This PC is disconnected or cannot read the grants.
+  If there is no known list,
+  the session starts with a note to check Settings. Long lists show how many
+  paths were omitted. The paths supplied to a CLI can become part of its
+  conversation context.
 - **`role-lead`**, **`role-helper`**: what a lead and a helper are told of
   their role ([above](#what-a-session-is-told-of-its-role)). Your override is
   `system/<name>/TEXT.md`, plain Markdown with no front matter, at most 8 KB;
@@ -412,11 +425,16 @@ which you may override, each with one file for every session it is served to:
   else your `note-lead` one, and the other goes into the backups. Only a
   folder with a `TEXT.md` counts as an override: one without is left as it is.
 
-What stays Luna's own and is not a text you can change: its tools' schemas and
-refusals, the facts of its guide, the tag a note opens on.
+After a Host-read edit reaches the guest over its regular control connection,
+Claude Code chats get the new list on their next Luna start or resume, and
+leads and helpers get it on their next turn. Luna passes the new list to
+Codex on each chat launch and in each lead or helper thread request. A fresh
+Codex thread uses it immediately. On resume, Codex can retain the previous
+developer message from the conversation until it rebuilds context after
+compaction. Docker checks the current authorization on This PC independently.
 
 The **System texts** tab lists each text and shows which version serves now.
-Each text serves the same roles across all accounts and folders. The tab
+The tab
 offers **Compare with Luna's** and **Back to Luna's...** for overrides, and
 the editor checks each text against the rules for its kind.
 

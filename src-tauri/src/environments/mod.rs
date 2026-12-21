@@ -5,6 +5,7 @@ pub(crate) mod artifact;
 pub(crate) mod control;
 pub(crate) mod coordinator;
 pub(crate) mod driver;
+pub(crate) mod facts;
 pub(crate) mod guard;
 #[cfg(windows)]
 mod host_read;

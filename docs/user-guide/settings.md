@@ -131,6 +131,13 @@ helpers, and pending removals finish first. An update does not close them
 for you. If an interruption leaves **Update needs recovery** on the row,
 choose **Recover** before attaching again.
 
+After rolling back Luna on **This PC**, **Refresh** in **Settings →
+Environments** can install the matching guest core while keeping the
+environment's volumes. Use it if the row reports a core mismatch or if
+an environment created with the development startup seed version 5 asks
+for Update or Refresh when started. Choose **Update** if the row offers
+it for a newer image.
+
 If an image check reports another operation in progress while Luna is
 creating or updating a different environment, wait for that operation to
 finish and check again. Luna can save a new image offer once the other

@@ -1177,6 +1177,25 @@ An older guest process runs as the same user as its inspector and can change
 the inspected executable between verification and execution, just as it can
 impersonate its own guest core.
 
+Control v5 sends advisory launch facts from the verified target's host
+registry row. A capability tied to the installed core hash selects the
+extended seed, which supplies the same facts before startup restores
+sessions. Only that ID, name and a bounded Host-read list cross for the
+facts block. The version gates preserve older peers. The receiving guest checks
+the ID and connection order before replacing its bounded private cache,
+`core/environment-facts.json`. Reads validate the cached ID and reject links
+and non-private files. The cache and its display do not participate in
+Docker policy. B4 sends the data as part of Claude Code's role-layer file
+or Codex's encoded config, spill file, or thread request. Escaped paths
+occupy quoted data lines and are labeled as data. Names that require
+escaping are marked as display only. No path is used as a command, opened by this
+feature, or included in launch receipts. B5 uses the existing checked
+system-text override mechanism. The MCP authorization matrix is unchanged.
+A same-UID guest process can misstate its own facts. A disconnected guest
+can have old advisory data, and a CLI can retain the text in its context
+or transcripts. Tests cover wrong IDs, old connections, bounded and
+escaped paths and version negotiation.
+
 ### B11. Native core to Docker proxy sidecar
 
 | STRIDE | Threat | Status |

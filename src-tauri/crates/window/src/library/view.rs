@@ -1637,7 +1637,15 @@ impl LibraryPanel {
                     .items_center()
                     .gap(u(6.))
                     .child(self.short_text("lib-system-name", s.name.clone(), None, p).font_weight(FontWeight::BOLD))
-                    .child(ui::badge(p, None, if s.kind == "note" { "Note" } else { "Role text" }))
+                    .child(ui::badge(
+                        p,
+                        None,
+                        match s.name.as_str() {
+                            "environment" => "Environment text",
+                            "note" => "Note",
+                            _ => "Role text",
+                        },
+                    ))
                     .child(ui::button(
                         "lib-compare",
                         p,

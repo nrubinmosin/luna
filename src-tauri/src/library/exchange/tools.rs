@@ -54,6 +54,7 @@ fn list_at(dirs: &Dirs) -> Result<Value> {
                 "skill" => super::super::skill_audience(&settings, name).roles(),
                 "instructions" => super::super::instructions_audience(&settings, name).roles(),
                 "system" => match name {
+                    system::ENVIRONMENT => crate::settings::Role::ALL.to_vec(),
                     system::ROLE_LEAD => vec![crate::settings::Role::Lead],
                     system::ROLE_HELPER => vec![crate::settings::Role::Helper],
                     _ => vec![crate::settings::Role::Lead, crate::settings::Role::Helper],
