@@ -224,6 +224,8 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-targets", "newchat-target-2", "newchat"),
     popup("dialog-new-chat-starting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-connecting", "newchat-cancel", "newchat"),
+    popup("dialog-new-chat-environment-one-folder", "newchat-folder-0", "newchat"),
+    popup("dialog-new-chat-environment-no-folders", "newchat-browse", "newchat"),
     popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
     popup("dialog-new-chat-guest-folder-create", "guest-folder-create", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
@@ -655,13 +657,56 @@ fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut Tes
     for at in SIZES {
         let (_view, vcx) = open(cx, &scene, at);
         let window = size(px(at.0), px(at.1));
-        for id in ["lib-inbox", "lib-inbox-close", "lib-reject", "lib-accept"] {
+        for id in ["lib-inbox", "lib-inbox-close", "lib-reject", "lib-accept", "lib-edit-sources", "lib-source-details"] {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
             assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
             assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
         }
+        let diff = vcx.debug_bounds("lib-diff-text").expect("diff");
+        let footer = vcx.debug_bounds("lib-accept").expect("footer");
+        assert!(diff.top() + px(42.) <= footer.top(), "first diff lines clipped at {at:?}");
+        assert!(vcx.debug_bounds("lib-edit-reasons").is_none());
+        let toggle = vcx.debug_bounds("lib-source-details").unwrap().center();
+        vcx.simulate_click(toggle, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("lib-edit-sources").is_some());
+        assert!(vcx.debug_bounds("lib-edit-reasons").is_some());
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn pane_menus_show_every_row_at_the_default_window_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for scene in
+        demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && matches!(s.name, "pane-menu-bottom" | "pane-menu-narrow-left"))
+    {
+        for at in [SIZES[0], (1000., 620., 1.)] {
+            let (_, vcx) = open(cx, &scene, at);
+            let last = if scene.name == "pane-menu-bottom" { "menu-swap-4" } else { "menu-swap-2" };
+            for id in ["menu-ctx", "menu-copy-luna-id", "menu-delete", last] {
+                let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing"));
+                assert_eq!(misfit(b, clips::of(id), size(px(at.0), px(at.1))), None, "{} {id} at {at:?}", scene.name);
+            }
+            vcx.update(|window, _| window.remove_window());
+            vcx.run_until_parked();
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_new_folder_form_opens_in_view_at_the_smallest_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene =
+        demo::scenes().into_iter().find(|s| s.name == "dialog-new-chat-guest-folder-create" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    for id in ["guest-folder-name", "guest-folder-create", "guest-folder-cancel"] {
+        let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing"));
+        assert_eq!(misfit(b, clips::of(id), size(px(at.0), px(at.1))), None, "{id}");
     }
 }
 

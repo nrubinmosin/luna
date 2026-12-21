@@ -197,6 +197,35 @@ impl Render for Browser {
         let idle = !self.waiting && !self.creating;
         let tips = ui::tips_on(window);
         let mut box_ = div().flex().flex_col().gap(u(4.)).selector(|| "guest-folders".into());
+        if let Some(name) = &self.new_name {
+            box_ = box_.child(
+                div()
+                    .flex()
+                    .gap(u(4.))
+                    .items_center()
+                    .child(ui::field(&p, Input::new(name).appearance(false)).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
+                    .child(ui::button("guest-folder-create", &p, "Create folder", idle, self.act(cx, |v, _, cx| v.create(cx))))
+                    .child(ui::button(
+                        "guest-folder-cancel",
+                        &p,
+                        "Back to browsing",
+                        idle,
+                        self.act(cx, |v, _, cx| {
+                            v.new_name = None;
+                            v.error = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        } else if self.project_page().is_some() {
+            box_ = box_.child(div().flex().justify_end().child(ui::button(
+                "guest-folder-new",
+                &p,
+                "New folder",
+                idle,
+                self.act(cx, Self::new_folder),
+            )));
+        }
         box_ = box_.child(
             div()
                 .flex()
@@ -276,35 +305,6 @@ impl Render for Browser {
                         ),
                 )
                 .child(ui::scroll("guest-folders-list", &p, rows));
-        }
-        if let Some(name) = &self.new_name {
-            box_ = box_.child(
-                div()
-                    .flex()
-                    .gap(u(4.))
-                    .items_center()
-                    .child(ui::field(&p, Input::new(name).appearance(false)).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
-                    .child(ui::button("guest-folder-create", &p, "Create", idle, self.act(cx, |v, _, cx| v.create(cx))))
-                    .child(ui::button(
-                        "guest-folder-cancel",
-                        &p,
-                        "Cancel",
-                        idle,
-                        self.act(cx, |v, _, cx| {
-                            v.new_name = None;
-                            v.error = None;
-                            cx.notify();
-                        }),
-                    )),
-            );
-        } else if self.project_page().is_some() {
-            box_ = box_.child(div().flex().justify_end().child(ui::button(
-                "guest-folder-new",
-                &p,
-                "New folder",
-                idle,
-                self.act(cx, Self::new_folder),
-            )));
         }
         box_.children(self.error.as_ref().map(|e| {
             ui::note(&p, paths.display_message(e).into_owned()).id("guest-folder-error").selector(|| "guest-folder-error".into()).tip(

@@ -28,6 +28,7 @@ use serde_json::json;
 pub struct FolderCheck {
     pub refusal: Option<String>,
     pub in_git: bool,
+    pub unavailable: bool,
 }
 
 /// The provider as the host's commands name it.
@@ -339,17 +340,26 @@ impl Workspace {
         saved
     }
 
-    /// Takes a folder out of the dialog's list; one that still holds chats
-    /// stays (delete those first). True when it went.
+    /// Forgets a folder and its folder history if it holds no chats.
     pub fn forget_folder(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         if self.frozen() {
             return false;
         }
-        let Some(at) = self.state.folders.iter().position(|f| self.state.session_paths.same(&f.path, path) && f.chats.is_empty()) else {
-            return false;
-        };
-        self.state.folders.remove(at);
-        self.changed(cx);
+        let paths = self.state.session_paths;
+        let at = self.state.folders.iter().position(|f| paths.same(&f.path, path));
+        if let Some(at) = at {
+            if !self.state.folders[at].chats.is_empty() {
+                return false;
+            }
+            self.state.folders.remove(at);
+        }
+        let was_last = self.state.new_chat.last_folder.as_deref().is_some_and(|last| paths.same(last, path));
+        if was_last {
+            self.state.new_chat.last_folder = None;
+        }
+        if at.is_some() || was_last {
+            self.changed(cx);
+        }
         true
     }
 
@@ -392,8 +402,8 @@ impl Workspace {
         }
     }
 
-    /// The chat on screen, if any: the one a new chat should take after.
-    pub fn working_on(&self, cx: &App) -> Option<&Chat> {
+    /// The chat on screen, whose folder and account quick chat takes.
+    fn working_on(&self, cx: &App) -> Option<&Chat> {
         let focused = self.boards(cx).home_chat().filter(|p| self.place(p.id(), cx) == **p);
         let id = focused.map(|p| p.id()).or(self.state.active.as_deref())?;
         self.state.find(id)
@@ -411,90 +421,110 @@ impl Workspace {
         self.accounts()?.iter().find(|a| a.provider == provider && a.name == name).cloned()
     }
 
-    /// The folders the dialog offers: those a person launched in, and
-    /// `also`, where it was opened.
-    pub fn offered_folders(&self, also: Option<&str>) -> Vec<String> {
-        self.state
-            .folders
-            .iter()
-            .filter(|f| f.picked || also.is_some_and(|a| self.state.session_paths.same(a, &f.path)))
-            .map(|f| f.path.clone())
-            .collect()
+    /// The folders a person launched in or browsed to, plus explicit paths
+    /// that might not yet be in the catalog.
+    pub fn offered_folders<'a>(&'a self, selected: Option<&'a str>, also: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        let paths = self.state.session_paths;
+        let also = also.filter(|also| selected.is_none_or(|path| !paths.same(path, also)));
+        selected.into_iter().chain(also).chain(self.state.folders.iter().filter_map(move |f| {
+            let path = paths.expand(&f.path);
+            (f.picked && !path.is_empty() && [selected, also].into_iter().flatten().all(|offered| !paths.same(offered, &path)))
+                .then_some(f.path.as_str())
+        }))
+    }
+
+    pub fn new_chat_folder(&self, explicit: Option<&str>) -> Option<String> {
+        let path = explicit.filter(|p| !p.is_empty()).or_else(|| self.state.new_chat.last_folder.as_deref().filter(|p| !p.is_empty()));
+        if let Some(path) = path {
+            return Some(self.state.session_paths.expand(path).into_owned());
+        }
+        let mut offered = self.offered_folders(None, None);
+        let only = offered.next()?;
+        offered.next().is_none().then(|| self.state.session_paths.expand(only).into_owned())
     }
 }
 
-/// Quick chat (Ctrl+Shift+N): everything is already decided, the folder and
-/// account of the chat on screen and the rest from the settings files that
-/// would govern it anyway. Falls back to the dialog when there is nothing to
-/// go on, when the folder is not trusted in the account (whether to trust it
-/// is the person's to say, and the dialog is where it is asked), or when
-/// creating fails and the reason wants showing.
+struct QuickStart {
+    folder: String,
+    account: Option<Account>,
+    worktree: bool,
+    tools: bool,
+}
+
+enum QuickError {
+    FolderUnavailable(String),
+    Refused(String),
+}
+
+/// Quick chat (Ctrl+Shift+N) takes the folder and account of the chat on
+/// screen together. With no usable folder there it uses the dialog's defaults.
+/// The dialog handles missing choices, trust and other refusals.
 pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
     let Some(models) = crate::focused_models(cx) else { return };
     if !models.host.attachment_current()
         || models.core.read(cx).link().state != crate::dto::LinkState::Up
         || models.workspace.read(cx).environment_start.pending()
+        || models.workspace.read(cx).creation_wait(cx).is_some()
     {
         return super::new_chat_for(models, None, window, cx);
     }
     let handle = window.window_handle();
     let ws = models.workspace.read(cx);
-    let near = ws.working_on(cx).cloned();
-    let (folder, account) = {
-        let s = &ws.state;
-        let near_folder = near.as_ref().and_then(|c| s.folder_of(&c.id)).map(|f| f.path.clone());
-        let folder = near_folder
-            .or_else(|| s.new_chat.last_folder.clone())
-            .or_else(|| s.folders.iter().find(|f| f.picked && !f.chats.is_empty()).map(|f| f.path.clone()))
-            .or_else(|| s.folders.iter().find(|f| f.picked).map(|f| f.path.clone()))
-            .unwrap_or_default();
-        let account = near
-            .as_ref()
-            .and_then(|c| ws.account_named(c.provider, &c.account))
-            .or_else(|| s.new_chat.last_account.as_ref().and_then(|a| ws.account_named(a.provider, &a.name)))
-            .or_else(|| ws.accounts().and_then(|a| a.first().cloned()));
-        (folder, account)
+    let paths = models.host.session_paths();
+    let start = |folder: String, account| {
+        let (worktree, tools) = ws.start_in(&folder);
+        QuickStart { folder, account, worktree, tools }
     };
-    let (worktree, tools) = ws.start_in(&folder);
-    let Some(account) = account.filter(|_| !folder.is_empty()) else {
-        super::new_chat_for(models, (!folder.is_empty()).then_some(folder), window, cx);
-        return;
+    let screen = ws.working_on(cx).and_then(|chat| {
+        let folder = &ws.state.folder_of(&chat.id)?.path;
+        (!folder.is_empty()).then(|| start(paths.expand(folder).into_owned(), ws.account_named(chat.provider, &chat.account)))
+    });
+    let mut fallback = ws.new_chat_folder(None).map(|folder| start(folder, ws.new_chat_account(ws.state.new_chat.last_account.as_ref())));
+    let from_screen = screen.is_some();
+    let Some(mut start) = screen.or_else(|| fallback.take()) else {
+        return super::new_chat_for(models, None, window, cx);
     };
     let host = Attachment::capture(&models.host);
     cx.spawn(async move |cx| {
-        let made = quick(&models, &host, &folder, account, worktree, tools, cx).await;
-        if let Err(why) = made
+        let mut made = quick(&models, &host, &start, cx).await;
+        let mut use_start = true;
+        if from_screen && matches!(made, Err(QuickError::FolderUnavailable(_))) {
+            if let Some(other) = fallback.filter(|other| !paths.same(&other.folder, &start.folder)) {
+                start = other;
+                made = quick(&models, &host, &start, cx).await;
+            } else {
+                use_start = false;
+            }
+        }
+        if let Err(QuickError::FolderUnavailable(why) | QuickError::Refused(why)) = made
             && host.ensure_current().is_ok()
         {
             log::info!("quick chat: the dialog takes it from here: {why}");
-            let _ = handle.update(cx, |_, window, cx| super::new_chat_for(models, Some(folder), window, cx));
+            let _ = handle.update(cx, |_, window, cx| super::new_chat_for(models, use_start.then_some(start.folder), window, cx));
         }
     })
     .detach();
 }
 
-async fn quick(
-    models: &Models,
-    host: &Attachment,
-    folder: &str,
-    account: Account,
-    worktree: bool,
-    tools: bool,
-    cx: &mut AsyncApp,
-) -> Result<String, String> {
+async fn quick(models: &Models, host: &Attachment, start: &QuickStart, cx: &mut AsyncApp) -> Result<String, QuickError> {
+    let folder = &start.folder;
+    let check = ask::<FolderCheck>(host, cmd::CHAT_FOLDER_CHECK, json!({ "folder": folder, "worktree": false }))
+        .await
+        .map_err(QuickError::Refused)?;
+    if let Some(why) = check.refusal {
+        return Err(if check.unavailable { QuickError::FolderUnavailable(why) } else { QuickError::Refused(why) });
+    }
+    let account = start.account.clone().ok_or_else(|| QuickError::Refused("the account is not listed".into()))?;
     if !folder_trusted(host, account.provider, &account.path, folder).await.unwrap_or(false) {
-        return Err("the folder is not trusted in the account".into());
+        return Err(QuickError::Refused("the folder is not trusted in the account".into()));
     }
     // The saved start says worktree for every folder, but the dialog shows
     // that box only in git; a chat made without the dialog asks the same
-    // question, and a folder outside git gets no worktree flag. A check that
-    // fails is left to `create`, which asks again and refuses.
-    let in_git =
-        ask::<FolderCheck>(host, cmd::CHAT_FOLDER_CHECK, json!({ "folder": folder, "worktree": false })).await.is_ok_and(|c| c.in_git);
+    // question, and a folder outside git gets no worktree flag.
     let settings = super::new_chat::defaults_of(host, &account, folder).await;
     let mut make = Make::new(folder, account, settings);
     make.default_mode = true;
-    make.worktree = worktree && in_git;
-    make.tools = tools;
-    create(models, host, make, cx).await
+    make.worktree = start.worktree && check.in_git;
+    make.tools = start.tools;
+    create(models, host, make, cx).await.map_err(QuickError::Refused)
 }

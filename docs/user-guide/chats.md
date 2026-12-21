@@ -75,8 +75,9 @@ Hand-edited account files have no Library entry.
 Luna selects the focused pane's target. With no target in focus it uses
 the last one where you created a chat, or **This PC** for your first chat.
 A folder's **+** opens on that folder and its target. Luna keeps the
-opening folder if that target reconnects. Choosing a different
-target loads its folders, accounts and models. Check the settings again
+opening folder or the folder you chose in the list or browser if that
+target reconnects. Choosing a different target loads its folders,
+accounts and models. Check the settings again
 and confirm any trust choices for that target.
 
 Choose **Start** beside a dimmed environment to start it here. Wait for
@@ -96,15 +97,20 @@ its model's questions answered, by another of your chats that has them
 is for that chat only, "back to …" undoes the flips, and "keep for this folder"
 makes them the folder's own start; kept as Settings has them anyway, the folder
 goes back to following Settings. Picking another folder starts the boxes the
-way that one does, and a chat made with Ctrl+Shift+N takes that start. The folder list is the folders you launched chats in, adopted orphans
-into or browsed to; the **x** beside a folder takes it off the list.
+way that one does, and a chat made with Ctrl+Shift+N takes that start.
+The selected folder is highlighted at the top of the list. New chat selects
+the folder you opened it on, the last folder you made a chat in on that
+target, or the only listed folder. If there is no selection, **Choose a
+folder** appears beside the disabled Create button. The **x** forgets a folder
+that holds no chats. Forgetting the selected folder clears the selection.
 
-In an environment, New chat starts in `~/projects` (`/home/agent/projects`).
-The sidebar's **+**
-opens the dialog in that group's folder. **Browse...** accepts absolute
-Linux paths, `~`, and paths starting with `~/`. To make a project
+In an environment, **Browse...** opens in the selected folder, or in
+`~/projects` (`/home/agent/projects`) when you have yet to choose one.
+Choose **Use this folder** to select it, or browse elsewhere. The browser
+accepts absolute Linux paths, `~`, and paths
+starting with `~/`. To make a project
 folder, open its parent under `~/projects`, choose **New folder**, enter
-its name, and choose **Create**. Luna selects the new folder.
+its name, and choose **Create folder**. Luna selects the new folder.
 
 The window uses `~` for `/home/agent`. Hover over a shortened path to
 see the full path. The pane menu's **Copy folder path** copies the full
@@ -326,9 +332,11 @@ with the chat for restarts and resumes. A chat on the CLI's own mode saves
 that choice, so the CLI reads its own settings at each start and picks up
 later edits.
 
-**Ctrl+Shift+N** skips the dialog: same folder and account as the chat on
-screen, with the folder's saved choices for worktree and Luna tools, and the
-settings the dialog would open on. A new
+**Ctrl+Shift+N** takes the folder and account of the chat on screen.
+If there is no chat on screen or its folder is gone, it uses the folder
+and account New chat would select on that target. It opens the dialog
+when you need to choose a folder or account. Quick chat uses the chosen
+account's CLI settings and the folder's saved choices for worktree and Luna tools. A new
 chat opens in a free pane or grows the board when **Auto-tile** is on. If
 there is no room to add a pane, the chat opens full size over the board.
 

@@ -142,6 +142,7 @@ fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContex
     };
     let mut d = open_as(cx, |host| {
         host.session_paths_as(SessionPaths::GuestLinux(1));
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&WindowState::default()));
         host.answer(
             FOLDER_CHILDREN,
             json!({
@@ -151,9 +152,13 @@ fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContex
         host.defer(PROJECT_FOLDER_CREATE);
     });
     let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
     d.drive("newchat", "browse");
     assert_eq!(d.calls(FOLDER_CHILDREN), vec![json!({"path":"/home/agent/projects", "cursor":null})]);
+    d.click("guest-folder-current");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert!(d.drawn("newchat-folder-0"));
+    d.drive("newchat", "browse");
     d.drive("newchat", "new-folder");
     d.cx.simulate_input("fresh");
     d.settle();
@@ -1318,9 +1323,98 @@ fn no_chat_is_made_before_the_chat_list_comes(cx: &mut TestAppContext) {
     assert!(v.read_with(d.cx, |v, _| v.can_create()));
 }
 
+fn folder_catalog(paths: &[&str], last: Option<&str>) -> WindowState {
+    let mut state = WindowState::default();
+    for (i, path) in paths.iter().enumerate() {
+        state.folders.push(crate::state::Folder {
+            id: format!("f-{i}"),
+            path: (*path).into(),
+            open: true,
+            chats: Vec::new(),
+            picked: true,
+            start: None,
+        });
+    }
+    state.new_chat.last_folder = last.map(str::to_owned);
+    state
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn new_and_quick_chat_require_a_folder_choice_on_both_targets(cx: &mut TestAppContext) {
+    for paths in [crate::SessionPaths::ThisPc, crate::SessionPaths::GuestLinux(1)] {
+        for listed in [&[][..], &["/work/one", "/work/two"][..], &["/work/only"][..]] {
+            let mut d = open_as(cx, |host| {
+                host.session_paths_as(paths);
+                host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(listed, None)));
+            });
+            let dialog = d.new_chat();
+            if let [only] = listed {
+                assert!(dialog.read_with(d.cx, |v, _| v.folder == *only && v.can_create()));
+                assert!(d.drawn("newchat-folder-0"));
+                d.escape();
+                d.cx.dispatch_action(crate::keys::QuickChat);
+                d.settle();
+                assert_eq!(d.name(), None);
+                let state = d.state();
+                let chat = state.chats().next().expect("quick chat");
+                assert_eq!(state.folder_of(&chat.id).unwrap().path, *only);
+            } else {
+                assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+                assert!(d.drawn("newchat-choose-folder"));
+                assert!(!d.drawn("newchat-trust") && !d.drawn("newchat-worktree") && !d.drawn("newchat-tools"));
+                d.drive("newchat", "create");
+                assert_eq!(d.name(), Some("new-chat"));
+                d.escape();
+                d.cx.dispatch_action(crate::keys::QuickChat);
+                d.settle();
+                let Some(Dialog::NewChat(quick)) = d.dialog() else { panic!("no folder choice in quick chat") };
+                assert!(quick.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+                assert!(d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
+                assert!(d.state().chats().next().is_none());
+            }
+            d.cx.update(|window, _| window.remove_window());
+            d.settle();
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_last_folder_is_shown_even_if_missing_from_the_catalog_and_can_be_forgotten(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&["/work/other"], Some("/work/last"))));
+    });
+    let dialog = d.new_chat();
+    assert!(dialog.read_with(d.cx, |v, _| v.folder == "/work/last" && v.can_create()));
+    assert!(d.drawn("newchat-folder-1"));
+    d.click("newchat-folder-0-x");
+    assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+    assert!(!d.drawn("newchat-folder-1"));
+    assert!(d.state().new_chat.last_folder.is_none());
+    d.escape();
+    let next = d.new_chat();
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/other");
+}
+
+#[gpui::test]
+fn a_late_folder_list_with_multiple_choices_leaves_the_folder_blank(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(crate::cmd::WINDOW_STATE));
+    let dialog = d.new_chat();
+    let state = folder_catalog(&["/work/one", "/work/two"], None);
+    assert!(d.host.resolve(crate::cmd::WINDOW_STATE, Ok(crate::demo::kept(&state))));
+    d.settle();
+    assert!(dialog.read_with(d.cx, |v, _| v.list_wait.is_none() && v.folder.is_empty() && !v.can_create()));
+    assert!(d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
+}
+
 #[gpui::test]
 fn the_quick_chat_is_made_at_once_in_the_folder_and_account_on_screen(cx: &mut TestAppContext) {
     let mut d = open(cx);
+    d.models.workspace.update(d.cx, |w, _| {
+        w.state.new_chat.last_folder = Some("C:\\work\\site".into());
+        w.state.new_chat.last_account = Some(crate::state::AccountRef { provider: Provider::Codex, name: "personal".into() });
+    });
     let before = chat_ids(&d.state());
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -1334,6 +1428,30 @@ fn the_quick_chat_is_made_at_once_in_the_folder_and_account_on_screen(cx: &mut T
     // Asked as the dialog asks, through the same path.
     assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work", "ask": false })]);
     assert!(!d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
+}
+
+#[gpui::test]
+fn quick_chat_uses_target_history_as_a_pair_when_the_screen_folder_is_gone(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.respond(cmd::CHAT_FOLDER_CHECK, |args| {
+            if args["folder"] == "C:\\work\\parser" {
+                json!({ "refusal": "The folder does not exist.", "unavailable": true })
+            } else {
+                json!({ "inGit": false })
+            }
+        });
+    });
+    d.models.workspace.update(d.cx, |w, _| {
+        w.state.new_chat.last_folder = Some("C:\\work\\site".into());
+        w.state.new_chat.last_account = Some(crate::state::AccountRef { provider: Provider::Codex, name: "personal".into() });
+    });
+    let before = chat_ids(&d.state());
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    let state = d.state();
+    let chat = state.chats().find(|c| !before.contains(&c.id)).expect("a quick chat");
+    assert_eq!((state.folder_of(&chat.id).unwrap().path.as_str(), chat.account.as_str()), ("C:\\work\\site", "personal"));
 }
 
 /// The quick chat made with the saved worktree start on, in a folder whose check says `in_git`.
@@ -1783,7 +1901,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
     d.settle();
     let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
     d.escape();
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -1798,7 +1916,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.settle();
     assert!(d.state().home_chat().is_none());
     let next = d.new_chat();
-    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
     d.escape();
     d.cx.update(|window, cx| crate::focus_target(d.models.clone(), Some("c-parser"), window, cx));
     d.settle();
@@ -1820,7 +1938,7 @@ fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip
     let Some(Dialog::NewChat(second)) = d.dialog() else { panic!() };
     assert_ne!(first, second);
     assert!(!first.read_with(d.cx, |v, _| v.can_create()));
-    assert!(second.read_with(d.cx, |v, _| v.folder == "/home/agent/projects"
+    assert!(second.read_with(d.cx, |v, _| v.folder == "/work/site"
         && v.claude.touched.is_empty()
         && v.account.as_ref().unwrap().path == "/accounts/work"));
     guest.defer(cmd::CODEX_FOLDER_TRUSTED);
@@ -1850,7 +1968,7 @@ fn stopped_target(d: &mut D<'_>) -> (Arc<FakeHost>, Models, Value) {
 }
 
 #[gpui::test]
-fn rebuilding_for_the_same_target_preserves_only_its_opening_folder(cx: &mut TestAppContext) {
+fn rebuilding_for_the_same_target_preserves_its_opening_folder(cx: &mut TestAppContext) {
     use crate::Host;
     let mut d = open(cx);
     let (guest, models) = chat_target(&mut d, false);
@@ -1868,6 +1986,27 @@ fn rebuilding_for_the_same_target_preserves_only_its_opening_folder(cx: &mut Tes
     d.drive("newchat", "target This PC");
     let Some(Dialog::NewChat(native)) = d.dialog() else { panic!() };
     assert_eq!(native.read_with(d.cx, |v, _| v.folder.clone()), "C:\\work\\parser");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_clicked_folder_survives_reconnect_and_is_where_the_guest_browser_opens(cx: &mut TestAppContext) {
+    use crate::{Host, cmd::FOLDER_CHILDREN};
+    let mut d = open(cx);
+    let (guest, models) = chat_target(&mut d, false);
+    d.cx.update(|window, cx| super::new_chat_for(models, Some("/work/explicit".into()), window, cx));
+    d.settle();
+    let Some(Dialog::NewChat(first)) = d.dialog() else { panic!() };
+    d.click("newchat-folder-1");
+    assert!(first.read_with(d.cx, |v, _| v.folder == "/work/site"));
+    guest.reconnect(2);
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    let Some(Dialog::NewChat(rebuilt)) = d.dialog() else { panic!() };
+    assert_ne!(rebuilt, first);
+    assert!(rebuilt.read_with(d.cx, |v, _| v.folder == "/work/site"));
+    d.drive("newchat", "browse");
+    assert_eq!(guest.calls_of(FOLDER_CHILDREN), vec![json!({"path":"/work/site", "cursor":null})]);
 }
 
 #[gpui::test]

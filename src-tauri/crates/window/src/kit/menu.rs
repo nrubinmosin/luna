@@ -20,6 +20,8 @@ use gpui::{
     RenderOnce, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
 };
 
+pub(crate) const PANE_MENU_ROW_H: f32 = 18.;
+
 /// One line of a menu.
 pub enum Line {
     Item(MenuItem),
@@ -159,12 +161,13 @@ fn menu_list(
     let any_tick = lines.iter().any(|l| matches!(l, Line::Item(i) if i.ticked));
     let selector = id.to_owned();
     let mut first = keyboard.map(|(_, first)| first);
+    let row_height = u(if keyboard.is_some() { PANE_MENU_ROW_H } else { H });
     let rows = lines.into_iter().enumerate().map(|(index, row)| {
         let focus = match &row {
             Line::Item(item) if item.enabled && item.keyboard => first.take().cloned(),
             _ => None,
         };
-        line(p, any_tick, row, tips, keyboard.map(|(scroll, _)| (scroll.clone(), index, focus)))
+        line(p, any_tick, row, tips, row_height, keyboard.map(|(scroll, _)| (scroll.clone(), index, focus)))
     });
     let area = scroll(id_of("menu-scroll"), p, div().flex().flex_col().min_h_0().p(u(4.)).children(rows));
     let area = match keyboard {
@@ -217,6 +220,7 @@ fn line(
     any_tick: bool,
     l: Line,
     tips: Option<bool>,
+    row_height: Pixels,
     scroll: Option<(ScrollHandle, usize, Option<FocusHandle>)>,
 ) -> AnyElement {
     match l {
@@ -225,7 +229,7 @@ fn line(
             .when_some(selector, |d, s| d.selector(move || s.clone()))
             .px(u(10.))
             .pt(u(4.))
-            .h(u(H))
+            .h(row_height)
             .flex_none()
             .flex()
             .items_center()
@@ -258,7 +262,7 @@ fn line(
                 .relative()
                 .pl(u(if indent { 18. } else { 8. }))
                 .pr(u(8.))
-                .h(u(H))
+                .h(row_height)
                 .rounded(u(4.))
                 .text_color(fg)
                 .whitespace_nowrap()

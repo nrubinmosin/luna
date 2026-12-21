@@ -5,8 +5,8 @@ use crate::chat_ids::ChatId;
 use crate::dialogs::rows::HelperCounts;
 use crate::host::cmd;
 use crate::kit::{
-    Button, Gel, H, Line, MenuItem, Tipped, capsule_gel, head, helper_pills, key_target, menu_with_scroll, status_chip, status_dot,
-    tab_controls,
+    Button, Gel, H, Line, MenuItem, PANE_MENU_ROW_H, Tipped, capsule_gel, head, helper_pills, key_target, menu_with_scroll, status_chip,
+    status_dot, tab_controls,
 };
 use crate::scale::{self, u};
 use crate::selector::Selector;
@@ -126,7 +126,7 @@ fn menu_side(bar: Bounds<Pixels>, window: Pixels, want: Pixels) -> (bool, Pixels
 fn menu_height(lines: &[Line], room: Pixels) -> Pixels {
     let mut height = u(8.);
     for line in lines {
-        let next = height + if matches!(line, Line::Rule) { u(8.) + px(1.) } else { u(H) };
+        let next = height + if matches!(line, Line::Rule) { u(8.) + px(1.) } else { u(PANE_MENU_ROW_H) };
         if next > room {
             break;
         }
@@ -629,9 +629,9 @@ impl Board {
         )
         .absolute()
         .inset_0();
-        let want = menu_height(&lines, u(320.));
+        let want = menu_height(&lines, px(f32::INFINITY));
         let (above, room) = menu_bar.map_or((false, want), |(bar, window)| menu_side(bar, window, want));
-        let height = menu_height(&lines, room.min(u(320.)));
+        let height = menu_height(&lines, room);
         let popup = menu_with_scroll("pane-menu", p, width, lines, Some((&self.menu_scroll, &self.menu_first)))
             .w(width)
             .absolute()
@@ -713,8 +713,8 @@ mod tests {
     fn a_scrolling_pane_menu_ends_between_rows_at_rest() {
         let info = || Line::Item(MenuItem::information("row", "Model"));
         let lines = [info(), Line::Rule, info(), info()];
-        assert_eq!(menu_height(&lines, u(75.)), u(61.));
-        assert_eq!(menu_height(&lines, u(200.)), u(83.));
+        assert_eq!(menu_height(&lines, u(70.)), u(53.));
+        assert_eq!(menu_height(&lines, u(200.)), u(71.));
     }
 
     #[test]

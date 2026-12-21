@@ -33,7 +33,7 @@ pub use frame::{
 };
 pub(crate) use frame::{alert_content, frame_with_close_focus};
 pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
-pub(crate) use menu::{key_target, menu_with_scroll, tab_controls};
+pub(crate) use menu::{PANE_MENU_ROW_H, key_target, menu_with_scroll, tab_controls};
 pub(crate) use paint::mix;
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep, under_bar};

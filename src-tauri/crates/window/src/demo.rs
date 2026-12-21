@@ -473,6 +473,8 @@ impl Scene {
                     | "chats-targets-three"
                     | "dialog-new-chat-targets"
                     | "dialog-new-chat-starting"
+                    | "dialog-new-chat-environment-one-folder"
+                    | "dialog-new-chat-environment-no-folders"
                     | "chats-targets-notices"
                     | "chats-targets-empty"
                     | "settings-environments"
@@ -496,6 +498,20 @@ impl Scene {
             parser.account = "personal".into();
             if self.name == "chats-targets-empty" {
                 catalog = Default::default();
+            }
+            if self.name.starts_with("dialog-new-chat-environment-") {
+                crate::dialogs::demo::answer_all(&guest);
+                catalog = Default::default();
+                if self.name == "dialog-new-chat-environment-one-folder" {
+                    catalog.folders.push(crate::state::Folder {
+                        id: "f-project".into(),
+                        path: "/home/agent/projects/Sprouter/Asuri/asuri-app".into(),
+                        open: true,
+                        chats: Vec::new(),
+                        picked: true,
+                        start: None,
+                    });
+                }
             }
             if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
                 crate::dialogs::demo::answer_all(&guest);
@@ -1086,6 +1102,7 @@ pub fn scenes() -> Vec<Scene> {
                 // Four panes: a bottom one's badge.
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
                 "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
+                n if n.starts_with("dialog-new-chat-environment-") => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
                 n if n.starts_with("dialog-new-chat-guest-folder") => scene.kept = kept(&guest_catalog(2)),
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),

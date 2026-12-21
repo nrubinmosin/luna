@@ -111,10 +111,11 @@ pub struct NewChat {
     origin: Attachment,
     models: Models,
     layer: WeakEntity<DialogLayer>,
-    /// The folder the dialog was opened on, offered even if only an agent
-    /// has been there.
+    /// The opening or browsed folder, carried across a reconnect.
     also: Option<String>,
     pub folder: String,
+    /// A row clicked here takes precedence over the opening folder on reconnect.
+    folder_picked: bool,
     pub account: Option<Account>,
     pub worktree: bool,
     pub tools: bool,
@@ -148,7 +149,7 @@ pub struct NewChat {
 impl NewChat {
     pub fn new(models: Models, layer: WeakEntity<DialogLayer>, folder: Option<String>, cx: &mut Context<Self>) -> NewChat {
         let paths = models.host.session_paths();
-        let folder = folder.map(|path| paths.expand(&path).into_owned());
+        let folder = folder.filter(|path| !path.is_empty()).map(|path| paths.expand(&path).into_owned());
         let mut subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.target_changed(cx)),
@@ -162,14 +163,7 @@ impl NewChat {
         }
         let (start, last) = {
             let ws = models.workspace.read(cx);
-            let first = ws.offered_folders(folder.as_deref()).into_iter().next();
-            let start = folder.clone().unwrap_or_else(|| {
-                if paths.is_guest() {
-                    SessionPaths::PROJECTS.into()
-                } else {
-                    ws.state.new_chat.last_folder.clone().or(first).unwrap_or_default()
-                }
-            });
+            let start = ws.new_chat_folder(folder.as_deref()).unwrap_or_default();
             (start, ws.state.new_chat.last_account.clone())
         };
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
@@ -181,6 +175,7 @@ impl NewChat {
             layer,
             also: folder,
             folder: start,
+            folder_picked: false,
             account,
             worktree,
             tools,
@@ -226,8 +221,7 @@ impl NewChat {
         let wait = self.models.workspace.read(cx).creation_wait(cx);
         let list_came = self.list_wait.is_some() && wait.is_none();
         if list_came && self.folder.is_empty() {
-            let ws = self.models.workspace.read(cx);
-            let start = ws.state.new_chat.last_folder.clone().or_else(|| ws.offered_folders(self.also.as_deref()).into_iter().next());
+            let start = self.models.workspace.read(cx).new_chat_folder(self.also.as_deref());
             if let Some(start) = start {
                 self.choose_folder(&start, cx);
             }
@@ -286,6 +280,10 @@ impl NewChat {
             cx.notify();
             return;
         };
+        if folder.is_empty() {
+            cx.notify();
+            return;
+        }
         let host = self.origin.clone();
         let key = self.key();
         let draft = self.draft_key();
@@ -457,6 +455,10 @@ impl NewChat {
         self.tools = tools;
         self.error = None;
         self.refresh(cx);
+    }
+
+    fn reconnect_folder(&self) -> Option<String> {
+        if self.folder_picked { Some(self.folder.clone()) } else { self.also.clone() }
     }
 
     pub fn choose_account(&mut self, account: Account, cx: &mut Context<Self>) {
@@ -640,11 +642,12 @@ impl NewChat {
             if !self.models.host.attachment_current() || self.creating {
                 return;
             }
-            *self = Self::new(self.models.clone(), self.layer.clone(), self.also.clone(), cx);
+            *self = Self::new(self.models.clone(), self.layer.clone(), self.reconnect_folder(), cx);
         }
         let target = self.origin.clone();
         if target.session_paths().is_guest() {
-            let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
+            let initial = if self.folder.is_empty() { SessionPaths::PROJECTS } else { &self.folder };
+            let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), initial, window, cx));
             let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
                 v.browser = None;
                 if v.origin.ensure_current().is_ok() {
@@ -676,14 +679,21 @@ impl NewChat {
     pub fn picked(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = self.models.host.session_paths().expand(path);
         let saved = self.models.workspace.update(cx, |w, cx| w.remember_folder(&path, cx));
+        self.also = Some(saved.clone());
         self.choose_folder(&saved, cx);
     }
 
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         let gone = self.models.workspace.update(cx, |w, cx| w.forget_folder(path, cx));
-        if gone && self.models.host.session_paths().same(&self.folder, path) {
-            self.folder.clear();
-            self.refresh(cx);
+        if gone {
+            let paths = self.models.host.session_paths();
+            if self.also.as_deref().is_some_and(|also| paths.same(also, path)) {
+                self.also = None;
+            }
+            if paths.same(&self.folder, path) {
+                self.folder_picked = false;
+                self.choose_folder("", cx);
+            }
         }
         cx.notify();
     }
@@ -875,18 +885,22 @@ impl Render for NewChat {
         let mut body = div().flex().flex_col().gap(u(8.)).p(u(8.)).children(self.targets(&p, tips, cx));
         let ready = self.stage == Stage::Ready && self.connected(cx);
         if ready {
-            body = body.child(ui::note(
-                &p,
-                match provider {
-                    Provider::Claude => "Opens on this account's Claude Code settings; anything changed here applies to this chat only",
-                    Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
-                },
-            ));
+            if self.browser.is_none() {
+                body = body.child(ui::note(
+                    &p,
+                    match provider {
+                        Provider::Claude => "Opens on this account's Claude Code settings; anything changed here applies to this chat only",
+                        Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
+                    },
+                ));
+            }
             body = body.child(self.folders(&p, ui::tips_on(window), cx)).child(self.account_row(&p, cx));
-            body = match provider {
-                Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
-                Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
-            };
+            if !self.folder.is_empty() {
+                body = match provider {
+                    Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
+                    Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
+                };
+            }
         } else {
             body = body.child(self.progress(&p, cx));
         }
@@ -895,8 +909,12 @@ impl Render for NewChat {
             .flex()
             .flex_none()
             .justify_end()
+            .items_center()
             .gap(u(6.))
             .p(u(8.))
+            .when(ready && self.folder.is_empty(), |d| {
+                d.child(div().flex_1().child(ui::note(&p, "Choose a folder")).selector(|| "newchat-choose-folder".into()))
+            })
             .child(ui::button("newchat-cancel", &p, "Cancel", !self.creating, close.clone()))
             .child(ui::primary(
                 "newchat-create",
@@ -919,23 +937,24 @@ impl Render for NewChat {
 
 impl NewChat {
     fn folders(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
+        let selected = (!self.folder.is_empty()).then_some(self.folder.as_str());
+        let mut offered = self.models.workspace.read(cx).offered_folders(selected, self.also.as_deref()).peekable();
         let paths = self.models.host.session_paths();
         let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
-        if offered.is_empty() {
+        if offered.peek().is_none() {
             list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
         }
-        for (i, path) in offered.into_iter().enumerate() {
-            let on = paths.same(&path, &self.folder);
-            let (parent, leaf) = tail2(paths, &path);
+        for (i, path) in offered.enumerate() {
+            let on = paths.same(path, &self.folder);
+            let (parent, leaf) = tail2(paths, path);
             let label = if paths.is_guest() {
-                paths.display(&path).into_owned()
+                paths.display(path).into_owned()
             } else if parent.is_empty() {
                 leaf
             } else {
                 format!("{parent} / {leaf}")
             };
-            let (pick, forget) = (path.clone(), path.clone());
+            let (pick, forget) = (path.to_owned(), path.to_owned());
             let id = format!("newchat-folder-{i}");
             let sel = id.clone();
             let x_id = format!("{id}-x");
@@ -946,9 +965,12 @@ impl NewChat {
                 ui::list::row(p, on)
                     .id(SharedString::from(id))
                     .selector(move || sel.clone())
-                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(&path).into_owned().into()])
+                    .tip(tips, p, vec![paths.full_display(path).into_owned().into()])
                     .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |v, cx| v.choose_folder(&pick, cx));
+                        let _ = this.update(cx, |v, cx| {
+                            v.folder_picked = true;
+                            v.choose_folder(&pick, cx);
+                        });
                     })
                     .child(div().flex_1().min_w_0().truncate().when(paths.is_guest(), |d| d.text_ellipsis_start()).child(label))
                     .child(
@@ -966,31 +988,20 @@ impl NewChat {
                     ),
             );
         }
+        let browse = div().flex().items_center().child(ui::button(
+            "newchat-browse",
+            p,
+            if self.browser.is_some() { "Close browser" } else { "Browse..." },
+            true,
+            self.act(cx, Self::pick_folder),
+        ));
         let mut section = div()
             .flex()
             .flex_col()
             .gap(u(4.))
             .child(div().font_weight(gpui::FontWeight::BOLD).child("Folder"))
             .child(ui::scroll("newchat-folders", p, list))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .child(ui::button(
-                        "newchat-browse",
-                        p,
-                        if self.browser.is_some() { "Close browser" } else { "Browse..." },
-                        true,
-                        self.act(cx, Self::pick_folder),
-                    ))
-                    .child(
-                        ui::target_path(p, paths, if self.folder.is_empty() { "no folder chosen" } else { &self.folder })
-                            .flex_1()
-                            .id("newchat-selected-folder")
-                            .tip(tips && paths.is_guest(), p, vec![paths.full_display(&self.folder).into_owned().into()]),
-                    ),
-            )
+            .child(browse)
             .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
         if let (Some(account), false, Some(false)) = (&self.account, self.folder.is_empty(), self.trusted())
             && (account.provider == Provider::Claude || self.trust_project().is_some())
@@ -1082,6 +1093,13 @@ impl NewChat {
             })
             .collect();
         let account = self.dropdown(p, cx, "account", face, items, u(220.), true);
+        let row = div()
+            .flex()
+            .gap(u(16.))
+            .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Account")).child(account));
+        if self.folder.is_empty() {
+            return row;
+        }
         let mut isolation = div().flex().flex_col().gap(u(2.));
         if self.worktree_shown() {
             isolation = isolation.child(ui::check(
@@ -1107,14 +1125,8 @@ impl NewChat {
                 cx.notify();
             }),
         ));
-        let row = div()
-            .flex()
-            .gap(u(16.))
-            .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Account")).child(account))
+        let row = row
             .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Isolation")).child(isolation));
-        if self.folder.is_empty() {
-            return row;
-        }
         // Where the boxes stand against the folder's start, and the ways
         // back and forward.
         let kept = self.kept_here(cx);

@@ -2073,7 +2073,7 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Switching targets replaces the entire dialog entity. Old subscriptions,
   pickers, drafts, trust answers and consent cannot populate the new one,
   even on a round trip to the same target. A rebuild on the same target
-  keeps the folder supplied by its **+** button.
+  keeps the folder supplied by its **+** button or selected in its list or browser.
   Settings, the sidebar and New chat observe one `EnvironmentStart` in
   the target workspace. A stale click rechecks registration, link state
   and write access without calling back into the initiating view.
@@ -2087,8 +2087,13 @@ it closes, the keyboard goes back to the terminal it belongs in.
   picker for others, remembered once browsed to, Forget for one holding no
   chats), account (which says the CLI), Luna's tools, a worktree box, trust,
   then the CLI's own settings: model, effort and permission mode for Claude
-  Code, model, reasoning effort, approval and sandbox for Codex. It opens on
-  the folder and account of the last chat made (an account renamed since is
+  Code, model, reasoning effort, approval and sandbox for Codex. The opening
+  folder, the last creation folder for this target, or the sole listed folder
+  is the selected first row. The same choice runs when the catalog arrives
+  late. With no selection, Create is disabled and folder checks wait. In an
+  environment Browse starts at the selected folder or at `~/projects` when
+  the selection is empty. The browser can select that root.
+  The account of the last chat made is preferred (an account renamed since is
   followed there too, `WindowState::rename_account`), with the boxes as the
   folder's own start says, else as Settings' new-chat defaults
   (`Workspace::start_in`); flipped, they offer "back to …" and "keep for this
@@ -2126,10 +2131,11 @@ it closes, the keyboard goes back to the terminal it belongs in.
   and account remembered. A refusal or a failed write is said in the dialog
   and nothing is made. Cut from the page's dialog: the wait guard, Codex's
   hooks box and the auto-handoff (ADR-0030); the start asks for none of them.
-- **Quick chat** (create.rs `quick_chat`, Ctrl+Shift+N): today's one-step
-  creation. The folder and account of the chat on screen (the peek, the
-  active pane, the active chat), else the last chat's, else the first folder
-  a person launched in; the files' settings; the folder's start, its
+- **Quick chat** (create.rs `quick_chat`, Ctrl+Shift+N): takes the folder and
+  account of the chat on screen together. With no chat on screen or when
+  the core reports that its folder is unavailable, it uses New chat's
+  selection on the focused target. It uses the files'
+  settings and the folder's start, its
   worktree box only where the folder check says it is in git (the dialog's
   box is shown only there too, and a hidden one carries no value into a chat).
   With the focused target offline, it opens New chat on that target

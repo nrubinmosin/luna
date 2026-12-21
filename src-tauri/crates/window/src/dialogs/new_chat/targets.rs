@@ -49,7 +49,7 @@ impl NewChat {
     // delayed callbacks from reopening a closed dialog or replacing a newer one.
     fn replace(&mut self, models: Models, cx: &mut Context<Self>) -> Option<Entity<Self>> {
         let old = cx.entity();
-        let also = if models.workspace == self.models.workspace { self.also.clone() } else { None };
+        let also = if models.workspace == self.models.workspace { self.reconnect_folder() } else { None };
         let layer = self.layer.clone();
         let next = layer
             .update(cx, |l, cx| {

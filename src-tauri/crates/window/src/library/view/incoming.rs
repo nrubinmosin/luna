@@ -64,6 +64,43 @@ impl Edit {
     fn read_to_end(&self) -> bool {
         self.confirmed() && self.page + 1 >= self.pages
     }
+
+    fn source_summary(&self) -> String {
+        let target = ui::text::visible(&self.target);
+        let mut sources = Vec::new();
+        if let Some(session) = self.session.as_deref().filter(|_| !self.reported_session) {
+            sources.push(format!("Session {}", ui::text::visible(session)));
+        }
+        let reported = self
+            .session
+            .as_deref()
+            .filter(|_| self.reported_session)
+            .into_iter()
+            .chain(self.authors.iter().map(|author| author.session.as_str()))
+            .map(ui::text::visible)
+            .collect::<Vec<_>>();
+        if !reported.is_empty() {
+            let label = if reported.len() == 1 { "Session" } else { "Sessions" };
+            sources.push(format!("{label} (reported by {target}): {}", reported.join(", ")));
+        }
+        if self.more_authors > 0 {
+            sources.push(format!("{} more", self.more_authors));
+        }
+        if self.direct_edits {
+            sources.push("Direct file edits".into());
+        }
+        sources.join(" • ")
+    }
+
+    fn reasons(&self) -> impl Iterator<Item = (&str, bool, &str)> {
+        self.session
+            .as_deref()
+            .zip(self.why.as_deref())
+            .map(|(session, reason)| (session, self.reported_session, reason))
+            .into_iter()
+            .chain(self.authors.iter().map(|author| (author.session.as_str(), true, author.why.as_str())))
+            .filter(|(_, _, reason)| !reason.is_empty())
+    }
 }
 
 // GPUI cannot wrap every unbroken token (a minified line, a long path
@@ -89,6 +126,7 @@ pub(super) struct Inbox {
     pub(super) open: bool,
     rows: Vec<Edit>,
     selected: Option<usize>,
+    show_reasons: bool,
     replaced: Option<(String, String)>,
     epoch: u64,
     busy: bool,
@@ -120,6 +158,7 @@ impl Inbox {
             && let Some(index) = self.rows.iter().position(|r| r.id == shown.id && r.view == shown.view)
         {
             self.selected = Some(index);
+            self.show_reasons = false;
             self.replaced = None;
         }
     }
@@ -320,6 +359,7 @@ impl LibraryPanel {
         let index = self.inbox.selected;
         let previous = index.and_then(|i| i.checked_sub(1)).and_then(|i| self.inbox.rows.get(i)).cloned();
         let next = self.inbox.next_row().cloned();
+        let edit = self.inbox.current();
         let header = div()
             .flex()
             .items_center()
@@ -348,43 +388,51 @@ impl LibraryPanel {
                 }),
             ))
             .child(div().flex_1())
+            .when(edit.is_some_and(|edit| edit.reasons().next().is_some()), |d| {
+                d.child(ui::button(
+                    "lib-source-details",
+                    p,
+                    if self.inbox.show_reasons { "Hide reasons" } else { "Show reasons" },
+                    true,
+                    self.act(cx, |v, _, cx| {
+                        v.inbox.show_reasons = !v.inbox.show_reasons;
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(ui::button("lib-reload", p, "Refresh", enabled, self.act(cx, |v, _, cx| v.refresh_incoming(cx))));
         if let Some(error) = &self.inbox.error {
             content = content.child(ui::alert(p, Tone::Trouble, error.clone()));
-        } else if let Some(edit) = self.inbox.current() {
+        } else if let Some(edit) = edit {
             let take = edit.clone();
             let keep = edit.clone();
             let accept = self.act(cx, move |v, _, cx| v.inbox_call(Some((&take, true)), cx));
             let reject = self.act(cx, move |v, _, cx| v.inbox_call(Some((&keep, false)), cx));
+            let sources = edit.source_summary();
             content = content.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(u(4.))
                     .child(div().font_weight(FontWeight::BOLD).child(format!("{}   /   {}", edit.target, wrap(&edit.item))))
+                    .when(!sources.is_empty(), |d| d.child(ui::note(p, wrap(&sources)).selector(|| "lib-edit-sources".into())))
                     .children(edit.request.as_ref().map(|request| {
                         let label = if request == "Review requested" { request.clone() } else { format!("Session {request}") };
                         ui::note(p, label)
                     }))
-                    .children(edit.session.as_ref().map(|session| {
-                        let source = if edit.reported_session { format!(" (reported by {})", edit.target) } else { String::new() };
-                        ui::note(
-                            p,
-                            wrap(&format!("Session {session}{source} • Untrusted reason — {}", edit.why.as_deref().unwrap_or_default())),
-                        )
-                    }))
-                    .children(edit.authors.iter().map(|author| {
-                        ui::note(
-                            p,
-                            wrap(&format!("Session {} (reported by {}) • Untrusted reason — {}", author.session, edit.target, author.why)),
-                        )
-                    }))
-                    .when(edit.more_authors > 0, |d| d.child(ui::note(p, format!("and more ({})", edit.more_authors))))
-                    .when(edit.direct_edits, |d| d.child(ui::note(p, "and direct file edits")))
                     .when(edit.conflict && !edit.excluded, |d| {
                         d.child(ui::alert(p, Tone::Attention, "Conflict. Accept replaces the newer copy on This PC."))
                     }),
             );
+            if self.inbox.show_reasons {
+                content = content.child(div().flex().flex_col().gap(u(4.)).selector(|| "lib-edit-reasons".into()).children(
+                    edit.reasons().map(|(session, reported, reason)| {
+                        let session = ui::text::visible(session);
+                        let source = if reported { format!(" (reported by {})", ui::text::visible(&edit.target)) } else { String::new() };
+                        ui::note(p, wrap(&format!("Session {session}{source} • Untrusted reason — {reason}")))
+                    }),
+                ));
+            }
             if !edit.layout && !edit.excluded {
                 content = content.child(ui::note(
                     p,
@@ -395,7 +443,7 @@ impl LibraryPanel {
                     },
                 ));
             }
-            content = content.child(ui::card(p).p(u(6.)).child(wrap(&edit.diff)));
+            content = content.child(ui::card(p).p(u(6.)).debug_selector(|| "lib-diff-text".into()).child(wrap(&edit.diff)));
             for (i, file) in edit.binary.iter().enumerate() {
                 let binding = (edit.id.clone(), edit.view.clone(), edit.page);
                 let check = self.act(cx, move |v, _, cx| {
@@ -514,6 +562,21 @@ mod tests {
 
     fn row(id: &str, view: &str) -> Edit {
         serde_json::from_value(json!({"id":id,"item":id,"target":"work","view":view,"pages":1})).unwrap()
+    }
+
+    #[test]
+    fn review_summarizes_provenance_without_the_reasons() {
+        let mut edit = row("edit", "v1");
+        edit.session = Some("notes".into());
+        edit.why = Some("A long reason".into());
+        assert_eq!(edit.source_summary(), "Session notes");
+
+        edit.reported_session = true;
+        edit.authors.push(Author { session: "checks".into(), why: "Another reason".into() });
+        edit.more_authors = 2;
+        edit.direct_edits = true;
+        assert_eq!(edit.source_summary(), "Sessions (reported by work): notes, checks • 2 more • Direct file edits");
+        assert_eq!(edit.reasons().collect::<Vec<_>>(), [("notes", true, "A long reason"), ("checks", true, "Another reason")]);
     }
 
     #[test]
