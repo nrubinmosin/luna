@@ -483,12 +483,14 @@ from `luna_session_get` with `include: ["settings"]`.
   one account's: what an account may run follows its plan, so another account's
   cache is never borrowed. `models_known` never runs the CLI, and is empty for
   an account whose cache is not there and that the CLI has not been asked
-  about lately. A helper's model is checked against it only where it exists;
-  with none the model goes as asked, and its effort too (any word, not
-  lowercased, given as a TOML string) unless Codex's built-in catalog was read
-  this run and lacks it (`known_efforts`); otherwise Codex is left to refuse
-  what it does not take. `models_for` may run the CLI. The built-in catalog
-  (`--bundled`) is shown to the dialog but never kept as an account's list.
+  about lately. A helper's explicitly requested model is checked against
+  that list first. When the account has no list and the resolved launch
+  config uses OpenAI's own catalog, Luna checks the installed CLI's built-in
+  list. A custom provider, catalog, endpoint or unresolved config skips
+  both the bundled model check and the bundled effort check. If the bundled
+  probe fails, Luna lets Codex validate the request and waits 30 seconds
+  before retrying the probe for that binary. `models_for` may run the CLI.
+  The built-in catalog is shared across accounts running the same binary.
 
 ## Reading a Claude Code session
 

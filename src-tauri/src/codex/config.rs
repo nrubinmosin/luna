@@ -108,6 +108,55 @@ fn loaded_layers(account_path: &str, folder: &str, trust_key: Option<&str>) -> R
     Ok(files)
 }
 
+/// Whether the installed CLI's bundled catalog can describe this launch.
+/// A custom catalog, endpoint or unresolved layer leaves that to Codex.
+pub(crate) fn uses_openai_catalog(account_path: &str, folder: &str) -> bool {
+    let trust = super::trust::override_key(folder);
+    uses_openai_catalog_in(account_path, folder, Some(&trust), std::env::var_os("OPENAI_BASE_URL").as_deref())
+}
+
+fn uses_openai_catalog_in(account: &str, folder: &str, trust: Option<&str>, env_url: Option<&std::ffi::OsStr>) -> bool {
+    let Ok(layers) = loaded_layers(account, folder, trust) else { return false };
+    let mut provider = None;
+    let mut endpoint = None;
+    let layers = layers
+        .into_iter()
+        .enumerate()
+        .map(|(index, (file, sure))| (file, sure, index >= 2))
+        .chain(managed_layers().into_iter().map(|file| (file, true, false)));
+    for (file, sure, project) in layers {
+        let Ok(doc) = read(&file) else { return false };
+        // Luna passes no --profile. A legacy selector or a remote config
+        // source leaves the local layer calculation inconclusive.
+        if ["model_catalog_json", "profile", "config_server"].iter().any(|key| doc.contains_key(key)) {
+            return false;
+        }
+        for (key, value, stock) in
+            [("model_provider", &mut provider, "openai"), ("openai_base_url", &mut endpoint, "https://api.openai.com/v1")]
+        {
+            if let Some(item) = doc.get(key) {
+                let Some(s) = item.as_str().filter(|_| sure) else { return false };
+                // Codex 0.179.0 ignores these keys in project config. A
+                // project can make the check more conservative, but cannot
+                // turn an account's override back into the stock provider.
+                if project {
+                    if s != stock {
+                        return false;
+                    }
+                } else {
+                    *value = Some(s.to_owned());
+                }
+            }
+        }
+    }
+    fn openai_url(url: &str) -> bool {
+        url.trim_end_matches('/') == "https://api.openai.com/v1"
+    }
+    provider.as_deref().is_none_or(|p| p == "openai")
+        && endpoint.as_deref().is_none_or(openai_url)
+        && env_url.is_none_or(|url| url.to_str().is_some_and(openai_url))
+}
+
 /// What Codex's config stack sets of auto-compaction for a session
 /// (codex/compact.rs), each key the highest layer's that sets it.
 #[derive(Debug, Default, PartialEq)]
@@ -498,6 +547,42 @@ pub fn string_at(doc: &DocumentMut, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_catalog_requires_a_resolved_openai_config() {
+        use_empty_machine_layers_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let account = root.path().join("account");
+        let project = root.path().join("project");
+        std::fs::create_dir(&account).unwrap();
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let user_file = account.join("config.toml");
+        let project_file = project.join(".codex/config.toml");
+        let account = account.to_str().unwrap();
+        let folder = project.to_str().unwrap();
+        let eligible = |trust, env| uses_openai_catalog_in(account, folder, trust, env);
+        assert!(eligible(None, None));
+        assert!(!eligible(None, Some(std::ffi::OsStr::new("http://localhost"))));
+        let trust = toml_edit::Key::new(folder);
+        let untrusted = format!("[projects.{trust}]\ntrust_level = 'untrusted'\n");
+        for custom in ["model_provider = 'local'", "model_catalog_json = 'models.json'"] {
+            std::fs::write(&user_file, custom).unwrap();
+            assert!(!eligible(None, None));
+            std::fs::write(&user_file, &untrusted).unwrap();
+            std::fs::write(&project_file, custom).unwrap();
+            assert!(eligible(None, None));
+            assert!(!eligible(Some(folder), None));
+            std::fs::remove_file(&project_file).unwrap();
+        }
+        for unsupported in ["openai_base_url = 'http://localhost'", "profile = 'local'", "model_provider = ["] {
+            std::fs::write(&user_file, unsupported).unwrap();
+            assert!(!eligible(None, None));
+        }
+        std::fs::write(&user_file, &untrusted).unwrap();
+        std::fs::write(&project_file, "model_catalog_json = [").unwrap();
+        assert!(eligible(None, None));
+        assert!(!eligible(Some(folder), None));
+    }
 
     #[test]
     fn the_delegate_auto_compaction_limit_sits_between_project_and_managed_config() {

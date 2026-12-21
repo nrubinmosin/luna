@@ -114,17 +114,25 @@ fn parse_catalog(text: &str) -> Option<Catalog> {
         .iter()
         .map(|(alias, t)| Some((alias.as_str(), t["default"].as_str()?)))
         .collect::<Option<_>>()?;
-    let models = config["models"]
-        .as_array()?
+    let entries = config["models"].as_array()?;
+    if entries.is_empty() {
+        return None;
+    }
+    let models = entries
         .iter()
         .map(|m| {
-            let id = m["id"].as_str().filter(|s| !s.is_empty())?;
-            let name = m["name"].as_str().filter(|s| !s.is_empty())?;
             let more = match m["section"].as_str()? {
                 "main" => false,
-                "overflow" => true,
+                "overflow" | "deprecated" => true,
                 _ => return None,
             };
+            let disabled = match m.get("disabled") {
+                Some(serde_json::Value::Bool(disabled)) => *disabled,
+                None => false,
+                _ => return None,
+            };
+            let id = m["id"].as_str().filter(|s| !s.is_empty())?;
+            let name = m["name"].as_str().filter(|s| !s.is_empty())?;
             let thinking = &m["thinking"];
             let (efforts, hints, default_effort) = match thinking["type"].as_str() {
                 Some("none") => (Vec::new(), BTreeMap::new(), None),
@@ -155,7 +163,7 @@ fn parse_catalog(text: &str) -> Option<Catalog> {
                 Some(a) if !more && targets.get(a.as_str()) == Some(&id) => a,
                 _ => id.to_owned(),
             };
-            Some(ClaudeModel {
+            Some((!disabled).then(|| ClaudeModel {
                 slug,
                 model_id: Some(id.to_owned()),
                 display_name: name.to_owned(),
@@ -163,10 +171,13 @@ fn parse_catalog(text: &str) -> Option<Catalog> {
                 efforts,
                 effort_hints: hints,
                 more,
-            })
+            }))
         })
-        .collect::<Option<Vec<_>>>()?;
-    (!models.is_empty()).then_some(Catalog { models, fetched_at, stale_at })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    Some(Catalog { models, fetched_at, stale_at })
 }
 
 struct Catalog {
@@ -983,6 +994,41 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_model_leaves_the_other_models_and_their_efforts_intact() {
+        let expected = catalog().models;
+        for section in ["main", "overflow", "deprecated"] {
+            let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
+            let models = v["catalog"]["config"]["models"].as_array_mut().unwrap();
+            let mut disabled = models[0].clone();
+            disabled["section"] = section.into();
+            disabled["disabled"] = true.into();
+            models.insert(0, disabled);
+            assert_eq!(parse_catalog(&v.to_string()).unwrap().models, expected);
+        }
+    }
+
+    #[test]
+    fn an_all_disabled_catalog_is_valid_and_lists_no_models() {
+        let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
+        for model in v["catalog"]["config"]["models"].as_array_mut().unwrap() {
+            model["disabled"] = true.into();
+        }
+        assert!(parse_catalog(&v.to_string()).unwrap().models.is_empty());
+    }
+
+    #[test]
+    fn an_enabled_deprecated_model_is_listed_by_id_among_older_models() {
+        let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
+        let model = &mut v["catalog"]["config"]["models"][0];
+        model["section"] = "deprecated".into();
+        model["disabled"] = false.into();
+        let mut expected = catalog().models;
+        expected[0].slug = expected[0].model_id.clone().unwrap();
+        expected[0].more = true;
+        assert_eq!(parse_catalog(&v.to_string()).unwrap().models, expected);
+    }
+
+    #[test]
     fn a_catalog_surprise_skips_the_whole_file() {
         let bad = |f: &dyn Fn(&mut serde_json::Value)| {
             let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
@@ -993,6 +1039,12 @@ mod tests {
         assert!(bad(&|v| v["staleAt"] = "soon".into()));
         assert!(bad(&|v| v["catalog"]["config"]["models"] = serde_json::json!([])));
         assert!(bad(&|v| v["catalog"]["config"]["models"][2]["section"] = "featured".into()));
+        assert!(bad(&|v| {
+            let model = &mut v["catalog"]["config"]["models"][2];
+            model["section"] = "featured".into();
+            model["disabled"] = true.into();
+        }));
+        assert!(bad(&|v| v["catalog"]["config"]["models"][0]["disabled"] = "true".into()));
         assert!(bad(&|v| v["catalog"]["config"]["models"][1]["id"] = serde_json::Value::Null));
         assert!(bad(&|v| v["catalog"]["config"]["models"][0]["runtime"]["effort_levels"] = serde_json::json!(["low", 5])));
         assert!(bad(&|v| v["catalog"]["config"]["models"][0]["thinking"] = serde_json::json!({})));

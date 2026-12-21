@@ -16,13 +16,13 @@
 //! 3. `codex debug models --bundled`, the catalog built into the binary,
 //!    for when there is no network.
 //!
-//! Where none of these is known without running the CLI (`models_known`,
-//! which a helper's model and effort are checked against), the account has no
-//! list to check against and the CLI is left to refuse what it does not take.
+//! A helper's requested model uses the account's own list (`models_known`),
+//! then the bundled list (`bundled_models`). If neither is available, the
+//! CLI is left to refuse what it does not take.
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -110,13 +110,7 @@ pub fn read_models(account_path: &str) -> Vec<CodexModel> {
 }
 
 /// `codex debug models`, bounded: a hung network must not hold the dialog.
-fn from_cli(account_path: &str, bundled: bool) -> Vec<CodexModel> {
-    // An elevated process does not start a CLI model probe.
-    if crate::elevation::guard().is_err() {
-        return Vec::new();
-    }
-    // Held while it runs, so the sweep does not take its directory meanwhile.
-    let Ok((exe, _on_version, prefix)) = crate::cli::for_account(Provider::Codex, account_path, None) else { return Vec::new() };
+fn from_cli(exe: &Path, prefix: &[&str], account_path: &str, bundled: bool) -> Vec<CodexModel> {
     let mut cmd = Command::new(exe);
     if crate::core_volume::root().is_some() {
         cmd.env_remove(crate::core_volume::DRIVER_VOLUME);
@@ -131,6 +125,10 @@ fn from_cli(account_path: &str, bundled: bool) -> Vec<CodexModel> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    read_cli_output(cmd, bundled)
+}
+
+fn read_cli_output(mut cmd: Command, bundled: bool) -> Vec<CodexModel> {
     let Ok(mut child) = cmd.spawn() else { return vec![] };
     let stdout = child.stdout.take();
     let reader = std::thread::spawn(move || {
@@ -140,15 +138,20 @@ fn from_cli(account_path: &str, bundled: bool) -> Vec<CodexModel> {
         }
         out
     });
+    let operation = if bundled { "codex debug models --bundled" } else { "codex debug models" };
     let deadline = Instant::now() + Duration::from_secs(if bundled { 10 } else { 20 });
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => {
+                crate::log::warn("codex-models", &format!("`{operation}` failed: {status}"));
+                return vec![];
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                crate::log::warn("codex-models", &format!("`codex debug models{}` timed out", if bundled { " --bundled" } else { "" }));
+                crate::log::warn("codex-models", &format!("`{operation}` timed out"));
                 return vec![];
             }
         }
@@ -198,51 +201,104 @@ pub fn models_for(account_path: &str) -> Vec<CodexModel> {
     if !found.is_empty() {
         return found;
     }
-    // Started on the account, the CLI reads its auth and may renew the token,
-    // `--bundled` or not.
-    if !crate::token_use::allowed("asking Codex for its models", account_path) {
+    if crate::elevation::guard().is_err() || !crate::token_use::allowed("asking Codex for its models", account_path) {
         return found;
     }
-    found = from_cli(account_path, false);
+    // Keep the version directory held while the CLI runs.
+    let Ok((exe, _on_version, prefix)) = crate::cli::for_account(Provider::Codex, account_path, None) else { return found };
+    found = from_cli(&exe, prefix, account_path, false);
     if !found.is_empty() {
         if let Ok(mut a) = asked().lock() {
             a.insert(account_path.to_string(), (Instant::now(), found.clone()));
         }
         return found;
     }
-    // The catalog built into the binary is what Codex offers anyone, not what
-    // this account may run: shown for the dialog's buttons, never kept as the
-    // account's list (`models_known`), which would refuse or admit a helper's
-    // model by it. Its efforts are kept apart (`known_efforts`).
-    found = from_cli(account_path, true);
-    if !found.is_empty() {
-        let mut efforts: Vec<String> = found.iter().flat_map(|m| m.efforts.iter().cloned()).collect();
-        efforts.sort();
-        efforts.dedup();
-        if let Ok(mut b) = bundled_efforts().lock() {
-            *b = Some(efforts);
-        }
-    }
-    found
+    drop(_one);
+    bundled_for_cli(&exe, prefix, account_path)
 }
 
-/// The efforts of the catalog built into the binary, once it was read
-/// (`models_for`).
-fn bundled_efforts() -> &'static Mutex<Option<Vec<String>>> {
-    static B: OnceLock<Mutex<Option<Vec<String>>>> = OnceLock::new();
-    B.get_or_init(|| Mutex::new(None))
+#[derive(Eq, Hash, PartialEq)]
+struct BundledKey {
+    exe: PathBuf,
+    prefix: &'static [&'static str],
+}
+
+type BundledResults = HashMap<BundledKey, (Instant, Vec<CodexModel>)>;
+
+#[derive(Default)]
+struct BundledCache {
+    asking: Mutex<()>,
+    results: Mutex<BundledResults>,
+}
+
+fn bundled_cache() -> &'static BundledCache {
+    static B: OnceLock<BundledCache> = OnceLock::new();
+    B.get_or_init(BundledCache::default)
+}
+
+/// The built-in catalog belongs to the CLI version, so it can be reused
+/// across accounts. A failed read can be retried after a short cooldown.
+pub fn bundled_models(account_path: &str) -> Vec<CodexModel> {
+    if crate::elevation::guard().is_err() {
+        return Vec::new();
+    }
+    let Ok((exe, _on_version, prefix)) = crate::cli::for_account(Provider::Codex, account_path, None) else { return Vec::new() };
+    bundled_for_cli(&exe, prefix, account_path)
+}
+
+fn bundled_for_cli(exe: &Path, prefix: &'static [&'static str], account_path: &str) -> Vec<CodexModel> {
+    if !crate::token_use::allowed("asking Codex for its bundled models", account_path) {
+        return Vec::new();
+    }
+    let key = BundledKey { exe: exe.to_owned(), prefix };
+    bundled_cache().models(key, || from_cli(exe, prefix, account_path, true))
+}
+
+impl BundledCache {
+    fn models(&self, key: BundledKey, probe: impl FnOnce() -> Vec<CodexModel>) -> Vec<CodexModel> {
+        // Serialize only bundled probes here. A spawn need not wait for a dialog's
+        // network probe, and readers of the cached efforts can proceed meanwhile.
+        let _one = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        const RETRY_AFTER: Duration = Duration::from_secs(30);
+        if let Some((_, models)) = self
+            .results
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .filter(|(at, models)| !models.is_empty() || at.elapsed() < RETRY_AFTER)
+        {
+            return models.clone();
+        }
+        let models = probe();
+        self.results.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), models.clone()));
+        models
+    }
 }
 
 /// The reasoning levels Codex is known to take, where no account's own list
 /// says: those of its built-in catalog, if it was read this run. None where it
 /// was not, and an effort is then passed through for Codex to judge.
 pub fn known_efforts() -> Option<Vec<String>> {
-    bundled_efforts().lock().ok().and_then(|b| b.clone())
+    #[cfg(test)]
+    if let Some(efforts) = TEST_EFFORTS.with(|efforts| efforts.borrow().clone()) {
+        return Some(efforts);
+    }
+    let cached = bundled_cache().results.lock().ok()?;
+    let (_, models) = cached.values().filter(|(_, models)| !models.is_empty()).max_by_key(|(at, _)| *at)?;
+    let mut efforts: Vec<_> = models.iter().flat_map(|m| m.efforts.iter().cloned()).collect();
+    efforts.sort();
+    efforts.dedup();
+    Some(efforts)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EFFORTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
 pub fn set_known_efforts_for_test(efforts: Option<&[&str]>) {
-    *bundled_efforts().lock().unwrap_or_else(|e| e.into_inner()) = efforts.map(|e| e.iter().map(|s| s.to_string()).collect());
+    TEST_EFFORTS.with(|slot| *slot.borrow_mut() = efforts.map(|e| e.iter().map(|s| s.to_string()).collect()));
 }
 
 /// Async and off to a blocking thread: the CLI fallbacks take seconds.
@@ -262,6 +318,35 @@ pub async fn codex_models(account_path: OrEmpty<AccountPath>) -> Vec<CodexModel>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "subprocess fixture for the bundled catalog probe"]
+    fn bundled_probe_child() {
+        let Ok(exit) = std::env::var("LUNA_BUNDLED_PROBE_TEST_EXIT") else { return };
+        println!(r#"{{"models":[{{"slug":"test-bundled","visibility":"list"}}]}}"#);
+        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        std::process::exit(exit.parse().unwrap());
+    }
+
+    #[test]
+    fn bundled_probe_caches_by_binary_and_prefix_and_cools_down_after_failure() {
+        let cache = BundledCache::default();
+        let key = |exe, prefix| BundledKey { exe: PathBuf::from(exe), prefix };
+        let probe = |exit: &str| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--ignored", "--exact", "codex::models::tests::bundled_probe_child", "--nocapture"])
+                .env("LUNA_BUNDLED_PROBE_TEST_EXIT", exit)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            read_cli_output(cmd, true)
+        };
+        assert!(cache.models(key("codex-a", &[]), || probe("1")).is_empty());
+        assert!(cache.models(key("codex-a", &[]), || panic!("failure should be cached")).is_empty());
+        assert_eq!(cache.models(key("codex-b", &[]), || probe("0"))[0].slug, "test-bundled");
+        assert_eq!(cache.models(key("codex-a", &["test"]), || probe("0"))[0].slug, "test-bundled");
+        assert_eq!(cache.models(key("codex-b", &[]), || panic!("success should be cached"))[0].slug, "test-bundled");
+    }
 
     #[test]
     fn lists_visible_models_with_their_levels() {

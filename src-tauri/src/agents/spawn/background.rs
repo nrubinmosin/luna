@@ -6,6 +6,7 @@ use crate::agents::registry::{chat_name, reg, register, set_name};
 use crate::agents::spawn::folder::count_neighbors;
 use crate::agents::spawn::{spawn_is, SpawnParams, Spawned};
 use crate::agents::teardown::{forget, Auto};
+use crate::codex::models::CodexModel;
 use crate::provider::Provider;
 
 /// The levels a Claude model the account's list does not know may be asked
@@ -78,6 +79,32 @@ fn claude_model_and_effort(
         }
     };
     Ok((model, effort))
+}
+
+/// An explicit model uses the account's own catalog, or the CLI's bundled
+/// catalog on a fresh account. Configured defaults only use the account list.
+fn codex_spawn_models(
+    mut models: Vec<CodexModel>,
+    requested: Option<&str>,
+    bundled: impl FnOnce() -> Vec<CodexModel>,
+) -> Result<Vec<CodexModel>, String> {
+    let Some(model) = requested else { return Ok(models) };
+    let built_in = models.is_empty();
+    if built_in {
+        models = bundled();
+    }
+    if !models.is_empty() && !models.iter().any(|entry| entry.slug == model) {
+        let all: Vec<&str> = models.iter().map(|entry| entry.slug.as_str()).collect();
+        if built_in {
+            let version = crate::cli::current_version(Provider::Codex).map(|v| format!("Codex {v}")).unwrap_or_else(|| "Codex".into());
+            return Err(format!(
+                "the installed {version} built-in list does not list model \"{model}\"; it has {}. A newer model may need you to use this account once first",
+                all.join(", ")
+            ));
+        }
+        return Err(format!("this Codex account does not list model \"{model}\"; it has {}", all.join(", ")));
+    }
+    Ok(models)
 }
 
 /// The settings a helper runs with: what the request asks for over the
@@ -161,35 +188,40 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
                     _ => (crate::codex::defaults::OWN.to_string(), true),
                 },
             };
-            let models = crate::codex::models::models_known(account_path);
-            let model = asked(&params.model).map(str::to_owned).or_else(|| d["model"].as_str().map(str::to_owned));
+            let requested = asked(&params.model);
+            let requested_effort = asked(&params.effort);
+            let use_bundled =
+                (requested.is_some() || requested_effort.is_some()) && crate::codex::config::uses_openai_catalog(account_path, folder);
+            let models = codex_spawn_models(crate::codex::models::models_known(account_path), requested, || {
+                if use_bundled {
+                    crate::codex::models::bundled_models(account_path)
+                } else {
+                    Vec::new()
+                }
+            })?;
+            let model = requested.or_else(|| d["model"].as_str()).map(str::to_owned);
             let listed = model.as_deref().and_then(|m| models.iter().find(|x| x.slug == m));
-            if let (Some(m), None, false) = (asked(&params.model), listed, models.is_empty()) {
-                let all: Vec<&str> = models.iter().map(|x| x.slug.as_str()).collect();
-                return Err(format!("this Codex account does not list model \"{m}\"; it has {}", all.join(", ")));
-            }
             // As in the dialog: a model asked for brings its own default level.
-            let effort = match (asked(&params.effort), listed) {
+            let effort = match (requested_effort, listed) {
                 (Some(e), Some(l)) if !l.efforts.is_empty() && !l.efforts.iter().any(|x| x == e) => {
                     return Err(format!("{} takes effort {}, not \"{e}\"", l.slug, l.efforts.join(", ")))
                 }
-                // No list of the account's own to hold it to (the account has
-                // not run, or its model is not in the list): as asked, whatever
+                // Without per-model levels: as asked, whatever
                 // its case, unless Codex's built-in catalog was read this run
                 // and does not have it. A word, never text for a `-c`
                 // (it is given as a TOML string all the same).
                 (Some(e), _) if e.is_empty() || e.len() > 32 || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => {
                     return Err(format!("\"{e}\" is not an effort level; use a word such as low, medium or high"))
                 }
-                (Some(e), _) => match crate::codex::models::known_efforts() {
+                (Some(e), Some(l)) if !l.efforts.is_empty() => e.to_string(),
+                (Some(e), _) if use_bundled => match crate::codex::models::known_efforts() {
                     Some(known) if !known.iter().any(|k| k == e) => {
                         return Err(format!("Codex takes effort {}, not \"{e}\"", known.join(", ")))
                     }
                     _ => e.to_string(),
                 },
-                (None, Some(l)) if asked(&params.model).is_some() && l.default_effort.is_some() => {
-                    l.default_effort.clone().unwrap_or_default()
-                }
+                (Some(e), _) => e.to_string(),
+                (None, Some(l)) if requested.is_some() && l.default_effort.is_some() => l.default_effort.clone().unwrap_or_default(),
                 (None, _) => d["effort"].as_str().unwrap_or("medium").to_string(),
             };
             Ok(crate::background::Spec {
@@ -248,6 +280,8 @@ pub(in crate::agents) fn spawn_background(
     let project = params.folder.clone().unwrap_or_default();
     // A helper handed its caller's worktree works in it.
     let run_in = in_worktree.clone().unwrap_or_else(|| project.clone());
+    // Outside the registry and helper locks: a fresh Codex account may have
+    // to wait for the CLI's bundled catalog before the helper can start.
     let mut spec = background_spec(&params, provider, &account_path, &run_in)?;
     spec.parent = Some(caller.to_string());
     let id = crate::background::mint_id();
@@ -375,22 +409,59 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_codex_accounts_requested_model_uses_the_bundled_catalog() {
+        let bundled = || {
+            vec![CodexModel {
+                slug: "gpt-test".into(),
+                display_name: "Test model".into(),
+                default_effort: Some("high".into()),
+                efforts: vec!["high".into()],
+                effort_hints: Default::default(),
+            }]
+        };
+        let refusal = codex_spawn_models(vec![], Some("gpt-missing"), bundled).unwrap_err();
+        assert!(refusal.contains("built-in list does not list model \"gpt-missing\"; it has gpt-test"));
+        assert!(refusal.contains("use this account once first"));
+        assert_eq!(codex_spawn_models(vec![], Some("gpt-test"), bundled).unwrap()[0].default_effort.as_deref(), Some("high"));
+        assert!(codex_spawn_models(vec![], Some("gpt-missing"), Vec::new).unwrap().is_empty());
+        assert!(codex_spawn_models(vec![], None, || panic!("a configured model needs no bundled lookup")).unwrap().is_empty());
+        assert_eq!(
+            codex_spawn_models(bundled(), Some("gpt-missing"), || panic!("the account list takes priority")).unwrap_err(),
+            "this Codex account does not list model \"gpt-missing\"; it has gpt-test"
+        );
+    }
+
+    #[test]
     fn read_only_net_goes_with_never_and_not_with_auto_review() {
         let spec = |approval: &str| {
             let p = SpawnParams { sandbox: Some("read-only-net".into()), approval: Some(approval.into()), ..Default::default() };
             background_spec(&p, Provider::Codex, "", "")
         };
         assert_eq!(spec("never").ok().unwrap().mode, "read-only-net");
-        let effort = |e: &str| background_spec(&SpawnParams { effort: Some(e.into()), ..Default::default() }, Provider::Codex, "", "");
+        crate::codex::config::use_empty_machine_layers_for_test();
+        let account = tempfile::tempdir().unwrap();
+        let path = account.path().to_str().unwrap();
+        let effort = |e: &str| background_spec(&SpawnParams { effort: Some(e.into()), ..Default::default() }, Provider::Codex, path, "");
         assert!(effort("high\"\nx=1").err().unwrap().contains("not an effort level"), "no list: a plain word only");
         assert_eq!(effort("high").ok().unwrap().effort, "high");
         assert_eq!(effort("XHigh").ok().unwrap().effort, "XHigh", "no list: passed as asked, not lowercased or refused");
         // Codex's built-in catalog, once read, is the set to hold an effort to
         // where the account has no list of its own.
         crate::codex::models::set_known_efforts_for_test(Some(&["low", "medium", "high"]));
-        let why = effort("ultra").err().unwrap();
-        assert!(why.contains("Codex takes effort low, medium, high"), "{why}");
+        if crate::codex::config::uses_openai_catalog(path, "") {
+            let why = effort("ultra").err().unwrap();
+            assert!(why.contains("Codex takes effort low, medium, high"), "{why}");
+        }
         assert_eq!(effort("medium").ok().unwrap().effort, "medium");
+        for config in
+            ["model_provider = 'local'", "model_catalog_json = 'models.json'", "openai_base_url = 'http://localhost'", "model = ["]
+        {
+            std::fs::write(account.path().join("config.toml"), config).unwrap();
+            assert_eq!(effort("ultra").ok().unwrap().effort, "ultra", "{config}");
+            let params = SpawnParams { model: Some("local-model".into()), effort: Some("ultra".into()), ..Default::default() };
+            let spec = background_spec(&params, Provider::Codex, path, "").unwrap();
+            assert_eq!(spec.model.as_deref(), Some("local-model"), "{config}");
+        }
         crate::codex::models::set_known_efforts_for_test(None);
         assert!(spec("auto-review").err().unwrap().contains("workspace-write only"), "the reviewer's sandbox is fixed");
     }
