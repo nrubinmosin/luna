@@ -338,7 +338,12 @@ home and projects mounts are distinct and that its data stays on the
 home mount. The folder browser can cross from home into that projects
 mount and refuses other mount changes on its held directory walk. The
 relay preserves the driver markers and `LUNA_DOCKER_PROXY=2` for the core.
-Provider launches drop all three.
+Provider and terminal launches drop all three. For Claude Code and Codex
+chats, quick chats, and helpers, the core sets `LUNA_DOCKER_ENVIRONMENT_ID`
+from its validated guest identity. For an environment terminal, the driver
+sets it from the verified terminal target. This PC supplies no environment
+ID and strips any copy inherited from a parent session. Luna startup never
+reads the shell ID.
 
 Window path labels derive from the originating attachment's
 `SessionPaths`. The home abbreviation is for display, and the folder

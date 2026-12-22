@@ -479,6 +479,7 @@ fn native_launcher_ignores_inherited_guest_markers() {
         .arg("--test-start-native-core")
         .env("LUNA_ENVIRONMENT_VOLUME", "/not-a-guest-volume")
         .env("LUNA_DOCKER_ENVIRONMENT", "not-a-guest-id")
+        .env("LUNA_DOCKER_ENVIRONMENT_ID", "0123456789abcdef0123456789abcdef")
         .status()
         .unwrap();
     assert!(status.success(), "{status}");
@@ -512,7 +513,14 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     let guest = Guest::at(base, true);
     let (account, project) = guest.stand_in();
     let fixture = account.join("luna-test-command.json");
-    fs::write(&fixture, json!({"program":"/bin/sh","args":["-c", "stty -echo; echo paste-fixture-ready; exec cat"]}).to_string()).unwrap();
+    let shell = r#"
+        [ "${LUNA_DOCKER_ENVIRONMENT+x}${LUNA_ENVIRONMENT_VOLUME+x}${LUNA_DOCKER_PROXY+x}" = "" ] || exit 1
+        printf 'environment=%s\n' "$LUNA_DOCKER_ENVIRONMENT_ID"
+        stty -echo
+        echo paste-fixture-ready
+        exec cat
+    "#;
+    fs::write(&fixture, json!({"program":"/bin/sh","args":["-c",shell]}).to_string()).unwrap();
 
     let mut other = guest.connection(false);
     other.hello();
@@ -554,6 +562,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
         }
         output.contains("paste-fixture-ready").then_some(generation).flatten()
     });
+    assert!(output.contains("environment=0123456789abcdef0123456789abcdef"), "{output}");
     let files = json!([
         {"name":"same.txt","size":MAX_FILE}, {"name":"same.txt","size":MAX_FILE},
         {"name":"3.txt","size":MAX_FILE}, {"name":"4.txt","size":MAX_BATCH - 3 * MAX_FILE}
@@ -729,16 +738,30 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     assert!(!pasted.contains("wrong generation"));
 
     sequence += 1;
-    ui.send(sequence, COMMAND, begin(generation, json!([{"name":"never-pasted","size":0}])));
+    let mut request = begin(generation, json!([{"name":"never-pasted","size":0}]));
+    request["op"] = json!("begin_short");
+    let public = guest.volume.as_ref().unwrap().join("pasted");
+    std::os::unix::fs::symlink(&project, &public).unwrap();
+    ui.send(sequence, COMMAND, request.clone());
+    assert!(ui.error(sequence).contains("pasted folder must be a private directory"));
+    assert!(!guest.dir.join("attachment-records").exists());
+    fs::remove_file(public).unwrap();
+    sequence += 1;
+    ui.send(sequence, COMMAND, request);
     let abandoned = ui.response(sequence)["ticket"].as_str().unwrap().to_owned();
     sequence += 1;
     ui.send(sequence, COMMAND, json!({"op":"publish","ticket":abandoned}));
-    assert_eq!(ui.response(sequence)["paths"].as_array().unwrap().len(), 1);
-    assert!(chat_dir.join(&abandoned).exists());
+    let published = ui.response(sequence);
+    let path = published["paths"][0].as_str().unwrap();
+    let local = guest.volume.as_ref().unwrap().join(path.strip_prefix("/home/agent/").unwrap());
+    assert!(path.starts_with("/home/agent/pasted/") && local.is_file(), "{path}");
+    let record = guest.dir.join("attachment-records").join(chat).join(format!("short-{abandoned}"));
+    assert!(record.exists());
     sequence += 1;
     ui.send(sequence, COMMAND, json!({"op":"cancel","ticket":abandoned}));
     assert!(ui.response(sequence).is_null());
-    assert!(!chat_dir.join(&abandoned).exists());
+    assert!(!record.exists());
+    assert!(!local.exists());
 
     let added = installed.join("added-by-agent");
     fs::write(&added, b"an edited attachment batch").unwrap();

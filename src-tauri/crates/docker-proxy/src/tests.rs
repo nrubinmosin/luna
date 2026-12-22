@@ -576,14 +576,67 @@ fn projects_are_mountable_and_the_rest_of_the_guest_home_is_private() {
     assert_eq!(container["HostConfig"]["Mounts"][0]["Source"], "work");
     assert_eq!(container["HostConfig"]["Mounts"][0]["VolumeOptions"]["Subpath"], "service");
 
-    for source in ["/home", "/home/agent", "/home/agent/.luna/accounts", "/home/agent/library", "/home/agent/projects-other"] {
+    for source in [
+        "/home",
+        "/home/agent",
+        "/home/agent/.luna/accounts",
+        "/home/agent/library",
+        "/home/agent/pasted/2ad319",
+        "/home/agent/projects-other",
+    ] {
         for host in [
             json!({"Binds":[format!("{source}:/app")]}),
             json!({"Mounts":[{"Type":"bind","Source":source,"Target":"/app","ReadOnly":true}]}),
         ] {
-            assert!(matches!(prepare(&p, host), Err(Error::Denied("the environment home is private"))), "{source}");
+            let Err(Error::Refusal(message)) = prepare(&p, host) else { panic!("expected a refusal for {source}") };
+            assert_eq!(
+                message,
+                format!(
+                    "Luna: bind source \"{source}\" is in or contains the private environment home. In an environment, you can only bind mount guest folders under the projects folder."
+                )
+            );
         }
     }
+}
+
+#[test]
+fn refused_bind_messages_use_only_the_client_source() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let cases = [
+        (
+            "/tmp/scratch",
+            "Luna: bind source \"/tmp/scratch\" cannot be mounted. In an environment, you can only bind mount guest folders under the projects folder. Set TMPDIR to a folder under projects and retry.",
+        ),
+        (
+            "/tmp-other/scratch",
+            "Luna: bind source \"/tmp-other/scratch\" cannot be mounted. In an environment, you can only bind mount guest folders under the projects folder.",
+        ),
+        (
+            r"E:\invalid.",
+            r#"Luna: bind source "E:\\invalid." is not a supported Windows host path. Use a local volume created here or a real directory under the project folder. Create missing parent folders as the project owner."#,
+        ),
+    ];
+    for (source, expected) in cases {
+        for host in [json!({"Binds":[format!("{source}:/app")]}), json!({"Mounts":[{"Type":"bind","Source":source,"Target":"/app"}]})] {
+            let body = json!({"Image":"i","HostConfig":host}).to_string();
+            let reply = run(&p, "POST", "/containers/create", body.as_bytes());
+            assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+            let (_, body) = reply.split_once("\r\n\r\n").unwrap();
+            assert_eq!(serde_json::from_str::<Value>(body).unwrap()["message"], expected);
+        }
+    }
+
+    let source = format!("/tmp/line\n\u{1b}\u{202e}\"{}", "é".repeat(200));
+    let host = json!({"Mounts":[{"Type":"bind","Source":source,"Target":"/app"}]});
+    let Err(Error::Refusal(message)) = prepare(&p, host) else { panic!("expected an escaped refusal") };
+    assert!(message.starts_with(r#"Luna: bind source "/tmp/line\n\u{1b}\u{202e}\""#), "{message:?}");
+    assert!(message.contains("...\" cannot be mounted"));
+    assert!(message.len() < 600);
+
+    let host = json!({"Mounts":[{"Type":"bind","Source":"E:/valid","Target":"/app\nnext"}]});
+    let Err(Error::Refusal(message)) = prepare(&p, host) else { panic!("expected a target refusal") };
+    assert_eq!(message, "Luna: bind target contains a control character. Use a target path without control characters.");
 }
 
 #[test]

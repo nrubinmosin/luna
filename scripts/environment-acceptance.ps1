@@ -106,7 +106,7 @@ function Assert-AcceptanceAttachments($Chat) {
     [IO.File]::WriteAllText($file, 'environment acceptance attachment')
     foreach ($clip in @(@{ image = $true }, @{ files = @($file) })) {
         $kind = if ($clip['image']) { 'PNG' } else { 'FILE' }
-        $published = if ($clip['image']) { '1-image.png' } else { '1-acceptance-file.txt' }
+        $published = if ($clip['image']) { 'image.png' } else { 'acceptance-file.txt' }
         [IO.File]::WriteAllText($clipboard, ($clip | ConvertTo-Json -Compress))
         Drive @('focus 1', 'keys ctrl-v')
         # Upload leaves the composer usable. Once the guest has published
@@ -114,7 +114,7 @@ function Assert-AcceptanceAttachments($Chat) {
         Until "$kind to be published in the guest" {
             $check = 'for file in "$1"/*/"$2"; do if test -f "$file"; then exit 0; fi; done; exit 1'
             (Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec', $check, 'sh',
-                "$root/.luna/attachments/$($Chat.id)", $published) -AllowFailure).Code -eq 0
+                "$root/pasted", $published) -AllowFailure).Code -eq 0
         } 40
         Drive @('keys enter')
         Until "fake CLI read the transferred $kind" {
@@ -314,9 +314,9 @@ printf '%s\n' "$status" > "$3.done"
     }
     $tool = 'cli'
     foreach ($which in 'cli', 'compose') {
-        Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'bind source is not a supported Windows host path'
+        Confirm-BindOutcome (Invoke-BindProbe $which 'refusal' '/proc') 'bind source "/proc" cannot be mounted'
         foreach ($source in "$root/.luna", "$root/library", "$root/projects-other", $root, '/home') {
-            Confirm-BindOutcome (Invoke-BindProbe $which 'private-home' $source) 'environment home is private'
+            Confirm-BindOutcome (Invoke-BindProbe $which 'private-home' $source) 'is in or contains the private environment home'
         }
     }
     Record-Acceptance 'privateHomeMountsRefusedByDockerAndCompose'

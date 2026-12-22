@@ -181,3 +181,5 @@ impl ImageDescriptor {
 }
 
 pub(crate) const GUEST_ENV: &str = "LUNA_DOCKER_ENVIRONMENT";
+/// Informational ID for shells, separate from the guest core's startup markers.
+pub(crate) const SESSION_ENV: &str = "LUNA_DOCKER_ENVIRONMENT_ID";

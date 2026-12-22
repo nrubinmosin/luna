@@ -321,6 +321,15 @@ only pins ordinary tool versions can work without a trust step.
 
 ## Docker commands in an environment
 
+Use `LUNA_DOCKER_ENVIRONMENT_ID` in a script or project instructions to
+recognize an environment shell. It holds the environment's ID in Claude Code
+and Codex chats, quick chats, helpers, and environment terminals. Luna leaves
+it unset on This PC.
+
+Guest bind sources must be under the **projects** folder. For tools that
+create temporary directories and bind mount them, create a directory under
+projects and point `TMPDIR` there before running the tool.
+
 New environments get a filtered Docker socket. For a risky operation
 you may see **Review held Docker request**. Check the environment, image,
 command and requested access. The window shows how long the question has

@@ -12,6 +12,16 @@ guard credential and installs the hook in the provider's normal launch
 configuration. The hook makes a bounded request to the core's loopback hub.
 It does not run the proposed shell command.
 
+Guest shells receive the environment ID in `LUNA_DOCKER_ENVIRONMENT_ID`.
+The provider launches keep `LUNA_DOCKER_ENVIRONMENT` and the volume and
+proxy markers private to startup. The shell ID does not select guest mode.
+
+In the current proxy, refusals for unmapped binds report the source spelling
+from the Docker request, with control characters escaped and long paths
+truncated. The message explains the projects-folder limit for guest paths
+and suggests `TMPDIR` under projects for temporary sources. Windows paths
+keep their own diagnostic.
+
 Workload containers, networks, volumes, and built images can declare
 `io.github.nrubinmosin.luna.workload=<environment-id>`. A Compose service
 label does not label its volumes, networks, or images. Give each resource

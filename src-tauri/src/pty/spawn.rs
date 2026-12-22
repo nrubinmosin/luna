@@ -1285,6 +1285,7 @@ pub(crate) fn removed_env() -> Vec<&'static str> {
         out.push("NO_COLOR");
     }
     out.push(crate::claude::launch::NO_FLICKER_ENV);
+    out.push(crate::environments::SESSION_ENV);
     for key in [
         crate::environments::GUEST_ENV,
         crate::environments::GUEST_VOLUME,
@@ -1927,6 +1928,17 @@ mod tests {
         clean_env(&mut cmd);
         let got = cmd.get_envs().find(|(k, _)| *k == "CLAUDE_CODE_NO_FLICKER").map(|(_, v)| v.map(|v| v.to_owned()));
         assert_eq!(got, Some(None), "removed from the child's environment, not left set");
+    }
+
+    #[test]
+    fn an_inherited_environment_id_is_removed_before_a_session_gets_its_own() {
+        let key = crate::environments::SESSION_ENV;
+        let mut cmd = Command::new("claude");
+        cmd.env(key, "inherited");
+        clean_env(&mut cmd);
+        assert_eq!(cmd.get_envs().find(|(k, _)| *k == key).unwrap().1, None);
+        cmd.env(key, "assigned");
+        assert_eq!(cmd.get_envs().find(|(k, _)| *k == key).unwrap().1, Some(std::ffi::OsStr::new("assigned")));
     }
 
     #[test]

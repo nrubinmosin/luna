@@ -418,8 +418,15 @@ What does not come along:
 
 [The terminal](window.md#the-terminal) covers selection, copy, paste and
 scrollback. Alt+Left and Alt+Right move a word where the CLI supports that
-movement. Files paste as quoted paths. In a Docker chat, Luna copies
-pictures and files into the environment before pasting their paths.
+movement. In a Docker chat, Luna copies pictures and files into the
+environment and pastes absolute paths such as
+`/home/agent/pasted/2ad319/Meeting-Notes.txt`. Spaces and shell-special
+characters become hyphens, and duplicate names get a number. Ordinary
+paths need no quotes. The window and the environment core must match.
+Copies made with the original attachment layout keep their paths until
+they expire. Luna deletes environment attachment copies after five days,
+even if the chat still exists. Expiry leaves unrelated files in legacy
+attachment folders. The CLI's own transcript may still contain what it read.
 See [The terminal](window.md#the-terminal) for transfer progress and limits.
 
 In a Docker chat, drag to select in the CLI's fullscreen view. If the CLI

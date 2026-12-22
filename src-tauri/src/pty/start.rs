@@ -550,9 +550,16 @@ pub(crate) fn codex_sandbox_path(sandbox: &str) -> Option<String> {
 /// What tells a session which one it is, for what it runs: every session its
 /// own id, a helper the session that started it too.
 pub(crate) fn session_envs(id: &str, parent: Option<&str>) -> Vec<(&'static str, String)> {
+    session_envs_for_guest(id, parent, crate::ipc::GuestIdentity::of_this_process())
+}
+
+fn session_envs_for_guest(id: &str, parent: Option<&str>, guest: Option<crate::ipc::GuestIdentity>) -> Vec<(&'static str, String)> {
     let mut envs = vec![("LUNA_SESSION_ID", id.to_string())];
     if let Some(parent) = parent {
         envs.push(("LUNA_PARENT_ID", parent.to_string()));
+    }
+    if let Some(guest) = guest {
+        envs.push((crate::environments::SESSION_ENV, guest.environment_id));
     }
     envs
 }
@@ -1272,6 +1279,20 @@ mod tests {
         // chat of another's would have its own chats post there.
         for k in ["LUNA_SESSION_ID", "LUNA_PARENT_ID", crate::codex::hooks::HOOK_URL_ENV] {
             assert!(INHERITED_SESSION_VARS.contains(&k), "{k} must not reach a session of another Luna");
+        }
+    }
+
+    #[test]
+    fn guest_session_identity_is_informational_and_local_sessions_have_none() {
+        use crate::environments::{GUEST_ENV, GUEST_VOLUME, PROXY_MARKER, SESSION_ENV};
+        let id = "0123456789abcdef0123456789abcdef";
+        for parent in [None, Some("parent")] {
+            let local = session_envs_for_guest("session", parent, None);
+            assert!(local.iter().all(|(key, _)| *key != SESSION_ENV));
+            let mut guest = session_envs_for_guest("session", parent, Some(crate::ipc::GuestIdentity::expected(id.into())));
+            assert_eq!(guest.pop(), Some((SESSION_ENV, id.into())));
+            assert_eq!(guest, local);
+            assert!(guest.iter().all(|(key, _)| ![GUEST_ENV, GUEST_VOLUME, PROXY_MARKER].contains(key)));
         }
     }
 

@@ -235,8 +235,11 @@ clipboard format is being read, the pane's ordinary paste queue still
 preserves input order. During the file transfer, keystrokes travel on Send
 and output follows the normal PTY path. While publication is pending,
 later input waits behind the attachment paste in the pane's queue.
-The pane compares each returned path with the expected guest folder
-and sanitized name. It sends the paste on the same connection as typing
+The pane compares each returned path with the expected guest folder and
+sanitized name. New cores publish batches under `/home/agent/pasted` with a
+short folder name derived from the transfer ticket. Attachment requests use
+the matching core version and fingerprint required by the guest handshake.
+The pane sends the paste on the same connection as typing
 and stamps it with the original PTY generation.
 An active transfer survives focus changes while its chat stays on the board.
 Cancel drops its window state immediately and sends cleanup on the original

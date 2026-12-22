@@ -284,7 +284,7 @@ impl NativeHost {
                         None => {
                             let _time = if what == luna_window::guest_attachment::COMMAND {
                                 let activity = match args["op"].as_str() {
-                                    Some("begin") => Some("begin"),
+                                    Some("begin" | "begin_short") => Some("begin"),
                                     Some("chunk") => Some("chunk"),
                                     Some("publish") => Some("publish"),
                                     _ => None,

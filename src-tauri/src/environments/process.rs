@@ -189,7 +189,10 @@ fn terminal_args(id: &str) -> Result<[&str; 12], String> {
     if !super::hex(id, 64) {
         return Err("Invalid Docker container ID.".into());
     }
-    Ok(["exec", "-it", "-u", "agent", "-e", TERMINAL_MARK, "-w", super::PROJECTS, id, "/bin/bash", "--login", "-i"])
+    // The driver verifies the container's guest markers before exec. Copy
+    // just the ID into the login shell's environment, with no startup markers.
+    let shell = "LUNA_DOCKER_ENVIRONMENT_ID=$LUNA_DOCKER_ENVIRONMENT exec /usr/bin/env -u LUNA_DOCKER_ENVIRONMENT -u LUNA_ENVIRONMENT_VOLUME -u LUNA_DOCKER_PROXY /bin/bash --login -i";
+    Ok(["exec", "-it", "-u", "agent", "-e", TERMINAL_MARK, "-w", super::PROJECTS, id, "/bin/sh", "-c", shell])
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
@@ -240,9 +243,11 @@ fn windows_terminal(path: &std::path::Path, docker: &Command) -> Option<Command>
 #[test]
 fn terminal_argv_uses_the_pinned_full_id_and_fixed_guest_user_and_directory() {
     let id = "a".repeat(64);
+    let args = terminal_args(&id).unwrap();
+    assert_eq!(&args[..11], ["exec", "-it", "-u", "agent", "-e", "LUNA_TERMINAL=1", "-w", "/home/agent/projects", &id, "/bin/sh", "-c"]);
     assert_eq!(
-        terminal_args(&id).unwrap(),
-        ["exec", "-it", "-u", "agent", "-e", "LUNA_TERMINAL=1", "-w", "/home/agent/projects", &id, "/bin/bash", "--login", "-i"]
+        args[11],
+        "LUNA_DOCKER_ENVIRONMENT_ID=$LUNA_DOCKER_ENVIRONMENT exec /usr/bin/env -u LUNA_DOCKER_ENVIRONMENT -u LUNA_ENVIRONMENT_VOLUME -u LUNA_DOCKER_PROXY /bin/bash --login -i"
     );
     for bad in ["work-luna", "--help", &id[..12], &format!("{id}; new-tab")] {
         assert!(terminal_args(bad).is_err());

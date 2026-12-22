@@ -41,4 +41,5 @@ in layout 3. People must back up older environments before removing them
 and sign in again when they create a new environment. Explicit removal
 keeps the existing Docker check-and-act limits.
 [ADR-0042](0042-window-link-carries-environment-attachments.md) stores
-chat attachment copies in this home volume as well.
+chat attachment copies under `/home/agent/pasted` on this home volume.
+That folder remains outside the projects mount.

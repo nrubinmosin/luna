@@ -417,6 +417,33 @@ impl Dir {
         sys::create_directory_mode(&self.file, name, 0o700)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn publish_attachment_dir(&self, name: &str, child: &Dir, target: &Dir, dest: &str) -> io::Result<()> {
+        one_name(name)?;
+        if !self.same_mount(child)? || !self.same_mount(target)? {
+            return Err(not_plain(name));
+        }
+        let current = self.private_child(name, false)?.ok_or(io::ErrorKind::NotFound)?;
+        if !current.same_directory(child) {
+            return Err(not_plain(name));
+        }
+        sys::check_dir_entry(&self.file, &child.file, name)?;
+        self.rename(target, &child.file, name, dest, false)?;
+        sys::check_dir_entry(&target.file, &child.file, dest)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn attachment_inode(&self) -> io::Result<u64> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(self.file.metadata()?.ino())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn check_attachment_file(&self, name: &str, file: &File) -> io::Result<()> {
+        one_name(name)?;
+        sys::check_staged(&self.file, file, name)
+    }
+
     /// The file `name` in this folder, opened as itself for reading and
     /// held by the handle's own word to a plain file (no link, no reparse
     /// point, no FIFO waited on); None where nothing is there.

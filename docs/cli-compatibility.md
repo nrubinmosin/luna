@@ -70,6 +70,10 @@ composer for an existing PNG's bare absolute path and for a single-quoted
 path containing spaces. Both also recognized the two images when the PTY
 received the two bracketed paste events in one write.
 
+A later offline PTY run with the same Linux binaries confirmed that both
+show an image placeholder for `/home/agent/pasted/2ad319/Photo-2.png`
+pasted as a bare absolute path. Neither composer was submitted.
+
 | Linux CLI | Evidence |
 | --- | --- |
 | Claude Code 2.1.350 | The Linux x64 binary recognized both paths as images in its composer in `--bare` mode with a dummy token and a loopback endpoint. The [Claude Code image workflow](https://code.claude.com/docs/en/common-workflows#work-with-images) documents pasting a path. |

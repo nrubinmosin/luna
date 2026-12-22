@@ -290,7 +290,7 @@ mod osc_copy {
 
 mod attachments {
     use super::*;
-    use crate::guest_attachment::{CHUNK, COMMAND, Item, paths};
+    use crate::guest_attachment::{CHUNK, COMMAND, Item, UNUSABLE_PASTED, short_ids, short_paths};
 
     fn guest(cx: &mut TestAppContext) -> Pane<'_> {
         let host = FakeHost::new();
@@ -321,7 +321,10 @@ mod attachments {
         }
 
         fn ticket(&self) -> String {
-            self.host.calls_of(COMMAND).into_iter().rev().find(|call| call["op"] == "begin").unwrap()["ticket"].as_str().unwrap().into()
+            self.host.calls_of(COMMAND).into_iter().rev().find(|call| call["op"] == "begin_short").unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .into()
         }
 
         fn begin_reply(&mut self) {
@@ -329,17 +332,30 @@ mod attachments {
         }
 
         fn photo_paths(&self, size: u64) -> Value {
-            json!({"paths": paths("s1", &self.ticket(), &[Item { name: "image.png".into(), size }])})
+            let ticket = self.ticket();
+            let folder = short_ids(&ticket).next().unwrap();
+            json!({"paths": short_paths(folder, &[Item { name: "image.png".into(), size }])})
         }
 
         fn upload_one_byte(&mut self) {
             self.paste_picture(1);
-            assert_eq!(self.attachment_ops(), ["begin"]);
+            assert_eq!(self.attachment_ops(), ["begin_short"]);
             self.begin_reply();
-            assert_eq!(self.attachment_ops(), ["begin", "chunk"]);
+            assert_eq!(self.attachment_ops(), ["begin_short", "chunk"]);
             self.attachment_reply(Value::Null);
-            assert_eq!(self.attachment_ops(), ["begin", "chunk", "publish"]);
+            assert_eq!(self.attachment_ops(), ["begin_short", "chunk", "publish"]);
         }
+    }
+
+    #[gpui::test]
+    fn guest_attachment_shows_an_unusable_pasted_folder_before_sending_bytes(cx: &mut TestAppContext) {
+        let mut p = guest(cx);
+        p.paste_picture(1);
+        assert!(p.host.resolve(COMMAND, Err(UNUSABLE_PASTED.into())));
+        p.cx.run_until_parked();
+        assert_eq!(p.attachment_ops(), ["begin_short", "cancel"]);
+        assert_eq!(p.attachment_notice().as_deref(), Some(UNUSABLE_PASTED));
+        assert!(p.take().is_empty());
     }
 
     #[gpui::test]
@@ -358,7 +374,7 @@ mod attachments {
         assert!(p.attachment_notice().unwrap().contains("already in progress"));
         p.view.update(p.cx, |pane, cx| pane.paste_paths(&[PathBuf::from("a drop")], cx));
         assert!(p.attachment_notice().unwrap().contains("already in progress"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "chunk"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "chunk"]);
         p.clipboard(Clip::Text("typing stays live".into()));
         p.cx.simulate_keystrokes("ctrl-v");
         p.cx.run_until_parked();
@@ -385,10 +401,10 @@ mod attachments {
         p.cx.simulate_click(cancel, Modifiers::none());
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
         p.attachment_reply(p.photo_paths(1));
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
         p.attachment_reply(Value::Null);
     }
 
@@ -400,7 +416,7 @@ mod attachments {
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "cancel"]);
         assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());
     }
 
@@ -410,11 +426,11 @@ mod attachments {
 
         let mut p = guest(cx);
         p.paste_picture(1);
-        assert_eq!(p.attachment_ops(), ["begin"]);
+        assert_eq!(p.attachment_ops(), ["begin_short"]);
         assert_eq!(p.host.calls_of(COMMAND)[0]["remaining_ms"].as_u64(), Some(BEGIN_WAIT.as_millis() as u64));
         p.cx.executor().advance_clock(BEGIN_WAIT);
         p.cx.run_until_parked();
-        assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "cancel"]);
         assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());
         assert!(p.take().is_empty());
     }
@@ -428,7 +444,7 @@ mod attachments {
         assert!(p.attachment_notice().is_none());
         p.attachment_reply(p.photo_paths(1));
         p.attachment_reply(Value::Null); // Cancel
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
 
         p.paste_picture(1);
         p.begin_reply();
@@ -436,7 +452,7 @@ mod attachments {
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
         p.attachment_reply(Value::Null); // Chunk
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel", "begin", "chunk", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel", "begin_short", "chunk", "cancel"]);
         p.view.update(p.cx, |pane, cx| pane.set_shown(true, cx));
         assert_eq!(p.attachment_notice().as_deref(), Some("Attachment canceled because the chat left the board."));
         assert!(
@@ -460,7 +476,7 @@ mod attachments {
         p.core(LinkState::Up);
         p.attachment_reply(p.photo_paths(1));
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish"]);
     }
 
     #[gpui::test]
@@ -491,7 +507,7 @@ mod attachments {
         p.cx.run_until_parked();
         p.host.desktop.reads.lock().unwrap().take();
         p.paste_picture(1);
-        assert_eq!(p.attachment_ops(), ["begin"]);
+        assert_eq!(p.attachment_ops(), ["begin_short"]);
     }
 
     #[gpui::test]
@@ -500,14 +516,15 @@ mod attachments {
         p.upload_one_byte();
         p.host.defer(cmd::ENSURE_CLAUDE_SESSION);
         p.view.update(p.cx, |pane, cx| pane.start(cx));
-        p.attachment_reply(p.photo_paths(1));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+        let published = p.photo_paths(1);
+        p.attachment_reply(published.clone());
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish"]);
         assert!(p.attachment_notice().is_some());
         assert!(p.host.resolve(cmd::ENSURE_CLAUDE_SESSION, Ok(demo::attached("", 1))));
         p.cx.run_until_parked();
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
-        assert!(p.take().contains("1-image.png"));
+        assert!(p.take().contains(published["paths"][0].as_str().unwrap()));
         assert!(p.attachment_notice().is_none());
     }
 
@@ -529,7 +546,7 @@ mod attachments {
         assert!(p.take().is_empty());
         p.attachment_reply(p.photo_paths(1));
         assert!(p.take().ends_with("queuedx"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish"]);
         drop(elsewhere);
     }
 
@@ -539,7 +556,7 @@ mod attachments {
         p.upload_one_byte();
         p.attachment_reply(json!({"paths":[format!("/home/agent/.luna/attachments/other/{}/1-image.png", p.ticket())]}));
         assert!(p.attachment_notice().unwrap().contains("could not receive"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
         assert!(p.take().is_empty());
     }
 
@@ -557,7 +574,7 @@ mod attachments {
         p.begin_reply();
         assert_eq!(p.host.calls_of(COMMAND)[1]["data"], "Zmlyc3Q=");
         p.attachment_reply(Value::Null);
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "cancel"]);
         assert!(p.attachment_notice().unwrap().contains("changed while Luna was reading"));
     }
 }
