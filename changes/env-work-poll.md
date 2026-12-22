@@ -1,4 +1,3 @@
 ### None
 
-The repeated question to an environment's link, and its warning in the log, came
-with `env-work-background`, which no release carries yet. The rest is test only.
+The repeated question and its log warning came with `env-work-background.md`, which is not released yet; the rest is test only.
