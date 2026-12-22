@@ -559,13 +559,12 @@ pub fn resume_stopped() {
 const PARENT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Resumes each of `pending` as soon as Luna can tell which mode it may run in,
-/// looking every `look`, and those left after `bound` as they are. The first
-/// look is never the last, however late a busy machine comes to it. A test
+/// looking every `look`, and those left after `bound` as they are. A test
 /// gives a `resume` of its own.
 fn resume_each(mut pending: Vec<String>, bound: std::time::Duration, look: std::time::Duration, resume: impl Fn(&str)) {
     let until = std::time::Instant::now() + bound;
-    let mut over = false;
     loop {
+        let over = std::time::Instant::now() >= until;
         let (waits, ready): (Vec<_>, Vec<_>) =
             pending.into_iter().partition(|id| !over && crate::agents::authority::not_known_yet(id) && set_resume_waits(id, true));
         for id in ready {
@@ -579,7 +578,6 @@ fn resume_each(mut pending: Vec<String>, bound: std::time::Duration, look: std::
         }
         pending = waits;
         std::thread::sleep(look);
-        over = std::time::Instant::now() >= until;
     }
 }
 
@@ -1864,7 +1862,7 @@ mod tests {
         use crate::agents::{forget, register};
         use std::cell::Cell;
         use std::time::{Duration, Instant};
-        let (top, id) = ("rw-top", "rw-kid");
+        let (top, id) = ("resume-mode-top", "resume-mode-kid");
         let look = Duration::from_millis(5);
         for provider in [Provider::Claude, Provider::Codex] {
             // Whether its chat says its mode while the resume waits.
