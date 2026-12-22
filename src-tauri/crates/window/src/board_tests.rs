@@ -426,7 +426,7 @@ fn an_environments_link_is_never_asked_about_environment_work(cx: &mut TestAppCo
         host.session_paths_as(crate::SessionPaths::GuestLinux(1));
         *host.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
     });
-    w.cx.executor().advance_clock(std::time::Duration::from_secs(5));
+    w.cx.executor().advance_clock(Duration::from_secs(5));
     w.cx.run_until_parked();
     assert!(w.host.calls_of(ENVIRONMENT_WORK).is_empty(), "it refuses, and each refusal is a warning in the log");
 }
@@ -438,7 +438,7 @@ fn this_pcs_link_is_asked_about_environment_work(cx: &mut TestAppContext) {
         host.answer(ENVIRONMENT_LIST, json!({"revision":1,"available":true,"canCreate":true,"environments":[]}));
         host.answer(ENVIRONMENT_WORK, json!([]));
     });
-    w.cx.executor().advance_clock(std::time::Duration::from_secs(5));
+    w.cx.executor().advance_clock(Duration::from_secs(5));
     w.cx.run_until_parked();
     assert!(w.host.calls_of(ENVIRONMENT_WORK).len() > 1);
 }
