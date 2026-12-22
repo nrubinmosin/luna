@@ -232,7 +232,8 @@ impl Models {
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
         let models = Models { host, core, shell, workspace, status, viewer, home, panes };
-        if models.host.offers_environments() {
+        // The work is This PC's core's: an environment's link refuses the question.
+        if models.host.offers_environments() && !models.host.session_paths().is_guest() {
             crate::settings::watch_environment_work(&models, cx);
         }
         models

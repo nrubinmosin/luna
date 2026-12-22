@@ -37,7 +37,7 @@ function Start-ChatOnStoppedEnvironment {
     Drive @("newchat target $name")
     Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
-    Drive @('newchat account 1', 'newchat worktree off', 'newchat tools on')
+    Drive @("newchat folder $root/projects", 'newchat account 1', 'newchat worktree off', 'newchat tools on')
     Expect-Drive 'dialogs' "new-chat up, folder `"$root/projects`".*worktree false, tools true, can create true.*target $name Ready"
     Drive @('newchat create')
     Expect-Drive 'links' "This PC Up, $name Up board Docker"
@@ -88,6 +88,9 @@ function Assert-AcceptancePasteSettings {
 
 function Start-ChatInNewFolder {
     $project = "$root/projects/acceptance-folder"
+    # Docker blocks Codex's sandboxes, so Luna starts no Codex chat or helper
+    # here until the account's own config names the mode without one.
+    Guest @('/bin/sh', '-ec', 'umask 077; old=$(cat "$1" 2>/dev/null || :); printf "sandbox_mode = \"danger-full-access\"\n%s\n" "$old" > "$1"', 'sh', "$($fixtureAccounts.codex)/config.toml") | Out-Null
     Drive @('dialog new-chat', 'newchat browse')
     Until 'project folder from the window browser' {
         Drive @('newchat new-folder', 'newchat create-folder acceptance-folder')
