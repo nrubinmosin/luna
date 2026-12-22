@@ -461,6 +461,17 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
                 "paste-settings apply",
             ],
         ),
+        ("accounts-hooks", vec!["panel accounts", "hooks open 0"]),
+        ("accounts-hooks-none", vec!["panel accounts", "hooks open 0"]),
+        ("accounts-hooks-codex", vec!["panel accounts", "hooks open 2"]),
+        ("accounts-hooks-unloaded", vec!["panel accounts", "hooks open 2"]),
+        ("accounts-hooks-form", vec!["panel accounts", "hooks open 0", "hooks edit 0", "hooks timeout 45"]),
+        ("accounts-hooks-events", vec!["panel accounts", "hooks open 2", "hooks add", "hooks events"]),
+        (
+            "accounts-hooks-conflict",
+            vec!["panel accounts", "hooks open 2", "hooks add", "hooks event Stop", "hooks command notify-send done", "hooks save"],
+        ),
+        ("accounts-hooks-remove", vec!["panel accounts", "hooks open 2", "hooks remove 0"]),
         ("accounts-editor-json", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-toml", vec!["panel accounts", "edit-account 2"]),
         ("accounts-editor-invalid", vec!["panel accounts", "edit-account 0", "config text {", "config save"]),
@@ -522,6 +533,90 @@ pub fn account_editor(host: &FakeHost, scene: &str) {
     } else {
         host.answer(cmd::WRITE_ACCOUNT_CONFIG_CHECKED, json!({ "status": "conflict", "revision": "new-on-disk" }));
     }
+}
+
+pub fn account_hooks(host: &FakeHost, scene: &str) {
+    let hook = |event: &str, group: usize, handler: usize, kind: &str, runs: &str| {
+        json!({
+            "at": { "event": event, "group": group, "handler": handler }, "matcher": null, "kind": kind, "runs": runs, "timeout": null,
+            "fields": [], "editable": kind == "command", "removable": true, "missing": null, "review": null
+        })
+    };
+    let with = |mut hook: Value, more: Value| {
+        for (key, value) in more.as_object().unwrap() {
+            hook[key] = value.clone();
+        }
+        hook
+    };
+    let file = |name: &str, sync: bool, hooks: Vec<Value>| json!({ "file": name, "revision": "opened", "hooks": hooks, "error": null, "cut": false, "off": false, "willOverwriteOnSync": sync });
+    let files = if scene == "accounts-hooks-none" {
+        vec![file("settings.json", false, Vec::new())]
+    } else if matches!(scene, "accounts-hooks" | "accounts-hooks-form") {
+        vec![file(
+            "settings.json",
+            true,
+            vec![
+                with(
+                    hook("PreToolUse", 0, 0, "command", "python3 C:\\Users\\me\\hooks\\check_command.py --strict"),
+                    json!({ "matcher": "Bash|Edit", "timeout": "30", "fields": ["statusMessage Checking the command"] }),
+                ),
+                with(
+                    hook("Stop", 0, 0, "command", "pwsh -NoProfile -File \"C:\\Users\\me\\hooks\\notify.ps1\""),
+                    json!({ "missing": "C:\\Users\\me\\hooks\\notify.ps1" }),
+                ),
+                with(
+                    hook("PostToolUse", 0, 0, "http", "https://hooks.example.com/tools"),
+                    json!({ "matcher": "Write", "timeout": "5", "fields": ["headers {…}"] }),
+                ),
+            ],
+        )]
+    } else {
+        host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[2]["path"], "id": "c0de:01" }));
+        let mut files = vec![
+            file(
+                "config.toml",
+                false,
+                vec![
+                    with(hook("Stop", 0, 0, "command", "notify-send \"Codex is done\""), json!({ "timeout": "10", "review": "needed" })),
+                    with(hook("Stop", 1, 0, "command", "date >> ~/codex.log"), json!({ "review": "off" })),
+                    hook("Stop", 2, 0, "command", "python3 ~/hooks/check_secrets.py"),
+                ],
+            ),
+            file("hooks.json", false, vec![with(hook("PreToolUse", 0, 0, "mcp_tool", "policy/check"), json!({ "matcher": "^shell$" }))]),
+        ];
+        if scene == "accounts-hooks-unloaded" {
+            files[0]["hooks"] = json!([with(
+                hook("Stop", 0, 0, "command", "pwsh -NoProfile -File C:\\hooks\\notify.ps1"),
+                json!({ "runsKey": "commandWindows", "fields": ["command sh ~/hooks/notify.sh"] })
+            )]);
+            files[0]["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(with(hook("Stop", 1, 0, "prompt", "Is the work done?"), json!({ "editable": false })));
+            files[1]["notLoaded"] = json!("it has `$schema` at the top, where Codex takes only `description` and `hooks`");
+        }
+        files
+    };
+    // The first hook on Stop gone, the two after it take the places before theirs.
+    let effect = |runs: &str, fate: &str| json!({ "event": "Stop", "runs": runs, "own": false, "fate": fate });
+    let effects = match scene {
+        // More than the question has room for in a small window, some with a
+        // command too long for its line.
+        "accounts-hooks-remove" => {
+            let mut effects = vec![effect("date >> ~/codex.log", "onNeedsReview"), effect("python3 ~/hooks/check_secrets.py", "off")];
+            effects.extend(
+                ["off", "onNeedsReview", "needsReview", "needsReview", "needsReview", "approved"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fate)| effect(&format!("python3 ~/hooks/check_{i}.py --log ~/.codex/hooks/check_{i}.log --strict"), fate)),
+            );
+            effects
+        }
+        _ => Vec::new(),
+    };
+    host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": { "hooks": effects } }));
+    host.answer(cmd::ACCOUNT_HOOKS, json!(files));
+    host.answer(cmd::CHANGE_ACCOUNT_HOOK, json!({ "status": "conflict", "revision": "new-on-disk" }));
 }
 
 pub fn account_cards(host: &FakeHost) {

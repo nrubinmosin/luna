@@ -1365,6 +1365,161 @@ fn accounts_editor_overwrite_rechecks_the_reported_revision_and_force_needs_conf
     assert_eq!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT).last().unwrap()["draft"], Value::Null);
 }
 
+fn hooks_act(f: &mut Fixture<'_>, action: &str, text: &str) {
+    let panel = f.accounts();
+    assert!(panel.update_in(f.cx, |v, window, cx| v.hooks_drive(action, text, window, cx)), "{action} {text}");
+    f.cx.run_until_parked();
+}
+
+fn hooks_state(f: &mut Fixture<'_>) -> (bool, String) {
+    let panel = f.accounts();
+    let (can_save, said) = panel.read_with(f.cx, |v, cx| v.hooks_state(cx)).unwrap();
+    (can_save, said.unwrap_or_default())
+}
+
+#[gpui::test]
+fn a_hook_is_edited_with_what_the_file_had_and_follows_a_changed_file(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks"));
+    hooks_act(&mut f, "open", "0");
+    let binding = json!({ "provider": "claude", "name": "work", "accountId": "f00d:01" });
+    assert_eq!(f.calls(cmd::ACCOUNT_HOOKS), vec![binding]);
+    // Another type of hook has no form here.
+    hooks_act(&mut f, "edit", "2");
+    hooks_act(&mut f, "edit", "0");
+    assert!(!hooks_state(&mut f).0, "nothing changed yet");
+    hooks_act(&mut f, "command", " ");
+    assert!(!hooks_state(&mut f).0, "a command is needed");
+    hooks_act(&mut f, "command", "echo \"a\"");
+    hooks_act(&mut f, "timeout", " 45 ");
+    f.cx.simulate_keystrokes(&crate::keys::primary_chord("s"));
+    f.cx.run_until_parked();
+    let sent = json!({
+        "provider": "claude", "name": "work", "accountId": "f00d:01", "file": "settings.json", "revision": "opened",
+        "change": { "action": "edit", "at": { "event": "PreToolUse", "group": 0, "handler": 0 },
+            "hook": { "event": "PreToolUse", "matcher": "Bash|Edit", "command": "echo \"a\"", "timeout": "45" } },
+        "effects": { "hooks": [] },
+    });
+    assert_eq!(f.calls(cmd::CHANGE_ACCOUNT_HOOK), vec![sent]);
+    // The file changed, the hook did not: what was typed can still be saved.
+    assert_eq!(f.calls(cmd::ACCOUNT_HOOKS).len(), 2);
+    let (can_save, said) = hooks_state(&mut f);
+    assert!(can_save && said.contains("changed on disk"), "{said}");
+    f.host.answer(cmd::ACCOUNT_HOOKS, json!([]));
+    hooks_act(&mut f, "save", "");
+    let (can_save, said) = hooks_state(&mut f);
+    assert!(!can_save && said.contains("This hook changed on disk"), "{said}");
+}
+
+#[gpui::test]
+fn a_codex_hook_goes_to_the_file_that_has_them_and_is_removed_on_a_yes(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        demo::account_hooks(host, "accounts-hooks-codex");
+        host.answer(
+            cmd::CHANGE_ACCOUNT_HOOK,
+            json!({ "status": "saved", "revision": "saved", "willOverwriteOnSync": false, "durabilityError": null }),
+        );
+    });
+    hooks_act(&mut f, "open", "2");
+    hooks_act(&mut f, "remove", "3");
+    assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty(), "a removal is asked about first");
+    assert_eq!(hooks_question(&mut f).unwrap(), "This takes the hook on PreToolUse out of hooks.json.\nIt has: policy/check");
+    hooks_act(&mut f, "yes", "");
+    let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK);
+    assert_eq!(sent[0]["file"], "hooks.json");
+    assert_eq!(sent[0]["change"], json!({ "action": "remove", "at": { "event": "PreToolUse", "group": 0, "handler": 0 } }));
+    assert_eq!(f.calls(cmd::ACCOUNT_HOOKS).len(), 2, "the list is read again");
+    let only_hooks_json = json!([
+        { "file": "config.toml", "revision": "opened", "hooks": [], "error": null, "cut": false, "off": false, "willOverwriteOnSync": false },
+        { "file": "hooks.json", "revision": "opened", "error": null, "cut": false, "off": false, "willOverwriteOnSync": false, "hooks": [{
+            "at": { "event": "Stop", "group": 0, "handler": 0 }, "matcher": null, "kind": "command", "runs": "a", "timeout": null,
+            "fields": [], "editable": true, "removable": true, "missing": null, "review": null
+        }] },
+    ]);
+    let add = |f: &mut Fixture<'_>, file: &str| {
+        hooks_act(f, "add", "");
+        assert!(!hooks_state(f).0);
+        hooks_act(f, "command", "true");
+        assert!(!hooks_state(f).0, "an event is needed");
+        hooks_act(f, "event", "Stop");
+        hooks_act(f, "save", "");
+        let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK).pop().unwrap();
+        assert_eq!(sent["file"], file);
+        let hook = json!({ "event": "Stop", "matcher": "", "command": "true", "timeout": "" });
+        assert_eq!(sent["change"], json!({ "action": "add", "hook": hook }));
+    };
+    // Hooks in both, then in hooks.json alone.
+    add(&mut f, "config.toml");
+    f.host.answer(cmd::ACCOUNT_HOOKS, only_hooks_json);
+    hooks_act(&mut f, "reload", "");
+    add(&mut f, "hooks.json");
+}
+
+fn hooks_question(f: &mut Fixture<'_>) -> Option<String> {
+    let panel = f.accounts();
+    panel.read_with(f.cx, |v, cx| v.hooks_question(cx))
+}
+
+#[gpui::test]
+fn what_codex_does_to_the_other_hooks_is_asked_about_by_name(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks-remove"));
+    hooks_act(&mut f, "open", "2");
+    hooks_act(&mut f, "remove", "0");
+    let asked = hooks_question(&mut f).unwrap();
+    assert!(asked.contains("• date >> ~/codex.log – is no longer turned off and needs your review"), "{asked}");
+    assert!(asked.contains("• python3 ~/hooks/check_secrets.py – will be turned off"), "{asked}");
+    let panel = f.accounts();
+    assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+    assert!(hooks_question(&mut f).is_none() && f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
+    // A move asks in the same way, and the core hears what the person was told.
+    let hook = |own: bool, fate: &str, runs: &str| json!({ "event": "Stop", "runs": runs, "own": own, "fate": fate });
+    let mut hooks = vec![hook(true, "off", "a"), hook(false, "needsReview", "a\u{202e}b"), hook(false, "approved", "")];
+    hooks.extend(vec![hook(false, "on", "c"); 2]);
+    let effects = json!({ "hooks": hooks });
+    f.host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": effects }));
+    hooks_act(&mut f, "edit", "0");
+    hooks_act(&mut f, "event", "Interrupt");
+    hooks_act(&mut f, "save", "");
+    let asked = hooks_question(&mut f).unwrap();
+    for line in
+        ["• This hook – will be turned off", "• a\\u{202e}b – needs your review again", "• A hook on Stop – will count as approved and run"]
+    {
+        assert!(asked.lines().any(|l| l == line), "{line}: {asked}");
+    }
+    assert!(asked.ends_with(&["\n• c – is turned off and will run again"; 2].concat()), "none is left out: {asked}");
+    assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
+    hooks_act(&mut f, "yes", "");
+    let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK);
+    assert_eq!((sent.len(), &sent[0]["effects"], &sent[0]["change"]["action"]), (1, &effects, &json!("edit")));
+    // With no effect there is nothing to ask.
+    f.host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": { "hooks": [] } }));
+    hooks_act(&mut f, "command", "z");
+    hooks_act(&mut f, "save", "");
+    assert!(hooks_question(&mut f).is_none());
+    assert_eq!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).len(), 2);
+    // One that Codex trusts already does not wait for a review.
+    f.host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": { "hooks": [hook(true, "approved", "y")] } }));
+    hooks_act(&mut f, "command", "y");
+    hooks_act(&mut f, "save", "");
+    let asked = hooks_question(&mut f).unwrap();
+    assert!(asked.contains("\n• This hook – runs at once, without a review"), "{asked}");
+    assert_eq!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).len(), 2);
+}
+
+#[gpui::test]
+fn escape_leaves_the_hook_form_then_the_list(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks"));
+    hooks_act(&mut f, "open", "0");
+    hooks_act(&mut f, "add", "");
+    hooks_act(&mut f, "events", "");
+    let panel = f.accounts();
+    for (left, what) in [(true, "the events"), (true, "the form"), (false, "the list")] {
+        assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+        assert_eq!(panel.read_with(f.cx, |v, cx| v.hooks_state(cx)).is_some(), left, "{what}");
+    }
+    assert!(panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+    assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
+}
+
 #[gpui::test]
 fn codex_editor_with_a_stale_draft_reloads_on_confirmation(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| {

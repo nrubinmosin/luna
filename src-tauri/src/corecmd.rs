@@ -124,6 +124,9 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("account_settings_paste", Lane::Call),
     ("check_account_config", Lane::Call),
     ("format_account_config", Lane::Call),
+    ("account_hooks", Lane::Call),
+    ("account_hook_effects", Lane::Call),
+    ("change_account_hook", Lane::Call),
     ("delete_account_checked", Lane::Call),
     ("account_limits", Lane::Call),
     ("codex_limits", Lane::Call),
@@ -280,6 +283,7 @@ pub fn dispatch_as(
     guest_ui: Option<crate::pty::GuestUi>,
 ) -> Result<Value, String> {
     use crate::{account_settings, accounts, agents, power, pty};
+    use luna_window::account_hooks::{Change, Effects, HookFile};
     let _maintenance = crate::environments::update::guest_command()?;
     if lane(cmd).is_none() {
         return Err(format!("the core has no command {cmd}"));
@@ -486,6 +490,15 @@ pub fn dispatch_as(
             let a = call!(@args args, provider: Provider, name: String, account_id: String, text: SettingsText);
             Ok(STANDARD.encode(account_settings::format_account_config(a.provider, a.name, a.account_id, a.text.0)?).into())
         }
+        "account_hooks" => call!(res args, account_settings::account_hooks, provider: Provider, name: String, account_id: String),
+        "account_hook_effects" => call!(
+            res args, account_settings::account_hook_effects,
+            provider: Provider, name: String, account_id: String, file: HookFile, revision: Option<String>, change: Change
+        ),
+        "change_account_hook" => call!(
+            res args, account_settings::change_account_hook, provider: Provider, name: String, account_id: String,
+            file: HookFile, revision: Option<String>, change: Change, effects: Effects
+        ),
         "delete_account_checked" => {
             call!(res args, accounts::delete_account_checked, provider: Provider, name: String, path: AbsPath, id: String)
         }

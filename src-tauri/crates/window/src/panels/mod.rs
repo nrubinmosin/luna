@@ -124,6 +124,13 @@ pub mod cmd {
     pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
     pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
     pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
+    pub const ACCOUNT_HOOKS: &str = "account_hooks";
+    /// The account's identity with `{ file, revision, change }`
+    /// (account_hooks.rs `Change`): what it would do to other hooks.
+    pub const ACCOUNT_HOOK_EFFECTS: &str = "account_hook_effects";
+    /// The same with the `effects` the person was told of: written as Edit
+    /// settings saves.
+    pub const CHANGE_ACCOUNT_HOOK: &str = "change_account_hook";
     pub const ACCOUNT_CONFIG_DRAFT: &str = "account_config_draft";
     pub const REVIEW_ACCOUNT_CONFIG_DRAFT: &str = "review_account_config_draft";
     pub const DISCARD_ACCOUNT_CONFIG_DRAFT: &str = "discard_account_config_draft";
@@ -230,6 +237,9 @@ pub mod cmd {
         CHECK_ACCOUNT_CONFIG,
         FORMAT_ACCOUNT_CONFIG,
         WRITE_ACCOUNT_CONFIG_CHECKED,
+        ACCOUNT_HOOKS,
+        ACCOUNT_HOOK_EFFECTS,
+        CHANGE_ACCOUNT_HOOK,
         ACCOUNT_CONFIG_DRAFT,
         REVIEW_ACCOUNT_CONFIG_DRAFT,
         DISCARD_ACCOUNT_CONFIG_DRAFT,
@@ -972,6 +982,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("config", Some(Open::Accounts(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
+        }
+        ("hooks", Some(Open::Accounts(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.clone().update(cx, |v, cx| v.hooks_drive(action, text, window, cx))
         }
         ("accounts-target", Some(Open::Accounts(v))) => {
             v.update(cx, |v, cx| v.pick_target(rest, window, cx));

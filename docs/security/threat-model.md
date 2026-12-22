@@ -437,6 +437,32 @@ The core bounds the decoded text to 4 MiB, checks the provider, account
 name and folder identity, and reports syntax errors without excerpts.
 See B5 for file access.
 
+The list of an account's hooks adds three calls to the same lane,
+`account_hooks`, `account_hook_effects` and `change_account_hook`, with the
+same checks of provider, name and folder identity. The last writes a command that the CLI runs
+later, which the settings editor's save already could, so an admitted peer
+gains no reach (R3). No MCP tool calls any of them. A change names one of the
+CLI's fixed files, an event Luna knows or the hook's own, and text of one line
+within bounds. The core writes the text as a JSON or TOML string and reads the
+result back, so it cannot become other settings (test
+`text_of_a_hook_never_becomes_syntax`). Luna never runs a hook's command and
+never writes Codex's approval of one. Codex keeps approvals and "off" by a
+hook's place, so a removal could turn off a guard behind it. The core works out
+those effects, and makes the change only if the person was told of the same
+ones, each by name (tests
+`a_change_tells_what_codex_does_to_the_hooks_that_take_other_places`,
+`every_hook_that_changes_is_told_or_the_change_is_refused`). That includes a
+new hook that runs without a review, since Codex still trusts its hash at that
+place. A file
+made to exhaust the core is refused by a count of its brackets before it is
+parsed, for the sync warning too (test
+`a_crowded_parent_or_child_is_not_parsed_for_the_sync_warning`), and rows, matcher hashing and key checks are bounded (test
+`a_hostile_file_is_listed_and_changed_in_little_time`). A listing from a guest
+core is held to its shape and bounds (`account_hooks.rs` `valid_listing`,
+`valid_outlook`). The window escapes control and invisible characters in the
+list and in questions. The form's fields hold the text as it is, for editing,
+with the escaped text below a field that has such characters.
+
 Session Properties adds the read-only `session_properties` call to B2.
 It takes a bounded Luna ID, resolves only known sessions, and supplies no
 raw argv, credentials, or environment. Git HEAD is read through the
@@ -800,6 +826,21 @@ report a directory sync failure after successful replacement separately.
 External CLIs and editors can still race the final destination check. A
 link put there in that interval cannot redirect the rename. Force covers
 syntax alone. See the negative tests in `account_settings/editor.rs`.
+
+The hooks list reads and saves `settings.json`, `config.toml` and Codex's
+`hooks.json` through the same target, with the same refusals (test
+`a_linked_hooks_file_is_neither_read_nor_written`). To mark a missing script
+the core looks at a path taken from a hook's command, which may have come from
+another account or an environment through Paste. It asks only for metadata of
+a plain absolute path. On Windows it refuses UNC and device paths by their
+text, any drive but a local fixed disk by its device name and type, and stops
+at the first link or junction on the way, so that a listing
+does not offer the user's credentials to a host the file names. On Unix a
+network mount is not told apart: a lookup there may touch it, and the time
+limit bounds the wait. The check and the lookup are apart, so a
+same-user process can swap a folder between them (R3). Each lookup runs on
+its own thread, 16 at once at most, and the listing stops waiting after a
+second (tests in `account_settings/editor/hooks/script.rs`).
 
 With automatic hook trust on, the working folder and source can qualify
 through Codex's saved system and account decisions for the directory,

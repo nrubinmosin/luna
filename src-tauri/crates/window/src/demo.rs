@@ -400,6 +400,9 @@ impl Scene {
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
+        if self.name.starts_with("accounts-hooks") {
+            crate::panels::demo::account_hooks(&host, self.name);
+        }
         crate::dialogs::demo::answer_all(&host);
         if self.name.starts_with("dialog-new-chat-guest-folder") {
             host.session_paths_as(crate::SessionPaths::GuestLinux(1));

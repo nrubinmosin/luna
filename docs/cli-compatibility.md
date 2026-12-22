@@ -139,6 +139,44 @@ the older `includeCoAuthoredBy` preference. Codex also names
   `FileChanged`, `PostToolBatch`, `PreModelSwitch`, `PostModelSwitch`,
   `UserPromptExpansion` and `PreSkillShellCommand`.
 
+## An account's own hooks
+
+What Accounts > Hooks goes by. The names were read from each CLI's hooks
+reference and checked in the Windows binary of Claude Code and the tagged
+source of Codex. The approval keys and hashes are those Codex's app-server
+gave for `hooks/list` on a signed-out account. No hook was run.
+
+| CLI | Files | Handlers |
+| --- | --- | --- |
+| Claude Code 2.1.354 | `hooks` of `settings.json` | `command`, `http`, `mcp_tool`, `prompt` and `agent`. `timeout` is in seconds. `args` on a command runs it without a shell. |
+| Codex 0.179.0 | `[hooks]` of `config.toml` and `hooks.json` beside it. It loads both and warns at startup when both have hooks. | `command` and `mcp_tool` run. `prompt` and `agent` parse and are skipped. `commandWindows` takes the command's place on Windows. |
+
+- Claude Code 2.1.354 has 35 events. Those not listed above are `Setup`,
+  `MessageDisplay`, `Interrupt` and `DirectoryAdded`.
+  Codex 0.179.0 has the same 14 as 0.177.4.
+- Codex keys its approval in `hooks.state` as
+  `<file>:<event label>:<group>:<handler>`, so taking a hook out moves the
+  later ones of that event to keys whose hash does not match. `enabled = false`
+  under a key holds for whatever hook is at that place, with no look at the
+  hash. An entry with a value of another type is passed over.
+- Codex 0.179.0 loads none of a file's hooks when one group or handler of a
+  known event does not parse: an unknown `type`, a missing `command`, or a value
+  of the wrong type. `hooks.json` also takes no top-level key but `description`
+  and `hooks`. Unknown events and unknown fields of a handler are passed over.
+  `prompt` and `agent` handlers are skipped one by one. A TOML date where text
+  is wanted is taken as its text, since Codex reads the file through
+  `toml::Value` (toml 0.9.11). All of this was read in the source.
+- `[features] hooks = false` (older name `codex_hooks`) turns off Codex's hooks.
+  `disableAllHooks` does so for Claude Code, and a project's settings can
+  turn it back.
+- Claude Code skips an unknown event with a warning. Its documentation says
+  that it can leave out a whole settings file for a value its schema rejects.
+  Luna does not have that schema, so its list does not say so.
+- Codex 0.179.0 has the handler fields `onFailure` and
+  `includeWorkspaceRoots`, and `additionalContextLimit` on `mcp_tool`. They are
+  part of the hash. Luna does not hash them, so its list says nothing of the
+  approval of a hook that has one.
+
 ## Chat exit cleanup
 
 | CLI version | Graceful exit |

@@ -191,7 +191,9 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         }
         "read_account_config" => typed::<accounts::editor::File>(value),
         "check_account_config" => typed::<Option<accounts::editor::Problem>>(value),
-        "save_account_config" => typed::<accounts::editor::Written>(value),
+        "save_account_config" | "change_account_hook" => typed::<accounts::editor::Written>(value),
+        "account_hooks" => crate::account_hooks::valid_listing(value),
+        "account_hook_effects" => crate::account_hooks::valid_outlook(value),
         "format_account_config" => value.is_string(),
         "account_limits" => typed::<Option<crate::status::dto::ClaudeLimits>>(value),
         "codex_limits" => typed::<Option<crate::status::dto::CodexLimits>>(value),
@@ -317,6 +319,30 @@ mod tests {
         assert!(!valid_paste_reply("preview", &preview(rows)));
         assert!(!valid_paste_reply("prepare", &json!({"seal":"a".repeat(64),"rows":[]})));
         assert!(!valid_paste_reply("apply", &json!({"status":"conflict","revision":"fixture"})));
+    }
+
+    #[test]
+    fn a_guest_hook_listing_stays_within_its_bounds() {
+        use crate::account_hooks::{MAX_EFFECTS, MAX_HOOKS, MAX_TEXT};
+        use serde_json::json;
+        let hook = |runs: String| {
+            json!({"at":{"event":"Stop","group":0,"handler":0},"matcher":null,"kind":"command","runs":runs,"timeout":null,
+                "fields":[],"editable":true,"removable":true,"missing":null,"review":null})
+        };
+        let listing = |hooks: Vec<Value>| json!([{"file":"settings.json","revision":"r","hooks":hooks,"error":null,"cut":false,"off":false,"willOverwriteOnSync":false}]);
+        assert!(valid_reply("account_hooks", &listing(vec![hook("true".into())])));
+        assert!(!valid_reply("account_hooks", &listing(vec![hook("x".repeat((MAX_TEXT + 1) * 4 + 1))])));
+        assert!(!valid_reply("account_hooks", &listing(vec![hook("true".into()); MAX_HOOKS + 1])));
+        assert!(!valid_reply("account_hooks", &json!({"hooks":[]})));
+        let outlook = |n: usize| {
+            let hook = json!({"event":"Stop","runs":"a","own":false,"fate":"needsReview"});
+            json!({"status":"effects","effects":{"hooks":vec![hook; n]}})
+        };
+        assert!(valid_reply("account_hook_effects", &outlook(MAX_EFFECTS)));
+        assert!(!valid_reply("account_hook_effects", &outlook(MAX_EFFECTS + 1)));
+        assert!(valid_reply("account_hook_effects", &json!({"status":"conflict","revision":null})));
+        assert!(valid_reply("change_account_hook", &json!({"status":"conflict","revision":"r"})));
+        assert!(!valid_reply("change_account_hook", &json!({"status":"done"})));
     }
 
     #[test]

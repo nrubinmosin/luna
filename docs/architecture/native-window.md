@@ -1787,7 +1787,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | --- | --- | --- |
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
 | `settings/` | General (editor, scale, sound, G-SYNC status), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | target selector, account cards grouped by provider, usage, sign-in and per-account settings editor. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
+| `accounts/` | target selector, account cards grouped by provider, usage, sign-in, per-account settings editor and the list of an account's hooks (`hooks.rs`). This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands, `account_hooks`, `account_hook_effects` and `change_account_hook` |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
 Session Properties opens for the exact ID picked in the pane or chat row
@@ -2089,7 +2089,9 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 `sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
 claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
 terminal), `edit-account <n>` (the nth account's settings editor),
-`config check|format|save|reload|overwrite|yes`, and `yes` for the
+`config check|format|save|reload|overwrite|yes`, `hooks open <n>` (the nth
+account's hooks), `hooks add|edit <n>|remove <n>|event <name>|matcher
+<text>|command <text>|timeout <text>|save|reload|yes`, and `yes` for the
 library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
 with no global input. No line answers a question of Settings': Luna's update takes a

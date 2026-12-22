@@ -227,6 +227,14 @@ const OPENS: &[Opens] = &[
     popup("accounts-shared-single", "accounts-parent-codex", "accounts"),
     popup("accounts-delete", "accounts-ask-yes", "accounts-ask"),
     popup("accounts-signin", "login-close", "login"),
+    popup("accounts-hooks", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-none", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-codex", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-unloaded", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-form", "hook-save", "account-hooks"),
+    popup("accounts-hooks-events", "hook-events-0", "hook-events-list"),
+    popup("accounts-hooks-conflict", "hook-save", "account-hooks"),
+    popup("accounts-hooks-remove", "hooks-question-yes", "hooks-question"),
     popup("accounts-editor-json", "config-check", "account-editor"),
     popup("accounts-editor-toml", "config-check", "account-editor"),
     popup("accounts-editor-invalid", "config-question-yes", "config-question"),
@@ -989,10 +997,16 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                     || matches!(selector, "environment-name" | "environment-create"))
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
-        Some("selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept") => {
+        Some(
+            "selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept" | "account-hooks"
+            | "hooks-question" | "hook-events-list",
+        ) => {
             selector == "accounts"
                 || selector.starts_with("accounts-")
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
+                || (frame == Some("hooks-question")
+                    && (selector.starts_with("hook-") || (selector.starts_with("hooks-") && !selector.starts_with("hooks-question-"))))
+                || (frame == Some("hook-events-list") && !selector.starts_with("hook-events-"))
         }
         Some("accounts-parent-claude-list") => selector.starts_with("accounts-") && !selector.starts_with("accounts-parent-claude"),
         Some("lib-guest-folder") => selector == "library" || (selector.starts_with("lib-") && !selector.starts_with("lib-guest-folder-")),
@@ -1020,6 +1034,22 @@ fn the_paste_review_scrolls_to_the_last_key_and_keeps_its_footer(cx: &mut TestAp
     assert!(vcx.debug_bounds("paste-key-4").is_some());
     assert_eq!(out_of_reach(vcx, scene.name, &["paste-key-4"], bounds, Reach::Within("account-paste")), [],);
     assert_eq!(vcx.debug_bounds("paste-apply"), Some(footer));
+}
+
+/// What each of the other hooks turns into can be read in the smallest window,
+/// with the answers in their place.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_hooks_question_scrolls_to_its_last_line(cx: &mut TestAppContext) {
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-hooks-remove" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    let bounds = size(px(at.0), px(at.1));
+    let yes = vcx.debug_bounds("hooks-question-yes").unwrap();
+    let last = vcx.debug_bounds("hooks-question-last").unwrap();
+    assert!(last.bottom() > yes.top(), "the lines fit, so nothing is checked: {}", rect(last));
+    assert_eq!(out_of_reach(vcx, scene.name, &["hooks-question-last"], bounds, Reach::Within("hooks-question")), []);
+    assert_eq!(vcx.debug_bounds("hooks-question-yes"), Some(yes));
 }
 
 #[cfg(debug_assertions)]

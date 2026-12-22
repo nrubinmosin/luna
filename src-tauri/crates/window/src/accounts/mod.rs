@@ -1,7 +1,7 @@
 //! The accounts window: every account with its CLI and its usage limits;
 //! add, rename and delete one; the parent account whose settings file the
 //! others of its CLI copy. Each account's CLI settings file has its own
-//! checked editor (editor.rs).
+//! checked editor (editor.rs), and its hooks a list (hooks.rs).
 //! Signing an account in is the CLI's login in the terminal pane, in a window
 //! of its own over this one (login.rs).
 //!
@@ -10,6 +10,7 @@
 //! stays true while the window is up.
 
 pub(crate) mod editor;
+mod hooks;
 mod login;
 mod view;
 
