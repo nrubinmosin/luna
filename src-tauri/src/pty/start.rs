@@ -1028,8 +1028,6 @@ pub async fn ensure_codex_session(
         } else if let Some(source) = mode_from {
             settings["modeFrom"] = serde_json::json!(source);
         }
-        use crate::agents::authority;
-        settings[authority::UNRESTRICTED] = serde_json::json!(authority::codex_chat(approval, sandbox, &account_path, &folder, trust_key));
         // Started into a worktree Codex makes in the account's folder: Luna's
         // own word for it, before any rollout says where the chat runs.
         if new_worktree {
@@ -1049,6 +1047,10 @@ pub async fn ensure_codex_session(
         settings[crate::agents::CODEX_PROJECT_HOOKS] = serde_json::json!(pinned.as_ref().unwrap_or(&project_hooks.grants));
         let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
         crate::codex::environment::check(sandbox, &account_path, launch_folder, trust_key, resume.as_deref())?;
+        use crate::agents::authority;
+        settings[authority::UNRESTRICTED] = (authority::codex_chat(approval, sandbox, &account_path, &folder, trust_key)
+            && !authority::codex_resumes_held(sandbox, &account_path, launch_folder, trust_key, resume.as_deref()))
+        .into();
         // The person's own chat: no parent, and its account's servers and apps.
         // Its tools are recorded as given only with the hub's address to give
         // them by (`delivered`).
@@ -2723,6 +2725,69 @@ mod tests {
         assert_eq!(s.describe, "model gpt-5.5 effort medium approval codex sandbox codex");
         assert_eq!(s.registered["modeFrom"], "cli");
         let _ = std::fs::remove_dir_all(&account);
+    }
+
+    /// Codex restores the sandbox saved with a thread where none is passed:
+    /// that one counts, whatever the config says by now. One Luna cannot read
+    /// leaves the config's word.
+    #[test]
+    fn a_resumed_codex_chat_counts_by_the_sandbox_saved_with_its_thread() {
+        use crate::agents::authority::bit_for_test;
+        crate::codex::config::use_empty_machine_layers_for_test();
+        const THREAD: &str = "019b0000-0000-7000-8000-0000000000a7";
+        let root = std::env::temp_dir().join(format!("luna-codex-resumed-sandbox-{}", std::process::id()));
+        let (account, folder) = (root.join("account"), root.join("project"));
+        let day = account.join("sessions/2026/12/22");
+        for dir in [&day, &folder] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(account.join("config.toml"), "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n").unwrap();
+        let rollout = day.join(format!("rollout-2026-12-22T00-00-00-{THREAD}.jsonl"));
+        let id = "codex-resumed-sandbox";
+        let start = |approval, sandbox, resume| {
+            let ask = CodexAsk {
+                folder: folder.to_string_lossy().into_owned(),
+                account: account.to_string_lossy().into_owned(),
+                approval,
+                sandbox,
+                resume,
+                ..CodexAsk::chat()
+            };
+            capture::expect(id);
+            crate::runtime::block_on(ask.ensure(id)).unwrap();
+            assert!(capture::take(id).is_some());
+            let (unrestricted, unproven) = bit_for_test(id);
+            assert!(!unproven, "no hook of Codex's could settle it");
+            crate::agents::forget(id);
+            unrestricted
+        };
+        let meta = serde_json::json!({ "type": "session_meta", "payload": { "id": THREAD, "cwd": folder } });
+        let saved = |name: &str, kind: &str| {
+            serde_json::json!({ "type": "event_msg", "payload": { "type": "thread_settings_applied", "thread_id": THREAD,
+                "thread_settings": { "active_permission_profile": { "id": name }, "permission_profile": { "type": kind } } } })
+        };
+        let (narrow, full) = (saved(":workspace", "managed"), saved(":danger-full-access", "disabled"));
+        assert!(start("codex", "codex", Some(THREAD)), "no rollout to read");
+        for (lines, unrestricted) in [
+            (format!("{meta}\n{narrow}\n"), false),
+            (format!("{meta}\n{full}\n{narrow}\n"), false),
+            (format!("{meta}\n{narrow}\n{full}\n"), true),
+            (format!("{meta}\n"), true),
+            (format!("{meta}\n{narrow}\n{{"), true),
+        ] {
+            std::fs::write(&rollout, &lines).unwrap();
+            for left in ["", "codex"] {
+                assert_eq!(start(left, left, Some(THREAD)), unrestricted, "{lines}");
+            }
+            assert_eq!(start("never", "codex", Some(THREAD)), unrestricted, "an approval passed does not name a sandbox: {lines}");
+            assert!(start("never", "danger-full-access", Some(THREAD)), "passed, so it is that one: {lines}");
+            assert!(start("codex", "codex", None), "a new thread goes by the config: {lines}");
+        }
+        std::fs::write(account.join("config.toml"), "sandbox_mode = \"workspace-write\"\n").unwrap();
+        std::fs::write(&rollout, format!("{meta}\n{full}\n")).unwrap();
+        assert!(!start("codex", "codex", Some(THREAD)), "what is saved gives nothing the config does not");
+        std::fs::remove_dir_all(&root).unwrap();
+        let _ = std::fs::remove_file(crate::paths::data_dir().join("hooks").join(format!("{}.json", crate::paths::id_file_name(id))));
     }
 
     #[test]

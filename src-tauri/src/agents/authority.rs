@@ -63,8 +63,9 @@ pub(crate) struct Need {
 }
 
 /// Whether a chat's launch says which mode it runs in, so that nothing of its
-/// CLI's is to be heard first. Codex takes both its keys at every start, from
-/// its config where Luna passes none, which `codex_chat` has read.
+/// CLI's is to be heard first. Always for Codex, whose hooks name no sandbox:
+/// where Luna passes none, `codex_chat` and `codex_resumes_held` have read what
+/// it goes by.
 pub(in crate::agents) fn passes_its_mode(provider: Provider, settings: &Value) -> bool {
     provider == Provider::Codex
         || settings["modeFrom"] != "cli"
@@ -157,13 +158,11 @@ fn allowed_within(id: &str, generations: u8) -> Leave {
             // none.
             None => Some(Leave::NotYet),
             Some(k) if !k.is_persons_chat() => None,
-            // What was saved of one that goes by Claude Code's settings says
-            // nothing of those it will start by.
-            Some(k) if k.waiting && !passes_its_mode(k.provider, &k.settings) => Some(Leave::NotYet),
-            Some(k) if !recorded(k.provider, &k.settings) => Some(Leave::No),
             // Its pane has yet to start it under this core, in whichever mode
-            // it is set to by then.
-            Some(k) if k.waiting || r.unproven.contains(&parent) => Some(Leave::NotYet),
+            // it is set to by then: what was saved of it is no answer.
+            Some(k) if k.waiting => Some(Leave::NotYet),
+            Some(k) if !recorded(k.provider, &k.settings) => Some(Leave::No),
+            Some(_) if r.unproven.contains(&parent) => Some(Leave::NotYet),
             Some(_) => Some(Leave::Yes),
         }
     };
@@ -421,6 +420,15 @@ pub(crate) fn resumes_by_settings(transcript: Option<&std::path::Path>) -> bool 
 pub(crate) fn codex_chat(approval: &str, sandbox: &str, account: &str, folder: &str, trust_key: Option<&str>) -> bool {
     approval != crate::codex::launch::AUTO_REVIEW
         && crate::codex::defaults::reach(account, folder, trust_key, Some(approval), Some(sandbox)).is_unrestricted()
+}
+
+/// Whether Codex thread `resume` comes back in a sandbox, whatever its config
+/// says now: with no `sandbox` passed Codex restores the one saved with it. A
+/// saved one Luna cannot tell counts as none, as no hook would clear the doubt.
+/// Reads the rollout: called with no lock held.
+pub(crate) fn codex_resumes_held(sandbox: &str, account: &str, folder: &str, trust_key: Option<&str>, resume: Option<&str>) -> bool {
+    use crate::codex::environment::{own_sandbox, Sandbox};
+    sandbox == OWN && resume.is_some() && own_sandbox(account, folder, trust_key, resume, false) == Sandbox::Sandboxed
 }
 
 /// Why a helper's turn was ended: its CLI says it runs unrestricted, which
@@ -978,6 +986,34 @@ mod tests {
                     assert_eq!(turn(lead), (held.to_owned(), false), "{way}");
                     end(ids);
                 }
+            }
+        }
+    }
+
+    /// A chat that is passed its mode and was moved to another gets that mode
+    /// again as it is started: a helper whose turn comes first is held for that
+    /// turn, and for good only if the chat then starts held.
+    #[test]
+    fn a_chat_that_was_moved_and_is_yet_to_start_holds_its_helpers_for_now() {
+        let ids @ [top, lead, id] = ["au-rp-top", "au-rp-lead", "au-rp-kid"];
+        for (provider, held) in EITHER {
+            for back in [BYPASS, "auto"] {
+                unrestricted_line(provider, json!({ "permissionMode": BYPASS }), ids);
+                chat_reports(top, "plan");
+                restart(&[top], &[lead, id]);
+                assert_eq!(still_allowed(lead), Leave::NotYet);
+                assert!(lets_itself(top).is_none());
+                for id in [lead, id] {
+                    assert_eq!(turn(id), (held.to_owned(), false), "{provider:?}: it gets nothing meanwhile");
+                    assert!(crate::background::leave_of(id).unwrap().held_for_now, "{provider:?}");
+                }
+                chat(top, Provider::Claude, json!({ "permissionMode": back }));
+                for id in [lead, id] {
+                    let (mode, says) = turn(id);
+                    assert_eq!((mode == held, says), (back != BYPASS, back == BYPASS), "{provider:?} {back}");
+                    assert_eq!(crate::background::leave_of(id).unwrap().may_run_unrestricted, back == BYPASS, "{provider:?} {back}");
+                }
+                end(ids);
             }
         }
     }

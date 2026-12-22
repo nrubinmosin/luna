@@ -436,6 +436,8 @@ comes back in that one: move it back before its next prompt, and it counts once
 that prompt is sent. Until then its unrestricted helpers run in their CLI's
 Auto, turn by turn, and get their own mode back by themselves. A helper that
 goes on by itself after the restart waits up to a minute for its chat first.
+A Codex chat whose sandbox comes from Codex's config counts as held if you had
+narrowed it with `/permissions`, as Codex brings that sandbox back.
 
 Luna checks an unrestricted helper again at each turn. If the session above it
 no longer runs unrestricted, for example because you moved it to another mode or

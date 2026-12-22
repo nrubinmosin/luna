@@ -125,7 +125,10 @@ record (`agents/authority.rs`).
   chat runs unrestricted; until then its spawns and answers that need it go to
   the operator. Without the transcript, chats that take their mode from the
   settings would count for nothing after each restart until someone typed into
-  them, and their helpers often work with nobody there.
+  them, and their helpers often work with nobody there. Codex restores the
+  sandbox saved with a thread where Luna passes none: a narrower one counts,
+  and one Luna cannot tell leaves the config's word, as no hook of Codex's
+  names the sandbox and the doubt would never clear.
 
 Parent and helper stay in one core, as before.
 

@@ -602,8 +602,10 @@ configuration in effect.
 `codex resume <id>` with no permission flag or `-c` override restores the
 approval policy and sandbox saved with the thread, not the config's; one that
 is passed wins. Read in the 0.179.0 source, not seen live. Luna passes none
-for a chat left to its config, and counts it by that config (threat model,
-R18).
+for a chat left to its config. It counts one by the sandbox saved with its
+thread where that is narrower, and by the config where it cannot tell (threat
+model, R18). Codex names the folder in the rollout without the `\\?\` prefix on
+Windows, resolved as on disk unless the path goes through a link (same source).
 [Resume permissions](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/resume_permissions.rs)
 
 Claude Code 2.1.352 in the same image, with `sandbox.enabled` and

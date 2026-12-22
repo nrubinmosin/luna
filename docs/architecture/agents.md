@@ -458,6 +458,11 @@ held, and held modes are not compared
   bit gives nothing while it is `Known::waiting`. Its start reads the bit
   afresh, and settles it where the mode is on the command line
   (`passes_its_mode`; always for Codex).
+- **A Codex chat resumed with no sandbox passed** comes back in the one saved
+  with its thread. `codex_resumes_held` asks the rollout for it
+  (`codex/environment.rs` `own_sandbox`, the answer the environments' preflight
+  goes by): a narrower one makes the launch held, and one Luna cannot tell
+  leaves the config's word, since no hook would ever clear the doubt.
 - **A chat resumed in the mode of Claude Code's own settings**, in this core
   or another, may come back in the mode it was left in instead. `pty/start.rs`
   asks its transcript (`resumes_by_settings`: the last `permission-mode` entry
