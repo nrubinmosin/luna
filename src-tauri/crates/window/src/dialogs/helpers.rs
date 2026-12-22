@@ -10,9 +10,7 @@
 //! `LOOK_EVERY` while it is up: the page was sent every change, the window
 //! asks only while someone looks.
 
-use super::choice::{
-    CODEX_APPROVALS, CODEX_SANDBOXES, ClaudeSettings, CodexSettings, Settings, effort_from_setting, model_from_setting, perm_from_setting,
-};
+use super::choice::{ClaudeSettings, CodexSettings, Settings};
 use super::create::{self, Make};
 use super::rows::{self, Helper, Names, Tab};
 use super::{DialogLayer, cmd};
@@ -537,25 +535,21 @@ fn place(opener: Bounds<Pixels>, window: Size<Pixels>, top: Pixels, width: Pixel
     Place { at: point(x, y), corner, room }
 }
 
-/// The flags a helper ran with, over what its account would open on.
-pub fn promoted_settings(provider: Provider, flags: &serde_json::Map<String, Value>, defaults: Settings) -> Settings {
-    let word = |k: &str| flags.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    match (provider, defaults) {
-        (Provider::Claude, Settings::Claude(d)) => Settings::Claude(ClaudeSettings {
-            model: model_from_setting(&word("model")).unwrap_or(d.model),
-            effort: effort_from_setting(&word("effort")).unwrap_or(d.effort),
-            perm: match word("permissionMode") {
-                m if m.is_empty() => d.perm,
-                m => perm_from_setting(&m).unwrap_or("Ask").to_owned(),
-            },
+/// What a helper was started with, for the chat it becomes: as the registry
+/// has it, in its CLI's words, and none where it was left to the CLI.
+pub fn promoted_settings(provider: Provider, flags: &serde_json::Map<String, Value>) -> Settings {
+    let word = |k: &str| flags.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_owned);
+    let (model, effort) = (word("model"), word("effort").unwrap_or_default());
+    match provider {
+        Provider::Claude => Settings::Claude(ClaudeSettings { model, effort, perm: word("permissionMode") }),
+        Provider::Codex => Settings::Codex(CodexSettings {
+            model,
+            effort,
+            approval: word("approval"),
+            reviewer: word("approvalsReviewer"),
+            sandbox: word("sandbox"),
+            network: flags.get("networkEnabled").and_then(Value::as_bool).unwrap_or(false),
         }),
-        (_, Settings::Codex(d)) => Settings::Codex(CodexSettings {
-            model: Some(word("model")).filter(|m| !m.is_empty()).or(d.model),
-            effort: effort_from_setting(&word("effort")).unwrap_or(d.effort),
-            approval: CODEX_APPROVALS.iter().find(|a| **a == word("approval").to_lowercase()).map_or(d.approval, |a| (*a).to_owned()),
-            sandbox: CODEX_SANDBOXES.iter().find(|a| **a == word("sandbox").to_lowercase()).map_or(d.sandbox, |a| (*a).to_owned()),
-        }),
-        (_, other) => other,
     }
 }
 
@@ -624,10 +618,7 @@ async fn promote_admitted(models: &Models, host: &Attachment, id: &str, cx: &mut
                     .and_then(|a| a.iter().find(|a| a.provider == provider && host.session_paths().same(&a.path, &p.account_path)).cloned())
             })
             .ok_or_else(|| format!("no {} account at {}", p.provider, p.account_path))?;
-        let defaults =
-            bounded_until(&clock, made_by, async { Ok::<_, String>(super::new_chat::defaults_of(host, &account, &p.folder).await) })
-                .await?;
-        let settings = promoted_settings(provider, &p.settings, defaults);
+        let settings = promoted_settings(provider, &p.settings);
         let mut make = Make::new(&p.folder, account, settings);
         make.id = Some(p.id.clone());
         make.worktree = p.worktree_path.is_some();
@@ -1009,7 +1000,6 @@ impl HelpersView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialogs::choice;
 
     fn flags(v: Value) -> serde_json::Map<String, Value> {
         v.as_object().cloned().unwrap()
@@ -1061,30 +1051,27 @@ mod tests {
 
     #[test]
     fn a_helper_opened_as_a_chat_keeps_the_flags_it_ran_with() {
-        let defaults = Settings::Claude(choice::claude_stock());
-        let s = promoted_settings(
-            Provider::Claude,
-            &flags(json!({ "model": "sonnet", "effort": "low", "permissionMode": "plan" })),
-            defaults.clone(),
+        let claude = |f| promoted_settings(Provider::Claude, &flags(f));
+        let word = |v: &str| Some(v.to_owned());
+        assert_eq!(
+            claude(json!({ "model": "claude-sonnet-5-6", "effort": "XHigh", "permissionMode": "dontAsk" })),
+            Settings::Claude(ClaudeSettings { model: word("claude-sonnet-5-6"), effort: "XHigh".into(), perm: word("dontAsk") })
         );
-        assert_eq!(s, Settings::Claude(ClaudeSettings { model: "Sonnet".into(), effort: "low".into(), perm: "Plan only".into() }));
-        // A mode no chat runs in opens on Ask, never on the account's default.
-        let s = promoted_settings(Provider::Claude, &flags(json!({ "permissionMode": "dontAsk" })), defaults.clone());
-        assert!(matches!(s, Settings::Claude(c) if c.perm == "Ask"));
-        // Nothing named: what the account would open on.
-        assert_eq!(promoted_settings(Provider::Claude, &flags(json!({})), defaults.clone()), defaults);
-        let codex = Settings::Codex(choice::codex_stock());
-        let s =
-            promoted_settings(Provider::Codex, &flags(json!({ "model": "gpt-6", "approval": "on-request", "sandbox": "bogus" })), codex);
-        assert!(
-            matches!(s, Settings::Codex(c) if c.model.as_deref() == Some("gpt-6") && c.approval == "on-request" && c.sandbox == "read-only")
+        // What it was not given, the chat is not given either.
+        assert_eq!(claude(json!({ "model": null, "effort": "", "permissionMode": null })), Settings::none(Provider::Claude));
+        let codex = |f| promoted_settings(Provider::Codex, &flags(f));
+        assert_eq!(
+            codex(json!({ "model": "gpt-6", "approval": "on-request", "approvalsReviewer": "auto_review", "sandbox": "read-only",
+                "networkEnabled": true })),
+            Settings::Codex(CodexSettings {
+                model: word("gpt-6"),
+                effort: String::new(),
+                approval: word("on-request"),
+                reviewer: word("auto_review"),
+                sandbox: word("read-only"),
+                network: true,
+            })
         );
-        // One that ran in Codex's own keeps it: no flag at its next start either.
-        let s = promoted_settings(
-            Provider::Codex,
-            &flags(json!({ "approval": "codex", "sandbox": "codex" })),
-            Settings::Codex(choice::codex_stock()),
-        );
-        assert!(matches!(s, Settings::Codex(c) if c.approval == choice::CODEX_OWN && c.sandbox == choice::CODEX_OWN));
+        assert_eq!(codex(json!({ "approval": null, "approvalsReviewer": null, "sandbox": null })), Settings::none(Provider::Codex));
     }
 }

@@ -1,82 +1,48 @@
-//! What a new chat opens on, as plain data and the rules that make it: each
-//! CLI's models, levels and modes, the settings the CLI's own files resolve
-//! for an account and folder (the core does that, `claude_defaults` and
-//! `codex_defaults`), and the effort a model takes. Ported from
-//! src/features/providers/ and new-chat/draft.ts, nothing of it drawn here.
+//! What a new chat can be started with, as plain data and the rules that make
+//! it: each CLI's models, levels and modes, in the CLI's own words, and what
+//! the CLI's own files set for an account and folder (the core reads that,
+//! `claude_defaults` and `codex_defaults`). Luna passes a chat what the
+//! person picked and nothing else (docs/adr/0048-chats-run-on-the-clis-own-settings.md),
+//! so what the files set is only for show. Nothing of it is drawn here.
 
+use crate::term::paste::Provider;
 use serde::Deserialize;
 use std::collections::HashMap;
 
-/// Claude Code's models the window knows by name, until the account's own
-/// list has come.
-pub const MODELS: [&str; 4] = ["Fable", "Opus", "Sonnet", "Haiku"];
 /// Claude Code's standing orchestration, offered beside every model's levels.
 pub const ULTRACODE: &str = "ultracode";
 /// The levels of a model the list does not know.
 pub const EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", ULTRACODE];
-/// Claude Code's permission modes, by Luna's label, and what each means.
-pub const PERMS: [(&str, &str); 5] = [
-    ("Ask", "confirm every action"),
-    ("Edits", "write files, ask for commands"),
-    ("Plan only", "no disk writes"),
-    ("Auto", "Claude Code reviews risky actions itself"),
-    ("Bypass", "full access, no prompts"),
-];
 /// The levels shown for a Codex model the list does not know.
 pub const CODEX_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
-/// The core's word for an approval or a sandbox left to Codex, "Codex's own,
-/// from its config" (codex/defaults.rs `OWN`): the chat is started with no
-/// flag for it.
-pub const CODEX_OWN: &str = "codex";
-pub const CLAUDE_OWN_LABEL: &str = "Claude Code's own";
-pub const CODEX_APPROVALS: [&str; 4] = [CODEX_OWN, "on-request", "never", "auto-review"];
-pub const CODEX_SANDBOXES: [&str; 5] = [CODEX_OWN, "read-only", "read-only-net", "workspace-write", "danger-full-access"];
-/// The one sandbox `auto-review` runs in.
-pub const AUTO_REVIEW_SANDBOX: &str = "workspace-write";
 
-/// An approval or a sandbox as the dialog's radio names it.
-pub fn codex_mode_label(v: &str) -> &str {
-    if v == CODEX_OWN { "Codex's own" } else { v }
-}
+/// A setting's values the dialog offers, in the CLI's own words, and what
+/// each means.
+pub type Values = &'static [(&'static str, &'static str)];
 
-pub fn codex_approval_hint(a: &str) -> &'static str {
-    match a {
-        CODEX_OWN => "approvals as Codex's config.toml says",
-        "on-request" => "Codex asks you before anything the sandbox would block",
-        "never" => "never asks, blocked actions just fail",
-        _ => "a reviewer model answers what Codex would ask you, and the turn goes on",
-    }
-}
+/// Claude Code's `permissions.defaultMode`, which `--permission-mode` takes.
+pub const CLAUDE_MODES: Values = &[
+    ("default", "asks before edits and commands"),
+    ("acceptEdits", "edits files, asks before commands"),
+    ("plan", "reads and plans, changes nothing"),
+    ("auto", "Claude Code reviews risky actions itself"),
+    ("dontAsk", "never asks: what is not allowed already is refused"),
+    ("bypassPermissions", "no permission checks"),
+];
+/// Codex's `approval_policy`, `approvals_reviewer` and `sandbox_mode`.
+pub const CODEX_APPROVALS: Values =
+    &[("on-request", "asks before anything the sandbox would block"), ("never", "never asks: what the sandbox blocks fails")];
+pub const CODEX_REVIEWERS: Values =
+    &[("user", "you answer what Codex asks"), ("auto_review", "a reviewer model answers, and the turn goes on")];
+pub const CODEX_SANDBOXES: Values = &[
+    (READ_ONLY, "commands only read the disk"),
+    ("workspace-write", "commands write inside the folder and temp"),
+    (FULL_ACCESS, "no sandbox at all"),
+];
+pub const READ_ONLY: &str = "read-only";
+pub const FULL_ACCESS: &str = "danger-full-access";
 
-pub fn codex_sandbox_hint(s: &str) -> &'static str {
-    match s {
-        CODEX_OWN => "the sandbox as Codex's config.toml says",
-        "read-only" => "commands can only read the disk",
-        "read-only-net" => "commands can only read the disk, with the network on",
-        "workspace-write" => "writes inside the folder and temp, nowhere else",
-        _ => "no sandbox at all",
-    }
-}
-
-/// What an approval and a sandbox come to together, as one line.
-pub fn codex_mode_hint(approval: &str, sandbox: &str) -> String {
-    if approval == "auto-review" {
-        return format!("Runs with --approve-for-me: {}; {}.", codex_approval_hint(approval), codex_sandbox_hint(AUTO_REVIEW_SANDBOX));
-    }
-    if approval == CODEX_OWN && sandbox == CODEX_OWN {
-        return "Luna passes no flag: Codex runs as its own config.toml says, or on its own defaults.".into();
-    }
-    if sandbox == "danger-full-access" {
-        return match approval {
-            "never" => "Runs with --dangerously-bypass-approvals-and-sandbox.".into(),
-            "on-request" => "No sandbox; Codex still asks you before commands it finds dangerous.".into(),
-            _ => format!("No sandbox; {}.", codex_approval_hint(approval)),
-        };
-    }
-    format!("{}; {}.", codex_approval_hint(approval), codex_sandbox_hint(sandbox))
-}
-
-/// One setting as the core resolved it, and where it came from.
+/// One setting as the core read it, and where it came from.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Setting {
     pub value: String,
@@ -86,31 +52,80 @@ pub struct Setting {
     pub key: Option<String>,
 }
 
-/// `claude_defaults`' answer.
+impl Setting {
+    /// It has a value: an effort left to the CLI has none.
+    fn is_set(&self) -> bool {
+        !self.value.is_empty()
+    }
+}
+
+/// `claude_defaults`' answer: None for what no file sets.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ClaudeDefaults {
     pub model: Option<Setting>,
     pub effort: Option<Setting>,
     pub permission_mode: Option<Setting>,
+    /// By full id.
     pub effort_by_model: HashMap<String, Setting>,
+    /// A file Luna could not read, so what it sets is not here.
+    pub unread: Option<String>,
 }
 
-/// `codex_defaults`' answer.
+/// `codex_defaults`' answer, the same way.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CodexDefaults {
     pub model: Option<Setting>,
     pub effort: Option<Setting>,
     pub approval: Option<Setting>,
+    pub reviewer: Option<Setting>,
     pub sandbox: Option<Setting>,
+    pub own_sandbox: crate::dto::CodexOwnSandbox,
+    pub unread: Option<String>,
+}
+
+impl ClaudeDefaults {
+    /// The effort a chat has with none picked: the model's own where one is
+    /// picked, else that of the model the files give.
+    pub fn effort_on(&self, picked: Option<&str>) -> Option<&Setting> {
+        picked.map_or(self.effort.as_ref(), |id| self.effort_by_model.get(id)).filter(|s| s.is_set())
+    }
+}
+
+impl CodexDefaults {
+    /// The same for Codex: a level a file names holds on every model, and
+    /// the model's own is in `list`.
+    pub fn effort_on(&self, picked: Option<&str>, list: &[CodexModel]) -> Option<Setting> {
+        let said = self.effort.clone().filter(Setting::is_set);
+        let Some(id) = picked else { return said };
+        said.filter(|s| s.source != CODEX_ITSELF).or_else(|| {
+            let own = list.iter().find(|m| m.slug == id)?.default_effort.clone()?;
+            Some(Setting { value: own, source: CODEX_ITSELF.into(), key: None })
+        })
+    }
+}
+
+/// The source of an effort that is the model's own in Codex's catalog
+/// (codex/defaults.rs `OWN`).
+const CODEX_ITSELF: &str = "codex";
+
+/// The chat would run in a Codex sandbox, which a Docker environment may not
+/// have: one picked, or none picked where Codex's own is one.
+pub(super) fn codex_sandbox_blocked(picked: &CodexSettings, own: crate::dto::CodexOwnSandbox) -> bool {
+    match picked.sandbox.as_deref() {
+        Some(sandbox) => sandbox != FULL_ACCESS,
+        None => own == crate::dto::CodexOwnSandbox::Sandboxed,
+    }
 }
 
 /// One of the models Claude Code lists for an account.
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ClaudeModel {
+    /// The family's alias, or the full id.
     pub slug: String,
+    pub model_id: Option<String>,
     pub display_name: String,
     pub default_effort: Option<String>,
     /// Empty for a model that takes no effort.
@@ -118,6 +133,19 @@ pub struct ClaudeModel {
     pub effort_hints: HashMap<String, String>,
     /// Listed under "More…" (`MORE`): not a family's main model.
     pub more: bool,
+}
+
+impl ClaudeModel {
+    /// What `--model` is given: the full id, or the alias where Claude Code
+    /// does not say it.
+    pub fn id(&self) -> &str {
+        self.model_id.as_deref().unwrap_or(&self.slug)
+    }
+
+    /// `name`, from a settings file or a pick, is this model.
+    pub fn is(&self, name: &str) -> bool {
+        self.id() == name || self.slug == name
+    }
 }
 
 /// One of the models Codex lists for an account.
@@ -133,318 +161,114 @@ pub struct CodexModel {
 
 /// The heading the older Claude models are listed under, after the main ones.
 pub const MORE: &str = "More…";
+/// What a setting no file sets reads as.
+pub const NOT_SET: &str = "not set";
+/// And where a file did not read, which may set it.
+pub const NOT_KNOWN: &str = "not known";
 
-/// One line of a model drop-down: what picking it sets (a Claude model's
-/// label, a Codex model's slug), what it reads, and the heading it is listed
+/// One line of a model drop-down: what picking it passes (None: nothing, the
+/// CLI goes by its settings), what it reads, and the heading it is listed
 /// under, if any.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelEntry {
-    pub value: String,
+    pub value: Option<String>,
     pub label: String,
     pub group: Option<&'static str>,
 }
 
-/// A model's line as it reads: the model a chat gets with nothing changed
-/// carries "· default", so no "default" line hides which model that is.
-fn marked(name: &str, default: bool) -> String {
-    if default { format!("{name} · default") } else { name.to_owned() }
-}
-
-/// The models a list does not know that still get a line of their own,
-/// after the listed ones: the one the settings files give, kept while
-/// another is picked so it can be picked back, then the one chosen.
-fn unlisted(known: impl Fn(&str) -> bool, current: Option<&str>, resolved: Option<&str>) -> Vec<ModelEntry> {
-    let mut out: Vec<ModelEntry> = Vec::new();
-    for m in [resolved, current].into_iter().flatten() {
-        if !known(m) && !out.iter().any(|e| e.value == m) {
-            out.push(ModelEntry { value: m.to_owned(), label: marked(m, Some(m) == resolved), group: None });
-        }
-    }
+/// A model drop-down's lines: first the one that passes nothing, named by
+/// the model the files give (`said`) in their own words, or `unset`; then
+/// the CLI's list in its order, each passed by its full id; then the picked
+/// one the list does not know.
+fn model_entries(said: Option<&Setting>, unset: &str, listed: Vec<ModelEntry>, picked: Option<&str>) -> Vec<ModelEntry> {
+    let own = said.map_or_else(|| unset.to_owned(), |s| format!("{} · as set", s.value));
+    let mut out = vec![ModelEntry { value: None, label: own, group: None }];
+    let unlisted = picked.filter(|p| !listed.iter().any(|e| e.value.as_deref() == Some(*p)));
+    let at = listed.iter().position(|e| e.group.is_some()).unwrap_or(listed.len());
+    let (main, more) = listed.split_at(at);
+    out.extend_from_slice(main);
+    out.extend(unlisted.map(|p| ModelEntry { value: Some(p.to_owned()), label: p.to_owned(), group: None }));
+    out.extend_from_slice(more);
     out
 }
 
-/// The Claude models' drop-down: the main models first, the models the
-/// settings name that the list does not know after them (`unlisted`), and
-/// the rest under "More…", each in the list's order. `resolved` is the model
-/// the files give, marked as the default; None while they have not answered
-/// for this account and folder, when nothing is.
-pub fn claude_model_entries(list: &[ClaudeModel], current: &str, resolved: Option<&str>) -> Vec<ModelEntry> {
-    let entry = |m: &ClaudeModel| {
-        let value = model_label_of(&m.slug);
-        ModelEntry { label: marked(&m.display_name, Some(value.as_str()) == resolved), group: m.more.then_some(MORE), value }
-    };
-    let mut out: Vec<ModelEntry> = list.iter().filter(|m| !m.more).map(entry).collect();
-    out.extend(unlisted(|v| list.iter().any(|m| model_label_of(&m.slug) == v), Some(current), resolved));
-    out.extend(list.iter().filter(|m| m.more).map(entry));
-    out
+/// The Claude models' drop-down: the main models, then the rest under
+/// "More…".
+pub fn claude_model_entries(list: &[ClaudeModel], picked: Option<&str>, said: Option<&Setting>, unset: &str) -> Vec<ModelEntry> {
+    let entry =
+        |m: &ClaudeModel| ModelEntry { value: Some(m.id().to_owned()), label: m.display_name.clone(), group: m.more.then_some(MORE) };
+    let listed = list.iter().filter(|m| !m.more).chain(list.iter().filter(|m| m.more)).map(entry).collect();
+    model_entries(said, unset, listed, picked)
 }
 
-/// Codex's models in Codex's order, and those the settings name that the
-/// list does not know after them (`unlisted`). `resolved` is the model a
-/// chat gets with nothing changed: the account's config.toml model, or the
-/// first Codex lists (codex/defaults.rs), marked as the default; None while
-/// the files have not answered.
-pub fn codex_model_entries(list: &[CodexModel], current: Option<&str>, resolved: Option<&str>) -> Vec<ModelEntry> {
-    let mut out: Vec<ModelEntry> = list
-        .iter()
-        .map(|m| ModelEntry { value: m.slug.clone(), label: marked(&m.display_name, Some(m.slug.as_str()) == resolved), group: None })
-        .collect();
-    out.extend(unlisted(|v| list.iter().any(|m| m.slug == v), current, resolved));
-    out
+pub fn codex_model_entries(list: &[CodexModel], picked: Option<&str>, said: Option<&Setting>, unset: &str) -> Vec<ModelEntry> {
+    let entry = |m: &CodexModel| ModelEntry { value: Some(m.slug.clone()), label: m.display_name.clone(), group: None };
+    model_entries(said, unset, list.iter().map(entry).collect(), picked)
 }
 
-/// The four aliases at every level, before the account's list has come.
-pub fn stock_models() -> Vec<ClaudeModel> {
-    MODELS
-        .iter()
-        .map(|m| ClaudeModel {
-            slug: m.to_lowercase(),
-            display_name: (*m).to_owned(),
-            efforts: EFFORTS.iter().filter(|e| **e != ULTRACODE).map(|e| (*e).to_owned()).collect(),
-            ..ClaudeModel::default()
-        })
-        .collect()
-}
-
-/// The label a chat keeps for what `--model` is given: an alias as its
-/// family's name, a full id as it is.
-pub fn model_label_of(slug: &str) -> String {
-    if !slug.is_empty() && slug.chars().all(|c| c.is_ascii_lowercase()) {
-        let mut chars = slug.chars();
-        chars.next().map(|f| f.to_ascii_uppercase().to_string() + chars.as_str()).unwrap_or_default()
-    } else {
-        slug.to_owned()
-    }
-}
-
-fn is_word(v: &str) -> bool {
-    !v.is_empty() && v.chars().all(|c| c.is_ascii_lowercase())
-}
-
-/// `model` as the core settled it: an alias (or a family Luna has not heard
-/// of) is its family, a full id is that model, a compound alias names its
-/// family plainly enough to match on, and anything else means Luna keeps
-/// its own.
-pub fn model_from_setting(raw: &str) -> Option<String> {
-    let v = raw.trim().to_lowercase();
-    let family = MODELS.iter().find(|m| v.contains(&m.to_lowercase())).copied();
-    let full_id =
-        v.strip_prefix("claude-").is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-    if full_id {
-        return Some(v);
-    }
-    if is_word(&v) {
-        return Some(match family {
-            Some(f) if v != f.to_lowercase() => f.to_owned(),
-            _ => model_label_of(&v),
-        });
-    }
-    family.map(str::to_owned)
-}
-
-/// A level as the CLI spells it: one lower-case word.
-pub fn effort_from_setting(raw: &str) -> Option<String> {
-    let v = raw.trim().to_lowercase();
-    is_word(&v).then_some(v)
-}
-
-/// `permissions.defaultMode` as the CLI spells it, back onto Luna's labels.
-pub fn perm_from_setting(raw: &str) -> Option<&'static str> {
-    match raw {
-        "default" => Some("Ask"),
-        "acceptEdits" => Some("Edits"),
-        "plan" => Some("Plan only"),
-        "auto" => Some("Auto"),
-        "bypassPermissions" => Some("Bypass"),
-        _ => None,
-    }
-}
-
-/// Which file a Claude Code setting came from, as a person reads it.
-pub fn claude_source(source: &str) -> String {
-    match source {
-        "account" => "the account's settings.json",
-        "project" => "the project's .claude/settings.json",
-        "project-local" => "the project's .claude/settings.local.json",
-        "managed" => "the machine-wide managed settings",
-        "model" => "the model's own default in Claude Code's catalog",
-        other => other,
+/// Which file a setting came from, as a person reads it.
+pub fn source(provider: Provider, source: &str) -> String {
+    match (provider, source) {
+        (Provider::Claude, "account") => "the account's settings.json",
+        (Provider::Claude, "project") => "the project's .claude/settings.json",
+        (Provider::Claude, "project-local") => "the project's .claude/settings.local.json",
+        (Provider::Claude, "managed") => "the machine-wide managed settings",
+        (Provider::Claude, "model") => "the model's own default in Claude Code's catalog",
+        (Provider::Codex, "account") => "the account's config.toml",
+        (Provider::Codex, "project") => "the project's .codex/config.toml",
+        (Provider::Codex, "system") => "the machine-wide config.toml",
+        (Provider::Codex, "managed") => "the machine-wide managed config",
+        (Provider::Codex, CODEX_ITSELF) => "the model's own default in Codex's catalog",
+        (_, other) => other,
     }
     .to_owned()
 }
 
-pub fn codex_source(source: &str) -> String {
-    match source {
-        "account" => "the account's config.toml",
-        "project" => "the project's .codex/config.toml",
-        "system" => "the machine-wide config.toml",
-        "codex" => "Codex's own default",
-        // What the core picks where it cannot read the files
-        // (codex/defaults.rs `CLOSED_APPROVAL`, `CLOSED_SANDBOX`).
-        "closed" => "a config.toml Luna cannot read: Luna's safe choice",
-        other => other,
-    }
-    .to_owned()
-}
-
-/// Where an approval or a sandbox came from: Codex's own is not a value Luna
-/// read anywhere but one it leaves to Codex.
-fn codex_mode_source(source: &str) -> String {
-    match source {
-        "codex" => "Codex itself: Luna passes no flag".to_owned(),
-        other => codex_source(other),
+/// Where a setting the files give is from, said under its control. A value
+/// the control does not offer is said too, as nothing shows it chosen.
+pub fn said_line(provider: Provider, s: &Setting, offered: bool) -> String {
+    let from = format!("from {}", source(provider, &s.source));
+    match (&s.key, offered) {
+        (Some(key), true) => format!("{from}, {key}"),
+        (Some(key), false) => format!("{key} = {}, {from}", s.value),
+        (None, true) => from,
+        (None, false) => format!("{}, {from}", s.value),
     }
 }
 
-/// A chat's settings, the Claude Code way.
-#[derive(Clone, Debug, PartialEq)]
+/// A chat's settings, the Claude Code way: what the person picked, in the
+/// words `--model`, `--effort` and `--permission-mode` take. None, and an
+/// empty effort, are not picked: the chat starts with no flag for it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClaudeSettings {
-    pub model: String,
+    pub model: Option<String>,
     pub effort: String,
-    pub perm: String,
+    pub perm: Option<String>,
 }
 
-/// Where a chat opens when no settings file says otherwise (the core's stock,
-/// claude/defaults.rs), for the moment before it answers or if it cannot.
-pub fn claude_stock() -> ClaudeSettings {
-    ClaudeSettings { model: "Opus".into(), effort: "high".into(), perm: "Auto".into() }
-}
-
-/// And the Codex way: no model means Codex's own default.
-#[derive(Clone, Debug, PartialEq)]
+/// And the Codex way.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CodexSettings {
     pub model: Option<String>,
     pub effort: String,
-    pub approval: String,
-    pub sandbox: String,
+    pub approval: Option<String>,
+    pub reviewer: Option<String>,
+    pub sandbox: Option<String>,
+    /// `network.enabled` with the `read-only` sandbox.
+    pub network: bool,
 }
 
-/// Before the core answers or where it cannot: the approval and the sandbox
-/// the core itself takes when it cannot read the files (codex/defaults.rs
-/// `CLOSED_APPROVAL`, `CLOSED_SANDBOX`), since nothing heard is not nothing
-/// said, and never a mode that goes further than the files might.
-pub fn codex_stock() -> CodexSettings {
-    CodexSettings { model: None, effort: "high".into(), approval: "on-request".into(), sandbox: "read-only".into() }
-}
-
-/// The file each value came from, by field; none for a stock value.
-pub type Origins = HashMap<&'static str, String>;
-
-/// The levels a Claude model takes: its own and ultracode, none for a model
-/// that takes no effort, every level for one the list does not know.
-pub fn efforts_for(listed: Option<&ClaudeModel>) -> Vec<String> {
-    match listed {
+/// The levels to offer on `model`, what the chat runs on as it is named: what
+/// the account's list says of it, with ultracode, none for one that takes no
+/// effort. Every level for one it does not know, and for an alias: which
+/// model that is, the CLI the chat runs on says, not the list. Only an offer:
+/// a level picked is passed as it is, whatever model it is on.
+pub fn efforts_for(model: Option<&str>, list: &[ClaudeModel]) -> Vec<String> {
+    match model.filter(|m| m.starts_with("claude-")).and_then(|id| list.iter().find(|m| m.id() == id)) {
         None => EFFORTS.iter().map(|e| (*e).to_owned()).collect(),
         Some(m) if m.efforts.is_empty() => Vec::new(),
         Some(m) => m.efforts.iter().cloned().chain(std::iter::once(ULTRACODE.to_owned())).collect(),
     }
-}
-
-/// The effort a chat on this model must move to from `current`, or None where
-/// `current` will do: none (`""`, no `--effort`) for a model that takes none,
-/// the model's own default (else `high`, else its first level) for one that
-/// does not take `current`.
-pub fn effort_moved_to(listed: Option<&ClaudeModel>, current: &str) -> Option<String> {
-    let takes = efforts_for(listed);
-    if takes.is_empty() {
-        return (!current.is_empty()).then(String::new);
-    }
-    if takes.iter().any(|e| e == current) {
-        return None;
-    }
-    let own: Vec<String> = listed.map(|m| m.efforts.clone()).unwrap_or_else(|| EFFORTS.iter().map(|e| (*e).to_owned()).collect());
-    Some(listed.and_then(|m| m.default_effort.clone()).unwrap_or_else(|| {
-        if own.iter().any(|e| e == "high") { "high".into() } else { own.first().cloned().unwrap_or_else(|| "high".into()) }
-    }))
-}
-
-/// The effort a chat on `listed` is to run at, from `current`: the level the
-/// settings files keep for the model (`own`) unless the effort was picked by
-/// hand, then held to what the model takes.
-pub fn next_effort(listed: Option<&ClaudeModel>, current: &str, own: Option<&str>, touched: bool) -> String {
-    let start = match own {
-        Some(o) if !touched => o,
-        _ => current,
-    };
-    effort_moved_to(listed, start).unwrap_or_else(|| start.to_owned())
-}
-
-/// Model, effort and permission mode as Claude Code itself would resolve them
-/// for the account in the folder. A value Luna has no equivalent for comes
-/// back as the stock one; an unrecognized permission mode opens on Ask.
-pub fn claude_settings(dto: Option<&ClaudeDefaults>, models: &[ClaudeModel]) -> (ClaudeSettings, Origins) {
-    let mut values = claude_stock();
-    let mut from = Origins::new();
-    if let Some(d) = dto {
-        if let (Some(s), Some(model)) = (&d.model, d.model.as_ref().and_then(|m| model_from_setting(&m.value))) {
-            values.model = model;
-            if s.source != "stock" {
-                from.insert("model", claude_source(&s.source));
-            }
-        }
-        if let (Some(s), Some(effort)) = (&d.effort, d.effort.as_ref().and_then(|e| effort_from_setting(&e.value))) {
-            values.effort = effort;
-            if s.source != "stock" {
-                let said = claude_source(&s.source);
-                from.insert(
-                    "effort",
-                    match &s.key {
-                        Some(k) => format!("{said}, {k}"),
-                        None => said,
-                    },
-                );
-            }
-        }
-        if let Some(mode) = &d.permission_mode {
-            if let Some(perm) = perm_from_setting(&mode.value) {
-                values.perm = perm.to_owned();
-                if !matches!(mode.source.as_str(), "stock" | "luna") {
-                    from.insert("perm", claude_source(&mode.source));
-                }
-            } else {
-                values.perm.clear();
-                from.insert("perm", CLAUDE_OWN_LABEL.to_owned());
-            }
-        }
-    }
-    let listed = models.iter().find(|m| model_label_of(&m.slug) == values.model);
-    if let Some(moved) = effort_moved_to(listed, &values.effort) {
-        values.effort = moved;
-        from.remove("effort");
-    }
-    (values, from)
-}
-
-/// The same out of Codex's `config.toml`.
-pub fn codex_settings(dto: Option<&CodexDefaults>) -> (CodexSettings, Origins) {
-    let mut values = codex_stock();
-    let mut from = Origins::new();
-    let Some(d) = dto else { return (values, from) };
-    if let Some(s) = d.model.as_ref().filter(|s| !s.value.is_empty()) {
-        values.model = Some(s.value.clone());
-        if s.source != "stock" {
-            from.insert("model", codex_source(&s.source));
-        }
-    }
-    if let Some((s, e)) = d.effort.as_ref().and_then(|s| Some((s, effort_from_setting(&s.value)?))) {
-        values.effort = e;
-        if s.source != "stock" {
-            from.insert("effort", codex_source(&s.source));
-        }
-    }
-    if let Some((s, a)) = d.approval.as_ref().and_then(|s| Some((s, CODEX_APPROVALS.iter().find(|a| **a == s.value.to_lowercase())?))) {
-        values.approval = (*a).to_owned();
-        if !matches!(s.source.as_str(), "stock" | "luna") {
-            from.insert("approval", codex_mode_source(&s.source));
-        }
-    }
-    if let Some((s, a)) = d.sandbox.as_ref().and_then(|s| Some((s, CODEX_SANDBOXES.iter().find(|a| **a == s.value.to_lowercase())?))) {
-        values.sandbox = (*a).to_owned();
-        if !matches!(s.source.as_str(), "stock" | "luna") {
-            from.insert("sandbox", codex_mode_source(&s.source));
-        }
-    }
-    (values, from)
 }
 
 /// An account's settings of one CLI or the other.
@@ -454,208 +278,138 @@ pub enum Settings {
     Codex(CodexSettings),
 }
 
+impl Settings {
+    /// Nothing picked: the chat runs on what its CLI's files say.
+    pub fn none(provider: Provider) -> Settings {
+        match provider {
+            Provider::Claude => Settings::Claude(ClaudeSettings::default()),
+            Provider::Codex => Settings::Codex(CodexSettings::default()),
+        }
+    }
+}
+
 #[cfg(test)]
 use crate::state::same_path;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dto::CodexOwnSandbox;
     use serde_json::json;
 
-    fn model(slug: &str, efforts: &[&str], default: Option<&str>) -> ClaudeModel {
+    fn model(id: &str, name: &str, efforts: &[&str], more: bool) -> ClaudeModel {
         ClaudeModel {
-            slug: slug.into(),
-            display_name: model_label_of(slug),
-            default_effort: default.map(str::to_owned),
+            slug: if more { id.into() } else { name.split(' ').next().unwrap().to_lowercase() },
+            model_id: Some(id.into()),
+            display_name: name.into(),
             efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
+            more,
             ..ClaudeModel::default()
         }
     }
 
-    #[test]
-    fn a_model_setting_is_a_family_a_full_id_or_nothing() {
-        assert_eq!(model_from_setting("opus").as_deref(), Some("Opus"));
-        assert_eq!(model_from_setting("Sonnet ").as_deref(), Some("Sonnet"));
-        // A compound alias names its family.
-        assert_eq!(model_from_setting("opusplan").as_deref(), Some("Opus"));
-        // A family Luna has not heard of is its own label.
-        assert_eq!(model_from_setting("mythos").as_deref(), Some("Mythos"));
-        assert_eq!(model_from_setting("claude-opus-4-7").as_deref(), Some("claude-opus-4-7"));
-        // A variant names its family.
-        assert_eq!(model_from_setting("claude-sonnet-5[1m]").as_deref(), Some("Sonnet"));
-        assert_eq!(model_from_setting("???"), None);
-        assert_eq!(model_label_of("opus"), "Opus");
-        assert_eq!(model_label_of("claude-opus-4-7"), "claude-opus-4-7");
+    fn set(value: &str, source: &str) -> Setting {
+        Setting { value: value.into(), source: source.into(), key: None }
     }
 
+    fn lines(e: &[ModelEntry]) -> Vec<(Option<&str>, &str, Option<&str>)> {
+        e.iter().map(|e| (e.value.as_deref(), e.label.as_str(), e.group)).collect()
+    }
+
+    /// The first line passes nothing and reads as the files have it; the
+    /// others pass a full id, the older ones under "More…".
     #[test]
-    fn older_claude_models_are_listed_only_under_more_and_the_default_is_marked() {
-        let older = |slug: &str, name: &str| ClaudeModel { display_name: name.into(), more: true, ..model(slug, &[], None) };
+    fn claude_models_are_passed_by_full_id_and_the_files_own_is_first() {
         let list = [
-            model("opus", &["high"], None),
-            older("claude-opus-4-7", "Opus 4.7"),
-            model("sonnet", &[], None),
-            older("claude-haiku-4-5", "Haiku 4.5"),
+            model("claude-opus-5-6", "Opus 5.6", &["high"], false),
+            model("claude-opus-4-7", "Opus 4.7", &[], true),
+            model("claude-sonnet-5-6", "Sonnet 5.6", &[], false),
         ];
-        let e = claude_model_entries(&list, "Opus", Some("Opus"));
-        fn line(e: &ModelEntry) -> (&str, Option<&str>) {
-            (e.label.as_str(), e.group)
-        }
-        assert_eq!(
-            e.iter().map(line).collect::<Vec<_>>(),
-            [("Opus · default", None), ("Sonnet", None), ("Opus 4.7", Some(MORE)), ("Haiku 4.5", Some(MORE))]
-        );
-        // An older one runs by its full id.
-        assert_eq!(e[2].value, "claude-opus-4-7");
-        // A model the settings name that the list does not know comes after
-        // the main ones, outside "More…", marked when the files give it.
-        let e = claude_model_entries(&list, "claude-opus-4-1", Some("claude-opus-4-1"));
-        assert_eq!(line(&e[2]), ("claude-opus-4-1 · default", None));
-        assert!(e[3..].iter().all(|e| e.group == Some(MORE)));
-        // Another picked, it keeps its line, to be picked back.
-        let e = claude_model_entries(&list, "Sonnet", Some("claude-opus-4-1"));
-        assert_eq!(line(&e[2]), ("claude-opus-4-1 · default", None));
-        assert_eq!(e.len(), 5);
-        // Picked here, the default is still the files' model.
-        let e = claude_model_entries(&list, "Sonnet", Some("claude-haiku-4-5"));
-        assert_eq!(e.iter().filter(|e| e.label.ends_with("· default")).map(|e| e.value.as_str()).collect::<Vec<_>>(), ["claude-haiku-4-5"]);
-        // The files not heard from: nothing is said to be the default.
-        assert!(claude_model_entries(&list, "Opus", None).iter().all(|e| !e.label.contains("default")));
+        let opus = (Some("claude-opus-5-6"), "Opus 5.6", None);
+        let sonnet = (Some("claude-sonnet-5-6"), "Sonnet 5.6", None);
+        let older = (Some("claude-opus-4-7"), "Opus 4.7", Some(MORE));
+        assert_eq!(lines(&claude_model_entries(&list, None, None, NOT_SET)), [(None, "not set", None), opus, sonnet, older]);
+        // An alias a file names stays an alias.
+        let said = set("opus", "account");
+        assert_eq!(lines(&claude_model_entries(&list, None, Some(&said), NOT_SET))[0], (None, "opus · as set", None));
+        // One picked that the list does not know keeps a line, outside "More…".
+        let e = claude_model_entries(&list, Some("claude-opus-4-1"), Some(&said), NOT_SET);
+        assert_eq!(lines(&e)[3..], [(Some("claude-opus-4-1"), "claude-opus-4-1", None), older]);
+        // Before the list has come there is no model to name.
+        assert_eq!(lines(&claude_model_entries(&[], None, None, NOT_SET)), [(None, "not set", None)]);
     }
 
     #[test]
-    fn codexs_default_model_is_marked_in_codexs_order() {
+    fn codex_models_are_in_codexs_order() {
         let m = |slug: &str| CodexModel { slug: slug.into(), display_name: slug.to_uppercase(), ..CodexModel::default() };
         let list = [m("gpt-6"), m("gpt-6-mini")];
-        let labels = |e: Vec<ModelEntry>| e.into_iter().map(|e| e.label).collect::<Vec<_>>();
-        assert_eq!(labels(codex_model_entries(&list, Some("gpt-6-mini"), Some("gpt-6"))), ["GPT-6 · default", "GPT-6-MINI"]);
-        assert_eq!(labels(codex_model_entries(&list, Some("gpt-6"), Some("gpt-6-mini"))), ["GPT-6", "GPT-6-MINI · default"]);
-        // One config.toml names that the list does not know comes last, and
-        // stays while another is picked.
-        assert_eq!(labels(codex_model_entries(&list, Some("gpt-x"), Some("gpt-x"))), ["GPT-6", "GPT-6-MINI", "gpt-x · default"]);
-        assert_eq!(labels(codex_model_entries(&list, Some("gpt-6"), Some("gpt-x"))), ["GPT-6", "GPT-6-MINI", "gpt-x · default"]);
-        // One picked that is neither listed nor the default: after it.
-        assert_eq!(labels(codex_model_entries(&list, Some("gpt-y"), Some("gpt-x"))), ["GPT-6", "GPT-6-MINI", "gpt-x · default", "gpt-y"]);
-        // Before the core answers, nothing is said to be the default.
-        assert!(codex_model_entries(&list, None, None).iter().all(|e| !e.label.contains("default")));
+        let listed = [(Some("gpt-6"), "GPT-6", None), (Some("gpt-6-mini"), "GPT-6-MINI", None)];
+        let e = codex_model_entries(&list, None, Some(&set("gpt-x", "account")), NOT_SET);
+        assert_eq!(lines(&e), [(None, "gpt-x · as set", None), listed[0], listed[1]]);
+        let e = codex_model_entries(&list, Some("gpt-y"), None, NOT_SET);
+        assert_eq!(lines(&e), [(None, "not set", None), listed[0], listed[1], (Some("gpt-y"), "gpt-y", None)]);
     }
 
     #[test]
-    fn a_model_that_does_not_take_the_effort_moves_it() {
-        let opus = model("opus", &["low", "high"], Some("high"));
-        assert_eq!(efforts_for(Some(&opus)), ["low", "high", "ultracode"]);
-        assert_eq!(effort_moved_to(Some(&opus), "high"), None);
-        assert_eq!(effort_moved_to(Some(&opus), "max").as_deref(), Some("high"));
-        // No default of its own: high, else its first level.
-        assert_eq!(effort_moved_to(Some(&model("m", &["low", "medium"], None)), "max").as_deref(), Some("low"));
-        // One that takes none runs with none.
-        let none = model("haiku", &[], None);
-        assert!(efforts_for(Some(&none)).is_empty());
-        assert_eq!(effort_moved_to(Some(&none), "high").as_deref(), Some(""));
-        assert_eq!(effort_moved_to(Some(&none), ""), None);
-        // One the list does not know takes every level.
-        assert_eq!(effort_moved_to(None, "xhigh"), None);
+    fn a_full_ids_levels_are_the_lists_and_an_aliass_are_all() {
+        let id = "claude-opus-4-7";
+        assert_eq!(efforts_for(Some(id), &[model(id, "Opus 4.7", &["low", "high"], true)]), ["low", "high", "ultracode"]);
+        assert!(efforts_for(Some(id), &[model(id, "Opus 4.7", &[], true)]).is_empty(), "one that takes none");
+        assert_eq!(efforts_for(Some(id), &[]), EFFORTS, "one the list does not know");
+        assert_eq!(efforts_for(Some("opus"), &[model(id, "Opus 4.7", &["low"], false)]), EFFORTS);
+        assert_eq!(efforts_for(None, &[]), EFFORTS, "none set");
     }
 
+    /// An effort nobody picked is the model's: the one picked here, else the
+    /// one the files give; and none where the core names none.
     #[test]
-    fn the_models_own_level_leads_unless_the_effort_was_picked() {
-        let opus = model("opus", &["low", "medium", "high"], Some("high"));
-        assert_eq!(next_effort(Some(&opus), "high", Some("low"), false), "low");
-        assert_eq!(next_effort(Some(&opus), "medium", Some("low"), true), "medium");
-        assert_eq!(next_effort(Some(&opus), "max", None, true), "high");
-    }
-
-    #[test]
-    fn claude_defaults_resolve_as_the_page_resolved_them() {
+    fn the_effort_shown_is_the_models() {
         let dto: ClaudeDefaults = serde_json::from_value(json!({
-            "model": { "value": "sonnet", "source": "account" },
-            "effort": { "value": "medium", "source": "account", "key": "effortLevel" },
-            "permissionMode": { "value": "dontAsk", "source": "project" },
+            "model": { "value": "claude-opus-4-7", "source": "account" },
+            "effort": { "value": "low", "source": "account", "key": "effortLevel" },
+            "permissionMode": null,
+            "effortByModel": { "claude-opus-4-7": { "value": "low", "source": "account" }, "claude-sonnet-5-6": { "value": "", "source": "cli" } },
         }))
         .unwrap();
-        let models = [model("sonnet", &["low", "medium", "high"], None)];
-        let (s, from) = claude_settings(Some(&dto), &models);
-        assert_eq!((s.model.as_str(), s.effort.as_str(), s.perm.as_str()), ("Sonnet", "medium", ""));
-        assert_eq!(from["model"], "the account's settings.json");
-        assert_eq!(from["effort"], "the account's settings.json, effortLevel");
-        assert_eq!(from["perm"], CLAUDE_OWN_LABEL);
-        let unreadable = serde_json::from_value(json!({ "permissionMode": { "value": "claude", "source": "cli" } })).unwrap();
-        let (s, from) = claude_settings(Some(&unreadable), &[]);
-        assert!(s.perm.is_empty());
-        assert_eq!(from["perm"], CLAUDE_OWN_LABEL);
-        // Nothing said: the stock values, naming no file.
-        let (s, from) = claude_settings(None, &[]);
-        assert_eq!(s, claude_stock());
-        assert!(from.is_empty());
-        // A stock mode that is a known one is taken, with no file.
-        let dto: ClaudeDefaults = serde_json::from_value(json!({ "permissionMode": { "value": "plan", "source": "stock" } })).unwrap();
-        assert_eq!(claude_settings(Some(&dto), &[]).0.perm, "Plan only");
-        // An effort the settled model does not take is moved, its origin dropped.
-        let dto: ClaudeDefaults = serde_json::from_value(json!({
-            "model": { "value": "haiku", "source": "account" },
-            "effort": { "value": "high", "source": "account" },
-        }))
-        .unwrap();
-        let (s, from) = claude_settings(Some(&dto), &[model("haiku", &[], None)]);
-        assert_eq!(s.effort, "");
-        assert!(!from.contains_key("effort"));
+        let level = |picked| dto.effort_on(picked).map(|s| s.value.as_str());
+        assert_eq!((level(None), level(Some("claude-opus-4-7")), level(Some("claude-sonnet-5-6"))), (Some("low"), Some("low"), None));
+        assert_eq!(level(Some("claude-new-1")), None);
+        assert_eq!(said_line(Provider::Claude, dto.effort.as_ref().unwrap(), true), "from the account's settings.json, effortLevel");
+
+        let list = [CodexModel { slug: "gpt-6".into(), default_effort: Some("medium".into()), ..CodexModel::default() }];
+        let codex =
+            |effort: serde_json::Value| CodexDefaults { effort: serde_json::from_value(effort).unwrap(), ..CodexDefaults::default() };
+        let own = codex(json!({ "value": "", "source": "codex" }));
+        assert_eq!(own.effort_on(None, &list), None);
+        assert_eq!(own.effort_on(Some("gpt-6"), &list), Some(set("medium", "codex")));
+        assert_eq!(own.effort_on(Some("gpt-x"), &list), None);
+        // A level config.toml names holds on whichever model is picked.
+        let named = codex(json!({ "value": "high", "source": "account" }));
+        assert_eq!(named.effort_on(Some("gpt-6"), &list), Some(set("high", "account")));
+    }
+
+    /// A value the dialog has no radio for is shown as the file spells it,
+    /// under its own key where that is another.
+    #[test]
+    fn a_setting_is_said_with_its_file_and_its_own_word() {
+        assert_eq!(said_line(Provider::Codex, &set("never", "account"), true), "from the account's config.toml");
+        assert_eq!(said_line(Provider::Codex, &set("granular", "project"), false), "granular, from the project's .codex/config.toml");
+        let profile = Setting { key: Some("default_permissions".into()), ..set("locked-down", "managed") };
+        assert_eq!(said_line(Provider::Codex, &profile, false), "default_permissions = locked-down, from the machine-wide managed config");
+        assert_eq!(
+            said_line(Provider::Claude, &set("turbo", "project-local"), false),
+            "turbo, from the project's .claude/settings.local.json"
+        );
     }
 
     #[test]
-    fn codex_defaults_take_only_what_codex_knows() {
-        let dto: CodexDefaults = serde_json::from_value(json!({
-            "model": { "value": "gpt-6", "source": "codex" },
-            "effort": { "value": "low", "source": "account" },
-            "approval": { "value": "on-request", "source": "account" },
-            "sandbox": { "value": "bogus", "source": "account" },
-        }))
-        .unwrap();
-        let (s, from) = codex_settings(Some(&dto));
-        assert_eq!(s.model.as_deref(), Some("gpt-6"));
-        assert_eq!((s.effort.as_str(), s.approval.as_str()), ("low", "on-request"));
-        // A sandbox Luna cannot put in a title bar reads as nothing said.
-        assert_eq!(s.sandbox, "read-only");
-        assert_eq!(from["model"], "Codex's own default");
-        assert!(!from.contains_key("sandbox"));
-        assert_eq!(codex_settings(None).0, codex_stock());
-    }
-
-    /// What the core answers for files it can read is Codex's own, kept as
-    /// the core's word so no flag goes for it; files it cannot read are its
-    /// safe choice, said as such. Neither, nor nothing heard at all, is ever
-    /// the full bypass.
-    #[test]
-    fn codexs_own_and_the_closed_choice_are_taken_as_the_core_says() {
-        let own: CodexDefaults = serde_json::from_value(json!({
-            "approval": { "value": "codex", "source": "codex" },
-            "sandbox": { "value": "codex", "source": "codex" },
-        }))
-        .unwrap();
-        let (s, from) = codex_settings(Some(&own));
-        assert_eq!((s.approval.as_str(), s.sandbox.as_str()), (CODEX_OWN, CODEX_OWN));
-        assert_eq!(from["approval"], "Codex itself: Luna passes no flag");
-        assert!(codex_mode_hint(&s.approval, &s.sandbox).contains("no flag"));
-        let closed: CodexDefaults = serde_json::from_value(json!({
-            "approval": { "value": "on-request", "source": "closed" },
-            "sandbox": { "value": "read-only", "source": "closed" },
-        }))
-        .unwrap();
-        let (s, from) = codex_settings(Some(&closed));
-        assert_eq!((s.approval.as_str(), s.sandbox.as_str()), ("on-request", "read-only"));
-        assert_eq!(from["approval"], "a config.toml Luna cannot read: Luna's safe choice");
-        for (s, _) in [codex_settings(Some(&own)), codex_settings(Some(&closed)), codex_settings(None)] {
-            assert!(!(s.approval == "never" && s.sandbox == "danger-full-access"), "{s:?}");
+    fn a_sandbox_is_blocked_whether_picked_or_codexs_own() {
+        let picked = |s: Option<&str>| CodexSettings { sandbox: s.map(str::to_owned), ..CodexSettings::default() };
+        for own in [CodexOwnSandbox::Sandboxed, CodexOwnSandbox::Unknown, CodexOwnSandbox::FullAccess] {
+            assert!(codex_sandbox_blocked(&picked(Some(READ_ONLY)), own) && codex_sandbox_blocked(&picked(Some("workspace-write")), own));
+            assert!(!codex_sandbox_blocked(&picked(Some(FULL_ACCESS)), own));
+            assert_eq!(codex_sandbox_blocked(&picked(None), own), own == CodexOwnSandbox::Sandboxed);
         }
-    }
-
-    #[test]
-    fn modes_read_as_one_line() {
-        assert!(codex_mode_hint("never", "danger-full-access").contains("--dangerously-bypass"));
-        assert!(codex_mode_hint("auto-review", "read-only").contains("--approve-for-me"));
-        assert!(codex_mode_hint("on-request", "read-only").contains("asks you"));
-        assert!(codex_mode_hint(CODEX_OWN, "danger-full-access").contains("as Codex's config.toml says"));
-        assert!(codex_mode_hint("never", CODEX_OWN).contains("the sandbox as Codex's config.toml says"));
-        assert_eq!(codex_mode_label(CODEX_OWN), "Codex's own");
     }
 
     #[test]

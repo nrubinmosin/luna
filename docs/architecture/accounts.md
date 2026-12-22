@@ -295,8 +295,8 @@ passes it, and `Item`s in `applied.rs` name it for the goldens (`golden.rs`
   The URL goes in `LUNA_HOOK_URL`.
 - Codex helper: `background/command.rs` passes
   `-c check_for_update_on_startup=false` to `codex app-server`.
-- Codex on Windows: chats and helpers in `read-only`, `read-only-net`,
-  `workspace-write`, or Codex's own mode get `windows.sandbox="unelevated"`
+- Codex on Windows: chats and helpers in `read-only` or `workspace-write`,
+  or with no sandbox passed, get `windows.sandbox="unelevated"`
   when their account config leaves `windows.sandbox` unset
   (`codex/launch.rs` `codex_windows_sandbox`). Chats use the file mirror
   (`codex/config.rs` `windows_sandbox_set`). Helpers take the user layer
@@ -381,8 +381,9 @@ the 4 MiB output cap as it writes.
 Save checks the revision before preparing the replacement and again just
 before the atomic rename. A conflict returns the observed revision for
 Overwrite. The force flag permits invalid syntax with the same revision
-checks. Read and successful Save report whether a readable parent's file
-would replace the child's bytes, even when sync on start is off. The
+checks. Read and successful Save report whether the account is the child of a
+readable parent, whose file the next sync puts in its place, even when both
+are the same now or sync on start is off. The
 preview requires an ordinary parent settings file. Codex sync refuses
 an invalid child because it cannot recover the trust tables. Claude Code
 sync copies the parent over an invalid child.
@@ -397,6 +398,60 @@ syncs both directories after the rename, and reports a durability warning
 separately from a failed replacement. On Windows inherited-only DACLs
 continue to inherit. A later save sweeps this editor's five-minute-old
 temporary files.
+
+### An account's hooks (`account_settings/editor/hooks.rs`)
+
+`account_hooks` lists the hooks in the account's own files, read through the
+same held folder: `settings.json`, or `config.toml` and `hooks.json`. It is
+bounded (`MAX_HOOKS`, `MAX_TEXT`, and a total), says when it was cut, and
+reports each file that cannot be read apart from the other. A file with more
+than 100,000 brackets and separators is refused before it is parsed, for a
+listing and a change alike, since its tree would take many times its size. The
+sync warning, in Edit settings too, does not parse such a file of the account
+or its parent either, and says that a sync can replace it. A
+row is built only while there is room for it, and what its group gives it is
+formatted once. The hooks Luna
+adds to a session travel in the launch and are in none of these files.
+
+`change_account_hook` adds, edits or removes one hook under the writer path of
+Save: the account idle, the settings lock, the revision the person saw, the
+atomic replacement. The changed text is made by `hooks/text.rs`, which reads
+JSON and TOML with the position of every part and replaces only the bytes of
+the hook. A TOML hook is a run of tables with headers or an inline value, and
+new ones follow the form that is there. The result is parsed again and
+compared with the same change made on the content alone. If anything else
+differs, or the file repeats a key around the hook, nothing is written. TOML
+comments are compared too: a removal may take those within the hook, an edit
+none. An event's list with other comments in it stays as an empty list.
+Rendering the file from a parsed tree would not do: it loses JSON's layout,
+number spelling and repeated keys, and toml_edit normalizes CRLF.
+
+`hooks/script.rs` reads the script a command names, without a shell. A path
+counts only as the program itself or as the file handed to a known
+interpreter after options that take no value. Anything a shell might expand,
+or take for an escape or a doubled quote, ends the reading with no verdict. A
+share is never looked at, nor on Windows a path through a link or on anything
+but a local fixed disk (`desktop::volume::local_drive`), since each could
+connect to a host with the user's credentials. On Unix nothing tells a network
+mount from the path, so the time limit alone covers it. Lookups run on threads of their own, 16 at once at most, and the
+listing waits one second for all of them.
+
+For Codex the list compares each hook with the account's `hooks.state` using
+the hash of `codex/project_hooks.rs`, by file, event label and place. A
+handler with a field that code does not hash gets no verdict, and neither do
+the hooks of a file that Codex drops whole (`not_loaded`, by the same types
+that read project hooks) or while the feature is off. Nothing here writes
+`hooks.state`.
+
+Since that state goes by place, a removal or a move hands it to other hooks.
+`account_hook_effects` makes the change in memory, pairs each hook's old place
+with its new one, and reports those whose "off" or approval changes, "off"
+first, and the changed hook itself where Codex already trusts it. The window
+names all of them in a list that scrolls, and asks before it saves. A change
+with an effect on more than `MAX_EFFECTS` hooks is refused. A hook whose
+matcher is past what is hashed is still reported by its "off". `change_account_hook` works them out
+again under the lock and answers as with a changed file if they are not the
+ones the person was told.
 
 ## Writing CLI files
 

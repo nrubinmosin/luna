@@ -109,7 +109,8 @@ pub(super) enum Settled {
     /// An interim or notice-driven turn. Advance only the notifier's count.
     /// Keep this turn's words for the caller, and its end for the lead wake.
     Skip(u32, u64, bool),
-    Waiting,
+    /// It is stopped on a prompt, by its ask's id where it has one.
+    Waiting(Option<String>),
     /// It asks a question it does not wait on; told once per question.
     Asked(u64),
     /// A core's going stopped its turn and it went on by itself; told once.
@@ -372,7 +373,7 @@ fn hold_for_company(
     owed_by: &[&str],
     working: impl Fn(&str) -> bool,
 ) -> bool {
-    let asks = settled.iter().any(|(_, how, _)| matches!(how, Settled::Waiting | Settled::Asked(_)));
+    let asks = settled.iter().any(|(_, how, _)| matches!(how, Settled::Waiting(_) | Settled::Asked(_)));
     let others_working = owed_by.iter().any(|id| !settled.iter().any(|(s, ..)| s == id) && working(id));
     let first = *since.entry(caller.to_string()).or_insert(now);
     let holds = !asks && coalesce_holds(first, now, others_working);
@@ -1120,7 +1121,7 @@ fn kind_of(how: &Settled) -> &'static str {
         Settled::Hold(_) => "hold",
         Settled::Unhold => "unhold",
         Settled::Skip(..) => "skip",
-        Settled::Waiting => "waiting",
+        Settled::Waiting(_) => "waiting",
         Settled::Asked(_) => "asked",
         Settled::Resumed => "resumed",
         Settled::Quiet(_) | Settled::QuietFor(_, _, false) => "quiet",
@@ -1527,9 +1528,12 @@ pub(super) fn settle_told(r: &mut Registry, key: (String, String), how: Settled,
             }
         }
         Settled::FailedRequests(..) | Settled::QuietFor(..) => unreachable!(),
-        Settled::Waiting => {
+        Settled::Waiting(ask) => {
             if let Some(o) = r.owed.get_mut(&key) {
                 o.told_waiting = true;
+            }
+            if let Some(ask) = ask {
+                crate::agents::escalate::told(r, key, ask);
             }
         }
         Settled::Pending(ended, cursor, request_match, status, job_running) => {
@@ -1911,7 +1915,7 @@ mod tests {
         assert!(!hold_for_company(&mut since, "d", at(0), &answered, &owed_by, |_| false));
         assert!(!since.contains_key("d"));
         // A question or a permission prompt never waits, with company at work or not.
-        for how in [Settled::Waiting, Settled::Asked(7)] {
+        for how in [Settled::Waiting(None), Settled::Asked(7)] {
             let asking = vec![("a".to_string(), how, owed)];
             assert!(!hold_for_company(&mut since, "e", at(0), &asking, &owed_by, b_works));
             let with_answer = vec![asking[0].clone(), ("x".to_string(), Settled::Answered, owed)];
@@ -2535,7 +2539,7 @@ mod tests {
     fn the_breaker_counts_turn_ends_and_not_prompts() {
         assert!(counts_for_breaker(&Settled::Answered));
         assert!(counts_for_breaker(&Settled::Pending(1, 0, None, None, false)));
-        assert!(!counts_for_breaker(&Settled::Waiting), "a busy helper asks often, and holds until answered");
+        assert!(!counts_for_breaker(&Settled::Waiting(None)), "a busy helper asks often, and holds until answered");
         assert!(!counts_for_breaker(&Settled::Asked(1)));
         assert!(!counts_for_breaker(&Settled::Exited));
     }
@@ -2629,7 +2633,7 @@ mod tests {
         assert!(breaker_blocks(pty, caller, id, &Settled::Failed));
         reg().lock().unwrap().failures_told.insert(key, now_ms().saturating_sub(BREAKER_WINDOW_MS));
         assert!(breaker_blocks(pty, caller, id, &Settled::Failed));
-        assert!(!breaker_blocks(pty, caller, id, &Settled::Waiting));
+        assert!(!breaker_blocks(pty, caller, id, &Settled::Waiting(None)));
         forget(caller);
         forget(id);
     }
@@ -2658,7 +2662,7 @@ mod tests {
                 assert!(!count_notice(&mut r, lead, id, now));
             }
         }
-        assert!(breaker_suffix(lead, id, &Settled::Waiting, now).is_none());
+        assert!(breaker_suffix(lead, id, &Settled::Waiting(None), now).is_none());
         let suffix = breaker_suffix(lead, id, &Settled::Answered, now).unwrap();
         assert_eq!(suffix, " [turn notices stopped; luna_report_get]");
         let owed = reg().lock().unwrap().owed[&(lead.to_string(), id.to_string())];

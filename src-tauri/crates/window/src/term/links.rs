@@ -183,7 +183,23 @@ fn target(text: &str, folder: &str) -> Option<(String, Option<u32>)> {
         return Some((file_uri(text)?, None));
     }
     let (name, line) = location(text);
+    if !looks_like_path(name) {
+        return None;
+    }
     Some((local_path(name, folder)?, line))
+}
+
+fn looks_like_path(name: &str) -> bool {
+    if name.chars().all(|ch| ch.is_ascii_punctuation() || ch.is_whitespace()) {
+        return false;
+    }
+    if name.contains(['/', '\\']) {
+        return true;
+    }
+    // A dotted token alone can also be an email address or a version number.
+    !name.contains('@')
+        && name.rsplit_once('.').is_some_and(|(_, suffix)| !suffix.is_empty())
+        && !name.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
 }
 
 fn local_path(name: &str, folder: &str) -> Option<String> {
@@ -329,6 +345,46 @@ fn location(text: &str) -> (&str, Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_file_links_require_a_path_like_token() {
+        let cwd = if cfg!(windows) { r"C:\work\repo" } else { "/work/repo" };
+        for (token, name, line) in [
+            ("price.py", "price.py", None),
+            (".env", ".env", None),
+            ("README.md", "README.md", None),
+            ("src/Makefile", "src/Makefile", None),
+            (r"src\Makefile", r"src\Makefile", None),
+            ("~/Makefile", "~/Makefile", None),
+            ("price.py:5", "price.py", Some(5)),
+            ("src/Makefile:19:3", "src/Makefile", Some(19)),
+        ] {
+            let expected: PathBuf = Path::new(cwd).join(name).components().collect();
+            assert_eq!(target(token, cwd), Some((expected.into_os_string().into_string().unwrap(), line)), "{token}");
+        }
+        let absolute = if cfg!(windows) { r"C:\work\Makefile" } else { "/work/Makefile" };
+        assert_eq!(target(absolute, cwd), Some((absolute.into(), None)));
+        for token in [
+            "price",
+            "Makefile",
+            "price.",
+            "price:12",
+            "Makefile:12:3",
+            "!",
+            "...",
+            ".!?",
+            "./_",
+            "1.2",
+            "1.2.3",
+            "1.2.3:12:3",
+            "https://example.com/file.rs",
+            "ftp://example.com/file.rs",
+            "dev@example.com",
+            "mailto:dev@example.com",
+        ] {
+            assert_eq!(target(token, cwd), None, "{token}");
+        }
+    }
 
     #[test]
     fn terminal_file_links_parse_location_quotes_and_file_urls() {

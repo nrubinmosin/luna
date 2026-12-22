@@ -6,7 +6,9 @@ use crate::held::Dir;
 use sha2::{Digest, Sha256};
 use std::io::{ErrorKind, Read, Write};
 
+mod hooks;
 pub(crate) mod paste;
+pub(crate) use hooks::{account_hook_effects, account_hooks, change_account_hook};
 
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +53,11 @@ impl Target {
         let path = config_file(provider, account_path)?;
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         Ok(Self { dir, file, path })
+    }
+
+    /// Another settings file of the same held folder.
+    fn beside(self, file: &str) -> Self {
+        Self { path: self.path.with_file_name(file), file: file.into(), dir: self.dir }
     }
 
     fn error(&self, err: std::io::Error) -> String {
@@ -343,13 +350,27 @@ fn access(_: &std::fs::File) -> std::io::Result<Access> {
     Err(std::io::Error::other("Account settings are unsupported on this platform"))
 }
 
+/// Whether a settings file has more brackets and separators than are parsed to
+/// tell something of it: one that is all brackets makes many times its text.
+fn crowded(provider: Provider, text: &str) -> bool {
+    const PARTS: usize = 100_000;
+    let parts: &[u8] = match provider {
+        Provider::Claude => b"{[,",
+        Provider::Codex => b"{[,=.",
+    };
+    text.bytes().filter(|b| parts.contains(b)).count() > PARTS
+}
+
+/// Whether the next sync puts the parent's settings over this account's, as
+/// they are or as they will be once changed. Of a file too crowded to parse
+/// for this, that it may.
 fn sync_child(root: &Path, provider: Provider, name: &str, state: &SyncState, child: Option<&[u8]>) -> bool {
     let parent = match provider {
         Provider::Claude => &state.claude,
         Provider::Codex => &state.codex,
     };
     let Some(parent) = parent.as_deref().filter(|parent| *parent != name) else { return false };
-    let candidate = || -> Result<String, String> {
+    let candidate = || -> Result<(), String> {
         crate::accounts::validate_name(parent)?;
         let parent = root.join(provider.accounts_dir()).join(parent);
         let dir = crate::accounts::held_local_account(root, &parent)?;
@@ -363,17 +384,23 @@ fn sync_child(root: &Path, provider: Provider, name: &str, state: &SyncState, ch
         file.take(SETTINGS_MAX + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         limit(bytes.len())?;
         let parent = std::str::from_utf8(&bytes).map_err(|_| "Parent settings are not UTF-8")?;
+        if crowded(provider, parent) {
+            return Ok(());
+        }
         check_config(provider, parent)?;
         match provider {
-            Provider::Claude => Ok(parent.into()),
+            Provider::Claude => Ok(()),
             Provider::Codex => {
                 let child = std::str::from_utf8(child.unwrap_or_default()).map_err(|_| "Child settings are not UTF-8")?;
+                if crowded(provider, child) {
+                    return Ok(());
+                }
                 let doc = child.parse::<DocumentMut>().map_err(|_| "Child settings are invalid TOML")?;
-                codex_copy(parent, &doc)
+                codex_copy(parent, &doc).map(drop)
             }
         }
     };
-    candidate().is_ok_and(|copy| Some(copy.as_bytes()) != child)
+    candidate().is_ok()
 }
 
 pub(crate) fn edit_account_identity(provider: Provider, name: String) -> Result<crate::accounts::AccountIdentity, String> {
@@ -451,7 +478,7 @@ pub(crate) fn write_account_config_checked(
     limit(text.len())?;
     with_config_writer(provider, &name, &account_id, true, |target, root| {
         let warning = sync_child(root, provider, &name, &settings_sync_state(), Some(text.as_bytes()));
-        write_config(target, provider, &text, revision.as_deref(), force, warning)
+        write_config(&target, provider, &text, revision.as_deref(), force, warning)
     })
 }
 
@@ -460,7 +487,7 @@ fn with_config_writer<T>(
     name: &str,
     account_id: &str,
     require_idle: bool,
-    write: impl FnOnce(&Target, &Path) -> Result<T, String>,
+    write: impl FnOnce(Target, &Path) -> Result<T, String>,
 ) -> Result<T, String> {
     crate::accounts::validate_name(name)?;
     let root = crate::accounts::accounts_root()?;
@@ -477,7 +504,7 @@ fn with_config_writer<T>(
         return Err("The accounts root changed. Open the account again.".into());
     }
     let target = Target::open(&root, provider, name, account_id)?;
-    write(&target, &root)
+    write(target, &root)
 }
 
 fn write_config(
@@ -749,7 +776,8 @@ mod tests {
         fs::write(parent.join("settings.json"), r#"{"parent":true}"#).unwrap();
         assert!(sync_child(&root, Provider::Claude, "child", &state, None));
         assert!(sync_child(&root, Provider::Claude, "child", &state, Some(b"{")));
-        assert!(!sync_child(&root, Provider::Claude, "child", &state, Some(br#"{"parent":true}"#)));
+        // A child that is the same as its parent is still one: what is saved next goes.
+        assert!(sync_child(&root, Provider::Claude, "child", &state, Some(br#"{"parent":true}"#)));
         assert!(!sync_child(&root, Provider::Claude, "parent", &state, None));
         assert!(!sync_child(&root, Provider::Codex, "child", &state, None));
         LOCK_AT.with(|lock| *lock.borrow_mut() = Some(root.join("settings.lock")));
@@ -822,9 +850,30 @@ mod tests {
         fs::write(parent.join("config.toml"), "model = 'gpt'\n").unwrap();
         assert!(warning(None));
         assert!(!warning(Some(b"broken = [")));
-        assert!(!warning(Some(b"model = 'gpt'\n")));
+        assert!(warning(Some(b"model = 'gpt'\n")));
         assert!(warning(Some(b"model = 'other'\n")));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Each file parses as nothing, so a warning tells that it was not parsed.
+    #[test]
+    fn a_crowded_parent_or_child_is_not_parsed_for_the_sync_warning() {
+        let crowded = format!("a = [{}", "{},".repeat(1_300_000));
+        assert!(crowded.len() < SETTINGS_MAX as usize);
+        for provider in [Provider::Claude, Provider::Codex] {
+            let root = dir("editor-sync-crowded");
+            let (parent, _) = account(&root, provider, "parent");
+            let file = config_file(provider, parent.to_str().unwrap()).unwrap();
+            let state = SyncState { claude: Some("parent".into()), codex: Some("parent".into()), on_start: false };
+            let warning = |child: &str| sync_child(&root, provider, "child", &state, Some(child.as_bytes()));
+            fs::write(&file, &crowded).unwrap();
+            assert!(warning("") && warning(&crowded));
+            fs::write(&file, if provider == Provider::Claude { "{}" } else { "" }).unwrap();
+            assert!(warning(&crowded));
+            fs::write(&file, "broken = [").unwrap();
+            assert!(!warning(&crowded), "a parent that is broken is not copied");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

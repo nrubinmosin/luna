@@ -26,6 +26,11 @@ use std::time::Duration;
 /// An answer from the desktop, made off the window's thread.
 pub type Pending<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
+/// The worker requests approval before opening the clipboard, then checks
+/// the returned guard immediately before changing its contents.
+pub type ClipboardCheck = Box<dyn Fn() -> Pending<Option<ClipboardGuard>> + Send>;
+pub type ClipboardGuard = Box<dyn Fn() -> bool + Send>;
+
 /// An answer awaited on the window's thread: a dialog, which on macOS runs
 /// there.
 pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
@@ -33,12 +38,6 @@ pub type LocalPending<T> = Pin<Box<dyn Future<Output = Result<T, String>>>>;
 /// What the window asks of the desktop beside the host's commands. Every
 /// `Host` is one.
 pub trait Desktop: Send + Sync + 'static {
-    /// The desktop supports the optional frosted title bar.
-    fn supports_frosted_title_bar(&self) -> bool;
-
-    /// Set the title bar's bottom edge in physical pixels, or zero to turn it off.
-    fn set_frosted_title_bar(&self, window: &Window, height: u32);
-
     /// A tray is there to bring the window back from: closing the window
     /// hides it rather than quit.
     fn has_tray(&self) -> bool;
@@ -67,7 +66,14 @@ pub trait Desktop: Send + Sync + 'static {
     }
 
     /// Puts `text` on the clipboard in place of what was there.
-    fn write_clipboard_text(&self, text: String) -> Pending<()>;
+    fn write_clipboard_text(&self, text: String) -> Pending<()> {
+        let written = self.write_clipboard_text_if(text, Box::new(|| Box::pin(async { Ok(Some(Box::new(|| true) as ClipboardGuard)) })));
+        Box::pin(async move { written.await.map(|_| ()) })
+    }
+
+    /// Check authority on the worker, at the clipboard write. False means
+    /// the request was revoked before publication.
+    fn write_clipboard_text_if(&self, text: String, allowed: ClipboardCheck) -> Pending<bool>;
 
     /// A folder or a file picked in the system's dialog, modal to `parent`;
     /// None if the person cancels.
@@ -99,20 +105,29 @@ pub struct Notice {
     pub chat_id: Option<String>,
     /// With the system's notification sound (the page's sound setting).
     pub sound: bool,
+    /// Library review's notice (library/signal.rs): a click, or its Open
+    /// Review button, opens Review.
+    pub review: bool,
 }
+
+/// The action of a Library review notice's Open Review button.
+pub const OPEN_REVIEW: &str = "open-review";
 
 /// Display-time authority for a toast to open its chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToastClick {
     pub origin: crate::identity::Binding,
     pub chat_id: Option<String>,
+    /// It opens Library Review rather than a chat.
+    pub review: bool,
 }
 
 impl ToastClick {
     pub fn activation(self, dispatch: impl Fn(Self)) -> impl Fn(Option<&str>) {
         move |action| {
-            // Windows names no action for the toast body, only for buttons.
-            if action.is_none() {
+            // Windows names no action for the toast body, only for buttons;
+            // of those, only Review's own is a way in.
+            if action.is_none() || self.review && action == Some(OPEN_REVIEW) {
                 dispatch(self.clone());
             }
         }
@@ -216,6 +231,8 @@ pub enum Request {
     Quit,
     /// Read the desktop's motion preference again.
     RefreshMotion,
+    /// Library Review, open in the window: a click on its notice.
+    OpenReview,
 }
 
 /// The commands of the desktop's the window names, beside `cmd::ALL` and
@@ -242,12 +259,13 @@ pub mod cmd {
     /// Sent. A quit that goes ahead needs no word: the app's quit is it.
     pub const QUIT_REFUSED: &str = "quit_refused";
 
-    /// `{ profile }`: G-SYNC turned off in that NVIDIA profile, the one
-    /// `event::GSYNC_OFFER` named, on the person's yes; answers `{ profile }`.
-    /// The host acts only where its exe resolves to that profile by its name.
+    /// Reads the effective G-SYNC setting and whether Luna can change it.
+    pub const GSYNC_STATUS: &str = "gsync_status";
+    /// `{ profile, own? }`: the person's yes to turn G-SYNC off. The host
+    /// rechecks which profile applies and returns a fresh `GsyncStatus`.
     pub const GSYNC_TURN_OFF: &str = "gsync_turn_off";
 
-    pub const CALLED: &[&str] = &[UPDATE_CHECK, UPDATE_DOWNLOAD, UPDATE_INSTALL, GSYNC_TURN_OFF];
+    pub const CALLED: &[&str] = &[UPDATE_CHECK, UPDATE_DOWNLOAD, UPDATE_INSTALL, GSYNC_STATUS, GSYNC_TURN_OFF];
     pub const SENT: &[&str] = &[TRAY_AWAKE, QUIT_REFUSED];
 }
 
@@ -261,13 +279,50 @@ pub mod event {
     /// `{ text }`: G-SYNC is not off for Luna's exe in NVIDIA's driver
     /// profiles, and why (src/desktop/gsync.rs): a notice line until its OK.
     pub const GPU_HINT: &str = "desktop://gpu-hint";
-    /// `{ profile, exe }`: NVIDIA's driver takes no profile of Luna's for its
+    /// `{ profile, exe, apps }`: NVIDIA's driver takes no profile of Luna's for its
     /// exe, as the profile `profile` holds its name `exe`: a notice asks
     /// whether to turn G-SYNC off there (`cmd::GSYNC_TURN_OFF`), unless the
     /// person said not to ask (`Prefs::gsync_ask`).
     pub const GSYNC_OFFER: &str = "desktop://gsync-offer";
 
     pub const ALL: &[&str] = &[OPEN_CHAT, UPDATE_PROGRESS, GPU_HINT, GSYNC_OFFER];
+}
+
+/// The effective NVIDIA setting for Luna's exe, and the action Settings
+/// can offer. A shared profile is matched by the exe's bare name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum GsyncStatus {
+    NoNvidia,
+    Off,
+    Available { profile: String, shared: Option<GsyncProfileApps> },
+    Unavailable { reason: String },
+    Unreadable,
+}
+
+/// The applications affected by a change to an entire NVIDIA profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum GsyncProfileApps {
+    #[default]
+    Unknown,
+    Names(Vec<String>),
+    Count(u32),
+}
+
+impl GsyncProfileApps {
+    pub(crate) fn scope(&self, profile: &str) -> String {
+        let profile = crate::kit::text::visible(profile);
+        let scope = format!("Turning it off affects every program in the NVIDIA profile \"{profile}\"");
+        match self {
+            Self::Unknown => format!("{scope}."),
+            Self::Names(names) => {
+                let names = names.iter().map(|name| crate::kit::text::visible(name)).collect::<Vec<_>>().join(", ");
+                format!("{scope} ({names}).")
+            }
+            Self::Count(count) => format!("{scope} ({count} programs)."),
+        }
+    }
 }
 
 /// `update_check`'s answer.
@@ -401,6 +456,11 @@ pub(crate) fn on_request(request: Request, host: &dyn Host, cx: &mut App) {
         // Once the chat list is written (workspace.rs `quit`).
         Request::Quit => crate::workspace::quit(cx),
         Request::RefreshMotion => cx.set_reduce_motion(host.reduce_motion()),
+        Request::OpenReview => {
+            if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::root::LunaWindow>()) {
+                let _ = handle.update(cx, |_, window, cx| crate::panels::open_review(window, cx));
+            }
+        }
     }
 }
 
@@ -704,53 +764,23 @@ fn hide(window: &mut Window, cx: &mut App) {
 
 /// The window's own handle, where it has one (the test platform's has none).
 #[cfg(windows)]
-fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
+pub(crate) fn hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(h) => Some(windows::Win32::Foundation::HWND(h.hwnd.get() as *mut _)),
         _ => None,
     }
 }
 
-pub fn supports_frosted_title_bar() -> bool {
-    #[cfg(windows)]
-    {
-        gpui_windows::supports_frosted_title_bar()
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
-}
-
-pub fn set_frosted_title_bar(window: &Window, height: u32) {
-    #[cfg(windows)]
-    if let Some(hwnd) = hwnd(window) {
-        // SAFETY: this is the current GPUI window on its own thread.
-        unsafe { gpui_windows::set_frosted_title_bar(hwnd, height) };
-    }
-    #[cfg(not(windows))]
-    let _ = (window, height);
-}
-
-#[cfg(all(windows, luna_test))]
-pub(crate) fn frosted_title_bar_active(window: &Window) -> bool {
-    // SAFETY: this is the current GPUI window on its own thread.
-    hwnd(window).is_some_and(|hwnd| unsafe { gpui_windows::frosted_title_bar_active(hwnd) })
-}
-
-/// The fake host's desktop (demo.rs): what it was asked, and what it answers.
 #[cfg(any(test, feature = "shots"))]
 #[derive(Default)]
 pub struct FakeDesktop {
-    pub frosted: std::sync::atomic::AtomicBool,
-    pub title_heights: std::sync::Mutex<Vec<u32>>,
     pub tray: std::sync::atomic::AtomicBool,
     pub reduce_motion: std::sync::atomic::AtomicBool,
     pub notices: std::sync::Mutex<Vec<Notice>>,
     pub clip: std::sync::Mutex<Clip>,
     /// While Some, a read waits here until the test answers it.
     pub reads: std::sync::Mutex<Option<Vec<futures::channel::oneshot::Sender<Clip>>>>,
-    pub written: std::sync::Mutex<Vec<String>>,
+    pub written: Arc<std::sync::Mutex<Vec<String>>>,
     pub picks: std::sync::Mutex<Vec<Pick>>,
     pub picked: std::sync::Mutex<Option<PathBuf>>,
     pub placement: std::sync::Mutex<Option<Placement>>,
@@ -759,14 +789,6 @@ pub struct FakeDesktop {
 
 #[cfg(any(test, feature = "shots"))]
 impl Desktop for crate::demo::FakeHost {
-    fn supports_frosted_title_bar(&self) -> bool {
-        self.desktop.frosted.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn set_frosted_title_bar(&self, _window: &Window, height: u32) {
-        self.desktop.title_heights.lock().unwrap().push(height);
-    }
-
     fn has_tray(&self) -> bool {
         self.desktop.tray.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -788,6 +810,17 @@ impl Desktop for crate::demo::FakeHost {
         }
         let clip = self.desktop.clip.lock().unwrap().clone();
         Box::pin(async move { Ok(clip) })
+    }
+
+    fn write_clipboard_text_if(&self, text: String, allowed: ClipboardCheck) -> Pending<bool> {
+        let clipboard = self.desktop.written.clone();
+        Box::pin(async move {
+            let written = allowed().await?.is_some_and(|guard| guard());
+            if written {
+                clipboard.lock().unwrap().push(text);
+            }
+            Ok(written)
+        })
     }
 
     fn write_clipboard_text(&self, text: String) -> Pending<()> {
@@ -854,6 +887,7 @@ mod tests {
             body: "“chat” needs your input".into(),
             chat_id: Some("c1".into()),
             sound: true,
+            review: false,
         };
         host.notify(notice.clone()).unwrap();
         assert_eq!(*host.desktop.notices.lock().unwrap(), vec![notice]);
@@ -994,7 +1028,7 @@ mod tests {
 
     #[test]
     fn the_desktops_names_are_the_ones_luna_uses() {
-        assert_eq!(cmd::CALLED, ["update_check", "update_download", "update_install", "gsync_turn_off"]);
+        assert_eq!(cmd::CALLED, ["update_check", "update_download", "update_install", "gsync_status", "gsync_turn_off"]);
         assert_eq!(cmd::SENT, ["tray_awake", "quit_refused"]);
         for e in event::ALL {
             assert!(crate::event::wants(e), "{e} is not taken");

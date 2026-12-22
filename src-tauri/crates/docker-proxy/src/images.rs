@@ -36,7 +36,7 @@ impl Tag {
         };
         let host = if host == "index.docker.io" { "docker.io" } else { host };
         let domain = match host.split_once(':') {
-            Some((domain, port)) if port.parse::<u16>().is_ok() => domain,
+            Some((domain, port)) if port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok() => domain,
             Some(_) => return Err(bad),
             _ => host,
         };
@@ -45,7 +45,9 @@ impl Tag {
                 && !s.bytes().any(|b| b.is_ascii_uppercase())
                 && s.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         };
-        if !domain.split('.').all(valid) || !path.split('/').all(valid) {
+        // Docker's domain components take no underscore or dot run.
+        let label = |s: &str| valid(s) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !domain.split('.').all(label) || !path.split('/').all(valid) {
             return Err(bad);
         }
         let library = if host == "docker.io" && !path.contains('/') { "library/" } else { "" };
@@ -171,12 +173,85 @@ fn named(req: &Request, key: &str) -> Result<Tag> {
         _ => Tag::parse(repo),
     }
 }
+
+pub const INVALID_DIGEST: &str = "invalid image digest";
+pub const DIGEST_CONFLICT: &str = "conflicting image digests";
+pub const PINNED: &str = "image also pinned by digest";
+
+/// The digest that pins an image, spelled the one way Docker accepts.
+fn pin(value: &str) -> Result<&str> {
+    if !digest(value) || value.bytes().any(|b| b.is_ascii_uppercase()) {
+        return deny(INVALID_DIGEST);
+    }
+    Ok(value)
+}
+/// Splits `name[:tag]@digest`. The name part is still to be parsed.
+fn pinned(reference: &str) -> Result<(&str, Option<&str>)> {
+    match reference.split_once('@') {
+        Some((name, digest)) => Ok((name, Some(pin(digest)?))),
+        None => Ok((reference, None)),
+    }
+}
+/// The name to pull and the digest that pins it, if any. The Docker CLI and
+/// Compose send the bare repository and `tag=sha256:...`. docker-py and
+/// dockerode leave a tag in `fromImage` beside that. A raw API client can
+/// put the digest in `fromImage`, with or without a tag in either place.
+fn pull_source(req: &Request) -> Result<(Tag, Option<&str>)> {
+    let image = req.param("fromImage").ok_or(Error::Denied("missing image repository"))?;
+    let (name, inside) = pinned(image)?;
+    match req.param("tag").filter(|tag| !tag.is_empty()) {
+        // Neither character can occur in a tag.
+        Some(tag) if tag.contains([':', '@']) => {
+            let digest = pin(tag)?;
+            if inside.is_some_and(|other| other != digest) {
+                return deny(DIGEST_CONFLICT);
+            }
+            Ok((Tag::parse(name)?, Some(digest)))
+        }
+        // As the engine's WithTag does, the tag replaces one in the name.
+        Some(tag) if inside.is_some() => {
+            let repo = Tag::parse(name)?;
+            Ok((Tag::parse(&format!("{}:{tag}", repo.0.rsplit_once(':').unwrap().0))?, inside))
+        }
+        Some(tag) => Ok((Tag::parse(&format!("{name}:{tag}"))?, inside)),
+        None => Ok((Tag::parse(name)?, inside)),
+    }
+}
+
+/// Whether a pull that took no receipt pinned the image by digest. The
+/// containerd store lists such references in RepoTags and derives one
+/// RepoDigests entry from the image ID for each tag, which pins nothing.
+/// The graph store lists them in RepoDigests only, under a manifest
+/// digest that is never the ID, and adds one on every registry pull.
+fn pinned_by_digest(value: &Value, id: &str) -> Result<bool> {
+    for (key, derived) in [("RepoTags", false), ("RepoDigests", true)] {
+        let names = match &value[key] {
+            Value::Null => continue,
+            names => names.as_array().ok_or(Error::Engine)?,
+        };
+        for name in names {
+            let name = name.as_str().ok_or(Error::Engine)?;
+            match name.split_once('@') {
+                Some((_, hash)) if !(derived && hash == id) => return Ok(true),
+                None if derived => return Err(Error::Engine),
+                _ => (),
+            }
+        }
+    }
+    Ok(false)
+}
 fn encode(parts: &[(&str, &str)]) -> String {
     form_urlencoded::Serializer::new(String::new()).extend_pairs(parts.iter().copied()).finish()
 }
 
 impl Images {
     fn owned(&self, source: &str) -> Result<(String, Value)> {
+        // Receipts cover tags only. The engine can also take a removal by
+        // digest as one of every tag the repository has on that image.
+        if let (name, Some(_)) = pinned(source)? {
+            Tag::parse(name)?;
+            return Err(Error::Missing);
+        }
         let full = if crate::model::hex_id(source) { format!("sha256:{source}") } else { source.into() };
         let name = if digest(&full) || short_id(source) { None } else { Some(Tag::parse(source)?) };
         let key = name.as_ref().map_or(full.as_str(), |tag| tag.0.as_str());
@@ -220,6 +295,11 @@ impl Images {
             return deny("force removal refused");
         }
         let (id, value) = self.owned(source)?;
+        // Both stores remove a repository's digest references with its
+        // last tag or with the image. No receipt covers them.
+        if pinned_by_digest(&value, &id)? {
+            return deny(PINNED);
+        }
         // Docker can remove every alias on deletion by digest. Require
         // every tag to be ours, never force and disable parent pruning.
         let (key, names) = if digest(source) || crate::model::hex_id(source) || short_id(source) {
@@ -360,15 +440,20 @@ impl Images {
             "/images/create" if req.param("fromImage").is_some() => {
                 req.check(&["fromImage", "tag", "platform"], false, false)?;
                 self.native(req)?;
-                let name = named(req, "fromImage")?;
+                let (name, digest) = pull_source(req)?;
                 let (repo, tag) = name.0.rsplit_once(':').unwrap();
-                // Never let an omitted tag become an all-tags pull.
+                // Never let an omitted tag become an all-tags pull. A digest
+                // goes without the tag beside it, so the engine writes only
+                // `repo@digest`.
                 params.push(("fromImage".into(), repo.into()));
-                params.push(("tag".into(), tag.into()));
+                params.push(("tag".into(), digest.unwrap_or(tag).into()));
                 if let Some(platform) = req.param("platform").filter(|s| !s.is_empty()) {
                     params.push(("platform".into(), platform.to_ascii_lowercase()));
                 }
-                names.insert(name);
+                // No tag is written, so there is none to reserve or record.
+                if digest.is_none() {
+                    names.insert(name);
+                }
                 Kind::Pull
             }
             "/images/create" if req.param("fromSrc") == Some("-") => {

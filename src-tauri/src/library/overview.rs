@@ -11,15 +11,10 @@ pub struct FolderInfo {
     /// The accounts whose sessions here get a skill, by the skills it says
     /// anything of.
     pub skills: BTreeMap<String, Reach>,
-    pub found: bool,
+    #[serde(flatten)]
+    pub(super) scope: folder_scope::FolderScope,
     /// Outer folders, nearest first, in the same path identity used for layout.
     pub parents: Vec<String>,
-}
-
-fn outer_folders<'a>(lib: &'a LibrarySettings, f: &'a LibraryFolder) -> impl Iterator<Item = &'a LibraryFolder> {
-    let path = Path::new(&f.path);
-    let id = ident(path);
-    lib.folders.iter().filter(move |g| ident(Path::new(&g.path)) != id && within(path, Path::new(&g.path)))
 }
 
 /// The accounts whose sessions in a folder would get a skill were it to say
@@ -27,10 +22,15 @@ fn outer_folders<'a>(lib: &'a LibrarySettings, f: &'a LibraryFolder) -> impl Ite
 /// it lies in that says something.
 #[cfg(test)]
 pub(super) fn inherited(lib: &LibrarySettings, accounts: &[AccountInfo], f: &LibraryFolder, name: &str) -> Vec<String> {
-    let outer: Vec<_> = outer_folders(lib, f).collect();
+    let scopes = folder_scope::ScopeIndex::new(&lib.folders, None, None);
+    let outer: Vec<_> = lib
+        .folders
+        .iter()
+        .filter(|g| scopes.get(f).zip(scopes.get(g)).is_some_and(|(path, other)| !other.same(path) && other.contains(path)))
+        .collect();
     accounts
         .iter()
-        .filter(|a| gets_in(lib, outer.iter().copied(), name, a))
+        .filter(|a| gets_in(&scopes, lib, outer.iter().copied(), name, a))
         .map(|a| format!("{}/{}", a.provider.as_str(), a.name))
         .collect()
 }
@@ -53,6 +53,8 @@ pub struct Overview {
     pub found: bool,
     /// Why the library cannot be used for layout.
     pub source_problem: Option<String>,
+    /// That is a write to the library cut short, which another pass may finish.
+    pub unfinished_write: bool,
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<InstructionsInfo>,
@@ -63,6 +65,10 @@ pub struct Overview {
     /// The instructions each account gets, by `provider/name`; an account
     /// that gets none is not there.
     pub instructions_for: BTreeMap<String, String>,
+    /// Files for one place the settings still name and the library no longer
+    /// has: nothing is laid out from them, and they keep their scopes there
+    /// from a file for both places (settings.rs `LibrarySettings::at`).
+    pub missing_instructions: Vec<InstructionsInfo>,
     /// The `instructions.md` of before there could be several, still in the
     /// library beside `instructions/main.md`: nothing is laid out from it.
     pub old_instructions: Option<String>,
@@ -70,6 +76,8 @@ pub struct Overview {
     /// Every account, to pick a reach from.
     pub accounts: Vec<AccountInfo>,
     pub folders: Vec<FolderInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_folder: Option<String>,
     pub places: Vec<Place>,
     pub pending_removals: bool,
     pub found_instructions: Vec<FoundFile>,
@@ -87,6 +95,12 @@ pub struct Overview {
     pub written: Vec<String>,
     pub removed: Vec<String>,
     pub not_removed: Vec<String>,
+}
+
+impl Overview {
+    pub(crate) fn discover_folders(&mut self) {
+        folder_scope::discover(&mut self.folders);
+    }
 }
 
 /// Whether a link `codex_manifests` keeps clear of, or a copy a pass would not
@@ -168,12 +182,33 @@ thread_local! {
 #[cfg(test)]
 type InventoryHook = Box<dyn FnMut(bool)>;
 
-fn overview_for(
+pub(super) fn overview_for(
     dirs: &Dirs,
     lib: LibrarySettings,
     accounts: Vec<AccountInfo>,
     act: bool,
     confirmation: Option<Confirmation<'_>>,
+) -> Result<Overview, String> {
+    overview_with_stage(dirs, lib, accounts, act, confirmation, None)
+}
+
+pub(super) fn prepare_widen(
+    dirs: &Dirs,
+    lib: LibrarySettings,
+    accounts: Vec<AccountInfo>,
+    parent: &str,
+    moved: &BTreeSet<String>,
+) -> Result<Overview, String> {
+    overview_with_stage(dirs, lib, accounts, true, None, Some((parent, moved)))
+}
+
+fn overview_with_stage(
+    dirs: &Dirs,
+    lib: LibrarySettings,
+    accounts: Vec<AccountInfo>,
+    act: bool,
+    confirmation: Option<Confirmation<'_>>,
+    stage: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<Overview, String> {
     let (first_run, mut ledger, mut source_problem) = match Ledger::for_layout(dirs, act) {
         Ok((bytes, ledger)) => (dirs.is_default && bytes.is_none(), ledger, None),
@@ -215,7 +250,11 @@ fn overview_for(
     let replaced = root_id.as_deref().and_then(|id| confirm_replacement(dirs, id, ledger.source.as_ref()?));
     let root_confirmed = replaced.as_ref().is_some_and(|pending| Some(pending.token.as_str()) == token);
     let replacement_pending = replaced.filter(|_| !source_changed && !root_confirmed);
-    if let Some(root) = root.filter(|_| act && source_problem.is_none() && replacement_pending.is_none()) {
+    // An item an interrupted write has set aside is not one that went: nothing
+    // is laid out until the write is finished or given up. The source can
+    // still be confirmed, which is what lets it be.
+    let unfinished = exchange::unfinished(dirs);
+    if let Some(root) = root.filter(|_| act && source_problem.is_none() && replacement_pending.is_none() && unfinished.is_none()) {
         if let Err(e) = migrate_instructions(dirs, root, ledger.has_instructions()) {
             source_problem = Some(e);
         }
@@ -226,6 +265,9 @@ fn overview_for(
     let instructions = root.map_or_else(|| Ok(BTreeMap::new()), |root| read_instructions_in(dirs, root, ledger.has_instructions()));
     #[cfg(test)]
     INVENTORY_HOOK.with(|hook| hook.borrow_mut().iter_mut().for_each(|f| f(false)));
+    // What is wrong with the source but for its inventory, which may lack just
+    // what the unfinished write set aside.
+    let mut beside_inventory = source_problem.clone();
     if let Some(id) = &root_id {
         let inventory_problem = skills.as_ref().err().or_else(|| instructions.as_ref().err()).cloned().or_else(|| {
             let root = root?;
@@ -238,18 +280,33 @@ fn overview_for(
             found = false;
             source_problem = source_problem.or(Some(e));
         }
+        beside_inventory.clone_from(&source_problem);
         source_problem = source_problem.or(inventory_problem);
     }
-    let units = if found { units(dirs, &lib, &accounts, &skills, &instructions) } else { Vec::new() };
-    let ready = root_id.as_deref().filter(|_| source_problem.is_none());
+    // What does not run here takes no part below in what goes where; the
+    // window is still shown it with the reach it has saved.
+    let effective = lib.at(here());
+    let mut units = if found { units(dirs, &lib, &accounts, &skills, &instructions) } else { Vec::new() };
+    let ready = root_id.as_deref().filter(|_| if unfinished.is_some() { &beside_inventory } else { &source_problem }.is_none());
     let removal_confirmation = ready.and_then(|id| {
-        replacement_pending
-            .or_else(|| confirm_removal(dirs, id, &lib, &accounts, &units, &ledger).filter(|pending| Some(pending.token.as_str()) != token))
+        replacement_pending.or_else(|| {
+            confirm_removal(dirs, id, &effective, &accounts, &units, &ledger)
+                .filter(|pending| unfinished.is_none() && Some(pending.token.as_str()) != token)
+        })
     });
-    let lay_out = act && ready.is_some() && removal_confirmation.is_none();
-    let p = pass(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, lay_out);
-    if lay_out {
-        codex_manifests(&lib, &accounts, &mut ledger);
+    let lay_out = act && ready.is_some() && removal_confirmation.is_none() && unfinished.is_none();
+    if let Some((parent, moved)) = stage {
+        units.retain(|u| {
+            matches!(&u.target, Target::Folder { path, .. } if path == parent) && u.skill.as_ref().is_some_and(|s| moved.contains(s))
+        });
+    }
+    let mut p = if stage.is_some() && lay_out {
+        pass_with_cleanup(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, CopyPass::Prepare)
+    } else {
+        pass(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, lay_out)
+    };
+    if lay_out && stage.is_none() {
+        p.not_removed.extend(codex_manifests(dirs, &lib, &accounts, &mut ledger));
         prune_folder_dirs(dirs);
     }
     // Choosing a source binds the directory we opened, even when its
@@ -262,6 +319,8 @@ fn overview_for(
     if lay_out {
         sweep_backups(dirs);
     }
+    let unfinished_write = beside_inventory.is_none() && unfinished.is_some();
+    let source_problem = beside_inventory.or(unfinished).or(source_problem);
     // Where instructions do go, a file Luna did not write is the place's own
     // business (`taken`), left alone.
     let found_instructions = accounts
@@ -277,7 +336,7 @@ fn overview_for(
     let have = |name: &str| instructions.as_ref().map_or(true, |found| found.contains_key(name));
     let instructions_for = accounts
         .iter()
-        .filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&lib, have, a).ok()??.to_string())))
+        .filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&effective, have, a).ok()??.to_string())))
         .collect();
     let audience_changes = lib
         .instructions
@@ -292,6 +351,7 @@ fn overview_for(
         .map(|(info, _)| SkillInfo {
             accounts: lib.skills.get(&info.name).cloned().unwrap_or_default(),
             audience: skill_audience(&lib, &info.name),
+            runs_on: lib.runs_on.skill_on(&info.name),
             ..info
         })
         .collect();
@@ -299,9 +359,15 @@ fn overview_for(
         .folders
         .iter()
         .map(|f| {
-            let mut parents: Vec<_> = outer_folders(&lib, f).map(|p| p.path.clone()).collect();
-            parents.sort_by_cached_key(|p| std::cmp::Reverse(ident(Path::new(p)).len()));
-            FolderInfo { found: Path::new(&f.path).is_dir(), path: f.path.clone(), skills: f.skills.clone(), parents }
+            let path = Path::new(&f.path);
+            let mut parents: Vec<_> = lib
+                .folders
+                .iter()
+                .filter(|p| ident(path) != ident(Path::new(&p.path)) && within(path, Path::new(&p.path)))
+                .map(|p| p.path.clone())
+                .collect();
+            parents.sort_by_cached_key(|p| std::cmp::Reverse(Path::new(p).components().count()));
+            FolderInfo { scope: folder_scope::FolderScope::default(), path: f.path.clone(), skills: f.skills.clone(), parents }
         })
         .collect();
     let overridden = accounts
@@ -311,12 +377,19 @@ fn overview_for(
         .collect();
     // An entry given per session that some Codex session could not be given
     // at all, its config's own developer_instructions leaving no room (role.rs).
-    let role_problems = if found { codex_overflows(dirs, &lib, &accounts) } else { Vec::new() };
+    let role_problems = if found { codex_overflows(dirs, &effective, &accounts) } else { Vec::new() };
     let info = |name: &String, text| {
         let mut i = instructions_info(name, text, &lib);
         i.problem = i.problem.or_else(|| role_problems.iter().find(|p| &p.entry == name).map(|p| p.message.clone()));
         i
     };
+    let missing_instructions = lib
+        .instructions
+        .keys()
+        .filter(|name| source_problem.is_none() && found && !have(name))
+        .filter(|name| laid_into_accounts(&lib, name) && lib.runs_on.instructions_on(name) != RunsOn::Both)
+        .map(|name| instructions_info(name, &Err("Missing from the library".into()), &lib))
+        .collect();
     let settings_problems = lib
         .instructions
         .iter()
@@ -338,17 +411,20 @@ fn overview_for(
         is_default: dirs.is_default,
         found,
         source_problem,
+        unfinished_write,
         settings_problems,
         removal_confirmation,
         instructions: instructions.as_ref().map(|i| i.iter().map(|(name, text)| info(name, text)).collect()).unwrap_or_default(),
         role_problems,
         audience_changes,
         instructions_for,
+        missing_instructions,
         old_instructions: old_instructions.is_file().then(|| old_instructions.to_string_lossy().into_owned()),
         skills,
         no_instructions: account_instruction_reach(&lib.no_instructions).unwrap_or_default().to_vec(),
         accounts,
         folders,
+        selected_folder: None,
         places: p.places,
         pending_removals: p.pending_removals,
         written: p.written,
@@ -417,6 +493,26 @@ fn confirm_removal(
     units: &[Unit],
     ledger: &Ledger,
 ) -> Option<RemovalConfirmation> {
+    let (kinds, selection) = removal_kinds(dirs, lib, accounts, units, ledger);
+    if kinds.is_empty() {
+        return None;
+    }
+    let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, &selection)).expect("string lists serialize");
+    let token = sha256_hex(&noted);
+    let message = format!("No readable entries would be laid out as {}. Confirm removal of copies no longer wanted.", kinds.join(" and "));
+    Some(RemovalConfirmation { token, message, replacement: false, copies: selection.into_iter().cloned().collect() })
+}
+
+/// The kinds a pass would stop on to ask before removing copies ("skill
+/// copies", "instructions copies"), and the copies it would name: those of a
+/// kind no readable unit is left for, where an account still has one.
+fn removal_kinds<'a>(
+    dirs: &Dirs,
+    lib: &LibrarySettings,
+    accounts: &[AccountInfo],
+    units: &[Unit],
+    ledger: &'a Ledger,
+) -> (Vec<&'static str>, Vec<&'a String>) {
     let frozen_instructions: BTreeSet<_> = accounts
         .iter()
         .filter(|a| frozen_instructions(lib, a).is_some())
@@ -441,21 +537,126 @@ fn confirm_removal(
             selection.extend(copies);
         }
     }
-    if kinds.is_empty() {
-        return None;
+    (kinds, selection)
+}
+
+/// A Library item as a batch of Review edits leaves it: its key
+/// (`skills/<name>`, `instructions/<name>.md`), the key it moves from, and
+/// whether there is anything in it to lay out, or None where it goes.
+pub(super) struct Patched {
+    pub(super) key: String,
+    pub(super) from: Option<String>,
+    pub(super) lays: Option<bool>,
+}
+
+/// What layout goes by besides the Library's own files — the settings, the
+/// accounts and the copies the ledger has written — read once, to tell
+/// whether a batch of edits would make a pass stop to confirm removal where
+/// it would not stop now (`confirm_removal`).
+pub(super) struct LayoutCheck {
+    lib: LibrarySettings,
+    accounts: Vec<AccountInfo>,
+    ledger: Ledger,
+    skills: Result<Skills, String>,
+    instructions: Result<Instructions, String>,
+    before: [bool; 2],
+}
+
+impl LayoutCheck {
+    pub(super) fn read(dirs: &Dirs, root: &Dir) -> Result<Self, String> {
+        Self::read_with(dirs, root, crate::settings::get().library, crate::accounts::list_accounts()?)
     }
-    let noted = serde_json::to_vec(&(dirs.root.to_string_lossy(), id, &kinds, &selection)).expect("string lists serialize");
-    let token = sha256_hex(&noted);
-    let message = format!("No readable entries would be laid out as {}. Confirm removal of copies no longer wanted.", kinds.join(" and "));
-    Some(RemovalConfirmation { token, message, replacement: false, copies: selection.into_iter().cloned().collect() })
+
+    pub(super) fn read_with(dirs: &Dirs, root: &Dir, lib: LibrarySettings, accounts: Vec<AccountInfo>) -> Result<Self, String> {
+        let (_, ledger) = Ledger::read(dirs)?;
+        // Only which items lay something out matters here, not their files,
+        // which `units` copies for every account.
+        let mut skills = read_skills_in(dirs, root, ledger.has_skills());
+        for (_, files) in skills.iter_mut().flat_map(|skills| skills.values_mut()) {
+            files.iter_mut().for_each(Files::clear);
+        }
+        let mut instructions = read_instructions_in(dirs, root, ledger.has_instructions());
+        for text in instructions.iter_mut().flat_map(|found| found.values_mut()) {
+            text.iter_mut().flatten().for_each(Vec::clear);
+        }
+        let mut check = Self { lib, accounts, ledger, skills, instructions, before: [false; 2] };
+        check.before = check.pauses(dirs, &check.skills, &check.instructions);
+        Ok(check)
+    }
+
+    /// Changes with each of the settings, the accounts and the ledger: a
+    /// reach changed while a batch waits for its confirmation gives another.
+    pub(super) fn fingerprint(&self) -> String {
+        let accounts: Vec<_> = self.accounts.iter().map(|a| (&a.path, a.provider, &a.name)).collect();
+        sha256_hex(&serde_json::to_vec(&(&self.lib, accounts, &self.ledger)).unwrap_or_default())
+    }
+
+    fn pauses(&self, dirs: &Dirs, skills: &Result<Skills, String>, instructions: &Result<Instructions, String>) -> [bool; 2] {
+        let units = units(dirs, &self.lib, &self.accounts, skills, instructions);
+        let (kinds, _) = removal_kinds(dirs, &self.lib.at(here()), &self.accounts, &units, &self.ledger);
+        [kinds.contains(&"skill copies"), kinds.contains(&"instructions copies")]
+    }
+
+    /// For skill copies and for instructions copies: whether a pass over the
+    /// Library as `items` leave it would stop to confirm removal, where one
+    /// over the Library as it is would not. Blank instructions lay out
+    /// nothing, as a pass reads them.
+    pub(super) fn newly_paused(&self, dirs: &Dirs, items: &[Patched]) -> [bool; 2] {
+        let mut skills = self.skills.clone();
+        let mut instructions = self.instructions.clone();
+        for item in items {
+            for (key, lays) in item.from.iter().map(|from| (from, None)).chain([(&item.key, item.lays)]) {
+                if let Some(name) = key.strip_prefix("skills/") {
+                    if let Ok(skills) = &mut skills {
+                        if lays.is_some() {
+                            let info = SkillInfo {
+                                name: name.into(),
+                                description: String::new(),
+                                problem: None,
+                                accounts: Vec::new(),
+                                audience: Audience::EVERY,
+                                runs_on: RunsOn::Both,
+                            };
+                            skills.insert(name.into(), (info, Ok(Files::new())));
+                        } else {
+                            skills.remove(name);
+                        }
+                    }
+                } else if let Some(name) = key.strip_prefix("instructions/").and_then(|n| n.strip_suffix(".md")) {
+                    if let Ok(instructions) = &mut instructions {
+                        match lays {
+                            None => instructions.remove(name),
+                            Some(lays) => instructions.insert(name.into(), Ok(lays.then(Vec::new))),
+                        };
+                    }
+                }
+            }
+        }
+        let after = self.pauses(dirs, &skills, &instructions);
+        [after[0] && !self.before[0], after[1] && !self.before[1]]
+    }
 }
 
 /// A settings change, then a pass to lay it out: under the lock from the
 /// start, so that a change made is one laid out, or with no lock not made.
 pub(super) fn change(f: impl FnOnce(&mut LibrarySettings)) -> Result<Overview, String> {
+    change_with(|s| {
+        f(&mut s.library);
+        Ok(())
+    })?
+    .1
+}
+
+pub(super) fn change_with<T>(
+    f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
+) -> Result<(T, Result<Overview, String>), String> {
     let _guard = lock()?;
-    crate::settings::update(|s| f(&mut s.library))?;
-    overview_locked(true)
+    let mut changed = None;
+    crate::settings::update_checked(|s| {
+        changed = Some(f(s)?);
+        Ok(())
+    })?;
+    Ok((changed.expect("a saved change"), overview_locked(true)))
 }
 
 #[cfg(test)]
@@ -467,6 +668,49 @@ mod tests {
     fn run(f: &Fixture, lib: &LibrarySettings, act: bool) -> Overview {
         fs::create_dir_all(&f.dirs.data).unwrap();
         overview_for(&f.dirs, lib.clone(), f.accounts.clone(), act, None).unwrap()
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn widen_folder_reports_failure_and_retries_before_removing_the_old_copy() {
+        let f = Fixture::new("widen-manifest-blocked");
+        f.skill("review", "Review it.");
+        let parent = f.base.join("project");
+        let app = parent.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let lib = LibrarySettings {
+            folders: vec![LibraryFolder { path: app.to_string_lossy().into_owned(), slug: "app".into(), skills: skills(&["review"]) }],
+            ..Default::default()
+        };
+        run(&f, &lib, true);
+        let old = codex_plugin_dir(&f.accounts[1], "app");
+        let new = codex_plugin_dir(&f.accounts[1], "project");
+        let foreign = f.base.join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        link_dir(&new.join(".codex-plugin"), &foreign);
+        let mut proposed = lib.clone();
+        proposed.folders[0].path = parent.to_string_lossy().into_owned();
+        proposed.folders[0].slug = "project".into();
+        let moved = BTreeSet::from(["review".into()]);
+        let stage = || prepare_widen(&f.dirs, proposed.clone(), f.accounts.clone(), &parent.to_string_lossy(), &moved).unwrap();
+        let launch = |lib| folder_args(&f.dirs, lib, &f.accounts[1], &app.to_string_lossy(), Role::Chat).args;
+        for _ in 0..2 {
+            let report = stage();
+            assert!(widen_layout_error(&report, &parent.to_string_lossy()).is_some_and(|e| e.contains("link")));
+            assert!(old.join("skills/review/SKILL.md").is_file());
+            assert!(old.join(".codex-plugin/plugin.json").is_file());
+            assert!(!foreign.join("plugin.json").exists());
+            assert_eq!(launch(&lib), ["-c", "plugins.app@rm-luna.enabled=true"]);
+        }
+        unlink_dir(&new.join(".codex-plugin"));
+        assert!(widen_layout_error(&stage(), &parent.to_string_lossy()).is_none());
+        assert_eq!(launch(&lib), ["-c", "plugins.app@rm-luna.enabled=true"]);
+        let report = run(&f, &proposed, true);
+        assert!(widen_layout_error(&report, &parent.to_string_lossy()).is_none());
+        assert!(new.join(".codex-plugin/plugin.json").is_file());
+        assert!(!old.exists());
+        assert_eq!(launch(&proposed), ["-c", "plugins.project@rm-luna.enabled=true"]);
     }
 
     #[test]
@@ -764,9 +1008,17 @@ mod tests {
         assert!(!args(1).args.is_empty());
         replace_source(&f, "original");
         f.instructions(FIRST_INSTRUCTIONS, "Replacement instructions.");
-        for i in [0, 1] {
-            assert_eq!(args(i), SessionSkills::default());
-        }
+        assert_eq!(args(0), SessionSkills::default());
+        let stale_copy = codex_plugin_dir(&f.accounts[1], "project").join("skills/review").join(SKILL_FILE);
+        let hide =
+            format!("skills.config=[{{path={},enabled=false}}]", toml_edit::Value::from(stale_copy.to_string_lossy().replace('\\', "/")));
+        assert_eq!(
+            args(1),
+            SessionSkills {
+                args: vec!["-c".into(), "plugins.project@rm-luna.enabled=false".into(), "-c".into(), hide],
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

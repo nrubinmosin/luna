@@ -71,7 +71,7 @@ pub struct Resolved {
 }
 
 const DESKTOP: &str = "/run/desktop/mnt/host/";
-const ALIASES: [&str; 3] = [DESKTOP, "/host_mnt/", "/mnt/host/"];
+pub(crate) const ALIASES: [&str; 3] = [DESKTOP, "/host_mnt/", "/mnt/host/"];
 
 /// Parse absolute drive-letter forms only. The VM has other mounts that
 /// cannot be mapped to a Windows file from their source spelling.

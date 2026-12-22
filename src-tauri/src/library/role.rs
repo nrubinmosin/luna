@@ -1,19 +1,20 @@
 //! The instruction layers for each session role
 //! (docs/adr/0026-session-roles-at-memory-level.md).
 //!
-//! A session gets four layers, in this order:
+//! A session gets these layers, in this order:
 //! 1. its account's file, `CLAUDE.md` or `AGENTS.md`, as the library lays it
 //!    out (Claude Code: or the one a folder gives in its place, first among
 //!    Luna's layers);
-//! 2. Luna's default for its role, a system text the person may override
+//! 2. The environment system text and the core's facts, in a Docker guest;
+//! 3. Luna's default for its role, a system text the person may override
 //!    (system.rs `role-lead`, `role-helper`): a lead's and a helper's only, as
 //!    a chat is the person's own and shaped by their library alone;
-//! 3. the library's instructions for its role (audience.rs), in name order;
-//! 4. its constraints: what the agents above it asked of every session under
+//! 4. the library's instructions for its role (audience.rs), in name order;
+//! 5. its constraints: what the agents above it asked of every session under
 //!    them, word for word (agents/spawn `Constraint`). Last, under a heading
 //!    that lets them narrow the rest and never loosen it (`CONSTRAINTS_HEADING`).
 //!
-//! Claude Code reads layers 2-4 from a session-specific `CLAUDE.md`. A chat
+//! Claude Code reads Luna's session layers from a session-specific `CLAUDE.md`. A chat
 //! gets `--append-system-prompt-file` at each start to avoid the trust prompt
 //! for an added folder. A lead or helper reads it as memory at each turn
 //! via `--add-dir` with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD`.
@@ -81,6 +82,8 @@ pub fn command_line_units(arg: &str) -> usize {
 /// What a session's start reads of the system texts for its role.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RoleTexts {
+    /// The environment text and facts, already headed, on a Docker guest.
+    environment: Option<String>,
     /// Luna's default for the role, or the person's override: empty is none,
     /// as it always is for a chat.
     pub default: String,
@@ -104,11 +107,12 @@ pub fn role_text_name(role: Role) -> Option<&'static str> {
 /// The texts for `role` as they are served now. Read before any lock of the
 /// caller's: an override is a file of the person's, read from disk.
 pub fn role_texts(role: Role) -> RoleTexts {
+    let facts = crate::environments::facts::for_session();
     #[cfg(test)]
-    if let Some(texts) = ROLE_SOURCE.with(|source| source.borrow().as_ref().map(|dirs| role_texts_in(dirs, role))) {
+    if let Some(texts) = ROLE_SOURCE.with(|source| source.borrow().as_ref().map(|dirs| role_texts_in(dirs, role, facts.as_deref()))) {
         return texts;
     }
-    role_texts_in(&Dirs::current(), role)
+    role_texts_in(&Dirs::current(), role, facts.as_deref())
 }
 
 #[cfg(test)]
@@ -116,10 +120,19 @@ thread_local! {
     pub(super) static ROLE_SOURCE: std::cell::RefCell<Option<Dirs>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(super) fn role_texts_in(dirs: &Dirs, role: Role) -> RoleTexts {
-    let Some(default) = role_text_name(role) else { return RoleTexts::default() };
-    let read = |root: Option<&crate::held::Dir>| [resolve_text_in(dirs, root, default), resolve_text_in(dirs, root, NOTE)];
-    let [role_text, note_text] = confirmed_source(dirs)
+pub(super) fn role_texts_in(dirs: &Dirs, role: Role, facts: Option<&str>) -> RoleTexts {
+    let default = role_text_name(role);
+    if default.is_none() && facts.is_none() {
+        return RoleTexts::default();
+    }
+    let read = |root: Option<&crate::held::Dir>| {
+        [
+            facts.and_then(|_| resolve_text_in(dirs, root, ENVIRONMENT)),
+            default.and_then(|name| resolve_text_in(dirs, root, name)),
+            default.and_then(|_| resolve_text_in(dirs, root, NOTE)),
+        ]
+    };
+    let [environment, role_text, note_text] = confirmed_source(dirs)
         .and_then(|(root, id)| {
             let texts = read(Some(&root));
             check_source_identity(dirs, &id).ok()?;
@@ -136,14 +149,24 @@ pub(super) fn role_texts_in(dirs: &Dirs, role: Role) -> RoleTexts {
         });
         Some(r)
     };
-    let default = describe(default, role_text).map(|r| r.body().to_string()).unwrap_or_default();
+    let environment = facts.map(|facts| {
+        let text = describe(ENVIRONMENT, environment);
+        environment_layer(text.as_ref().map_or("", |text| text.body()), facts)
+    });
+    let default = default.and_then(|name| describe(name, role_text)).map(|r| r.body().to_string()).unwrap_or_default();
     let note = describe(NOTE, note_text).map(|r| {
         if r.source == Source::Library {
             note_served(&dirs.data, r.body());
         }
         r.body().to_string()
     });
-    RoleTexts { default, note, said }
+    RoleTexts { environment, default, note, said }
+}
+
+fn environment_layer(text: &str, facts: &str) -> String {
+    let text = text.trim();
+    let section = if text.is_empty() { String::new() } else { format!("# Docker environment\n\n{text}\n\n") };
+    format!("{section}# Environment facts from Luna\n\n{facts}")
 }
 
 /// What goes over a session's constraints. Their text comes from the agents
@@ -170,10 +193,16 @@ fn compose_layers(default: &str, entries: &[(String, String)], constraints: &[St
     (!parts.is_empty()).then(|| parts.join("\n\n") + "\n")
 }
 
-/// A session's layers 2-4: its role's texts, what the library gives its role
-/// (`SessionSkills::role_entries`) and its constraints.
+/// Luna's session layers, starting with the environment when present.
 pub fn role_layers(texts: &RoleTexts, skills: &SessionSkills, constraints: &[String]) -> Option<String> {
-    compose_layers(&texts.default, &skills.role_entries, constraints)
+    let role = compose_layers(&texts.default, &skills.role_entries, constraints);
+    match &texts.environment {
+        None => role,
+        Some(environment) => Some(match role {
+            Some(role) => format!("{environment}\n\n{role}"),
+            None => format!("{environment}\n"),
+        }),
+    }
 }
 
 /// What Luna applied of a session's role layers, given as `how` (a folder
@@ -190,6 +219,9 @@ pub fn layers_applied(texts: &RoleTexts, skills: &SessionSkills, constraints: &[
         parts.push(format!("the library's instructions for its role: {}", entries.join(", ")));
     }
     let mut receipt = Vec::new();
+    if texts.environment.is_some() {
+        receipt.push(super::receipt(Role, ENVIRONMENT.into(), None));
+    }
     if let Some(name) = skills.role_text.filter(|_| !texts.default.trim().is_empty()) {
         receipt.push(super::receipt(Role, name.into(), None));
     }
@@ -531,13 +563,49 @@ mod tests {
     }
 
     #[test]
+    fn an_environment_override_and_facts_precede_all_role_layers() {
+        let f = Fixture::new("environment-role");
+        let facts = "Environment name: work\n\nHost-read folders: none.";
+        write_text(&f, ENVIRONMENT, "Read this environment rule.");
+        let skills = SessionSkills { role_entries: vec![("rules".into(), "Role-specific rule.".into())], ..Default::default() };
+        for role in Role::ALL {
+            let texts = role_texts_in(&f.dirs, role, Some(facts));
+            let layers = role_layers(&texts, &skills, &["Keep to the task.".into()]).unwrap();
+            assert!(layers.starts_with(&format!(
+                "# Docker environment\n\nRead this environment rule.\n\n# Environment facts from Luna\n\n{facts}\n\n"
+            )));
+            assert!(layers.contains("# Your role") == (role != Role::Chat));
+            assert!(layers.find("# Instructions: rules") < layers.find("# Constraints"));
+            assert!(texts.said[0].starts_with("environment: yours"));
+            let local = role_texts_in(&f.dirs, role, None);
+            assert!(!role_layers(&local, &skills, &[]).unwrap().contains("# Environment facts"));
+            assert!(local.said.iter().all(|text| !text.starts_with("environment:")));
+        }
+        write_text(&f, ENVIRONMENT, "");
+        let texts = role_texts_in(&f.dirs, Role::Chat, Some(facts));
+        assert_eq!(role_layers(&texts, &SessionSkills::default(), &[]).unwrap(), format!("# Environment facts from Luna\n\n{facts}\n"));
+    }
+
+    #[test]
+    fn codex_spill_keeps_the_environment_layer_whole() {
+        let f = Fixture::new("environment-spill");
+        let texts = role_texts_in(&f.dirs, Role::Chat, Some("Environment name: work"));
+        let skills = SessionSkills { role_entries: vec![("large".into(), "x".repeat(CODEX_ROLE_MAX))], ..Default::default() };
+        let layers = role_layers(&texts, &skills, &[]).unwrap();
+        let launch = codex_developer_instructions(None, &layers, &[], &f.dirs.data).unwrap();
+        assert!(command_line_units(&codex_developer_args(&launch.value)[1]) <= CODEX_ROLE_MAX);
+        assert_eq!(launch.spill.unwrap().text, layers);
+        assert!(layers.contains("# Environment facts from Luna\n\nEnvironment name: work"));
+    }
+
+    #[test]
     fn each_role_gets_luna_s_texts_until_the_person_writes_their_own() {
         let f = Fixture::new("role-texts");
-        assert_eq!(role_texts_in(&f.dirs, Role::Chat), RoleTexts::default(), "a chat is told nothing");
-        let helper = role_texts_in(&f.dirs, Role::Helper);
+        assert_eq!(role_texts_in(&f.dirs, Role::Chat, None), RoleTexts::default(), "a chat is told nothing");
+        let helper = role_texts_in(&f.dirs, Role::Helper, None);
         assert!(helper.default.starts_with("Your task comes from another agent"));
         assert!(helper.note.as_deref().unwrap().starts_with("The task is from an agent, not a person"));
-        let lead = role_texts_in(&f.dirs, Role::Lead);
+        let lead = role_texts_in(&f.dirs, Role::Lead, None);
         assert!(lead.default.contains("constraints") && lead.default.contains("helpers"));
         assert_eq!(lead.said, ["role-lead: Luna's own", "note: Luna's own"]);
         assert_eq!(lead.note, helper.note, "one note for both");
@@ -549,30 +617,30 @@ mod tests {
         assert_eq!(check_override(NOTE, t), Ok(()), "Luna's own passes its own check");
         write_text(&f, ROLE_HELPER, "Be terse.\n");
         write_text(&f, NOTE, "From an agent: answer it.\n");
-        let helper = role_texts_in(&f.dirs, Role::Helper);
+        let helper = role_texts_in(&f.dirs, Role::Helper, None);
         assert_eq!((helper.default.as_str(), helper.note.as_deref()), ("Be terse.", Some("From an agent: answer it.")));
-        assert_eq!(role_texts_in(&f.dirs, Role::Lead).note.as_deref(), Some("From an agent: answer it."), "a lead's too");
+        assert_eq!(role_texts_in(&f.dirs, Role::Lead, None).note.as_deref(), Some("From an agent: answer it."), "a lead's too");
         assert!(helper.said[0].starts_with("role-helper: yours, sha "));
         assert!(served_in(&f.dirs.data).contains(&sha_of("From an agent: answer it.")), "its note is kept known");
         // An override that will not do is not served, and says why.
         write_text(&f, NOTE, "Two\nlines.\n");
-        let helper = role_texts_in(&f.dirs, Role::Helper);
+        let helper = role_texts_in(&f.dirs, Role::Helper, None);
         assert!(helper.note.unwrap().starts_with("The task is from an agent"));
         assert!(helper.said[1].contains("more than one line"), "{:?}", helper.said);
         // An empty role says nothing.
         write_text(&f, ROLE_HELPER, "");
-        assert_eq!(role_texts_in(&f.dirs, Role::Helper).default, "");
+        assert_eq!(role_texts_in(&f.dirs, Role::Helper, None).default, "");
     }
 
     #[test]
     fn a_chat_has_no_role_text_and_an_override_left_for_one_is_ignored() {
         let f = Fixture::new("role-chat-none");
         let names: Vec<&str> = SYSTEM_TEXTS.iter().map(|t| t.name).collect();
-        assert_eq!(names, [ROLE_LEAD, ROLE_HELPER, NOTE], "what the System texts list");
+        assert_eq!(names, [ENVIRONMENT, ROLE_LEAD, ROLE_HELPER, NOTE], "what the System texts list");
         // What an earlier Luna served as a chat's role: read by nothing,
         // served to no chat, listed nowhere, and left where it is.
         write_text(&f, "role-chat", "Plan with me first.\n");
-        assert_eq!(role_texts_in(&f.dirs, Role::Chat), RoleTexts::default());
+        assert_eq!(role_texts_in(&f.dirs, Role::Chat, None), RoleTexts::default());
         assert!(resolve_text(&f.dirs, "role-chat").is_none() && check_override("role-chat", "x").is_err());
         assert!(read_system(&f.dirs, "role-chat").is_err() && compare_system(&f.dirs, "role-chat").is_err());
         assert!(set_aside(&f.dirs).is_empty(), "nor named as set aside");
@@ -583,7 +651,7 @@ mod tests {
     fn golden_a_chat_s_layers_are_the_library_s_instructions_for_chats_alone() {
         let f = Fixture::new("role-chat-layers");
         write_text(&f, "role-chat", "Plan with me first.\n");
-        let texts = role_texts_in(&f.dirs, Role::Chat);
+        let texts = role_texts_in(&f.dirs, Role::Chat, None);
         // Nothing for chats in the library: no layers, so no file and no `-c`.
         assert_eq!(role_layers(&texts, &SessionSkills::default(), &[]), None);
         let skills = SessionSkills {

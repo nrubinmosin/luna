@@ -5,6 +5,7 @@ pub(crate) mod artifact;
 pub(crate) mod control;
 pub(crate) mod coordinator;
 pub(crate) mod driver;
+pub(crate) mod facts;
 pub(crate) mod guard;
 #[cfg(windows)]
 mod host_read;
@@ -15,11 +16,13 @@ pub(crate) mod inspect;
 pub(crate) mod monitor;
 mod net_join;
 mod process;
+pub(crate) use process::wait_for_desktop_engine_stop;
 #[cfg(luna_test)]
 pub(crate) mod provision_test;
 pub(crate) mod seed;
 mod store;
 pub(crate) mod update;
+mod work;
 pub(crate) const PROXY_MARKER: &str = "LUNA_DOCKER_PROXY";
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;
@@ -179,3 +182,5 @@ impl ImageDescriptor {
 }
 
 pub(crate) const GUEST_ENV: &str = "LUNA_DOCKER_ENVIRONMENT";
+/// Informational ID for shells, separate from the guest core's startup markers.
+pub(crate) const SESSION_ENV: &str = "LUNA_DOCKER_ENVIRONMENT_ID";

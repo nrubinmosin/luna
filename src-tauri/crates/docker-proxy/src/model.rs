@@ -452,6 +452,43 @@ fn clean(path: &str) -> bool {
     path.starts_with('/') && !path.contains(['\0', '\\']) && !path[1..].split('/').any(|p| matches!(p, "" | ".." | "."))
 }
 
+const PROJECT_BIND_ADVICE: &str = "In an environment, you can only bind mount guest folders under the projects folder.";
+const BIND_TARGET_CONTROL: &str = "Luna: bind target contains a control character. Use a target path without control characters.";
+
+fn bind_refusal(source: &str, reason: &str, advice: &str) -> Error {
+    const LIMIT: usize = 160;
+    let mut chars = source.chars();
+    let mut display = String::new();
+    display.extend(chars.by_ref().take(LIMIT).flat_map(char::escape_debug));
+    if chars.next().is_some() {
+        display.push_str("...");
+    }
+    Error::Refusal(format!("Luna: bind source \"{display}\" {reason}. {advice}"))
+}
+
+fn unmapped_bind(source: &str) -> Error {
+    let windows = matches!(source.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic())
+        || source.starts_with("//")
+        || source.starts_with("\\\\")
+        || host_bind::ALIASES.iter().any(|prefix| source.starts_with(prefix));
+    if windows {
+        return bind_refusal(
+            source,
+            "is not a supported Windows host path",
+            "Use a local volume created here or a real directory under the project folder. Create missing parent folders as the project owner.",
+        );
+    }
+    let path = Path::new(source);
+    if path.starts_with("/tmp") || path.starts_with("/var/tmp") {
+        return bind_refusal(
+            source,
+            "cannot be mounted",
+            &format!("{PROJECT_BIND_ADVICE} Set TMPDIR to a folder under projects and retry."),
+        );
+    }
+    bind_refusal(source, "cannot be mounted", PROJECT_BIND_ADVICE)
+}
+
 pub fn ensure_source(root: &Path, relative: &str) -> Result<()> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let invalid = |_| Error::Denied("work source unavailable");
@@ -504,6 +541,9 @@ impl Mount {
         let source = text(&self.Source);
         let target = text(&self.Target);
         if !clean(target) || !matches!(text(&self.Consistency), "" | "default" | "consistent") {
+            if text(&self.Type) == "bind" && target.chars().any(char::is_control) {
+                return Err(Error::Refusal(BIND_TARGET_CONTROL.into()));
+            }
             return deny("invalid mount options");
         }
         match text(&self.Type) {
@@ -552,10 +592,13 @@ impl Mount {
                     // The guest home is an alias for a private data volume.
                     // Give its parent and siblings no outside-mount exception.
                     if Path::new(source).starts_with("/home/agent") || Path::new("/home/agent").starts_with(source) {
-                        return deny("the environment home is private");
+                        return Err(bind_refusal(source, "is in or contains the private environment home", PROJECT_BIND_ADVICE));
                     }
-                    if host_bind::windows_source(source).is_none() || target.chars().any(char::is_control) {
-                        return deny("bind source is not a supported Windows host path");
+                    if target.chars().any(char::is_control) {
+                        return Err(Error::Refusal(BIND_TARGET_CONTROL.into()));
+                    }
+                    if host_bind::windows_source(source).is_none() {
+                        return Err(unmapped_bind(source));
                     }
                     return Ok(());
                 };

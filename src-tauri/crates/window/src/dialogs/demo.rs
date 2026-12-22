@@ -5,24 +5,29 @@
 
 use super::cmd;
 use crate::demo::FakeHost;
+use crate::term::paste::Provider;
 use serde_json::{Value, json};
 
 pub fn claude_models() -> Value {
     json!([
-        { "slug": "opus", "displayName": "Opus", "defaultEffort": "high", "efforts": ["low", "medium", "high", "xhigh", "max"], "more": false,
+        { "slug": "opus", "modelId": "claude-opus-5-6", "displayName": "Opus 5.6", "defaultEffort": "high", "efforts": ["low", "medium", "high", "xhigh", "max"], "more": false,
           "effortHints": { "high": "deeper thinking" } },
-        { "slug": "sonnet", "displayName": "Sonnet", "defaultEffort": "medium", "efforts": ["low", "medium", "high"], "more": false },
-        { "slug": "haiku", "displayName": "Haiku", "defaultEffort": null, "efforts": [], "more": true },
-        { "slug": "claude-opus-4-7", "displayName": "Opus 4.7", "defaultEffort": "high", "efforts": ["low", "medium", "high"], "more": true },
+        { "slug": "sonnet", "modelId": "claude-sonnet-5-6", "displayName": "Sonnet 5.6", "defaultEffort": "medium", "efforts": ["low", "medium", "high"], "more": false },
+        { "slug": "claude-haiku-4-5", "modelId": "claude-haiku-4-5", "displayName": "Haiku 4.5", "defaultEffort": null, "efforts": [], "more": true },
+        { "slug": "claude-opus-4-7", "modelId": "claude-opus-4-7", "displayName": "Opus 4.7", "defaultEffort": "high", "efforts": ["low", "medium", "high"], "more": true },
     ])
 }
 
 pub fn claude_defaults() -> Value {
     json!({
         "model": { "value": "opus", "source": "account" },
-        "effort": { "value": "high", "source": "stock" },
+        "effort": { "value": "", "source": "cli" },
         "permissionMode": { "value": "acceptEdits", "source": "account" },
-        "effortByModel": { "sonnet": { "value": "low", "source": "account", "key": "modelSettings.sonnet.effortLevel" } },
+        "effortByModel": {
+            "claude-opus-5-6": { "value": "", "source": "cli" },
+            "claude-sonnet-5-6": { "value": "", "source": "cli" },
+            "claude-opus-4-7": { "value": "low", "source": "account", "key": "modelSettings.claude-opus-4-7.effortLevel" },
+        },
     })
 }
 
@@ -36,25 +41,24 @@ pub fn codex_models() -> Value {
 
 pub fn codex_defaults() -> Value {
     json!({
-        "model": { "value": "gpt-6", "source": "codex" },
+        "model": { "value": "gpt-6", "source": "account" },
         "effort": { "value": "medium", "source": "codex" },
-        // Files the core could read: Codex's own (codex/defaults.rs `OWN`).
-        "approval": { "value": "codex", "source": "codex" },
-        "sandbox": { "value": "codex", "source": "codex" },
+        "approval": { "value": "on-request", "source": "account" },
+        "reviewer": null,
+        "sandbox": null,
     })
 }
 
-pub fn claude_luna_defaults() -> Value {
-    let mut defaults = claude_defaults();
-    defaults["permissionMode"] = json!({ "value": "auto", "source": "luna" });
-    defaults
-}
-
-pub fn codex_luna_defaults() -> Value {
-    let mut defaults = codex_defaults();
-    defaults["approval"] = json!({ "value": "auto-review", "source": "luna" });
-    defaults["sandbox"] = json!({ "value": "workspace-write", "source": "luna" });
-    defaults
+/// What the core answers where no file of either CLI sets anything.
+pub fn nothing_set(provider: Provider) -> Value {
+    match provider {
+        Provider::Claude => {
+            json!({ "model": null, "effort": { "value": "", "source": "cli" }, "permissionMode": null, "effortByModel": {} })
+        }
+        Provider::Codex => {
+            json!({ "model": null, "effort": { "value": "", "source": "codex" }, "approval": null, "reviewer": null, "sandbox": null })
+        }
+    }
 }
 
 /// The helpers `background_helpers` lists: two under the chat `c-parser`, one
@@ -165,9 +169,25 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-new-chat-targets", vec!["dialog new-chat"]),
         ("dialog-new-chat-starting", vec!["dialog new-chat", "newchat target staging"]),
         ("dialog-new-chat-connecting", vec!["dialog new-chat"]),
+        ("dialog-new-chat-environment-one-folder", vec!["dialog new-chat", "newchat target work"]),
+        ("dialog-new-chat-environment-no-folders", vec!["dialog new-chat", "newchat target work"]),
         ("dialog-new-chat-guest-folder", vec!["dialog new-chat ~/projects", "newchat browse"]),
         ("dialog-new-chat-guest-folder-create", vec!["dialog new-chat ~/projects", "newchat browse", "newchat new-folder"]),
         ("dialog-new-chat-codex", vec!["dialog new-chat", "newchat account 3"]),
+        ("dialog-new-chat-picked", vec!["dialog new-chat", "newchat model claude-opus-4-7", "newchat effort high", "newchat perm plan"]),
+        (
+            "dialog-new-chat-codex-picked",
+            vec![
+                "dialog new-chat",
+                "newchat account 3",
+                "newchat approval on-request",
+                "newchat reviewer auto_review",
+                "newchat sandbox read-only",
+                "newchat network on",
+            ],
+        ),
+        ("dialog-new-chat-unread", vec!["dialog new-chat"]),
+        ("dialog-new-chat-codex-environment", vec!["dialog new-chat ~/projects", "newchat account 2"]),
         ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat menu account"]),
         ("dialog-new-chat-models", vec!["dialog new-chat", "newchat menu model"]),
         ("dialog-new-chat-codex-models", vec!["dialog new-chat", "newchat account 3", "newchat menu model"]),
@@ -192,5 +212,10 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-docker-held", vec!["dialog docker-held"]),
         ("dialog-docker-network-join", vec!["dialog docker-network-join"]),
         ("dialog-docker-guard", vec!["dialog docker-guard"]),
+        ("dialog-helper-approval", vec!["dialog helper-approval"]),
+        ("dialog-helper-approval-spawn", vec!["dialog helper-approval spawn"]),
+        ("dialog-helper-approval-turn", vec!["dialog helper-approval turn"]),
+        ("dialog-helper-approval-long", vec!["dialog helper-approval long"]),
+        ("dialog-new-chat-approval-waits", vec!["dialog new-chat", "dialog helper-approval"]),
     ]
 }

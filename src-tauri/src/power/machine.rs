@@ -86,6 +86,16 @@ fn relaunch_line(asked: &Result<String, String>) -> String {
     }
 }
 
+fn log_relaunch(asked: &Result<String, String>, log: impl FnOnce(&str, &str)) {
+    log(if asked.is_ok() { "INFO" } else { "WARN" }, &relaunch_line(asked));
+}
+
+#[test]
+fn restart_relaunch_warns_only_when_it_cannot_be_registered() {
+    log_relaunch(&Ok("luna".into()), |level, _| assert_eq!(level, "INFO"));
+    log_relaunch(&Err("refused".into()), |level, _| assert_eq!(level, "WARN"));
+}
+
 /// How long the OS gets before it takes the PC down once it has said yes: the
 /// sessions are closed inside it — every CLI at once, each with `pty::GRACE` —
 /// and the helpers' turns stopped, with room to spare.
@@ -230,7 +240,7 @@ fn past_dry() -> bool {
 pub(super) fn fire(action: Action, mut barrier: Option<&mut crate::environments::monitor::Barrier>) -> Result<(), &'static str> {
     if dry() && action != Action::Log {
         let relaunch = if action == Action::Restart { format!("; RunOnce would be: {:?}", relaunch_command()) } else { Default::default() };
-        crate::log::warn("power", &format!("dry run: would {}; the sessions and the PC are left alone{relaunch}", action.as_str()));
+        crate::log::info("power", &format!("dry run: would {}; the sessions and the PC are left alone{relaunch}", action.as_str()));
         notify("Luna: dry run", &format!("Would {} the PC now. Nothing was done.", verb(action)));
         if matches!(action, Action::Sleep | Action::Hibernate) {
             crate::activity::reset_idle();
@@ -241,7 +251,7 @@ pub(super) fn fire(action: Action, mut barrier: Option<&mut crate::environments:
         }
         return Ok(());
     }
-    crate::log::warn("power", &format!("firing: {}", action.as_str()));
+    crate::log::info("power", &format!("firing: {}", action.as_str()));
     match action {
         Action::Log => {
             barrier.as_mut().ok_or("Missing power confirmation.")?.verify()?;
@@ -278,7 +288,7 @@ pub(super) fn power_off(action: Action, steps: &mut dyn PowerSteps) -> Outcome {
     // no, and the restart's whole point is Luna coming back.
     let relaunch = restart.then(|| relaunch_command().and_then(|command| steps.set_run_once(&command).map(|()| command)));
     if let Some(asked) = &relaunch {
-        crate::log::warn("power", &relaunch_line(asked));
+        log_relaunch(asked, |level, line| crate::log::write(level, "power", line));
     }
     // Before the ask, so that the record's answer is about this request and no
     // earlier one's cancellation, however recent.
@@ -314,9 +324,9 @@ pub(super) fn power_off(action: Action, steps: &mut dyn PowerSteps) -> Outcome {
             }
         }
     }
-    crate::log::warn("power", &format!("the OS will {verb} the PC in {}s; closing the sessions meanwhile", grace.as_secs()));
+    crate::log::info("power", &format!("the OS will {verb} the PC in {}s; closing the sessions meanwhile", grace.as_secs()));
     let quit = steps.close_sessions();
-    crate::log::warn("power", &format!("{quit} sessions closed; the {noun} is the OS's now"));
+    crate::log::info("power", &format!("{quit} sessions closed; the {noun} is the OS's now"));
     let waited = grace + SHUTDOWN_OVERRUN;
     steps.leaving();
     while steps.wait(asked_at + grace) {}
@@ -324,7 +334,7 @@ pub(super) fn power_off(action: Action, steps: &mut dyn PowerSteps) -> Outcome {
     // documented, and a shutdown taken back inside it must not read as under way.
     loop {
         if steps.shutting_down() {
-            crate::log::warn("power", "the session is shutting down; waiting for the OS to end this process");
+            crate::log::info("power", "the session is shutting down; waiting for the OS to end this process");
             return Outcome::GoingDown;
         }
         if !steps.wait(asked_at + waited) {

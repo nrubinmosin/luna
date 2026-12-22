@@ -147,32 +147,71 @@ pub fn skills_receipt(s: &SessionSkills, plugins_written: bool) -> Option<crate:
 /// or none, as set to get none. Per session they went beside those; laid into
 /// accounts they would compete for the account's one file, and lose it there
 /// to reach nobody. Refused rather than settled for the person, as a reach is
-/// given only by their choosing it (reach.rs `give_instructions`).
+/// given only by their choosing it (reach.rs `choose_instructions`).
 pub(super) fn every_session_refused(lib: &LibrarySettings, name: &str) -> Option<String> {
     if laid_into_accounts(lib, name) {
         return None;
     }
-    let reach = lib.instructions.get(name)?;
-    if reach.iter().any(|r| r.starts_with('!')) {
+    if lib.instructions.get(name)?.iter().any(|r| r.starts_with('!')) {
         return Some(format!("Remove the exclusions from {name}'s reach before making it for every session"));
     }
-    let words = |r: &str| match r {
+    // Accounts in one place are not those in the other: in each place it runs
+    // it competes only with what runs there too.
+    let mut next = lib.clone();
+    next.audience.instructions.remove(name);
+    let places: Vec<_> = RunPlace::ALL.into_iter().filter(|p| lib.runs_on.instructions_on(name).takes(*p)).collect();
+    // A selector another file has in one place alone still gives it the other.
+    let lost: Vec<_> = places.iter().map(|p| lost_selectors(&next, *p, name)).collect();
+    let nowhere = |r: &String| lost.iter().all(|at| at.contains_key(r));
+    let mut why: Vec<String> =
+        lost.iter().map(|at| at.iter().filter(|(r, _)| nowhere(r)).map(|(_, w)| w.as_str()).collect::<Vec<_>>().join(", and ")).collect();
+    if why.iter().any(|w| *w != why[0]) {
+        why.iter_mut().zip(&places).for_each(|(w, place)| w.push_str(place_words(*place)));
+    } else {
+        why.truncate(1);
+    }
+    let clash = why.join(" and ");
+    if clash.is_empty() {
+        // One for a single place takes its accounts there from one for both.
+        let other = left_with_nobody(lib, &next).filter(|_| places.len() == 1)?;
+        return Some(format!(
+            "{name} cannot be for every session: {other} would then go into no account. Change {name}'s accounts or the other's first."
+        ));
+    }
+    Some(format!(
+        "{name} cannot be for every session while {clash}: an account's own file holds one of them, and {name} would reach \
+         nobody there. Change {name}'s accounts or the other's first."
+    ))
+}
+
+/// The accounts a selector takes in, in words.
+pub(super) fn selector_words(r: &str) -> String {
+    match r {
         ALL => "every account".to_string(),
         r if !r.contains('/') => format!("every {r} account"),
         r => r.to_string(),
-    };
+    }
+}
+
+/// The selectors of the reach of instructions `name`, laid into accounts in
+/// the settings `saved`, that win no account at `place` among the
+/// instructions there (`LibrarySettings::at`), each with what keeps it out.
+fn lost_selectors(saved: &LibrarySettings, place: RunPlace, name: &str) -> BTreeMap<String, String> {
+    // Its own reach as saved: `at` leaves it only what it has there.
+    let Some(reach) = saved.instructions.get(name) else { return BTreeMap::new() };
+    let lib = &saved.at(place);
     let laid: Vec<(&String, &[String])> = lib
         .instructions
         .iter()
         .filter(|(n, _)| n.as_str() != name && laid_into_accounts(lib, n))
         .filter_map(|(n, r)| Some((n, account_instruction_reach(r).ok()?)))
         .collect();
-    let mut clashes: Vec<String> = Vec::new();
+    let mut lost = BTreeMap::new();
     for r in reach {
         let mut by: BTreeSet<&str> = BTreeSet::new();
         let mut none = false;
         let mut wins = false;
-        for a in stand_ins(lib, r) {
+        for a in stand_ins(saved, r) {
             let c = closeness(std::slice::from_ref(r), &a);
             let over: Vec<&str> = laid.iter().filter(|(_, theirs)| closeness(theirs, &a) >= c).map(|(n, _)| n.as_str()).collect();
             let kept_out = closeness(account_instruction_reach(&lib.no_instructions).unwrap_or_default(), &a) >= c;
@@ -188,19 +227,30 @@ pub(super) fn every_session_refused(lib: &LibrarySettings, name: &str) -> Option
         }
         let names: Vec<&str> = by.into_iter().collect();
         let goes = if names.len() == 1 { "goes" } else { "go" };
-        clashes.push(match (names.is_empty(), none) {
-            (true, _) => format!("{} is set to get no instructions", words(r)),
-            (false, false) => format!("{} already {goes} into {}", names.join(" and "), words(r)),
-            (false, true) => format!("{} already {goes} into {}, and the rest of it is set to get none", names.join(" and "), words(r)),
-        });
+        let accounts = selector_words(r);
+        let why = match (names.is_empty(), none) {
+            (true, _) => format!("{accounts} is set to get no instructions"),
+            (false, false) => format!("{} already {goes} into {accounts}", names.join(" and ")),
+            (false, true) => format!("{} already {goes} into {accounts}, and the rest of it is set to get none", names.join(" and ")),
+        };
+        lost.insert(r.clone(), why);
     }
-    (!clashes.is_empty()).then(|| {
-        format!(
-            "{name} cannot be for every session while {}: an account's own file holds one of them, and {name} would reach nobody \
-             there. Change {name}'s accounts or the other's first.",
-            clashes.join(", and ")
-        )
-    })
+    lost
+}
+
+/// Instructions laid into accounts that reach some account by the settings
+/// `before` and none, in either place, by `after`.
+pub(super) fn left_with_nobody(before: &LibrarySettings, after: &LibrarySettings) -> Option<String> {
+    let reaches_one = |lib: &LibrarySettings, name: &str| {
+        RunPlace::ALL.into_iter().filter(|p| lib.runs_on.instructions_on(name).takes(*p)).any(|place| {
+            let here = lib.at(place);
+            // While a reach needs repair nobody's file changes.
+            let wins = |a: &AccountInfo| chosen(&here, |_| true, a).map_or(true, |won| won == Some(name));
+            lib.instructions[name].iter().any(|r| stand_ins(lib, r).iter().any(wins))
+        })
+    };
+    let laid = |lib: &LibrarySettings, name: &str| lib.instructions.contains_key(name) && laid_into_accounts(lib, name);
+    before.instructions.keys().find(|n| laid(before, n) && laid(after, n) && reaches_one(before, n) && !reaches_one(after, n)).cloned()
 }
 
 #[derive(Serialize)]
@@ -229,6 +279,12 @@ pub(super) fn audience_change(
         next.audience.instructions.remove(name);
     }
     let mut change = AudienceChange { before: Vec::new(), after: Vec::new(), competing: BTreeMap::new(), refusal };
+    // Only this core's accounts are looked at: what does not run here gets
+    // none of them, whatever its roles.
+    let (lib, next) = (&lib.at(here()), next.at(here()));
+    if !lib.runs_on.instructions_on(name).takes(here()) {
+        return change;
+    }
     for account in accounts {
         let account_key = format!("{}/{}", account.provider.as_str(), account.name);
         let before = chosen(lib, have, account).ok().flatten();
@@ -801,7 +857,7 @@ mod tests {
         ]);
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let elsewhere = f.base.join("elsewhere").to_string_lossy().into_owned();
         (lib, repo.to_string_lossy().into_owned(), elsewhere)
     }
@@ -868,7 +924,7 @@ mod tests {
         let solo = at(codex_plugin_dir(a, "repo").join("skills"), "solo");
         let mut hidden = vec![own("report"), solo];
         hidden.sort();
-        assert_eq!(helper.args[..2], ["-c", "plugins.repo@rm-luna.enabled=true"]);
+        assert_eq!(helper.args[..2], ["-c", "plugins.repo@rm-luna.enabled=false"]);
         assert_eq!(helper.args[2..], off(&hidden));
         assert_eq!(helper.hidden, hidden);
     }
@@ -930,7 +986,7 @@ mod tests {
         lib.no_instructions = vec!["claude/work".into()];
         assert_eq!(entries(&lib, 0, Role::Lead).len(), 2);
         // And giving one of them an account takes it from no other.
-        give_instructions(&mut lib, Some("helper"), vec!["claude/work".into()]);
+        set_role_reach(&mut lib, "helper", vec!["claude/work".into()]).unwrap();
         assert_eq!(lib.instructions["b-lead"], all(), "per session, they do not compete");
         assert_eq!(lib.instructions["main"], all());
         assert_eq!(lib.no_instructions, ["claude/work".to_string()]);
@@ -942,12 +998,12 @@ mod tests {
         f.instructions("review", "Review it.\n");
         let mut lib = LibrarySettings::default();
         lib.audience.instructions.insert("review".into(), Audience::of(&[Role::Lead]));
-        give_instructions(&mut lib, Some("review"), reach(&["all", "!claude/home"]));
+        set_role_reach(&mut lib, "review", reach(&["all", "!claude/home"])).unwrap();
         for (i, account) in f.accounts.iter().enumerate() {
             let args = folder_args(&f.dirs, &lib, account, &account.path, Role::Lead);
             assert_eq!(args.role_entries.len(), usize::from(i != 2), "{}", account.name);
         }
-        give_instructions(&mut lib, Some("review"), reach(&["all", "!claude", "claude/work"]));
+        set_role_reach(&mut lib, "review", reach(&["all", "!claude", "claude/work"])).unwrap();
         for (i, account) in f.accounts.iter().enumerate() {
             let args = folder_args(&f.dirs, &lib, account, &account.path, Role::Lead);
             assert_eq!(args.role_entries.len(), usize::from(i != 2), "{}", account.name);

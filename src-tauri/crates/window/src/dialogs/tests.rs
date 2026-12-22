@@ -81,6 +81,13 @@ impl D<'_> {
         self.settle();
     }
 
+    /// A helper's request has been up long enough to take a yes.
+    #[cfg(debug_assertions)]
+    fn arm_approval(&mut self) {
+        self.cx.executor().advance_clock(super::approval::ARM);
+        self.settle();
+    }
+
     #[cfg(debug_assertions)]
     fn drawn(&mut self, selector: &'static str) -> bool {
         self.cx.debug_bounds(selector).is_some()
@@ -142,6 +149,7 @@ fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContex
     };
     let mut d = open_as(cx, |host| {
         host.session_paths_as(SessionPaths::GuestLinux(1));
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&WindowState::default()));
         host.answer(
             FOLDER_CHILDREN,
             json!({
@@ -151,9 +159,13 @@ fn a_guest_browses_home_and_selects_the_folder_it_creates(cx: &mut TestAppContex
         host.defer(PROJECT_FOLDER_CREATE);
     });
     let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
     d.drive("newchat", "browse");
     assert_eq!(d.calls(FOLDER_CHILDREN), vec![json!({"path":"/home/agent/projects", "cursor":null})]);
+    d.click("guest-folder-current");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert!(d.drawn("newchat-folder-0"));
+    d.drive("newchat", "browse");
     d.drive("newchat", "new-folder");
     d.cx.simulate_input("fresh");
     d.settle();
@@ -304,7 +316,298 @@ fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &
     assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Docker refused removal."));
     d.cx.update(|_, cx| {
         let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
-        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, removal: true }) if reason == "Docker refused removal."));
+        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, lifecycle: Some(true) }) if reason == "Docker refused removal."));
+    });
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
+    d.host.defer(cmd::ENVIRONMENT_CREATE);
+    d.host.defer(cmd::ENVIRONMENT_START);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+    d.settle();
+    d.click("settings-close");
+    d.cx.update(|_, cx| assert!(!panels::settings_open(cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for action in ["create second", "start work", "start work"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
+        d.settle();
+    }
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"fresh"})]);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+    d.click("settings-close");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("Image download failed.".into())));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Image download failed."));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    d.cx.update(|_, cx| {
+        assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::settings::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
+    });
+}
+
+#[gpui::test]
+fn a_reopened_window_reads_create_and_update_work_from_the_core(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let create = json!({"serial":1,"id":null,"name":"fresh","phase":"pullingImage","result":null});
+    let update = json!({"serial":2,"id":"env","name":"work","phase":"replacing","result":null});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":3,"available":true,"canCreate":true,"environments":[
+                {"id":"env","name":"work","volume":"work-luna","status":"Stopped","fingerprint":"shown"}
+            ]}),
+        );
+        host.answer(cmd::ENVIRONMENT_WORK, json!([create, update]));
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for action in ["create second", "start work"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
+    }
+    d.settle();
+    assert!(d.calls(cmd::ENVIRONMENT_CREATE).is_empty());
+    assert!(d.calls(cmd::ENVIRONMENT_START).is_empty());
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "close", window, cx)));
+    let mut finished = create;
+    finished["result"] = json!({"Ok":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([finished, update]));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Environment created"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = json!({"revision":73,"available":true,"canCreate":true,"environments":[]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.reconnect(73);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_CREATE);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+    d.settle();
+    let mut pull = json!({"serial":19,"id":null,"name":"fresh","phase":"pullingImage","result":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    d.settle();
+    d.click("environment-cancel-create");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CANCEL_CREATE), [json!({"serial":19,"expectedRevision":73})]);
+    d.click("settings-close");
+    let mut canceled = rows;
+    canceled["canceledDownload"] = true.into();
+    pull["result"] = json!({"Err":"The environment image download was canceled."});
+    pull["canceledDownload"] = true.into();
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(canceled)));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().is_empty());
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    assert!(!d.drawn("environment-create-result"));
+    assert!(d.drawn("environment-create"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_late_cancel_hides_the_button_and_a_create_settlement_clears_cancel_errors(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    use std::time::Duration;
+    let rows = json!({"revision":73,"available":true,"canCreate":true,"environments":[]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.reconnect(73);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_CANCEL_CREATE);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    let mut pull = json!({"serial":19,"id":null,"name":"fresh","phase":"pullingImage","result":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(Duration::from_secs(2));
+    d.settle();
+    d.click("environment-cancel-create");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CANCEL_CREATE, Ok(json!({"accepted":false}))));
+    d.settle();
+    assert!(!d.drawn("environment-cancel-create"));
+    assert!(!d.drawn("environment-cancel-error"));
+    assert!(!d.drawn("environment-create"));
+
+    pull["serial"] = 20.into();
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(Duration::from_secs(2));
+    d.settle();
+    d.click("environment-cancel-create");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CANCEL_CREATE, Err("fixture cancel transport failed".into())));
+    d.settle();
+    assert!(d.drawn("environment-cancel-error"));
+    pull["result"] = json!({"Ok":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(Duration::from_secs(2));
+    d.settle();
+    assert!(!d.drawn("environment-cancel-error"));
+    assert!(d.drawn("environment-create"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_completed_snapshot_and_the_original_create_reply_share_one_notice(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    use std::time::Duration;
+    let rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.reconnect(3);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_CREATE);
+    });
+    for (serial, snapshot_first, reconnect) in [(7, false, false), (8, true, false), (9, true, true)] {
+        let work = json!({"serial":serial,"id":null,"name":"fresh","phase":"starting","result":{"Ok":null}});
+        let mut reply = rows.clone();
+        reply["work"] = work.clone();
+        d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+        d.settle();
+        d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+        d.settle();
+        assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE).len(), serial - 6);
+        d.click("settings-close");
+        if !snapshot_first {
+            assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(reply.clone())));
+            d.settle();
+        }
+        d.host.answer(cmd::ENVIRONMENT_WORK, json!([work]));
+        if reconnect {
+            d.host.reconnect(4);
+            d.cx.update(|_, cx| {
+                d.models.core.update(cx, |core, cx| {
+                    core.take(CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 2 }, cx);
+                });
+            });
+        }
+        d.cx.executor().advance_clock(Duration::from_secs(2));
+        d.settle();
+        let notices = || d.host.desktop.notices.lock().unwrap().iter().filter(|n| n.body.contains("Environment created")).count();
+        assert_eq!(notices(), serial - 6);
+        if snapshot_first {
+            assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(reply)));
+            d.settle();
+        }
+        assert_eq!(d.calls(cmd::ENVIRONMENT_WORK).iter().filter(|a| a["reportedSerial"] == serial).count(), 1);
+        assert_eq!(d.host.desktop.notices.lock().unwrap().iter().filter(|n| n.body.contains("Environment created")).count(), serial - 6);
+    }
+}
+
+#[gpui::test]
+fn a_completed_first_snapshot_notifies_once_and_ignores_canceled_downloads(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, json!({"revision":3,"available":true,"canCreate":true,"environments":[]}));
+        host.answer(
+            cmd::ENVIRONMENT_WORK,
+            json!([
+                {"serial":1,"id":null,"name":"fresh","phase":"starting","result":{"Ok":null}},
+                {"serial":2,"id":"env","name":"work","phase":"replacing","result":{"Err":"fixture update failed"}},
+                {"serial":4,"id":"reported","name":"reported","phase":"replacing","result":{"Err":"already shown"},"reported":true}
+            ]),
+        );
+    });
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    d.settle();
+    d.host.answer(
+        cmd::ENVIRONMENT_WORK,
+        json!([
+            {"serial":3,"id":null,"name":"canceled","phase":"cancelingPull","result":{"Err":"fixture canceled"},"canceledDownload":true},
+            {"serial":2,"id":"env","name":"work","phase":"replacing","result":{"Err":"fixture update failed"}}
+        ]),
+    );
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    d.settle();
+    let notices = d.host.desktop.notices.lock().unwrap();
+    assert_eq!(notices.iter().filter(|n| n.body == "Environment created").count(), 1);
+    assert_eq!(notices.iter().filter(|n| n.body == "fixture update failed").count(), 1);
+    assert!(!notices.iter().any(|n| n.body == "fixture canceled"));
+    assert!(!notices.iter().any(|n| n.body == "already shown"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[
+        {"id":"env","name":"work","status":"Checking","volume":"work-luna","fingerprint":"shown"}
+    ]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_LIST);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows.clone())));
+    d.settle();
+    assert!(d.calls(cmd::ENVIRONMENT_LIST).iter().any(|args| args["checkStatus"] == true));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(46));
+    d.settle();
+    assert!(!d.drawn("environment-status-retry"));
+    assert!(!d.drawn("environment-alert"));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Err("fixture registry read failed".into())));
+    d.settle();
+    assert!(d.drawn("environment-status-read-error"));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    d.settle();
+    rows["environments"][0]["status"] = "Stopped".into();
+    // The failed status read can also start an offer check. Answer the
+    // retried status read, which was queued after that offer check.
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkStatus"], true);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows)));
+    d.settle();
+    assert!(!d.drawn("environment-status-read-error"));
+    d.host.defer(cmd::ENVIRONMENT_START);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+}
+
+#[gpui::test]
+fn settings_submits_work_for_two_registered_environments_at_once(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[
+        {"id":"a","name":"work","volume":"work-luna","status":"Stopped","fingerprint":"work"},
+        {"id":"b","name":"staging","volume":"staging-luna","status":"Stopped","fingerprint":"staging"}
+    ]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_START);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for action in ["start work", "start staging", "start staging"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
+        d.settle();
+    }
+    let calls = d.calls(cmd::ENVIRONMENT_START);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "a");
+    assert_eq!(calls[1]["id"], "b");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_START, Ok(rows)));
+    d.settle();
+    d.cx.update(|_, cx| {
+        let core = d.models.core.read(cx);
+        assert!(core.environment_pending("b", Some("staging")).is_some());
+        assert!(core.environment_pending("a", Some("work")).is_none());
     });
 }
 
@@ -535,22 +838,38 @@ fn a_guard_answer_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
     assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
 }
 
+/// What the dialog's control for `field` shows.
+fn shown(d: &mut D<'_>, v: &Entity<super::NewChat>, field: &str) -> Option<String> {
+    v.read_with(d.cx, |v, _| v.shown_for(field))
+}
+
+/// What the chat `id` was first started with.
+fn started(d: &D<'_>, start: &str, id: &str) -> Value {
+    d.calls(start).into_iter().find(|a| a["id"] == json!(id)).expect("started")
+}
+
+fn codex_chat(d: &mut D<'_>) -> crate::state::Chat {
+    d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat")
+}
+
 #[gpui::test]
 fn ctrl_n_opens_the_dialog_on_what_the_accounts_settings_say(cx: &mut TestAppContext) {
     let mut d = open(cx);
     assert_eq!(d.name(), None);
     let v = d.new_chat();
     assert_eq!(d.name(), Some("new-chat"));
-    let (folder, account, claude, can) =
-        v.read_with(d.cx, |v, _| (v.folder.clone(), v.account.clone().unwrap(), v.claude.settings.clone(), v.can_create()));
+    let (folder, account, picked, can) =
+        v.read_with(d.cx, |v, _| (v.folder.clone(), v.account.clone().unwrap(), v.claude.picked.clone(), v.can_create()));
     // Where the last chat was made: the folder, and the account.
     assert_eq!(folder, "C:\\work\\parser");
     assert_eq!((account.provider, account.name.as_str()), (Provider::Claude, "work"));
-    assert_eq!((claude.model.as_str(), claude.effort.as_str(), claude.perm.as_str()), ("Opus", "high", "Edits"));
+    // What the files set is shown, and nothing is picked.
+    assert_eq!(picked, super::choice::ClaudeSettings::default());
+    assert_eq!(["model", "effort", "perm"].map(|f| shown(&mut d, &v, f)), [Some("opus".into()), None, Some("acceptEdits".into())]);
     assert!(can, "every answer is in");
     let args = json!({ "accountPath": "C:\\accounts\\anthropic\\work", "folder": "C:\\work\\parser" });
     assert_eq!(d.calls(cmd::CLAUDE_DEFAULTS), vec![args]);
-    assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work", "ask": true })]);
+    assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work" })]);
     // The folder's check, as the start would make it, which says whether it is in git.
     assert_eq!(d.calls(cmd::CHAT_FOLDER_CHECK), vec![json!({ "folder": "C:\\work\\parser", "worktree": false })]);
     // Esc closes it, and nothing was made.
@@ -576,8 +895,11 @@ fn create_makes_the_chat_through_the_one_path_and_remembers_where(cx: &mut TestA
         .expect("a new chat")
         .clone();
     assert_eq!((chat.provider, chat.account.as_str()), (Provider::Claude, "work"));
-    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (Some("Opus"), "high", Some("Edits")));
     assert!(chat.worktree && chat.tools);
+    // Nothing was picked, so nothing is passed, whatever the files set.
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (None, "", None));
+    let started = started(&d, crate::cmd::ENSURE_CLAUDE_SESSION, &chat.id);
+    assert_eq!((&started["model"], &started["effort"], &started["permissionMode"]), (&json!(""), &json!(""), &json!("")));
     assert_eq!(
         state.folders.iter().find(|f| f.path == r"C:\work\parser").and_then(|f| f.start.clone()).map(|s| (s.worktree, s.tools)),
         Some((false, true)),
@@ -706,67 +1028,73 @@ fn create_does_not_write_trust_to_a_replacement_relay(cx: &mut TestAppContext) {
 fn the_effort_follows_the_model_it_is_run_on(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
-    let effort = |v: &Entity<super::NewChat>, d: &mut D<'_>| v.read_with(d.cx, |v, _| v.claude.settings.effort.clone());
-    // A model that takes no effort runs with none.
-    v.update(d.cx, |v, cx| v.pick_claude_model("Haiku", cx));
-    assert_eq!(effort(&v, &mut d), "");
-    // Sonnet starts on the level the settings files keep for it.
-    v.update(d.cx, |v, cx| v.pick_claude_model("Sonnet", cx));
-    assert_eq!(effort(&v, &mut d), "low");
-    // One picked by hand stays through another model, where that takes it.
-    v.update(d.cx, |v, cx| v.pick_effort("high", cx));
-    v.update(d.cx, |v, cx| v.pick_claude_model("Opus", cx));
-    assert_eq!(effort(&v, &mut d), "high");
-    // And moves to what the model takes where it does not: its own default.
-    v.update(d.cx, |v, cx| v.pick_effort("max", cx));
-    v.update(d.cx, |v, cx| v.pick_claude_model("Sonnet", cx));
-    assert_eq!(effort(&v, &mut d), "medium");
+    // An alias has none: which model it is, the CLI says.
+    assert_eq!(shown(&mut d, &v, "effort"), None);
+    // One that runs by its full id shows the level the core gives it.
+    let model = |d: &mut D<'_>, m: Option<&str>| v.update(d.cx, |v, cx| v.pick("model", m, cx));
+    model(&mut d, Some("claude-opus-4-7"));
+    assert_eq!(shown(&mut d, &v, "effort").as_deref(), Some("low"));
+    model(&mut d, Some("claude-sonnet-5-6"));
+    assert_eq!(shown(&mut d, &v, "effort"), None, "not the last model's");
+    // One picked by hand stays through every model, whatever its list says.
+    v.update(d.cx, |v, cx| v.pick("effort", Some("max"), cx));
+    for m in [Some("claude-opus-4-7"), Some("claude-haiku-4-5"), None] {
+        model(&mut d, m);
+        assert_eq!(shown(&mut d, &v, "effort").as_deref(), Some("max"), "{m:?}");
+    }
 }
 
-/// The older models are listed only under "More…", after the main ones,
-/// and the model the files give is the default whichever is picked.
+/// Only what was picked is passed: a level shown because a file or the
+/// model's own default has it is the CLI's to apply.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn older_models_are_under_more_and_the_files_model_is_the_default(cx: &mut TestAppContext) {
+fn an_effort_nobody_chose_is_left_to_the_cli(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
-    let entries = |v: &Entity<super::NewChat>, d: &mut D<'_>| v.read_with(d.cx, |v, _| v.model_entries());
-    let lines = |e: &[super::choice::ModelEntry]| e.iter().map(|e| (e.label.clone(), e.group)).collect::<Vec<_>>();
+    v.update(d.cx, |v, cx| {
+        v.pick("effort", Some("low"), cx);
+        v.pick("effort", None, cx);
+        v.pick("model", Some("claude-opus-4-7"), cx);
+    });
+    assert_eq!(shown(&mut d, &v, "effort").as_deref(), Some("low"), "the account's, for that model");
+    let before = chat_ids(&d.state());
+    d.click("newchat-create");
+    let state = d.state();
+    let chat = state.chats().find(|c| !before.contains(&c.id)).expect("a new chat");
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str()), (Some("claude-opus-4-7"), ""));
+}
+
+/// The first line passes no model, and reads as the files have it; the
+/// older models are listed only under "More…", after the main ones.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn older_models_are_under_more_and_the_files_model_is_first(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    let entries = v.read_with(d.cx, |v, _| v.model_entries());
     let more = Some(super::choice::MORE);
     assert_eq!(
-        lines(&entries(&v, &mut d)),
-        [("Opus · default".to_owned(), None), ("Sonnet".into(), None), ("Haiku".into(), more), ("Opus 4.7".into(), more)]
+        entries.iter().map(|e| (e.label.as_str(), e.value.as_deref(), e.group)).collect::<Vec<_>>(),
+        [
+            ("opus · as set", None, None),
+            ("Opus 5.6", Some("claude-opus-5-6"), None),
+            ("Sonnet 5.6", Some("claude-sonnet-5-6"), None),
+            ("Haiku 4.5", Some("claude-haiku-4-5"), more),
+            ("Opus 4.7", Some("claude-opus-4-7"), more),
+        ]
     );
     d.drive("newchat", "menu model");
     // One heading, over the first older model.
-    assert!(d.drawn("newchat-model-group-2") && !d.drawn("newchat-model-group-3"));
+    assert!(d.drawn("newchat-model-group-3") && !d.drawn("newchat-model-group-4"));
     assert!(!d.drawn("newchat-model-group-0"));
-    // An older model runs by its full id; the default stays the files'.
-    d.click("newchat-model-3");
-    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.model.clone()), "claude-opus-4-7");
-    assert_eq!(entries(&v, &mut d)[0].label, "Opus · default");
-}
-
-/// The model chosen already, picked again, is no change of the person's:
-/// another folder's settings still move it.
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn picking_the_chosen_model_again_changes_nothing(cx: &mut TestAppContext) {
-    let mut d = open(cx);
-    let v = d.new_chat();
+    d.click("newchat-model-4");
+    assert_eq!(v.read_with(d.cx, |v, _| v.claude.picked.model.clone()).as_deref(), Some("claude-opus-4-7"));
+    assert!(d.drawn("newchat-back-model"));
+    // The first line is the way back too.
     d.drive("newchat", "menu model");
     d.click("newchat-model-0");
-    let touched = |v: &Entity<super::NewChat>, d: &mut D<'_>| v.read_with(d.cx, |v, _| v.claude.touched.contains("model"));
-    assert!(!touched(&v, &mut d));
-    assert_eq!(v.read_with(d.cx, |v, _| v.menu), None, "the list closed");
-    d.host.answer(cmd::CLAUDE_DEFAULTS, json!({ "model": { "value": "sonnet", "source": "project" } }));
-    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
-    d.settle();
-    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.model.clone()), "Sonnet");
-    // Another row is a change.
-    d.drive("newchat", "menu model");
-    d.click("newchat-model-0");
-    assert!(touched(&v, &mut d));
+    assert_eq!(v.read_with(d.cx, |v, _| (v.claude.picked.model.clone(), v.menu)), (None, None));
+    assert!(!d.drawn("newchat-back-model"));
 }
 
 /// Enter with the model list open closes the list, as Esc does, and makes
@@ -797,12 +1125,11 @@ fn enter_on_an_open_list_closes_it_and_makes_nothing(cx: &mut TestAppContext) {
     assert_ne!(chat_ids(&d.state()), before);
 }
 
-/// Codex's model is marked as the default where config.toml gives it, the
-/// mark stays on it when another row is picked, and the chat is made on the
-/// one picked.
+/// Codex's models the same way: config.toml's own is what goes with none
+/// picked, and one picked is passed by its slug.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn codexs_default_model_is_marked_and_another_picked_is_made(cx: &mut TestAppContext) {
+fn a_codex_model_is_passed_only_when_picked(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
         let mut defaults = demo::codex_defaults();
         defaults["model"] = json!({ "value": "gpt-6-mini", "source": "account" });
@@ -810,41 +1137,35 @@ fn codexs_default_model_is_marked_and_another_picked_is_made(cx: &mut TestAppCon
     });
     let v = d.new_chat();
     d.drive("newchat", "account 2");
-    let labels = |v: &Entity<super::NewChat>, d: &mut D<'_>| {
-        v.read_with(d.cx, |v, _| v.model_entries().into_iter().map(|e| e.label).collect::<Vec<_>>())
-    };
-    assert_eq!(labels(&v, &mut d), ["GPT-6", "GPT-6 mini · default"]);
+    let labels = v.read_with(d.cx, |v, _| v.model_entries().into_iter().map(|e| e.label).collect::<Vec<_>>());
+    assert_eq!(labels, ["gpt-6-mini · as set", "GPT-6", "GPT-6 mini"]);
     d.drive("newchat", "menu model");
-    d.click("newchat-model-0");
-    assert_eq!(v.read_with(d.cx, |v, _| v.codex.settings.model.clone()).as_deref(), Some("gpt-6"));
-    assert_eq!(labels(&v, &mut d), ["GPT-6", "GPT-6 mini · default"]);
+    d.click("newchat-model-1");
+    // The level config.toml gave is the model's own there, so it moves with it.
+    assert_eq!(shown(&mut d, &v, "effort").as_deref(), Some("medium"));
     d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat");
-    assert_eq!(chat.model.as_deref(), Some("gpt-6"));
+    let chat = codex_chat(&mut d);
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str()), (Some("gpt-6"), ""));
 }
 
-/// Until the files have answered for the account and folder on screen, no
-/// model is said to be the default: what the dialog holds may be another's.
+/// Until the files have answered for the account and folder on screen,
+/// nothing is said to be set: what the dialog holds may be another's.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn no_model_is_the_default_while_the_files_have_not_answered(cx: &mut TestAppContext) {
+fn nothing_is_said_to_be_set_while_the_files_have_not_answered(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| host.defer(cmd::CLAUDE_DEFAULTS));
     let v = d.new_chat();
-    let defaults = |v: &Entity<super::NewChat>, d: &mut D<'_>| {
-        v.read_with(d.cx, |v, _| {
-            v.model_entries().into_iter().filter(|e| e.label.ends_with("· default")).map(|e| e.value).collect::<Vec<_>>()
-        })
-    };
-    assert!(defaults(&v, &mut d).is_empty());
+    assert_eq!((shown(&mut d, &v, "model"), shown(&mut d, &v, "perm")), (None, None));
     assert!(d.host.resolve(cmd::CLAUDE_DEFAULTS, Ok(demo::claude_defaults())));
     d.settle();
-    assert_eq!(defaults(&v, &mut d), ["Opus"]);
+    assert_eq!(shown(&mut d, &v, "model").as_deref(), Some("opus"));
     v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
     d.settle();
-    assert!(defaults(&v, &mut d).is_empty(), "the first folder's default is not this one's");
+    assert_eq!(shown(&mut d, &v, "model"), None, "the first folder's is not this one's");
+    assert!(!v.read_with(d.cx, |v, _| v.can_create()));
     assert!(d.host.resolve(cmd::CLAUDE_DEFAULTS, Ok(json!({ "model": { "value": "sonnet", "source": "project" } }))));
     d.settle();
-    assert_eq!(defaults(&v, &mut d), ["Sonnet"]);
+    assert_eq!((shown(&mut d, &v, "model").as_deref(), shown(&mut d, &v, "perm")), (Some("sonnet"), None));
 }
 
 /// Each level shows the hint the model list gives it as its tooltip, and one
@@ -868,7 +1189,7 @@ fn an_effort_levels_hint_is_its_tooltip(cx: &mut TestAppContext) {
         assert_eq!(d.cx.debug_bounds("tip").is_some(), !shown.is_empty(), "{selector}");
         shown
     };
-    // Opus's levels: low, medium, high, ...; only high has a hint.
+    // Opus's levels, the alias's model by the list: only high has a hint.
     assert_eq!(tip_over(&mut d, "newchat-effort-2"), ["deeper thinking"]);
     assert!(tip_over(&mut d, "newchat-effort-0").is_empty(), "low has none");
     // Codex's, the same way.
@@ -882,240 +1203,142 @@ fn an_effort_levels_hint_is_its_tooltip(cx: &mut TestAppContext) {
 fn what_was_changed_here_survives_another_folder_and_the_boxes_start_afresh(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
-    v.update(d.cx, |v, cx| v.pick_perm("Plan only", cx));
+    v.update(d.cx, |v, cx| v.pick("perm", Some("plan"), cx));
     v.update(d.cx, |v, _| {
         v.worktree = false;
         v.tools = true;
     });
     v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
     d.settle();
-    let (perm, worktree, tools, ready) = v.read_with(d.cx, |v, _| (v.claude.settings.perm.clone(), v.worktree, v.tools, v.can_create()));
-    assert_eq!(perm, "Plan only", "a touched value is the person's");
+    let (perm, worktree, tools, ready) = v.read_with(d.cx, |v, _| (v.claude.picked.perm.clone(), v.worktree, v.tools, v.can_create()));
+    assert_eq!(perm.as_deref(), Some("plan"), "a pick is the person's");
     // A flip made for the first folder was not made for this one.
     assert!(worktree && !tools);
     assert!(ready);
     assert_eq!(d.calls(cmd::CLAUDE_DEFAULTS).last().unwrap()["folder"], json!("C:\\work\\site"));
 }
 
+/// Codex's settings under its own keys: each shown as config.toml has it or
+/// as not set, picked by itself, and passed alone.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_codex_account_opens_on_its_own_settings_and_auto_review_brings_its_sandbox(cx: &mut TestAppContext) {
+fn each_codex_setting_is_picked_and_passed_by_itself(cx: &mut TestAppContext) {
     let mut d = open(cx);
-    d.new_chat();
+    let v = d.new_chat();
     d.drive("newchat", "account 2");
-    let v = match d.dialog() {
-        Some(Dialog::NewChat(v)) => v,
-        _ => unreachable!(),
-    };
-    let s = v.read_with(d.cx, |v, _| v.codex.settings.clone());
-    // The core read the files: Codex's own for both, offered and chosen.
-    assert_eq!(
-        (s.model.as_deref(), s.effort.as_str(), s.approval.as_str(), s.sandbox.as_str()),
-        (Some("gpt-6"), "medium", "codex", "codex")
-    );
-    assert!(d.drawn("newchat-approval-codex") && d.drawn("newchat-sandbox-codex"));
+    let fields = ["model", "effort", "approval", "reviewer", "sandbox"];
+    assert_eq!(fields.map(|f| shown(&mut d, &v, f)), [Some("gpt-6".into()), Some("medium".into()), Some("on-request".into()), None, None]);
     assert_eq!(d.calls(cmd::CODEX_DEFAULTS).len(), 1);
-    // The sandbox it brings is not one to pick.
-    v.update(d.cx, |v, cx| v.pick_sandbox("read-only", cx));
-    v.update(d.cx, |v, cx| v.pick_approval("auto-review", cx));
-    v.update(d.cx, |v, cx| v.pick_sandbox("read-only", cx));
-    assert_eq!(v.read_with(d.cx, |v, _| v.codex.settings.sandbox.clone()), "workspace-write");
+    // The reviewer brings no approval or sandbox with it.
+    d.click("newchat-reviewer-auto_review");
+    assert!(d.drawn("newchat-back-reviewer") && !d.drawn("newchat-back-approval") && !d.drawn("newchat-back-sandbox"));
     d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat");
+    let chat = codex_chat(&mut d);
     assert_eq!(
-        (chat.model.as_deref(), chat.approval.as_deref(), chat.sandbox.as_deref()),
-        (Some("gpt-6"), Some("auto-review"), Some("workspace-write"))
+        (chat.model.as_deref(), chat.effort.as_str(), chat.approval.as_deref(), chat.reviewer.as_deref(), chat.sandbox.as_deref()),
+        (None, "", None, Some("auto_review"), None)
     );
     assert_eq!(chat.perm, None);
+    let started = started(&d, crate::cmd::ENSURE_CODEX_SESSION, &chat.id);
+    assert_eq!(
+        ["model", "approval", "approvalsReviewer", "sandbox", "networkEnabled"].map(|k| started[k].clone()),
+        [json!(null), json!(""), json!("auto_review"), json!(""), json!(false)]
+    );
     assert_eq!(d.calls(cmd::CHAT_FOLDER_CHECK).last(), Some(&json!({ "folder": "C:\\work\\parser", "worktree": false })));
 }
 
-/// A Codex chat made with the modes left alone keeps the core's word for
-/// Codex's own and starts with it, so no flag goes for either: never the
-/// full bypass a config.toml did not ask for.
+/// The network goes with the read-only sandbox picked here alone.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_codex_chat_left_to_codex_starts_on_codexs_own(cx: &mut TestAppContext) {
+fn the_network_goes_with_the_read_only_sandbox(cx: &mut TestAppContext) {
     let mut d = open(cx);
-    d.new_chat();
-    d.drive("newchat", "account 2");
-    d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat");
-    assert_eq!((chat.approval.as_deref(), chat.sandbox.as_deref()), (Some("codex"), Some("codex")));
-    let started = d.calls(crate::cmd::ENSURE_CODEX_SESSION).into_iter().find(|a| a["id"] == json!(chat.id)).expect("started");
-    assert!(chat.default_mode);
-    assert_eq!((&started["approval"], &started["sandbox"]), (&json!(""), &json!("")));
-}
-
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn new_chat_preselects_lunas_modes_and_keeps_an_explicit_pick(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| {
-        host.answer(cmd::CLAUDE_DEFAULTS, demo::claude_luna_defaults());
-        host.answer(cmd::CODEX_DEFAULTS, demo::codex_luna_defaults());
-    });
-    let v = d.new_chat();
-    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.perm.clone()), "Auto");
-    d.click("newchat-perm-Auto");
-    assert!(d.drawn("newchat-back-perm"), "picking the preselection is still explicit");
-    d.click("newchat-back-perm");
-    assert!(!d.drawn("newchat-back-perm"));
-    d.drive("newchat", "account 2");
-    let (approval, sandbox) = v.read_with(d.cx, |v, _| (v.codex.settings.approval.clone(), v.codex.settings.sandbox.clone()));
-    assert_eq!((approval.as_str(), sandbox.as_str()), ("auto-review", "workspace-write"));
-    d.click("newchat-approval-never");
-    let (approval, sandbox) = v.read_with(d.cx, |v, _| (v.codex.settings.approval.clone(), v.codex.settings.sandbox.clone()));
-    assert_eq!((approval.as_str(), sandbox.as_str()), ("never", "codex"));
-    d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat");
-    assert!(!chat.default_mode);
-    let started = d.calls(crate::cmd::ENSURE_CODEX_SESSION).into_iter().find(|a| a["id"] == json!(chat.id)).expect("started");
-    assert_eq!((&started["approval"], &started["sandbox"]), (&json!("never"), &json!("codex")));
-}
-
-#[gpui::test]
-fn a_sandbox_pick_wins_over_a_late_auto_review_default(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.defer(cmd::CODEX_DEFAULTS));
     let v = d.new_chat();
     d.drive("newchat", "account 2");
-    v.update(d.cx, |v, cx| v.pick_sandbox("read-only", cx));
-    assert!(d.host.resolve(cmd::CODEX_DEFAULTS, Ok(demo::codex_luna_defaults())));
+    assert!(!d.drawn("newchat-network"));
+    v.update(d.cx, |v, cx| v.pick_network(true, cx));
+    assert!(!v.read_with(d.cx, |v, _| v.codex.picked.network));
+    d.click("newchat-sandbox-read-only");
+    d.click("newchat-network");
+    assert!(v.read_with(d.cx, |v, _| v.codex.picked.network));
+    for other in ["newchat-sandbox-workspace-write", "newchat-back-sandbox"] {
+        d.click(other);
+        assert!(!d.drawn("newchat-network"));
+        d.click("newchat-sandbox-read-only");
+        assert!(!v.read_with(d.cx, |v, _| v.codex.picked.network), "after {other}");
+        d.click("newchat-network");
+    }
+    d.click("newchat-create");
+    let chat = codex_chat(&mut d);
+    assert_eq!((chat.sandbox.as_deref(), chat.network), (Some("read-only"), true));
+    let started = started(&d, crate::cmd::ENSURE_CODEX_SESSION, &chat.id);
+    assert_eq!((&started["sandbox"], &started["networkEnabled"]), (&json!("read-only"), &json!(true)));
+}
+
+/// Where no file sets a mode, none is shown chosen and none passed, on
+/// either CLI; picking the value a file gives is a pick all the same.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_mode_no_file_sets_is_shown_as_not_set(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_DEFAULTS, demo::nothing_set(Provider::Claude)));
+    let v = d.new_chat();
+    assert_eq!(shown(&mut d, &v, "perm"), None);
+    assert_eq!(v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone()), super::choice::NOT_SET);
+    d.host.answer(cmd::CLAUDE_DEFAULTS, demo::claude_defaults());
+    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
     d.settle();
-    let (approval, sandbox) = v.read_with(d.cx, |v, _| (v.codex.settings.approval.clone(), v.codex.settings.sandbox.clone()));
-    assert_eq!((approval.as_str(), sandbox.as_str()), ("codex", "read-only"));
-}
-
-/// Where the core could not read the files it says so, and the dialog opens
-/// on its safe choice under that name, never on "closed".
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn a_config_luna_cannot_read_opens_on_the_safe_choice_said_as_such(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| {
-        host.answer(
-            cmd::CODEX_DEFAULTS,
-            json!({ "approval": { "value": "on-request", "source": "closed" }, "sandbox": { "value": "read-only", "source": "closed" } }),
-        )
-    });
-    d.new_chat();
-    d.drive("newchat", "account 2");
-    let v = match d.dialog() {
-        Some(Dialog::NewChat(v)) => v,
-        _ => unreachable!(),
-    };
-    let (s, from) = v.read_with(d.cx, |v, _| (v.codex.settings.clone(), v.codex.origins.clone()));
-    assert_eq!((s.approval.as_str(), s.sandbox.as_str()), ("on-request", "read-only"));
-    assert!(from["approval"].contains("safe choice") && !from["approval"].starts_with("closed"), "{}", from["approval"]);
-}
-
-/// Leaving `auto-review` gives back the sandbox it took: the files' one,
-/// untouched, or the one picked by hand before it.
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn leaving_auto_review_gives_the_sandbox_back(cx: &mut TestAppContext) {
-    let mut d = open(cx);
-    d.new_chat();
-    d.drive("newchat", "account 2");
-    let v = match d.dialog() {
-        Some(Dialog::NewChat(v)) => v,
-        _ => unreachable!(),
-    };
-    let modes = |d: &mut D<'_>| v.read_with(d.cx, |v, _| (v.codex.settings.sandbox.clone(), v.codex.touched.contains("sandbox")));
-    v.update(d.cx, |v, cx| v.pick_approval("auto-review", cx));
-    assert_eq!(modes(&mut d), ("workspace-write".to_owned(), true));
-    v.update(d.cx, |v, cx| v.pick_approval("on-request", cx));
-    assert_eq!(modes(&mut d), ("codex".to_owned(), false), "only the approval was changed");
-    // One picked by hand comes back as picked, and stays the person's.
-    v.update(d.cx, |v, cx| v.pick_sandbox("read-only", cx));
-    v.update(d.cx, |v, cx| v.pick_approval("auto-review", cx));
-    v.update(d.cx, |v, cx| v.pick_approval("never", cx));
-    assert_eq!(modes(&mut d), ("read-only".to_owned(), true));
-    // Out of auto-review and back to the start: Create passes no sandbox flag.
-    v.update(d.cx, |v, cx| v.pick_sandbox("codex", cx));
-    v.update(d.cx, |v, cx| v.pick_approval("auto-review", cx));
-    v.update(d.cx, |v, cx| v.pick_approval("codex", cx));
+    assert_eq!(shown(&mut d, &v, "perm").as_deref(), Some("acceptEdits"));
+    d.click("newchat-perm-acceptEdits");
+    assert!(d.drawn("newchat-back-perm"));
+    let before = chat_ids(&d.state());
     d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat");
-    assert_eq!((chat.approval.as_deref(), chat.sandbox.as_deref()), (Some("codex"), Some("codex")));
+    let chat = d.state().chats().find(|c| !before.contains(&c.id)).cloned().expect("a new chat");
+    assert_eq!(chat.perm.as_deref(), Some("acceptEdits"));
+    assert_eq!(started(&d, crate::cmd::ENSURE_CLAUDE_SESSION, &chat.id)["permissionMode"], "acceptEdits");
 }
 
-/// A Codex chat started again in a core that replaced the last one passes
-/// the modes it saved, Codex's own still no flag.
+/// A file Luna cannot read is said, nothing it might set is made up, and the
+/// chat can be made: it goes by that file as its CLI reads it.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_codex_chat_started_again_in_another_core_keeps_codexs_own(cx: &mut TestAppContext) {
+fn a_config_luna_cannot_read_is_said_and_nothing_passed_for_it(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| {
-        let mut attached = crate::demo::attached("", 1);
-        attached["permission"] = json!({ "modeFrom": "cli", "approval": "codex", "sandbox": "codex" });
-        host.answer(crate::cmd::ENSURE_CODEX_SESSION, attached);
+        let mut defaults = demo::nothing_set(Provider::Codex);
+        defaults["unread"] = json!("C:\\accounts\\openai\\personal\\config.toml");
+        host.answer(cmd::CODEX_DEFAULTS, defaults);
+        host.fail(cmd::CLAUDE_DEFAULTS, Some("no answer"));
     });
-    d.new_chat();
+    let v = d.new_chat();
+    assert!(d.drawn("newchat-unread"), "no answer at all is said the same way");
+    assert!(v.read_with(d.cx, |v, _| v.can_create()));
     d.drive("newchat", "account 2");
+    assert!(d.drawn("newchat-unread"));
+    assert_eq!((shown(&mut d, &v, "approval"), shown(&mut d, &v, "sandbox")), (None, None));
+    let model = v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone());
+    assert_eq!(model, super::choice::NOT_KNOWN, "the file may set it");
     d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().expect("a Codex chat");
-    let starts =
-        |d: &D<'_>| d.calls(crate::cmd::ENSURE_CODEX_SESSION).into_iter().filter(|a| a["id"] == json!(chat.id)).collect::<Vec<_>>();
-    let before = starts(&d).len();
-    assert!(before >= 1);
-    let core = crate::dto::Core { pid: 5151, ..crate::demo::core() };
-    let up = CoreState { state: LinkState::Up, core: Some(core), error: None, revision: 3 };
-    assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(up).unwrap()));
-    d.settle();
-    let again = starts(&d);
-    assert!(again.len() > before, "started over in the new core");
-    let last = again.last().unwrap();
-    assert_eq!((&last["approval"], &last["sandbox"], &last["modeFrom"]), (&json!("codex"), &json!("codex"), &json!("cli")));
+    let chat = codex_chat(&mut d);
+    assert_eq!((chat.approval, chat.sandbox), (None, None));
 }
 
+/// A chat's picks, its trust choice and its session survive a reload, and a
+/// setting left to the CLI stays so.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_claude_chat_saves_the_cli_owned_mode(cx: &mut TestAppContext) {
-    use crate::dto::CLAUDE_OWN_MODE;
-    use crate::host::cmd as host_cmd;
-
-    let mut d = open_as(cx, |host| {
-        host.answer(cmd::CLAUDE_DEFAULTS, json!({ "permissionMode": { "value": "dontAsk", "source": "account" } }));
-        let mut attached = crate::demo::attached("", 1);
-        attached["permission"] = json!({ "modeFrom": "cli", "permissionMode": CLAUDE_OWN_MODE });
-        host.answer(host_cmd::ENSURE_CLAUDE_SESSION, attached);
-    });
-    let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.claude.origins["perm"].clone()), super::choice::CLAUDE_OWN_LABEL);
-    d.click("newchat-create");
-    let chat = d.state().chats().find(|c| c.provider == Provider::Claude && c.name.starts_with("chat ")).cloned().unwrap();
-    assert!(!chat.default_mode);
-    assert_eq!(chat.perm, None);
-    let restart = crate::workspace::spec(&chat, r"C:\work\parser", r"C:\acc\anthropic\one");
-    assert_eq!(restart.args["permissionMode"], CLAUDE_OWN_MODE);
-    assert_eq!(restart.args["modeFrom"], "cli");
-}
-
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn a_default_chat_saves_the_first_start_mode_for_resume_after_reload(cx: &mut TestAppContext) {
+fn a_chats_settings_are_the_same_after_a_reload(cx: &mut TestAppContext) {
     use crate::host::cmd as host_cmd;
 
     let project = json!({ "key": r"C:\work", "canonicalPath": r"C:\work", "fileId": "volume:directory" });
     let (id, text) = {
-        let mut d = open_as(cx, |host| {
-            host.answer(cmd::CODEX_DEFAULTS, demo::codex_luna_defaults());
-            host.answer(cmd::CODEX_FOLDER_TRUSTED, json!({ "trusted": false, "project": project }));
-            let mut attached = crate::demo::attached("", 1);
-            // The account changed after the dialog opened, before the first
-            // start. Save the core's narrower choice, not the preview.
-            attached["permission"] = json!({ "modeFrom": "closed", "approval": "on-request", "sandbox": "read-only" });
-            host.answer(host_cmd::ENSURE_CODEX_SESSION, attached);
-        });
+        let mut d = open_as(cx, |host| host.answer(cmd::CODEX_FOLDER_TRUSTED, json!({ "trusted": false, "project": project })));
         d.new_chat();
         d.drive("newchat", "account 2");
         assert!(d.drawn("newchat-trust"));
         d.click("newchat-trust");
+        d.click("newchat-sandbox-read-only");
         d.click("newchat-create");
-        let chat = d.state().chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).cloned().unwrap();
-        assert!(!chat.default_mode);
-        assert_eq!(chat.sandbox.as_deref(), Some("read-only"));
+        let chat = codex_chat(&mut d);
         assert_eq!(serde_json::to_value(&chat.codex_trust).unwrap(), project);
-        let start = d.calls(host_cmd::ENSURE_CODEX_SESSION).into_iter().find(|a| a["id"] == chat.id).expect("the new chat starts");
-        assert_eq!(start["trustFolder"], project);
+        assert_eq!(started(&d, host_cmd::ENSURE_CODEX_SESSION, &chat.id)["trustFolder"], project);
         assert!(d.calls(cmd::CLAUDE_TRUST_FOLDER).is_empty());
         assert!(d.calls("codex_trust_folder").is_empty());
         let saved = d.host.sends_of(host_cmd::SAVE_WINDOW_STATE);
@@ -1125,16 +1348,10 @@ fn a_default_chat_saves_the_first_start_mode_for_resume_after_reload(cx: &mut Te
     let (mut state, _) = WindowState::read(&text).expect("saved window state");
     let sid = "019a0000-0000-7000-8000-00000000abed";
     state.find_mut(&id).unwrap().session_id = Some(sid.into());
-    let d = open_as(cx, |host| {
-        host.answer(host_cmd::WINDOW_STATE, crate::demo::kept(&state));
-        host.answer(cmd::CODEX_DEFAULTS, demo::codex_defaults());
-    });
-    let resumed = d.calls(host_cmd::ENSURE_CODEX_SESSION).into_iter().find(|a| a["id"] == id).expect("the reloaded chat resumes");
-    assert_eq!(resumed["resume"], sid);
-    assert_eq!(resumed["trustFolder"], project);
-    assert_eq!(resumed["modeFrom"], "closed");
-    assert_eq!(resumed["approval"], "on-request");
-    assert_eq!(resumed["sandbox"], "read-only");
+    let d = open_as(cx, |host| host.answer(host_cmd::WINDOW_STATE, crate::demo::kept(&state)));
+    let resumed = started(&d, host_cmd::ENSURE_CODEX_SESSION, &id);
+    assert_eq!((&resumed["resume"], &resumed["trustFolder"]), (&json!(sid), &project));
+    assert_eq!((&resumed["approval"], &resumed["sandbox"]), (&json!(""), &json!("read-only")));
 }
 
 #[cfg(debug_assertions)]
@@ -1158,6 +1375,61 @@ fn a_refreshed_codex_trust_lookup_cannot_move_an_existing_tick(cx: &mut TestAppC
     let state = d.state();
     let chat = state.chats().find(|c| c.provider == Provider::Codex && c.name.starts_with("chat ")).unwrap();
     assert!(chat.codex_trust.is_none(), "consent was for the earlier project");
+}
+
+/// What the project's config.toml sets is in force once its trust is ticked:
+/// each tick and untick asks again, on This PC as in Docker, and Create waits
+/// for the answer.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_codex_trust_tick_shows_what_the_chat_would_run_with(cx: &mut TestAppContext) {
+    let project = json!({ "key": r"C:\work\parser", "canonicalPath": r"C:\work\parser", "fileId": null });
+    let of_project = |args: &Value| {
+        let mut defaults = demo::codex_defaults();
+        if args["trustFolder"].is_object() {
+            defaults["approval"] = json!({ "value": "never", "source": "project" });
+            defaults["sandbox"] = json!({ "value": "danger-full-access", "source": "project" });
+        }
+        defaults
+    };
+    let mut d = open_as(cx, |host| {
+        host.answer(cmd::CODEX_FOLDER_TRUSTED, json!({ "trusted": false, "project": project }));
+        host.respond(cmd::CODEX_DEFAULTS, of_project);
+    });
+    let v = d.new_chat();
+    d.drive("newchat", "account 2");
+    let modes = |d: &mut D<'_>| (shown(d, &v, "approval"), shown(d, &v, "sandbox"));
+    let own = (Some("on-request".to_owned()), None);
+    let trusted = (Some("never".to_owned()), Some("danger-full-access".to_owned()));
+    let from = |d: &mut D<'_>| v.read_with(d.cx, |v, _| v.codex.said.approval.clone().map(|s| s.source));
+    assert_eq!(modes(&mut d), own);
+    for (ticked, want, source) in [(true, &trusted, "project"), (false, &own, "account"), (true, &trusted, "project")] {
+        d.click("newchat-trust");
+        assert_eq!(&modes(&mut d), want, "ticked: {ticked}");
+        assert_eq!(from(&mut d).as_deref(), Some(source));
+        let last = d.calls(cmd::CODEX_DEFAULTS).last().unwrap().clone();
+        assert_eq!(last.get("trustFolder"), ticked.then_some(&project));
+        assert!(v.read_with(d.cx, |v, _| v.can_create()));
+    }
+    // Another folder, and back: ticked still, and read so again.
+    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
+    d.settle();
+    assert_eq!(modes(&mut d), own, "the tick was for the other folder");
+    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\parser", cx));
+    d.settle();
+    assert_eq!(modes(&mut d), trusted);
+    assert!(v.read_with(d.cx, |v, _| v.can_create()));
+    // Nothing is shown, and no chat made, on the answer from before a tick.
+    d.host.defer(cmd::CODEX_DEFAULTS);
+    d.click("newchat-trust");
+    assert_eq!(modes(&mut d), (None, None));
+    assert!(!v.read_with(d.cx, |v, _| v.can_create()));
+    d.click("newchat-trust");
+    assert!(d.host.resolve_newest(cmd::CODEX_DEFAULTS, Ok(of_project(&json!({ "trustFolder": project })))));
+    d.settle();
+    assert!(d.host.resolve(cmd::CODEX_DEFAULTS, Ok(of_project(&json!({})))), "the untick's, late");
+    d.settle();
+    assert_eq!(modes(&mut d), trusted);
 }
 
 /// A folder is one folder by any spelling of its path the system folds
@@ -1199,9 +1471,9 @@ fn a_folder_is_one_folder_by_any_spelling(cx: &mut TestAppContext) {
     assert!(!d.state().folders.iter().any(|f| crate::state::same_path(&f.path, r"C:\work\fresh")));
 }
 
-/// The quick chat takes Codex's own as the dialog does.
+/// The quick chat passes nothing, and has no need to ask what is set.
 #[gpui::test]
-fn a_quick_codex_chat_starts_on_codexs_own(cx: &mut TestAppContext) {
+fn a_quick_chat_passes_no_setting(cx: &mut TestAppContext) {
     let mut d = open(cx);
     d.models.workspace.update(d.cx, |w, _| {
         w.state.new_chat.last_account = Some(crate::state::AccountRef { provider: Provider::Codex, name: "personal".into() });
@@ -1213,7 +1485,70 @@ fn a_quick_codex_chat_starts_on_codexs_own(cx: &mut TestAppContext) {
     let state = d.state();
     let chat = state.chats().find(|c| !before.contains(&c.id)).expect("a quick chat").clone();
     assert_eq!(chat.provider, Provider::Codex);
-    assert_eq!((chat.approval.as_deref(), chat.sandbox.as_deref()), (Some("codex"), Some("codex")));
+    assert_eq!((chat.model, chat.effort.as_str(), chat.approval, chat.reviewer, chat.sandbox), (None, "", None, None, None));
+    assert!(d.calls(cmd::CODEX_DEFAULTS).is_empty());
+}
+
+#[gpui::test]
+fn a_guest_without_a_codex_sandbox_opens_the_dialog_before_quick_chat_creates_anything(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.answer(
+            crate::cmd::LIST_ACCOUNTS,
+            json!([
+                {"provider":"codex","name":"personal","path":"/home/agent/.luna/accounts/openai/personal"}
+            ]),
+        );
+        let mut defaults = demo::codex_defaults();
+        defaults["ownSandbox"] = json!("sandboxed");
+        host.answer(cmd::CODEX_DEFAULTS, defaults);
+    });
+    d.models.workspace.update(d.cx, |w, cx| {
+        w.state.peek = Some(crate::state::Peek::Chat("c-codex".into()));
+        let folder = w.state.folder_of("c-codex").expect("the focused Codex chat's folder").path.clone();
+        w.keep_start(&folder, crate::state::FolderStart { worktree: true, tools: true }, cx);
+    });
+    let before = chat_ids(&d.state());
+    core_up_as(&mut d, crate::dto::Core { codex_sandbox_available: Some(false), ..crate::demo::core() }, 2);
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(chat_ids(&d.state()), before);
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("Quick Chat needs the sandbox choices") };
+    v.update(d.cx, |v, cx| {
+        assert!(v.worktree, "keep the saved worktree option");
+        assert!(v.tools, "keep the saved tools option");
+        assert!(!v.can_create(), "Codex's own is known to be sandboxed");
+        v.pick("sandbox", Some("read-only"), cx);
+        assert_eq!(v.codex.picked.sandbox, None);
+        v.pick("sandbox", Some("danger-full-access"), cx);
+        assert!(v.can_create());
+        v.pick("reviewer", Some("auto_review"), cx);
+        assert!(v.can_create(), "who answers says nothing of the sandbox");
+    });
+}
+
+#[gpui::test]
+fn an_unknown_guest_probe_keeps_the_codex_sandbox_choices_enabled(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.answer(
+            crate::cmd::LIST_ACCOUNTS,
+            json!([
+                {"provider":"codex","name":"personal","path":"/home/agent/.luna/accounts/openai/personal"}
+            ]),
+        );
+        let mut defaults = demo::codex_defaults();
+        defaults["ownSandbox"] = json!("sandboxed");
+        host.answer(cmd::CODEX_DEFAULTS, defaults);
+    });
+    d.drive("dialog", "new-chat ~/projects");
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("New chat needs the sandbox choices") };
+    v.update(d.cx, |v, cx| {
+        assert!(v.can_create());
+        v.pick("sandbox", Some("read-only"), cx);
+        assert_eq!(v.codex.picked.sandbox.as_deref(), Some("read-only"));
+        assert!(v.can_create());
+    });
 }
 
 /// "back to …" under a control changed here puts back what the files said.
@@ -1223,18 +1558,19 @@ fn a_changed_control_offers_the_way_back(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
     assert!(!d.drawn("newchat-back-perm"));
-    d.click("newchat-perm-Plan only");
+    d.click("newchat-perm-plan");
     assert!(d.drawn("newchat-back-perm"));
     d.click("newchat-back-perm");
-    let (perm, touched) = v.read_with(d.cx, |v, _| (v.claude.settings.perm.clone(), v.claude.touched.contains("perm")));
-    assert_eq!((perm.as_str(), touched), ("Edits", false));
+    assert_eq!(v.read_with(d.cx, |v, _| v.claude.picked.perm.clone()), None);
+    assert_eq!(shown(&mut d, &v, "perm").as_deref(), Some("acceptEdits"));
     assert!(!d.drawn("newchat-back-perm"));
-    // The Codex modes go back together, as auto-review moved both.
+    // Codex's go back each by itself.
     d.drive("newchat", "account 2");
-    d.click("newchat-approval-auto-review");
+    d.click("newchat-approval-never");
+    d.click("newchat-sandbox-workspace-write");
     d.click("newchat-back-approval");
-    let s = v.read_with(d.cx, |v, _| v.codex.settings.clone());
-    assert_eq!((s.approval.as_str(), s.sandbox.as_str()), ("codex", "codex"));
+    let s = v.read_with(d.cx, |v, _| v.codex.picked.clone());
+    assert_eq!((s.approval, s.sandbox.as_deref()), (None, Some("workspace-write")));
 }
 
 /// The boxes flipped: "back to …" undoes it, "keep for this folder" makes it
@@ -1294,7 +1630,7 @@ fn no_chat_is_made_before_the_chat_list_comes(cx: &mut TestAppContext) {
     assert!(!can);
     assert_eq!(wait.as_deref(), Some("Loading chats..."));
     // The one path refuses too, before anything is asked or written.
-    let (account, settings) = v.read_with(d.cx, |v, _| (v.account.clone().unwrap(), v.claude.settings.clone()));
+    let (account, settings) = v.read_with(d.cx, |v, _| (v.account.clone().unwrap(), v.claude.picked.clone()));
     let make = super::create::Make::new("C:\\work\\parser", account, super::choice::Settings::Claude(settings));
     let made = Rc::new(RefCell::new(None));
     let (models, out) = (d.models.clone(), made.clone());
@@ -1318,9 +1654,98 @@ fn no_chat_is_made_before_the_chat_list_comes(cx: &mut TestAppContext) {
     assert!(v.read_with(d.cx, |v, _| v.can_create()));
 }
 
+fn folder_catalog(paths: &[&str], last: Option<&str>) -> WindowState {
+    let mut state = WindowState::default();
+    for (i, path) in paths.iter().enumerate() {
+        state.folders.push(crate::state::Folder {
+            id: format!("f-{i}"),
+            path: (*path).into(),
+            open: true,
+            chats: Vec::new(),
+            picked: true,
+            start: None,
+        });
+    }
+    state.new_chat.last_folder = last.map(str::to_owned);
+    state
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn new_and_quick_chat_require_a_folder_choice_on_both_targets(cx: &mut TestAppContext) {
+    for paths in [crate::SessionPaths::ThisPc, crate::SessionPaths::GuestLinux(1)] {
+        for listed in [&[][..], &["/work/one", "/work/two"][..], &["/work/only"][..]] {
+            let mut d = open_as(cx, |host| {
+                host.session_paths_as(paths);
+                host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(listed, None)));
+            });
+            let dialog = d.new_chat();
+            if let [only] = listed {
+                assert!(dialog.read_with(d.cx, |v, _| v.folder == *only && v.can_create()));
+                assert!(d.drawn("newchat-folder-0"));
+                d.escape();
+                d.cx.dispatch_action(crate::keys::QuickChat);
+                d.settle();
+                assert_eq!(d.name(), None);
+                let state = d.state();
+                let chat = state.chats().next().expect("quick chat");
+                assert_eq!(state.folder_of(&chat.id).unwrap().path, *only);
+            } else {
+                assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+                assert!(d.drawn("newchat-choose-folder"));
+                assert!(!d.drawn("newchat-trust") && !d.drawn("newchat-worktree") && !d.drawn("newchat-tools"));
+                d.drive("newchat", "create");
+                assert_eq!(d.name(), Some("new-chat"));
+                d.escape();
+                d.cx.dispatch_action(crate::keys::QuickChat);
+                d.settle();
+                let Some(Dialog::NewChat(quick)) = d.dialog() else { panic!("no folder choice in quick chat") };
+                assert!(quick.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+                assert!(d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
+                assert!(d.state().chats().next().is_none());
+            }
+            d.cx.update(|window, _| window.remove_window());
+            d.settle();
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_last_folder_is_shown_even_if_missing_from_the_catalog_and_can_be_forgotten(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&["/work/other"], Some("/work/last"))));
+    });
+    let dialog = d.new_chat();
+    assert!(dialog.read_with(d.cx, |v, _| v.folder == "/work/last" && v.can_create()));
+    assert!(d.drawn("newchat-folder-1"));
+    d.click("newchat-folder-0-x");
+    assert!(dialog.read_with(d.cx, |v, _| v.folder.is_empty() && !v.can_create()));
+    assert!(!d.drawn("newchat-folder-1"));
+    assert!(d.state().new_chat.last_folder.is_none());
+    d.escape();
+    let next = d.new_chat();
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/other");
+}
+
+#[gpui::test]
+fn a_late_folder_list_with_multiple_choices_leaves_the_folder_blank(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.defer(crate::cmd::WINDOW_STATE));
+    let dialog = d.new_chat();
+    let state = folder_catalog(&["/work/one", "/work/two"], None);
+    assert!(d.host.resolve(crate::cmd::WINDOW_STATE, Ok(crate::demo::kept(&state))));
+    d.settle();
+    assert!(dialog.read_with(d.cx, |v, _| v.list_wait.is_none() && v.folder.is_empty() && !v.can_create()));
+    assert!(d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
+}
+
 #[gpui::test]
 fn the_quick_chat_is_made_at_once_in_the_folder_and_account_on_screen(cx: &mut TestAppContext) {
     let mut d = open(cx);
+    d.models.workspace.update(d.cx, |w, _| {
+        w.state.new_chat.last_folder = Some("C:\\work\\site".into());
+        w.state.new_chat.last_account = Some(crate::state::AccountRef { provider: Provider::Codex, name: "personal".into() });
+    });
     let before = chat_ids(&d.state());
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -1328,12 +1753,36 @@ fn the_quick_chat_is_made_at_once_in_the_folder_and_account_on_screen(cx: &mut T
     let state = d.state();
     assert_eq!(state.chats().count(), before.len() + 1);
     let chat = state.chats().find(|c| !before.contains(&c.id)).unwrap().clone();
-    // The chat on screen is c-parser: its folder and account, the files' settings.
+    // The chat on screen is c-parser: its folder and account, and no setting.
     assert_eq!((state.folder_of(&chat.id).map(|f| f.path.as_str()), chat.account.as_str()), (Some("C:\\work\\parser"), "work"));
-    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (Some("Opus"), "high", Some("Edits")));
-    // Asked as the dialog asks, through the same path.
-    assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work", "ask": false })]);
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (None, "", None));
+    // Made through the same path as the dialog's, waiting on no CLI.
+    assert!(d.calls(cmd::CLAUDE_MODELS).is_empty());
     assert!(!d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
+}
+
+#[gpui::test]
+fn quick_chat_uses_target_history_as_a_pair_when_the_screen_folder_is_gone(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.respond(cmd::CHAT_FOLDER_CHECK, |args| {
+            if args["folder"] == "C:\\work\\parser" {
+                json!({ "refusal": "The folder does not exist.", "unavailable": true })
+            } else {
+                json!({ "inGit": false })
+            }
+        });
+    });
+    d.models.workspace.update(d.cx, |w, _| {
+        w.state.new_chat.last_folder = Some("C:\\work\\site".into());
+        w.state.new_chat.last_account = Some(crate::state::AccountRef { provider: Provider::Codex, name: "personal".into() });
+    });
+    let before = chat_ids(&d.state());
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(d.name(), None);
+    let state = d.state();
+    let chat = state.chats().find(|c| !before.contains(&c.id)).expect("a quick chat");
+    assert_eq!((state.folder_of(&chat.id).unwrap().path.as_str(), chat.account.as_str()), ("C:\\work\\site", "personal"));
 }
 
 /// The quick chat made with the saved worktree start on, in a folder whose check says `in_git`.
@@ -1568,7 +2017,7 @@ fn a_list_from_0_20_0_moves_its_codex_bypass_on_load(cx: &mut TestAppContext) {
         host.answer(crate::cmd::WINDOW_STATE, kept);
     });
     let c = d.models.workspace.read_with(d.cx, |w, _| w.state.find("c-codex").cloned().unwrap());
-    assert_eq!((c.approval.as_deref(), c.sandbox.as_deref()), (Some("codex"), Some("codex")));
+    assert_eq!((c.approval.as_deref(), c.sandbox.as_deref()), (None, None));
     let saved = d.host.sends_of(crate::cmd::SAVE_WINDOW_STATE);
     let last = saved.last().expect("the list is written");
     let text: Value = serde_json::from_str(last["text"].as_str().unwrap()).unwrap();
@@ -1783,7 +2232,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.cx.update(|window, cx| crate::focus_target(models.clone(), Some("c-parser"), window, cx));
     d.settle();
     let dialog = d.new_chat();
-    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert_eq!(dialog.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
     d.escape();
     d.cx.dispatch_action(crate::keys::QuickChat);
     d.settle();
@@ -1798,7 +2247,7 @@ fn quick_chat_uses_the_focused_copy_of_a_colliding_id_and_remembers_its_target(c
     d.settle();
     assert!(d.state().home_chat().is_none());
     let next = d.new_chat();
-    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/home/agent/projects");
+    assert_eq!(next.read_with(d.cx, |v, _| v.folder.clone()), "/work/site");
     d.escape();
     d.cx.update(|window, cx| crate::focus_target(d.models.clone(), Some("c-parser"), window, cx));
     d.settle();
@@ -1814,14 +2263,14 @@ fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip
     guest.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
     let first = d.new_chat();
     d.drive("newchat", "trust");
-    d.drive("newchat", "model Haiku");
-    assert!(first.read_with(d.cx, |v, _| !v.claude.touched.is_empty()));
+    d.drive("newchat", "model claude-haiku-4-5");
+    assert!(first.read_with(d.cx, |v, _| v.claude.picked.model.is_some()));
     d.click("newchat-target-1");
     let Some(Dialog::NewChat(second)) = d.dialog() else { panic!() };
     assert_ne!(first, second);
     assert!(!first.read_with(d.cx, |v, _| v.can_create()));
-    assert!(second.read_with(d.cx, |v, _| v.folder == "/home/agent/projects"
-        && v.claude.touched.is_empty()
+    assert!(second.read_with(d.cx, |v, _| v.folder == "/work/site"
+        && v.claude.picked.model.is_none()
         && v.account.as_ref().unwrap().path == "/accounts/work"));
     guest.defer(cmd::CODEX_FOLDER_TRUSTED);
     d.drive("newchat", "account 2");
@@ -1831,7 +2280,7 @@ fn changing_target_discards_consent_models_and_late_answers_even_on_a_round_trip
     assert!(guest.resolve(cmd::CODEX_FOLDER_TRUSTED, Ok(json!({"trusted":true,"project":null}))));
     d.settle();
     assert!(
-        back.read_with(d.cx, |v, _| v.claude.touched.is_empty() && v.account.as_ref().unwrap().path == "C:\\accounts\\anthropic\\work")
+        back.read_with(d.cx, |v, _| v.claude.picked.model.is_none() && v.account.as_ref().unwrap().path == "C:\\accounts\\anthropic\\work")
     );
     d.drive("newchat", "create");
     assert_eq!(d.name(), None);
@@ -1850,24 +2299,45 @@ fn stopped_target(d: &mut D<'_>) -> (Arc<FakeHost>, Models, Value) {
 }
 
 #[gpui::test]
-fn rebuilding_for_the_same_target_preserves_only_its_opening_folder(cx: &mut TestAppContext) {
+fn rebuilding_for_the_same_target_preserves_its_opening_folder(cx: &mut TestAppContext) {
     use crate::Host;
     let mut d = open(cx);
     let (guest, models) = chat_target(&mut d, false);
     d.cx.update(|window, cx| super::new_chat_for(models, Some("/work/explicit".into()), window, cx));
     d.settle();
-    d.drive("newchat", "model Haiku");
+    d.drive("newchat", "model claude-haiku-4-5");
     let Some(Dialog::NewChat(first)) = d.dialog() else { panic!() };
-    assert!(first.read_with(d.cx, |v, _| !v.claude.touched.is_empty()));
+    assert!(first.read_with(d.cx, |v, _| v.claude.picked.model.is_some()));
     guest.reconnect(2);
     d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
     d.settle();
     let Some(Dialog::NewChat(rebuilt)) = d.dialog() else { panic!() };
     assert_ne!(rebuilt, first);
-    assert!(rebuilt.read_with(d.cx, |v, _| v.folder == "/work/explicit" && v.claude.touched.is_empty()));
+    assert!(rebuilt.read_with(d.cx, |v, _| v.folder == "/work/explicit" && v.claude.picked.model.is_none()));
     d.drive("newchat", "target This PC");
     let Some(Dialog::NewChat(native)) = d.dialog() else { panic!() };
     assert_eq!(native.read_with(d.cx, |v, _| v.folder.clone()), "C:\\work\\parser");
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_clicked_folder_survives_reconnect_and_is_where_the_guest_browser_opens(cx: &mut TestAppContext) {
+    use crate::{Host, cmd::FOLDER_CHILDREN};
+    let mut d = open(cx);
+    let (guest, models) = chat_target(&mut d, false);
+    d.cx.update(|window, cx| super::new_chat_for(models, Some("/work/explicit".into()), window, cx));
+    d.settle();
+    let Some(Dialog::NewChat(first)) = d.dialog() else { panic!() };
+    d.click("newchat-folder-1");
+    assert!(first.read_with(d.cx, |v, _| v.folder == "/work/site"));
+    guest.reconnect(2);
+    d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));
+    d.settle();
+    let Some(Dialog::NewChat(rebuilt)) = d.dialog() else { panic!() };
+    assert_ne!(rebuilt, first);
+    assert!(rebuilt.read_with(d.cx, |v, _| v.folder == "/work/site"));
+    d.drive("newchat", "browse");
+    assert_eq!(guest.calls_of(FOLDER_CHILDREN), vec![json!({"path":"/work/site", "cursor":null})]);
 }
 
 #[gpui::test]
@@ -2285,12 +2755,8 @@ fn a_helper_opened_as_a_chat_is_the_persons_for_good(cx: &mut TestAppContext) {
     assert_eq!(chat.name, "write-tests");
     assert_eq!(chat.session_id.as_deref(), Some("s-1"));
     assert!(chat.tools);
-    // What it ran with, over what its account opens on: no sandbox named,
-    // the account's, Codex's own.
-    assert_eq!(
-        (chat.model.as_deref(), chat.approval.as_deref(), chat.sandbox.as_deref()),
-        (Some("gpt-6-mini"), Some("never"), Some("codex"))
-    );
+    // What it ran with: no sandbox named, so none is passed.
+    assert_eq!((chat.model.as_deref(), chat.approval.as_deref(), chat.sandbox.as_deref()), (Some("gpt-6-mini"), Some("never"), None));
     // The core is told the row is made, and then it is seated.
     assert_eq!(d.calls(cmd::BACKGROUND_PROMOTED), vec![json!({ "id": "h-done", "error": null })]);
     assert!(state.shown().contains(&"h-done".into()));
@@ -3042,14 +3508,6 @@ fn a_core_silent_at_the_first_word_lets_an_update_go_in_time(cx: &mut TestAppCon
     silent_at(cx, "the helper asked for", |host| host.defer(cmd::BACKGROUND_PROMOTE));
 }
 
-#[gpui::test]
-fn a_core_silent_at_the_accounts_defaults_lets_an_update_go_in_time(cx: &mut TestAppContext) {
-    silent_at(cx, "the account's defaults", |host| {
-        promote_h_done(host);
-        host.defer(cmd::CODEX_DEFAULTS);
-    });
-}
-
 /// The word that the row could not be saved, which comes last.
 #[gpui::test]
 fn a_core_silent_at_the_word_that_it_failed_lets_an_update_go_in_time(cx: &mut TestAppContext) {
@@ -3148,24 +3606,20 @@ fn a_run_that_did_not_end_by_itself_is_told_at_start(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_accounts_models_are_not_waited_for(cx: &mut TestAppContext) {
-    // Asking the CLI for its models takes seconds: the dialog is usable on the aliases meanwhile.
+    // Asking the CLI for its models takes seconds: the dialog is usable without them meanwhile.
     let mut d = open_as(cx, |host| host.defer(cmd::CLAUDE_MODELS));
     let v = d.new_chat();
     assert!(v.read_with(d.cx, |v, _| v.can_create()));
-    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.model.clone()), "Opus");
-    // Haiku is among the aliases, and takes no effort once the list comes: Sonnet is not in it.
+    assert_eq!(v.read_with(d.cx, |v, _| v.model_entries().len()), 1, "no model is made up");
     assert!(d.host.resolve(
         cmd::CLAUDE_MODELS,
         Ok(json!([{ "slug": "opus", "displayName": "Opus", "efforts": ["low", "high"], "defaultEffort": "low" }]))
     ));
     d.settle();
-    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.effort.clone()), "high");
-    v.update(d.cx, |v, cx| v.pick_effort("max", cx));
-    assert_eq!(
-        v.read_with(d.cx, |v, _| v.claude.settings.effort.clone()),
-        "low",
-        "held to what the account's own list says the model takes"
-    );
+    assert_eq!(v.read_with(d.cx, |v, _| v.model_entries().len()), 2);
+    assert_eq!(shown(&mut d, &v, "effort"), None, "a list's default is not an alias's");
+    v.update(d.cx, |v, cx| v.pick("effort", Some("max"), cx));
+    assert_eq!(v.read_with(d.cx, |v, _| v.claude.picked.effort.clone()), "max", "picked, it is passed whatever the list says");
 }
 
 /// While an update installs (the chat list frozen until it is installed or
@@ -3263,6 +3717,273 @@ fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
     let answers = d.calls(cmd::HELD_ANSWER);
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0], serde_json::json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true}));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_helpers_request_is_allowed_by_an_explicit_click_alone(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let sample = super::approval::sample(false);
+    // Sent again, as a core does to every window that connects: asked once.
+    for _ in 0..2 {
+        d.mailbox.event(event, sample.clone());
+    }
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert_eq!(d.host.desktop.notices.lock().unwrap().len(), 1, "told on the desktop, for a window that is hidden");
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "Enter allows nothing");
+    // Nor does a click meant for what was there before.
+    d.click("approval-allow");
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+
+    // Esc is a no.
+    d.mailbox.event(event, super::approval::sample(true));
+    d.settle();
+    d.escape();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER)[1], json!({ "id": "e".repeat(32), "allow": false }));
+}
+
+/// The second click of a double one lands on the request that came up behind
+/// the first, and allows nothing there.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_double_click_allows_one_request(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let mut second = super::approval::sample(false);
+    second["id"] = json!("f".repeat(32));
+    d.mailbox.event(event, super::approval::sample(false));
+    d.mailbox.event(event, second);
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    d.click("approval-allow");
+    assert_eq!(d.name(), Some("helper-approval"), "the second is up, and waits");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER)[1], json!({ "id": "f".repeat(32), "allow": true }));
+}
+
+/// A popover holds nothing begun, so it gives way.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_comes_up_over_a_popover_which_is_back_after_it(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.drive("dialog", "helpers all");
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"), "it does not wait for the popover to be closed");
+    // Opened over it, the popover waits: the request stays in sight.
+    d.drive("dialog", "helpers all");
+    assert_eq!(d.name(), Some("helper-approval"));
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(d.name(), Some("helpers"));
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    d.escape();
+    assert_eq!(d.name(), None);
+}
+
+/// The popover shows no banner, so one opened over New chat, which did, has the
+/// request over it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_popover_opened_while_a_request_waits_does_not_hide_it(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.new_chat();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    assert!(d.name() == Some("new-chat") && d.drawn("approval-show"));
+    d.drive("dialog", "helpers all");
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "nothing is answered for it");
+    d.escape();
+    assert_eq!(d.name(), Some("helpers"));
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": false })]);
+}
+
+/// What was begun in New chat is neither lost to a request nor hides it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_shows_over_new_chat_with_its_time_and_gives_the_draft_back(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let draft = d.new_chat();
+    let mut second = super::approval::sample(true);
+    second["id"] = json!("f".repeat(32));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, second);
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"), "it is not taken from under the person");
+    assert!(d.drawn("approval-show"));
+    d.click("approval-show");
+    assert_eq!(d.name(), Some("helper-approval"));
+    d.escape();
+    assert!(matches!(d.dialog(), Some(Dialog::NewChat(v)) if v == draft), "the same dialog, as it was left");
+    assert!(d.drawn("approval-show"), "the second still waits");
+    let answers = d.calls(cmd::HELPER_APPROVAL_ANSWER);
+    assert_eq!(answers, vec![json!({ "id": "e".repeat(32), "allow": false })]);
+    // A chat made while a request is over its dialog answers nothing.
+    d.click("approval-show");
+    let layer = d.view.read_with(d.cx, |v, _| v.dialogs.clone());
+    let id = draft.entity_id();
+    d.cx.update(|window, cx| layer.update(cx, |l, cx| l.close_done(id, window, cx)));
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+    d.escape();
+    assert_eq!(d.name(), None, "the dialog that was done does not come back");
+}
+
+/// A New chat whose target comes back while a request is over it is not left
+/// on what it was before.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_target_that_comes_back_reaches_new_chat_under_a_request(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    d.new_chat();
+    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2 };
+    assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(down).unwrap()));
+    d.settle();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    d.click("approval-show");
+    assert_eq!(d.name(), Some("helper-approval"));
+    new_core(&mut d, 3);
+    d.escape();
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("New chat is back") };
+    assert!(v.read_with(d.cx, |v, _| v.can_create()), "it is a dialog of the target as it is now");
+}
+
+/// A dialog put in a request's place does not answer it: it waits again, with
+/// the time it had left.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_another_dialog_replaces_waits_again(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let mut short = super::approval::sample(false);
+    short["leftMs"] = json!(60_000);
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short);
+    d.settle();
+    let until = |d: &mut D<'_>| {
+        let Some(Dialog::HelperApproval(v)) = d.dialog() else { panic!("the request is up") };
+        v.read_with(d.cx, |v, _| v.unanswered().unwrap().until())
+    };
+    let first = until(&mut d);
+    d.drive("dialog", "new-chat");
+    assert_eq!(d.name(), Some("new-chat"));
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    assert!(d.drawn("approval-show"));
+    d.escape();
+    assert_eq!(d.name(), Some("helper-approval"), "up again with nothing over it");
+    assert_eq!(until(&mut d), first, "with no more time than it had");
+}
+
+/// A request longer than the dialog is allowed only once its end was seen.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let mut long = super::approval::sample(false);
+    long["question"]["details"][0]["value"] = json!("echo one\n".repeat(400));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long);
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
+    let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+    assert!(f32::from(scroll.max_offset().y) > 100., "it does not fit");
+    view.update(d.cx, |_, cx| {
+        scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    d.settle();
+    view.update(d.cx, |_, cx| cx.notify());
+    d.settle();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+}
+
+/// Who asks and where stand below the request, and need not be read for it: at
+/// the smallest screen a short one is allowed as it opens.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_short_request_is_allowed_unscrolled_on_a_small_screen(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(400.)));
+    for spawn in [false, true] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(spawn));
+        d.settle();
+        let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
+        let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+        assert!(f32::from(scroll.max_offset().y) > 0., "the lines about it do not fit");
+        d.arm_approval();
+        d.click("approval-allow");
+        assert_eq!(d.name(), None, "spawn {spawn}");
+    }
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 2);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_helpers_request_goes_with_its_core_and_its_link(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    let event = crate::event::HELPER_APPROVAL;
+    let over = json!({ "id": "e".repeat(32) });
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"));
+    d.mailbox.event(event, over.clone());
+    d.settle();
+    assert_eq!(d.name(), None, "answered in another window, or out of time");
+    // One that waited behind another dialog goes unseen.
+    d.new_chat();
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    d.mailbox.event(event, over);
+    d.settle();
+    d.escape();
+    assert_eq!(d.name(), None);
+    // A link replaced takes no answer.
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    d.arm_approval();
+    d.host.reconnect(2);
+    d.click("approval-allow");
+    d.escape();
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_guests_helper_request_is_answered_to_that_guest(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    guest.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null);
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let event = crate::event::HELPER_APPROVAL;
+    let sample = super::approval::sample(true);
+    assert!(crate::guest_wire::valid_event(event, &sample, 16384));
+    d.mailbox.scoped_event(guest.binding(), event, sample, 1024, || true);
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "This PC's core heard nothing of it");
 }
 
 #[gpui::test]

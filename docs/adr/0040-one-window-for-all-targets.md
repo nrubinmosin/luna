@@ -112,6 +112,11 @@ Shared provider/name selectors for blocked accounts and Library reach
 apply to matching names everywhere. Accounts asks whether to move shared
 selectors across targets when renaming an account.
 
+Library folder placements are local to the target, as in the settings
+seed. The host window groups them by target and edits them through that
+target's UI attachment. Shared Library files, reach outside folders, and
+audiences continue to use This PC.
+
 ### Library copies and returns
 
 This PC owns the source. Each guest has an editable volume copy outside

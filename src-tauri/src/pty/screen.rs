@@ -4,7 +4,7 @@
 //! takes typing as. With what a chat is described by (`SessionMeta`).
 
 use super::start::without_note;
-use super::{manager, now_ms, PtyManager};
+use super::{manager, now_ms, PtyManager, Session};
 use crate::provider::Provider;
 use luna_window::dto::{BacklogPart, MAX_REATTACHES};
 use serde::Serialize;
@@ -470,6 +470,13 @@ pub(super) const DRAFT_FLAGS: u64 = DRAFT_BACKSLASH | DRAFT_PASTE;
 /// How long after a key the screen may still not show it: until then the
 /// keys' word on a draft stands (see `has_draft`).
 const DRAFT_SETTLE_MS: u64 = 1_500;
+/// How long after the key for the editor the CLI may still show its prompt as
+/// if it had not been pressed: until then the key's word stands, unless the
+/// CLI has let go of the terminal since (`Modes::aways`).
+const EDITOR_SETTLE_MS: u64 = 10_000;
+/// A `Session::editing` that rests on the CLI's own word and waits for no
+/// redraw.
+const EDITING_SEEN: u64 = 1;
 
 /// What a CLI's composer holds, read off its screen.
 #[derive(Debug, PartialEq)]
@@ -499,7 +506,7 @@ pub fn read_composer(bytes: &[u8], rows: u16, cols: u16, provider: Provider) -> 
 
 /// `read_composer` of a screen drawn already.
 fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, modes: &Modes) -> Option<Composer> {
-    if screen.hide_cursor() || (provider == Provider::Codex && modes.synchronized) {
+    if screen.hide_cursor() || (provider == Provider::Codex && modes.synchronized) || editor_open(screen, rows, cols, provider, modes) {
         return None;
     }
     let (cursor, column) = screen.cursor_position();
@@ -637,7 +644,7 @@ fn at_empty_prompt_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Pr
     if let Some(c) = composer_on(screen, rows, cols, provider, modes) {
         return c.text.is_empty();
     }
-    if provider != Provider::Claude {
+    if provider != Provider::Claude || editor_open(screen, rows, cols, provider, modes) {
         return false;
     }
     let first = |r: u16| screen.cell(r, 0).map_or("", |c| c.contents());
@@ -740,6 +747,54 @@ pub(super) fn draft_after(state: u64, data: &str) -> u64 {
     n | if backslash { DRAFT_BACKSLASH } else { 0 } | if paste { DRAFT_PASTE } else { 0 }
 }
 
+/// Whether `data` has a key that opens the prompt in the person's editor:
+/// Ctrl+G in both CLIs, and Claude Code's Ctrl+X Ctrl+E, whose first key may
+/// have come in an earlier write (`ctrl_x`, kept for the next). Ctrl+E alone
+/// moves the caret. A key bound to it by the person is not known here:
+/// `Modes::aways` tells of that.
+pub(super) fn opens_editor(provider: Provider, data: &str, ctrl_x: &mut bool) -> bool {
+    if !typed_by_person(data) {
+        return false;
+    }
+    if data.contains("\x1b[200~") {
+        *ctrl_x = false;
+        return false;
+    }
+    let mut opens = false;
+    for c in data.chars() {
+        opens |= c == '\x07' || (provider == Provider::Claude && *ctrl_x && c == '\x05');
+        *ctrl_x = c == '\x18';
+    }
+    opens
+}
+
+/// Whether the CLI has the prompt open in the person's editor. Both let go of
+/// the terminal for as long as it runs (`Modes::away`), whatever key opened
+/// it, and say so in a line, which is taken only where they draw it, or a
+/// reply that quotes it would hold the chat: Claude Code in the composer's
+/// place, between its rules, before it clears the screen for an editor that
+/// runs in the terminal; Codex in bold under the composer.
+fn editor_open(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, modes: &Modes) -> bool {
+    if modes.away() {
+        return true;
+    }
+    let first = |r: u16| screen.cell(r, 0).map_or("", |c| c.contents());
+    let rule = |r: u16| r >= rows || first(r) == "─";
+    let says = |r: u16, line: &str| {
+        let row: String = (0..cols).filter_map(|c| screen.cell(r, c)).map(|c| if c.has_contents() { c.contents() } else { " " }).collect();
+        row.trim_start().starts_with(line)
+    };
+    match provider {
+        Provider::Claude => (1..rows).any(|r| rule(r - 1) && rule(r + 1) && says(r, "Save and close the editor to continue")),
+        Provider::Codex => {
+            let bold =
+                |r: u16| (0..cols).filter_map(|c| screen.cell(r, c)).find(|c| !c.contents().trim().is_empty()).is_some_and(|c| c.bold());
+            let mark = (0..rows).rev().find(|&r| matches!(first(r), "›" | "»"));
+            mark.is_some_and(|mark| (mark + 1..rows).any(|r| bold(r) && says(r, "Save and close external editor to continue")))
+        }
+    }
+}
+
 /// How long a paste may go without its end marker before it is taken as
 /// over: Luna's own terminal writes both markers in one write, so a pause
 /// this long means the end was lost.
@@ -791,7 +846,8 @@ pub(super) fn cursor_at(bytes: &[u8], rows: u16, cols: u16) -> (u16, u16) {
 
 /// The DEC private modes worth carrying over to a pane that attaches late:
 /// cursor visibility, cursor-key mode, mouse reporting and its encodings
-/// (UTF-8, 1005, and SGR, 1006), focus reporting and bracketed paste. A CLI
+/// (UTF-8, 1005, and SGR, 1006), focus reporting, bracketed paste and reports
+/// of the theme (2031), by which the pane knows to send one. A CLI
 /// can switch these once at start, long gone from the capped scrollback
 /// when a pane reattaches and restores them on a clean terminal.
 /// Without them the pane drew
@@ -800,7 +856,7 @@ pub(super) fn cursor_at(bytes: &[u8], rows: u16, cols: u16) -> (u16, u16) {
 /// repaint. The alternate screen (1049) travels separately at both ends
 /// of the backlog. Never restore synchronized output
 /// (2026), which would freeze the pane if it were replayed mid-frame.
-const KEPT_MODES: &[u16] = &[1, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004];
+const KEPT_MODES: &[u16] = &[1, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004, 2031];
 
 /// The longest window title kept (`Modes::title`): a thread id is 36.
 const TITLE_MAX: usize = 256;
@@ -833,6 +889,10 @@ pub(super) struct Modes {
     pub(super) on: std::collections::BTreeMap<u16, bool>,
     alternate: bool,
     synchronized: bool,
+    /// How many times bracketed paste, once on, was turned off: the CLI let
+    /// go of the terminal, as both do for as long as the person's editor has
+    /// the prompt (Claude Code 2.1.354, Codex 0.179.0; `away`).
+    aways: u32,
     /// 0 ground, 1 after ESC, 2 after ESC [, 3 in the parameters of ESC [ ?,
     /// 4 in the number of ESC ], 5 in the text of a title.
     state: u8,
@@ -841,6 +901,12 @@ pub(super) struct Modes {
 }
 
 impl Modes {
+    /// The CLI reads no keys now: it has let go of the terminal, and not
+    /// taken it back.
+    fn away(&self) -> bool {
+        self.aways > 0 && self.on.get(&2004) == Some(&false)
+    }
+
     pub(super) fn thread(&self) -> Option<&str> {
         self.title.as_deref().and_then(thread_in_title)
     }
@@ -920,7 +986,10 @@ impl Modes {
                         self.on.remove(other);
                     }
                 }
-                self.on.insert(n, set);
+                let was = self.on.insert(n, set);
+                if n == 2004 && !set && was == Some(true) {
+                    self.aways = self.aways.wrapping_add(1);
+                }
             }
         }
     }
@@ -946,7 +1015,46 @@ pub fn session_modes(id: String) -> String {
     replay
 }
 
+impl Session {
+    /// Whether the person's editor has the prompt, or may be about to, by
+    /// what the screen shows now: its `editor_open` and `Modes::aways`.
+    /// Brings `editing` up to date: what is left of it is an editor that had
+    /// the prompt, until the prompt is seen again.
+    fn in_editor(&self, editor: bool, aways: u32, now: u64) -> bool {
+        // It has had the prompt since the last look, or has it now, whatever
+        // key it was: nobody need have looked while it did.
+        if self.aways.swap(aways, Ordering::Relaxed) != aways || editor {
+            self.editing.store(EDITING_SEEN, Ordering::Relaxed);
+            return editor;
+        }
+        let key = self.editing.load(Ordering::Relaxed);
+        if key <= EDITING_SEEN {
+            return false;
+        }
+        let settling = now.saturating_sub(key) < EDITOR_SETTLE_MS;
+        if !settling {
+            // The CLI has kept the terminal all along: the key opened
+            // nothing, whatever covers the prompt now.
+            self.editing.store(0, Ordering::Relaxed);
+        }
+        settling
+    }
+}
+
 impl PtyManager {
+    /// Whether the prompt is in the person's editor, or a key of theirs may
+    /// be opening it (`Session::in_editor`): no key of Luna's may go then,
+    /// not even around a draft the composer still shows.
+    pub(crate) fn may_be_in_editor(&self, id: &str) -> bool {
+        let Some((editor, aways)) =
+            self.with_screen(id, |screen, rows, cols, provider, modes| (editor_open(screen, rows, cols, provider, modes), modes.aways))
+        else {
+            return false;
+        };
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(id).is_some_and(|s| s.in_editor(editor, aways, now_ms()))
+    }
+
     /// Whether to show a draft tag. An unreadable Codex screen with no
     /// counted keys gives no evidence for a tag or permission to type.
     pub fn has_draft(&self, id: &str) -> bool {
@@ -961,33 +1069,49 @@ impl PtyManager {
 
     /// Recheck the screen on every look once keys have settled. Codex can
     /// recall history with no typing. Claude Code can restore a stash, so
-    /// check it on an empty count only when Ctrl+S may have put text aside.
+    /// check it on an empty count only when Ctrl+S may have put text aside,
+    /// or the prompt was in the person's editor, which gives back text no key
+    /// was typed for. While it is there the answer is always yes: Codex loses
+    /// what comes, Claude Code sends it along with the prompt.
     /// An unreadable screen preserves any count indefinitely. None means
     /// Codex is unreadable with no count, or the session has gone away.
     pub(super) fn has_draft_at(&self, id: &str, now: u64) -> Option<bool> {
-        let (generation, n, typed_ms) = {
+        let (generation, n, typed_ms, editing) = {
             let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let s = sessions.get(id)?;
             let n = s.draft.load(Ordering::Relaxed);
-            let stashing = s.stashing.load(Ordering::Relaxed);
-            let typed = n & !DRAFT_FLAGS > 0;
-            if !typed && !stashing && s.provider != Provider::Codex {
-                return Some(false);
-            }
             let typed_ms = s.typed_ms.load(Ordering::Relaxed);
-            if typed && now.saturating_sub(typed_ms) < DRAFT_SETTLE_MS {
+            if n & !DRAFT_FLAGS > 0 && now.saturating_sub(typed_ms) < DRAFT_SETTLE_MS {
                 return Some(true);
             }
-            (s.generation, n, typed_ms)
+            (s.generation, n, typed_ms, s.editing.load(Ordering::Relaxed))
         };
         // Drawn already caches by bytes appended. Two pieces of a repaint
         // can arrive in one millisecond, with the cursor hidden in between.
-        let composer = self.composer(id);
+        let (editor, aways, composer, at_prompt) = self.with_screen(id, |screen, rows, cols, provider, modes| {
+            let composer = composer_on(screen, rows, cols, provider, modes);
+            let at_prompt = composer.is_none() && at_empty_prompt_on(screen, rows, cols, provider, modes);
+            (editor_open(screen, rows, cols, provider, modes), modes.aways, composer, at_prompt)
+        })?;
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions.get(id)?;
         // A key or a replacement session while we read gets its own look.
-        if s.generation != generation || s.draft.load(Ordering::Relaxed) != n || s.typed_ms.load(Ordering::Relaxed) != typed_ms {
+        if s.generation != generation
+            || s.draft.load(Ordering::Relaxed) != n
+            || s.typed_ms.load(Ordering::Relaxed) != typed_ms
+            || s.editing.load(Ordering::Relaxed) != editing
+        {
             return Some(true);
+        }
+        if s.in_editor(editor, aways, now) {
+            return Some(true);
+        }
+        let (typed, editing) = (n & !DRAFT_FLAGS > 0, s.editing.load(Ordering::Relaxed) > 0);
+        if !typed && !editing && !s.stashing.load(Ordering::Relaxed) && s.provider == Provider::Claude {
+            return Some(false);
+        }
+        if composer.is_some() || at_prompt {
+            s.editing.store(0, Ordering::Relaxed);
         }
         match composer {
             Some(c) if c.text.is_empty() => {
@@ -1002,7 +1126,15 @@ impl PtyManager {
                 s.draft.store(n.max(c.text.chars().count() as u64), Ordering::Relaxed);
                 Some(true)
             }
-            None if n & !DRAFT_FLAGS > 0 => Some(true),
+            // Claude Code hides the cursor while its pane has no focus, and
+            // still shows a prompt with nothing in it: what the editor had
+            // is gone, and no one need come to the chat to say so.
+            None if editing && at_prompt => {
+                s.draft.store(0, Ordering::Relaxed);
+                Some(false)
+            }
+            // A blank screen, or an editor's own, is no prompt.
+            None if editing || typed => Some(true),
             None if s.provider == Provider::Claude => Some(false),
             None => None,
         }
@@ -1076,6 +1208,34 @@ mod tests {
         let mut sb = sb.lock().unwrap();
         sb.bytes.extend(bytes.iter().copied());
         sb.written += bytes.len() as u64;
+    }
+
+    /// Ctrl+E alone moves the caret; Ctrl+X before it makes it the editor's
+    /// key in Claude Code, in one write or two, nothing between them.
+    #[test]
+    fn the_editors_keys_are_ctrl_g_and_claude_codes_ctrl_x_ctrl_e() {
+        let opens = |provider: Provider, writes: &[&str]| {
+            let (mut opens, mut ctrl_x) = (false, false);
+            for data in writes {
+                opens |= opens_editor(provider, data, &mut ctrl_x);
+            }
+            opens
+        };
+        for (claude, codex, writes) in [
+            (true, true, vec!["\x07"]),
+            (true, false, vec!["\x18", "\x05"]),
+            (true, false, vec!["\x18\x05"]),
+            (true, false, vec!["\x18", "\x1b[I", "\x05"]),
+            (false, false, vec!["\x05"]),
+            (false, false, vec!["abc", "\x05", "\x05"]),
+            (false, false, vec!["\x18", "a", "\x05"]),
+            (false, false, vec!["\x05\x18"]),
+            (false, false, vec!["\x1b[200~\x07 \x18\x05\x1b[201~"]),
+            (false, false, vec!["\x1b]11;rgb:0000/0000/0000\x07"]),
+        ] {
+            assert_eq!(opens(Provider::Claude, &writes), claude, "{writes:?}");
+            assert_eq!(opens(Provider::Codex, &writes), codex, "{writes:?}");
+        }
     }
 
     #[test]
@@ -1302,6 +1462,25 @@ mod tests {
         m.feed(b"text\x1b[?1000l\x1b[31m\x1b[?");
         m.feed(b"1004h");
         assert_eq!(m.replay(), "\x1b[?25l\x1b[?1000l\x1b[?1004h\x1b[?1006h\x1b[?2004h");
+    }
+
+    /// Claude Code turns 2031 on once at start, and off while an editor has
+    /// the terminal and as it exits.
+    #[test]
+    fn a_wish_for_theme_reports_outlives_the_output_that_made_it() {
+        let (mut sb, mut sent) = (Scrollback::with_capacity(64), Sent::default());
+        let mut write = |sb: &mut Scrollback, bytes: &[u8]| {
+            sb.bytes.extend(bytes);
+            sb.written += bytes.len() as u64;
+            sent.took(bytes, bytes.len());
+            sent.modes()
+        };
+        write(&mut sb, b"\x1b[?2004h\x1b[?2031h\x1b[?1004h");
+        sb.trim(sb.bytes.len());
+        assert_eq!(write(&mut sb, b"later"), "\x1b[?1004h\x1b[?2004h\x1b[?2031h");
+        assert_eq!(sb.all(), b"later");
+        assert_eq!(write(&mut sb, b"\x1b[?2031l"), "\x1b[?1004h\x1b[?2004h\x1b[?2031l");
+        assert_eq!(write(&mut sb, b"\x1bc"), "");
     }
 
     #[test]

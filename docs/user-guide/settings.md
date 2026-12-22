@@ -31,6 +31,9 @@ Each environment keeps its own sign-ins and account settings in its home
 volume and its projects in a separate volume. The shared Library has
 an editable copy in every environment. Changes from an environment
 reach This PC after you accept them in [Library Review](library.md#edits-from-docker-environments).
+Edit an environment's local skill rules under **Library → Placement → Where**
+by choosing a folder in its `~/projects` directory. When you rename a This PC account, Luna names the environments whose own
+folder rules may need review.
 Release builds do not offer environments until Luna ships a
 verified baseline for the production image channel.
 
@@ -43,14 +46,28 @@ guest's work and choose **Update** or **Refresh**, whichever the row
 offers. Attach never upgrades a core. Settings can list saved environments even with Docker Desktop down.
 Control errors and recovery steps appear under the affected environment.
 
-After you confirm **Stop** or **Remove**, Settings shows **Stopping...**
-or **Removing...**. You can close Settings or use another environment
-while Luna works. A failure stays on the affected row after reopening
-Settings or restarting Luna and sends a notice. A successful check clears
-the failure once the environment is stopped or gone, as requested.
-A new Remove attempt clears the previous Remove failure for that
-environment. Rows receive their status independently. If a check takes
-too long or fails, Luna shows the reason and retries that row.
+You can close Settings, use another environment, or change other settings
+while Luna works. The affected row shows progress and the result. Luna
+sends a notice when the operation finishes while Settings is closed.
+Reopening the window reconnects to the core and shows the latest Create,
+Update, Refresh, or Recover it accepted. Stop and Remove failures also
+stay in the registry. A verified stopped container clears a Stop failure.
+A new Remove attempt or successful removal clears a Remove failure.
+
+The first image download is large and may take several minutes. During
+Create, the row shows when Luna is downloading the image, creating the
+environment, or starting the guest. Choose **Cancel download** while the
+image is downloading. Create becomes available again when cancellation
+finishes. A Create pull has up to an hour. Update, Refresh, and Recover
+pulls have a five-minute limit.
+
+Rows receive their status independently. While Docker Desktop starts or
+Luna checks or connects to an environment, the row shows progress. A
+Docker check that still finds an unavailable engine or restarting
+container after the 30-second startup grace shows the problem and how to
+retry. A verified stopped environment shows **Stopped** and offers **Start** when
+its configuration supports it. An interrupted create can still ask you to
+retry with the same name after Luna checks its receipts.
 
 On Windows x64, **Open in Terminal** opens a login shell as `agent` in
 `~/projects` in the running environment. Luna verifies the recorded
@@ -74,7 +91,8 @@ Before resuming work, each guest checks the settings it receives from
 **This PC**. Changes to helper limits, delegate compaction, blocked agent
 accounts, copy-on-select and shared library choices also reach running
 guests. Account locations, trust, folder paths and power settings stay
-local. If **Attach** reports that the guest needs **Update** or
+local. Edit an environment's folder skill settings from its group in
+**Library → Placement → Where**. If **Attach** reports that the guest needs **Update** or
 **Refresh**, choose the one the environment's row offers. Luna can check an
 older crashed guest without starting helpers. Signs of unfinished sessions or unexpected
 processes still prevent maintenance.
@@ -131,6 +149,13 @@ helpers, and pending removals finish first. An update does not close them
 for you. If an interruption leaves **Update needs recovery** on the row,
 choose **Recover** before attaching again.
 
+After rolling back Luna on **This PC**, **Refresh** in **Settings →
+Environments** can install the matching guest core while keeping the
+environment's volumes. Use it if the row reports a core mismatch or if
+an environment created with the development startup seed version 5 asks
+for Update or Refresh when started. Choose **Update** if the row offers
+it for a newer image.
+
 If an image check reports another operation in progress while Luna is
 creating or updating a different environment, wait for that operation to
 finish and check again. Luna can save a new image offer once the other
@@ -155,7 +180,7 @@ controls. The guest's own Claude Code and Codex updates remain separate.
 
 | Section | Settings |
 | --- | --- |
-| General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), Frosted title bar (Windows 11), notification sound, and prompts to turn off G-SYNC (Windows with an NVIDIA driver). See [The window and panes](window.md). |
+| General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), notification sound, and G-SYNC status (Windows with an NVIDIA driver). See [The window and panes](window.md). |
 | Chats | Git worktree (offered by the new-chat dialog only in a folder in git) and Luna tools, as the new-chat dialog starts them; copy on select, for Claude Code and Codex chats (Off, On, As the account has it) |
 | Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders for This PC and each environment. |
 | Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback. See [Updates](updates.md). |
@@ -175,7 +200,9 @@ and all environments. Zoom shortcuts change the whole window from any board.
   its own per-account folder trust, including the trust choice in New chat.
 - **New chats start with** sets the defaults for a folder with no choices
   of its own. A change in the dialog applies to that chat alone.
-- **Editor** sets the command for **Open in editor** in the file viewer.
+- **Editor** sets the command for **Open in editor** in the file viewer and
+  for **Ctrl+G** in a chat on This PC, which opens the prompt you are writing
+  ([chats](chats.md#terminal-input-and-clipboard)).
   Choose a graphical editor. Luna launches it without a console, so a
   terminal editor has nowhere to draw. Enter a program name on PATH or the
   full path to its executable, followed by any arguments. Put double quotes
@@ -184,17 +211,16 @@ and all environments. Zoom shortcuts change the whole window from any board.
   installing an editor, restart Luna or enter the full path. On Windows,
   include the extension on a full path, for example `...\bin\code.cmd`.
   Bare names on PATH also support `.cmd` and `.bat` launchers.
-  Press **Save** or Enter to apply the setting. Save a blank field to hide
-  the button, which is hidden by default. Luna adds the viewed file's path
-  as the final argument.
-- **Frosted title bar** is off by default. Windows 11 22H2 and later can blur
-  the desktop through the title bar. The rest of the window stays opaque.
-  Windows uses an opaque bar when contrast themes, Remote Desktop, or Battery
-  Saver are active, or when transparency effects are off. Luna keeps your
-  choice and reapplies it when the effect is available again. A menu,
-  tooltip, or dialog that covers the title bar keeps it opaque while open.
-  On earlier Windows versions, macOS, and Linux, General shows the Windows
-  11 availability note in place of the setting.
+  Press **Save** or Enter to apply the setting. A blank field uses Windows
+  Notepad for files on This PC. On macOS and Linux, a blank field hides the
+  button. Luna adds the viewed file's path as the final argument.
+  For Ctrl+G the editor must not return before you close the file: Visual
+  Studio Code needs `code --wait`. Without it the prompt comes back as it was,
+  and what you write in the editor is lost to it. A new command counts from a
+  chat's next start.
+- **NVIDIA G-SYNC** shows whether G-SYNC is off for Luna and offers **Turn off**
+  when Luna can change the setting. See [the manual steps](window.md#g-sync-and-other-variable-refresh)
+  if Luna cannot change it.
 - **Copy on select** (both CLIs): Off by default. A Codex chat is told at
   every start (`never` or `always`); Off and On are written into each Claude
   Code account's `.claude.json` before its next chat starts, where it differs.
@@ -206,8 +232,9 @@ Gone: the cap on helpers' privilege and a helper's default mode,
 the waiting marker, Codex hooks without asking, the wait guard, the worktree fetch and delete defaults, auto-handoff for leads, the
 CLIs' channels, Use, marks, known-good list and Keep it. Long work says where
 it is in words (Checking..., Downloading 0.171.0: 50%), and a time is the clock
-time it happened. Auto-tile is on the title bar ([the window](window.md)). The editor command, title bar effect, sound, and the new chat's boxes are kept in
-`window.json` in Luna's data folder; the window scale is kept with the chat
+time it happened. Auto-tile is on the title bar ([the window](window.md)). The editor command,
+sound, G-SYNC notice preference, and the new chat's boxes are kept in
+`window.json` in Luna's data folder. The window scale is kept with the chat
 list (`window\chats.json`), and Ctrl+=, Ctrl+- and Ctrl+0 change it too
 (Cmd on macOS).
 
@@ -316,7 +343,49 @@ an error saying the config is untrusted. Review the file, then run
 `mise trust mise.toml` in the project and retry the command. A file that
 only pins ordinary tool versions can work without a trust step.
 
+## CLI sandboxes in an environment
+
+Codex's Linux sandbox needs unprivileged user namespaces. Docker's default
+profile blocks them. When an environment cannot create one, Luna refuses
+Codex chats and helpers that use `read-only` or `workspace-write`. With no
+sandbox picked, Luna refuses only when it can determine that Codex will use
+a sandbox, including Codex's default when no sandbox is configured.
+Known full access and settings Luna cannot resolve are left to Codex.
+This applies to Quick Chat, worktree chats, resumes, and helper turns.
+[Docker's default seccomp profile](https://docs.docker.com/engine/security/seccomp/#significant-syscalls-blocked-by-the-default-profile)
+
+New chat disables sandbox modes the target has confirmed it cannot run.
+With none picked, it says whether Codex's own settings come to full access, a
+sandbox, or something Luna cannot tell. Quick Chat opens that dialog if they
+need a sandbox the target lacks.
+
+Choose `danger-full-access` explicitly to run within the environment's
+container limits, or start the work on **This PC** with the sandbox you need.
+For a helper, you can pass `sandbox: "danger-full-access"` at spawn. For a
+refused chat or a recognized namespace failure during startup,
+**Retry with danger-full-access** saves that choice for the chat and keeps
+its conversation. The chat's other settings stay as they are: beside the
+button Luna says which approval goes with it, for example "approval_policy
+never, from the account's config.toml". Codex policy can
+still require a sandbox.
+
+Claude Code's optional Bash sandbox needs bubblewrap and socat, which the
+environment image does not bundle. Bubblewrap also needs namespaces that
+Docker's default profile blocks. Claude Code ordinarily falls back to running
+Bash outside its own sandbox if that sandbox is unavailable. Set
+`sandbox.failIfUnavailable` in Claude Code's settings to require a working
+sandbox. See [Claude Code's Bash sandbox setup](https://code.claude.com/docs/en/sandbox-setup).
+
 ## Docker commands in an environment
+
+Use `LUNA_DOCKER_ENVIRONMENT_ID` in a script or project instructions to
+recognize an environment shell. It holds the environment's ID in Claude Code
+and Codex chats, quick chats, helpers, and environment terminals. Luna leaves
+it unset on This PC.
+
+Guest bind sources must be under the **projects** folder. For tools that
+create temporary directories and bind mount them, create a directory under
+projects and point `TMPDIR` there before running the tool.
 
 New environments get a filtered Docker socket. For a risky operation
 you may see **Review held Docker request**. Check the environment, image,
@@ -330,11 +399,24 @@ can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
 Under **Settings → Environments**, each environment starts with an empty
-**Host-read folders** list. Add or remove folders there. An environment
-can mount an existing file or folder beneath a listed folder without
-approval when it requests read-only access. Other verified Windows binds
-open **Review held Docker request** with the real path. Use **Remember
-for this environment** to allow the request and add the listed folders.
+**Host-read folders** list. Containers started from that environment can
+mount a listed folder or its contents read-only without asking you to
+approve the mount. The grant creates no mount in the environment itself,
+so a chat there cannot open the Windows path. If your Docker Desktop
+setup limits file sharing, allow the folder in Docker Desktop too.
+[Docker Desktop file sharing](https://docs.docker.com/desktop/settings-and-maintenance/settings/#file-sharing)
+
+To give a chat a file, copy it in Explorer and paste it into the chat, or
+drop it onto the chat's terminal. Luna copies the file into the environment
+and pastes its Linux path. See [The terminal](window.md#the-terminal) for
+transfer limits. You can also run `docker cp` from This PC. For example,
+`docker cp .\notes.txt work-luna:/home/agent/projects/` copies a file into
+the projects folder. Substitute your environment's container name or ID
+from Docker Desktop. [Docker copy reference](https://docs.docker.com/reference/cli/docker/container/cp/)
+
+Other verified Windows binds open **Review held Docker request** with
+the real path. Use **Remember for this environment** to allow the request
+and add the listed folders.
 For a file the dialog shows its containing folder before you approve.
 Read-write binds require a one-time approval each time.
 
@@ -424,6 +506,17 @@ to Claude Code or Codex. Both CLIs keep their ordinary permissions.
 Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
+
+An image can be pulled by digest, such as `docker pull
+cgr.dev/chainguard/minio:latest@sha256:<digest>` or a Compose `image:`
+pinned that way. Docker stores it under the digest only and leaves the
+tag in the name alone. You can run it, inspect it and build `FROM` it
+with that same name. It is not the environment's own: `docker image rm`
+or `docker tag` of the pinned name answers "not found". While an image is
+pinned by digest, the environment cannot remove it even under a tag of
+its own. Remove it from This PC. A digest must be `sha256:` followed by
+64 lowercase hex digits. Registry names must be lowercase, IPv6 registry
+addresses are not supported, and tags must start with a letter or digit.
 
 `docker volume rm -f` succeeds if the volume is missing or outside the
 environment. Removing an environment volume that is in use still fails.

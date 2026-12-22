@@ -3,6 +3,7 @@
 use super::*;
 
 const JOURNAL: &str = "guest.json";
+const ENVIRONMENT_JOURNAL: &str = "guest-environment.json";
 const INSTALL: &str = "pending-bases.json";
 
 // The content may be published before guest.json is durable. Record
@@ -11,6 +12,8 @@ const INSTALL: &str = "pending-bases.json";
 #[derive(Serialize, Deserialize)]
 struct Installing {
     before: String,
+    #[serde(default)]
+    environment_before: Option<String>,
     next: BTreeMap<String, String>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -36,6 +39,34 @@ struct Proposed {
     author: Option<Proposal>,
     #[serde(default)]
     attribution: Attribution,
+}
+
+// Keep this key out of the v4 journal. A rolled-back core cannot scan
+// the item and would otherwise mistake its base for a local deletion.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnvironmentJournal {
+    base: Option<String>,
+    pending: Option<Operation>,
+    proposed: Option<Proposed>,
+}
+
+impl EnvironmentJournal {
+    fn is_empty(&self) -> bool {
+        self.base.is_none() && self.pending.is_none() && self.proposed.is_none()
+    }
+
+    fn restore(self, journal: &mut Journal) {
+        if let Some(base) = self.base {
+            journal.bases.insert(ENVIRONMENT_TEXT_KEY.into(), base);
+        }
+        if let Some(pending) = self.pending {
+            journal.pending.insert(ENVIRONMENT_TEXT_KEY.into(), pending);
+        }
+        if let Some(proposed) = self.proposed {
+            journal.proposed.insert(ENVIRONMENT_TEXT_KEY.into(), proposed);
+        }
+    }
 }
 
 // A spelling belongs to one snapshot. Compare logical items across
@@ -76,13 +107,51 @@ fn paired(
 
 impl Journal {
     fn load(vault: &Vault) -> Result<Self> {
+        Self::read(vault).map(|(journal, _)| journal)
+    }
+
+    fn read(vault: &Vault) -> Result<(Self, bool)> {
         let mut journal: Self = vault.get(JOURNAL)?;
+        let legacy = journal.take_environment();
+        let migrate = !legacy.is_empty();
+        vault.get::<Option<EnvironmentJournal>>(ENVIRONMENT_JOURNAL)?.unwrap_or(legacy).restore(&mut journal);
         for entry in journal.proposed.values_mut() {
             if let Some(author) = entry.author.take() {
                 entry.attribution.record(author)?;
             }
         }
-        Ok(journal)
+        Ok((journal, migrate))
+    }
+
+    fn take_environment(&mut self) -> EnvironmentJournal {
+        EnvironmentJournal {
+            base: self.bases.remove(ENVIRONMENT_TEXT_KEY),
+            pending: self.pending.remove(ENVIRONMENT_TEXT_KEY),
+            proposed: self.proposed.remove(ENVIRONMENT_TEXT_KEY),
+        }
+    }
+
+    fn save(&mut self, vault: &Vault) -> Result<()> {
+        let environment = self.take_environment();
+        let saved = (|| {
+            // Write the section first so interruption during migration
+            // never loses the only copy of a base or pending proposal.
+            if !environment.is_empty() || vault.get::<Option<EnvironmentJournal>>(ENVIRONMENT_JOURNAL)?.is_some() {
+                vault.put(ENVIRONMENT_JOURNAL, &environment)?;
+            }
+            vault.put(JOURNAL, self)
+        })();
+        environment.restore(self);
+        saved
+    }
+
+    fn before_install(&mut self) -> (String, String) {
+        let environment = self.take_environment();
+        // The ordinary journal's revision is from the last offer. Ignore
+        // it when comparing the separately committed environment section.
+        let before = (hash(self), hash(&environment));
+        environment.restore(self);
+        before
     }
 
     fn unexclude_deleted(&self, root: &Dir, local: &mut Manifest) {
@@ -133,7 +202,14 @@ impl Journal {
         result
     }
 
-    fn reconcile(&mut self, dirs: &Dirs, vault: &Vault, host: Option<&Manifest>, acks: &[Ack]) -> Result<Vec<String>> {
+    fn reconcile(
+        &mut self,
+        dirs: &Dirs,
+        vault: &Vault,
+        host: Option<&Manifest>,
+        acks: &[Ack],
+        environment_text: bool,
+    ) -> Result<Vec<String>> {
         if let Some(host) = host {
             host.validate()?;
         }
@@ -141,12 +217,18 @@ impl Journal {
             return Ok(vec![]);
         }
         let (root, mut local) = source(dirs)?;
-        let before = hash(self);
+        let legacy_before = hash(self);
+        let (before, environment_before) = self.before_install();
         self.preserved.retain(|key| local.skipped.contains(key));
         self.unexclude_deleted(&root, &mut local);
         if let Some(install) = vault.get::<Option<Installing>>(INSTALL)? {
-            if install.before == before {
-                for (key, next) in install.next {
+            for (key, next) in install.next {
+                let same = match &install.environment_before {
+                    Some(expected) if key == ENVIRONMENT_TEXT_KEY => expected == &environment_before,
+                    Some(_) => install.before == before,
+                    None => install.before == legacy_before,
+                };
+                if same {
                     if next.is_empty() && local.excluded(&key) && empty_skill(&root, &key)? {
                         local.skipped.remove(&key);
                         self.preserved.insert(key.clone());
@@ -191,7 +273,10 @@ impl Journal {
         for key in keys {
             let at = here.get(&key).unwrap_or(&key);
             let dest = incoming.get(&key).unwrap_or(&key);
-            if [at, dest, &key].into_iter().any(|k| local.excluded(k) || host.is_some_and(|h| h.excluded(k))) {
+            if [at, dest, &key]
+                .into_iter()
+                .any(|k| !environment_text && k == ENVIRONMENT_TEXT_KEY || local.excluded(k) || host.is_some_and(|h| h.excluded(k)))
+            {
                 continue;
             }
             let there = local.items.get(at);
@@ -251,7 +336,7 @@ impl Journal {
                     .chain(moves.iter().flat_map(|(from, to, _, _)| [from, to]))
                     .map(|key| (key.clone(), digest(expected.items.get(key))))
                     .collect();
-                vault.put(INSTALL, &Installing { before, next })?;
+                vault.put(INSTALL, &Installing { before, environment_before: Some(environment_before), next })?;
                 for (key, old) in removals {
                     vault.archive(Some(old))?;
                     patch_item(dirs, &root, &key, Some(old), None, false, || Ok(()))?;
@@ -282,11 +367,12 @@ impl Journal {
         Ok(local.skipped.into_iter().collect())
     }
 
-    fn receipt(&self, vault: &Vault, known: &[String]) -> Result<Receipt> {
+    fn receipt(&self, vault: &Vault, known: &[String], environment_text: bool) -> Result<Receipt> {
         let mut edits = Vec::new();
         let mut size = 0;
         let mut destinations = BTreeSet::new();
-        let unseen = || self.pending.values().filter(|op| !known.contains(&op.id));
+        let available = || self.pending.values().filter(|op| environment_text || op.key != ENVIRONMENT_TEXT_KEY);
+        let unseen = || available().filter(|op| !known.contains(&op.id));
         for op in unseen().filter(|op| op.reverted()).chain(unseen().filter(|op| !op.reverted())).take(PAGE) {
             if !destinations.insert(&op.key) {
                 return Err(INVALID.into());
@@ -300,7 +386,7 @@ impl Journal {
             }
             edits.push(edit);
         }
-        Ok(Receipt { revision: self.revision.clone(), edits, outstanding: self.pending.len(), inventory: None, skipped: vec![] })
+        Ok(Receipt { revision: self.revision.clone(), edits, outstanding: available().count(), inventory: None, skipped: vec![] })
     }
 }
 
@@ -365,7 +451,7 @@ pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) ->
     let mut started = false;
     patch_item(dirs, &root, key, local.items.get(key), edit.bytes.as_ref(), shell, || {
         vault.archive(local.items.get(key))?;
-        vault.put(JOURNAL, &journal)?;
+        journal.save(&vault)?;
         started = true;
         Ok(())
     })
@@ -385,18 +471,18 @@ pub(super) fn propose(dirs: &Dirs, change: tools::Change, proposal: Proposal) ->
     Ok((keeps_local_files, reverted))
 }
 
-pub(super) fn update(dirs: &Dirs, offer: &Offer) -> Result<Receipt> {
+pub(super) fn update(dirs: &Dirs, offer: &Offer, environment_text: bool) -> Result<Receipt> {
     let vault = Vault::open(dirs)?;
-    let mut journal = Journal::load(&vault)?;
+    let (mut journal, migrate) = Journal::read(&vault)?;
     let before = hash(&journal);
-    let skipped = journal.reconcile(dirs, &vault, offer.manifest.as_ref(), &offer.decisions)?;
-    if before != hash(&journal) {
-        vault.put(JOURNAL, &journal)?;
+    let skipped = journal.reconcile(dirs, &vault, offer.manifest.as_ref(), &offer.decisions, environment_text)?;
+    if migrate || before != hash(&journal) {
+        journal.save(&vault)?;
     }
     if vault.get::<Option<Installing>>(INSTALL)?.is_some() {
         vault.put(INSTALL, &None::<Installing>)?;
     }
-    let mut receipt = journal.receipt(&vault, &offer.known)?;
+    let mut receipt = journal.receipt(&vault, &offer.known, environment_text)?;
     receipt.skipped = skipped;
     Ok(receipt)
 }
@@ -423,19 +509,25 @@ fn migrate(dirs: &Dirs) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn seed(manifest: Option<Manifest>) -> Result<()> {
+pub(crate) fn seed(manifest: Option<Manifest>, environment_text: bool) -> Result<()> {
     let _guard = super::super::lock()?;
     let dirs = Dirs::current();
     migrate(&dirs)?;
     if manifest.is_some() {
-        update(&dirs, &Offer { manifest, ..Default::default() })?;
+        update(&dirs, &Offer { manifest, ..Default::default() }, environment_text)?;
+    } else if let Ok(Some(vault)) = Vault::existing(&dirs) {
+        // A paused host Library still leaves the guest's journal safe
+        // for rollback, without attempting to reconcile any files.
+        if let Ok((mut journal, true)) = Journal::read(&vault) {
+            let _ = journal.save(&vault);
+        }
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn capture(dirs: &Dirs) -> Result<()> {
-    update(dirs, &Offer::default()).map(drop)
+    update(dirs, &Offer::default(), true).map(drop)
 }
 
 #[cfg(target_os = "linux")]
@@ -460,7 +552,7 @@ pub(crate) fn remember(overview: &super::super::Overview) {
     }
 }
 #[cfg(target_os = "linux")]
-pub(crate) fn respond(bytes: &[u8], connection: u64) -> Result<Vec<u8>> {
+pub(crate) fn respond(bytes: &[u8], connection: u64, environment_text: bool) -> Result<Vec<u8>> {
     if crate::core_volume::root().is_none() {
         return Err(INVALID.into());
     }
@@ -475,10 +567,10 @@ pub(crate) fn respond(bytes: &[u8], connection: u64) -> Result<Vec<u8>> {
         return Err(CHANGED.into());
     }
     let mut receipt = if offer.manifest.is_some() {
-        update(&dirs, &offer)?
+        update(&dirs, &offer, environment_text)?
     } else {
         let vault = Vault::open(&dirs)?;
-        Journal::load(&vault)?.receipt(&vault, &offer.known)?
+        Journal::load(&vault)?.receipt(&vault, &offer.known, environment_text)?
     };
     if offer.manifest.is_some() || offer.confirm.is_some() {
         let overview = super::super::overview_confirming(true, offer.confirm.as_deref().map(super::super::Confirmation::Token))?;
@@ -487,6 +579,9 @@ pub(crate) fn respond(bytes: &[u8], connection: u64) -> Result<Vec<u8>> {
         }
     }
     receipt.inventory = INVENTORY.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !environment_text {
+        receipt.skipped.retain(|key| key != ENVIRONMENT_TEXT_KEY);
+    }
     Ok(serde_json::to_vec(&receipt)?)
 }
 
@@ -547,6 +642,34 @@ pub(crate) fn export(data: &std::path::Path) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rolled_back_guest_has_no_unknown_base_or_pending_environment_edit() {
+        let fixture = super::super::super::testkit::Fixture::new("environment-journal-rollback");
+        std::fs::create_dir_all(&fixture.dirs.data).unwrap();
+        let dir = fixture.dirs.root.join(ENVIRONMENT_TEXT_KEY);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TEXT.md");
+        std::fs::write(&path, "Installed baseline").unwrap();
+        let legacy = source(&fixture.dirs).unwrap().1;
+        let vault = Vault::open(&fixture.dirs).unwrap();
+        // Model the previous v5 release's combined journal.
+        let journal = Journal { source: legacy.source.clone(), bases: legacy.hashes, ..Default::default() };
+        vault.put(JOURNAL, &journal).unwrap();
+        std::fs::write(&path, "Pending override").unwrap();
+        let receipt = update(&fixture.dirs, &Offer::default(), true).unwrap();
+        assert_eq!(receipt.edits[0].op.key, ENVIRONMENT_TEXT_KEY);
+
+        // The v4 binary loads just guest.json and cannot inventory this item.
+        let rolled_back: Journal = vault.get(JOURNAL).unwrap();
+        assert!(!rolled_back.bases.contains_key(ENVIRONMENT_TEXT_KEY));
+        assert!(!rolled_back.pending.contains_key(ENVIRONMENT_TEXT_KEY));
+        let old_inventory = source(&fixture.dirs).unwrap().1.for_peer(false);
+        assert!(rolled_back.operations(&old_inventory, &rolled_back.source).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Pending override");
+        assert_eq!(Journal::load(&vault).unwrap().pending[ENVIRONMENT_TEXT_KEY], receipt.edits[0].op);
+    }
+
     #[test]
     fn large_rename_batch_compacts_and_drains_in_pages() {
         let f = crate::library::testkit::Fixture::new("rename-page");
@@ -565,7 +688,7 @@ mod tests {
         assert_eq!(j.pending.len(), 257);
         let mut known = vec![];
         for size in [PAGE, PAGE, 1, 0] {
-            let page = j.receipt(&v, &known).unwrap();
+            let page = j.receipt(&v, &known, true).unwrap();
             assert_eq!(page.edits.len(), size);
             known.extend(page.edits.into_iter().map(|edit| edit.op.id));
         }

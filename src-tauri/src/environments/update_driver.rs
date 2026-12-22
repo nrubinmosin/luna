@@ -1,12 +1,13 @@
 use super::*;
-use crate::environments::control;
 use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
+use crate::environments::{control, seed};
 use crate::ipc::GuestIdentity;
 
 fn settings_row(e: Entry, image_usable: bool) -> Row {
     let fingerprint = lifecycle::fingerprint(&e);
     let legacy = e.require_current().is_err();
     let supported = !legacy && e.maintenance == logic::MAINTENANCE_VERSION;
+    let needs_seed_refresh = !seed::environment_seed(&e);
     let provisioning = if legacy {
         Some(Provisioning::LegacyLayout)
     } else if e.recovery {
@@ -27,12 +28,13 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
     Row {
         record: e.record,
         supported,
-        needs_seed_refresh: e.seed_version != crate::environments::seed::VERSION,
+        needs_seed_refresh,
         recovery,
         provisioning,
         fingerprint,
         removing: e.removal.is_some(),
         status: "Checking",
+        probe_error: None,
         removable: false,
         forget_resources: None,
     }
@@ -91,11 +93,12 @@ impl Driver {
             .filter(|e| if checking { only == Some(&e.record.id) } else { only.is_none_or(|id| id == &e.record.id) })
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
-                let (status, removable, forgettable) = lifecycle::status(&engine, &e, checking);
+                let ((status, removable, forgettable), probe_error) = lifecycle::status_with_probe_error(&engine, &e, checking);
                 let pinned = pinned.contains(&e.record.id);
                 let status = if pinned { "Archived source in use" } else { status };
                 Row {
                     status,
+                    probe_error,
                     removable: removable && !pinned,
                     forget_resources: (forgettable && !pinned).then(|| lifecycle::resource_names(&e)),
                     ..settings_row(e, image_usable)
@@ -169,7 +172,7 @@ impl Driver {
             return Err("There is no newer environment image or Linux executable to install.".into());
         }
         progress(Progress::Downloading);
-        let image_id = engine.select_image(image)?;
+        let image_id = engine.select_image(image, None)?;
         if old.layout3() {
             engine.layout_image(&image_id, image.image_version)?;
         }
@@ -179,7 +182,7 @@ impl Driver {
         let state = engine.existing(&old)?;
         let _floor = image::pin(&self.root, image)?;
         store.entry.update = Some(Journal {
-            extra: Default::default(),
+            extra: seed::environment_capability(&core_hash),
             phase: Phase::Planned,
             was_running: state == State::Running,
             nonce: crate::secret::random_hex(16),
@@ -189,7 +192,7 @@ impl Driver {
             core_hash,
             candidate: None,
             control: true,
-            seed_version: crate::environments::seed::VERSION,
+            seed_version: seed::VERSION,
         });
         fault("before-journal")?;
         store.save()?;
@@ -234,6 +237,14 @@ pub(super) fn candidate(old: &Entry, journal: &Journal) -> Entry {
     next.slot = Some(journal.nonce.clone());
     next.control = journal.control;
     next.seed_version = journal.seed_version;
+    let capability = seed::ENVIRONMENT_CORE;
+    next.extra.remove(capability);
+    if let Some(value) = journal.extra.get(capability) {
+        next.extra.insert(capability.into(), value.clone());
+    }
+    if seed::environment_seed(&next) {
+        seed::record_environment_seed(&mut next);
+    }
     next.update = None;
     next
 }

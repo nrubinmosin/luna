@@ -2,6 +2,7 @@
 //! host path, supplies a layout token for This PC or decides a return.
 use super::{check_name, check_skill_name, system, Dirs, INSTRUCTIONS_DIR};
 use crate::held::{Dir, EntryKind};
+use crate::settings::{RunPlace, RunPlaces, RunsOn};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,11 +12,15 @@ mod disk;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) mod guest;
 mod host;
+mod recovery;
 mod tools;
 use disk::*;
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{export, respond, seed};
-pub(crate) use host::{incoming, outbound, page, received, removal, request, review, target_removed, Cursor};
+pub(crate) use host::{
+    accept_all, batch_files, batch_plan, incoming, outbound, page, pending, received, removal, request, review, target_removed, Cursor,
+};
+use recovery::*;
 pub(crate) use tools::{get, list, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -31,6 +36,7 @@ const PAGE: usize = 128;
 const MAX_FILES: usize = 4096;
 const MAX_PATH: usize = 768;
 const SESSION_PENDING: usize = 8;
+const ENVIRONMENT_TEXT_KEY: &str = "system/environment";
 const SESSION_LIMIT: &str =
     "This session already has 8 Library proposals awaiting review. Wait for a decision or revise one of those proposals.";
 
@@ -209,6 +215,18 @@ impl Content {
     }
 }
 
+/// Where the item at `key` runs. By its name as a file system that folds case
+/// would take it: one spelled otherwise on disk is still kept here.
+fn runs_on(places: &RunPlaces, key: &str) -> RunsOn {
+    let (names, name) = match key.split_once('/') {
+        Some(("skills", name)) => (&places.skills, name),
+        Some((INSTRUCTIONS_DIR, name)) => (&places.instructions, name.strip_suffix(".md").unwrap_or(name)),
+        _ => return RunsOn::Both,
+    };
+    let folded = || names.iter().find(|(n, _)| n.to_uppercase() == name.to_uppercase()).map(|(_, on)| on);
+    names.get(name).or_else(folded).copied().unwrap_or_default()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
@@ -220,12 +238,37 @@ pub(crate) struct Manifest {
     skipped: BTreeSet<String>,
 }
 impl Manifest {
+    fn for_peer(mut self, environment_text: bool) -> Self {
+        if !environment_text {
+            self.hashes.remove(ENVIRONMENT_TEXT_KEY);
+            self.items.remove(ENVIRONMENT_TEXT_KEY);
+            self.skipped.remove(ENVIRONMENT_TEXT_KEY);
+        }
+        self
+    }
+
+    /// Only what runs in environments: an item for This PC alone leaves
+    /// neither its files nor its name in what they are sent. Nor is it one of
+    /// the skipped, whose copies an environment keeps: it takes its own copy
+    /// out, as of an item deleted here, and returns no deletion for it.
+    fn for_environments(mut self, places: &RunPlaces) -> Self {
+        let goes = |key: &String| runs_on(places, key).takes(RunPlace::Environments);
+        self.hashes.retain(|key, _| goes(key));
+        self.items.retain(|key, _| goes(key));
+        self.skipped.retain(goes);
+        self
+    }
+
     fn from_items(source: String, items: BTreeMap<String, Content>) -> Self {
         let hashes = items.iter().map(|(k, c)| (k.clone(), hash(c))).collect();
         Self { source, hashes, items, skipped: Default::default() }
     }
     pub(crate) fn revision(&self) -> String {
         hash(&(&self.source, &self.hashes, &self.skipped))
+    }
+    /// The digest of what `key` is here, empty where it is not.
+    fn digest_of(&self, key: &str) -> &str {
+        self.hashes.get(key).map_or("", String::as_str)
     }
     fn other_spelling(&self, key: &str) -> Option<(&String, &String)> {
         if self.hashes.contains_key(key) {
@@ -296,6 +339,18 @@ impl Operation {
         self.from.as_deref().unwrap_or(&self.key)
     }
     fn validate(&self, bytes: Option<&Content>) -> Result<()> {
+        self.validate_record(bytes.is_some())?;
+        if self.submitted != digest(bytes) {
+            return Err(INVALID.into());
+        }
+        if let Some(value) = bytes {
+            value.checked(&self.key)?;
+        }
+        Ok(())
+    }
+
+    /// `validate`, but for the staged content itself.
+    fn validate_record(&self, present: bool) -> Result<()> {
         if let Some(proposal) = &self.proposal {
             proposal.validate()?;
         }
@@ -307,16 +362,12 @@ impl Operation {
         }
         let kind = item(&self.key)?.0;
         if let Some(from) = &self.from {
-            if item(from)?.0 != kind || kind == Kind::System || self.base.is_empty() || self.key == *from || bytes.is_none() {
+            if item(from)?.0 != kind || kind == Kind::System || self.base.is_empty() || self.key == *from || !present {
                 return Err(INVALID.into());
             }
         }
-        if !hex(&self.id, 32) || !hex(&self.source, 64) || !(self.base.is_empty() || hex(&self.base, 64)) || self.submitted != digest(bytes)
-        {
+        if !hex(&self.id, 32) || !hex(&self.source, 64) || !(self.base.is_empty() || hex(&self.base, 64)) {
             return Err(INVALID.into());
-        }
-        if let Some(value) = bytes {
-            value.checked(&self.key)?;
         }
         Ok(())
     }
@@ -370,9 +421,18 @@ struct ExportPage {
     edits: Vec<Return>,
 }
 
-pub(crate) fn snapshot() -> std::result::Result<Manifest, String> {
+pub(crate) fn snapshot(environment_text: bool) -> std::result::Result<Manifest, String> {
     let _guard = super::lock()?;
-    source(&Dirs::current()).map(|(_, m)| m).map_err(|e| format!("Cannot verify the Library source. {e}"))
+    let places = super::places_now()?;
+    source(&Dirs::current())
+        .map(|(_, manifest)| {
+            let mut manifest = manifest.for_environments(&places).for_peer(environment_text);
+            if !environment_text {
+                manifest.skipped.insert(ENVIRONMENT_TEXT_KEY.into());
+            }
+            manifest
+        })
+        .map_err(|e| format!("Cannot verify the Library source. {e}"))
 }
 
 // Turn trackers and the pane manager hold their own locks. Coalesce
@@ -416,4 +476,19 @@ pub(super) fn before_layout(dirs: &Dirs) -> std::result::Result<(), String> {
     }
     host::before_layout(dirs);
     Ok(())
+}
+
+/// Whether `name` in the Library is a previous version a write set aside: the
+/// write is not finished, and what it replaces is not gone.
+pub(super) fn set_aside(name: &str) -> bool {
+    name.starts_with(".luna-") && name.ends_with(".old")
+}
+
+/// Why account layout has to wait for the Library (recovery.rs `unfinished`).
+/// An environment's own copy is `guest::capture`'s to watch.
+pub(super) fn unfinished(dirs: &Dirs) -> Option<String> {
+    if crate::core_volume::root().is_some() {
+        return None;
+    }
+    recovery::unfinished(dirs)
 }

@@ -127,14 +127,14 @@ mod tests {
         assert_eq!(define(nsi, "PRODUCTNAME"), RELEASE.product);
         assert_eq!(define(nsi, "MANUFACTURER"), RELEASE.publisher);
         // Not the name NVIDIA's "Luna" profile holds (desktop/gsync.rs), nor
-        // one the core's copy would be taken for (paths.rs `scope`); the
-        // default folder the data dir's fallback.
-        let exe = define(nsi, "MAINBINARYNAME");
-        assert!(exe != "luna" && !exe.ends_with("-core"), "{exe}");
+        // one the core's copy would be taken for (paths.rs `scope`).
+        assert_eq!(define(nsi, "MAINBINARYNAME"), "rm-luna", "the native import checks for this exe");
+        assert_eq!(define(nsi, "DEFAULTINSTALLDIR"), crate::paths::WINDOWS_INSTALL_DIR);
         assert_eq!(define(nsi, "LOCALDIR"), crate::paths::APP_DIR);
-        // Both are folders under LOCALAPPDATA the uninstaller removes whole:
-        // one must not be the other.
-        assert_ne!(define(nsi, "LOCALDIR").to_lowercase(), define(nsi, "BUNDLEID").to_lowercase());
+        // Each has a separate purpose under LOCALAPPDATA, including the
+        // identifier's folder that the uninstaller removes whole.
+        let names = ["DEFAULTINSTALLDIR", "LOCALDIR", "BUNDLEID"].map(|name| define(nsi, name).to_ascii_lowercase());
+        assert!(names[0] != names[1] && names[0] != names[2] && names[1] != names[2]);
         let script = include_str!("../../../scripts/test-build.ps1");
         assert!(script.contains(&format!("$appId = '{}'", TEST.identifier)), "test-build.ps1 names another AUMID");
         assert_ne!(TEST.identifier, RELEASE.identifier);
@@ -151,6 +151,206 @@ mod tests {
         let Some(first) = lines.next() else { return Vec::new() };
         let end = if opens.starts_with("Section") { "SectionEnd" } else { "FunctionEnd" };
         std::iter::once(first).chain(lines.take_while(|l| l.trim_end() != end)).collect()
+    }
+
+    #[test]
+    fn installer_prefers_an_override_then_recovers_the_existing_install() {
+        let nsi = include_str!("../../windows/installer.nsi");
+        let init = block(nsi, "Function .onInit").join("\n");
+        assert!(nsi.contains(r#"InstallDir "${PLACEHOLDER_INSTALL_DIR}""#));
+        assert!(init.contains(
+            r#"  ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
+    Call LunaSelectInstallDir
+    StrCpy $LunaAutomaticDir $INSTDIR
+  ${EndIf}"#
+        ));
+        let selection = block(nsi, "Function LunaSelectInstallDir").join("\n");
+        let record = selection.find(r#"ReadRegStr $4 SHCTX "${PRODUCTKEY}" """#).unwrap();
+        let uninstall = selection.find(r#"ReadRegStr $4 SHCTX "${UNINSTKEY}" "InstallLocation""#).unwrap();
+        let previous = selection.find(r#"StrCpy $4 "$LOCALAPPDATA\${PREVIOUSINSTALLDIR}""#).unwrap();
+        let default = selection.find(r#"StrCpy $INSTDIR "$LOCALAPPDATA\${DEFAULTINSTALLDIR}""#).unwrap();
+        assert!(record < uninstall && uninstall < previous && previous < default);
+        for candidate in [&selection[record..uninstall], &selection[uninstall..previous], &selection[previous..default]] {
+            assert!(candidate.contains("Call LunaExistingInstallDir\n  ${If} $R2 = 1\n    Return\n  ${EndIf}"));
+            assert_eq!(candidate.matches("Return").count(), 1, "failed candidates must fall through");
+        }
+        assert!(selection[uninstall..previous].contains(
+            r#"  ${If} $5 == '"'
+  ${AndIf} $6 == '"'
+    StrCpy $4 $4 -1 1
+  ${EndIf}
+  Call LunaExistingInstallDir"#
+        ));
+        assert_eq!(define(nsi, "PREVIOUSINSTALLDIR"), "rm-luna");
+        let existence = block(nsi, "Function LunaExistingInstallDir").join("\n");
+        assert!(existence.contains(
+            r#"  StrCpy $R2 0
+  ${IfThen} $4 == "" ${|} Return ${|}
+  StrCpy $INSTDIR $4
+  Call LunaPathProblem
+  ${If} $R9 == ""
+    Call LunaHasAutomaticInstall
+  ${EndIf}"#
+        ));
+        let hooks = include_str!("../../windows/hooks.nsh");
+        let path = block(hooks, "Function LunaPathProblem").join("\n");
+        assert!(path.contains("GetFullPathNameW"));
+        assert!(path.contains("IntOp $R3 $R2 & 0x400"));
+        let files = block(hooks, "Function LunaHasInstallFiles").join("\n");
+        assert!(files.contains(r#"StrCpy $R0 "$INSTDIR\${MAINBINARYNAME}.exe""#));
+        assert!(files.contains(r#"StrCpy $R1 "$INSTDIR\uninstall.exe""#));
+        assert!(files.contains(
+            r#"  ${If} $R0 <> -1
+  ${AndIf} $R1 <> -1
+    IntOp $R0 $R0 | $R1
+    IntOp $R0 $R0 & 0x410"#
+        ));
+    }
+
+    #[test]
+    fn installer_automatic_candidates_require_lunas_version_resource() {
+        let version = include_str!("../../windows/version.nsh");
+        let resource = block(version, "Function LunaExeVersionStrings").join("\n");
+        assert!(resource.contains(r#"StrCpy $5 "$INSTDIR\${MAINBINARYNAME}.exe""#));
+        assert!(resource.contains(
+            "        !insertmacro LunaExeVersionString ProductVersion R0\n        !insertmacro LunaExeVersionString ProductName R1\n        !insertmacro LunaExeVersionString CompanyName R2"
+        ));
+        let hooks = include_str!("../../windows/hooks.nsh");
+        let candidate = block(hooks, "Function LunaHasAutomaticInstall").join("\n");
+        assert!(candidate.contains(
+            r#"  Call LunaHasInstallFiles
+  ${IfThen} $R2 = 0 ${|} Return ${|}
+  Push $0
+  Push $1
+  Push $R0
+  Push $R1
+  Call LunaExeVersionStrings
+  ${If} $R0 == ""
+  ${OrIf} $R1 S!= "${PRODUCTNAME}"
+  ${OrIf} $R2 S!= "${MANUFACTURER}"
+    StrCpy $R2 0
+    Goto done
+  ${EndIf}"#
+        ));
+        assert!(candidate.contains("RegOpenKeyExW"));
+        assert!(candidate.contains(
+            r#"  StrCpy $R2 0
+  ${If} $0 = 0
+    System::Call 'advapi32::RegCloseKey(p r1)'
+    ReadRegStr $1 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ${IfThen} $1 S== $R0 ${|} StrCpy $R2 1 ${|}
+  ${ElseIf} $0 = 2 ; ERROR_FILE_NOT_FOUND
+    StrCpy $R2 1
+  ${EndIf}"#
+        ));
+    }
+
+    #[test]
+    fn installer_only_claims_a_new_or_explicitly_chosen_folder() {
+        let nsi = include_str!("../../windows/installer.nsi");
+        let install = block(nsi, "Section Install").join("\n");
+        assert!(install.contains(
+            r#"  Call LunaInstallDirWasChosen
+  ${If} $R2 = 0
+    ; Only a successful creation here entitles Setup to claim an automatic
+    ; destination. Inheritable ACL changes could affect an existing tree.
+    System::Call 'kernel32::CreateDirectoryW(w d, p 0) i .R0'
+    StrCpy $LunaCreatedInstallDir $R0
+  ${EndIf}
+  SetOutPath $INSTDIR"#
+        ));
+        let hooks = include_str!("../../windows/hooks.nsh");
+        let claim = block(hooks, "Function LunaClaimInstallDir").join("\n");
+        let gate = claim
+            .find(
+                r#"  Call LunaInstallDirWasChosen
+  ${If} $R2 = 0
+    ${If} $LunaCreatedInstallDir <> 1
+    ${OrIf} $R4 = 1
+      Goto done
+    ${EndIf}
+  ${EndIf}"#,
+            )
+            .unwrap();
+        let acl = claim.find("!insertmacro LunaIcacls").unwrap();
+        let done = claim.find("  done:").unwrap();
+        assert!(gate < acl && acl < done, "the skip must bypass all ACL and ownership changes");
+        assert!(claim.contains(
+            r#"  ${If} $R4 = 1
+    !insertmacro LunaIcacls '"$INSTDIR\*" /reset /T /C /L /Q'"#
+        ));
+    }
+
+    #[test]
+    fn installer_checks_the_folder_before_writes_in_every_mode() {
+        let nsi = include_str!("../../windows/installer.nsi");
+        let hooks = include_str!("../../windows/hooks.nsh").replace("\r\n", "\n");
+        let install = block(nsi, "Section Install").join("\n");
+        assert!(install.contains(
+            r#"  Call LunaPathProblem
+  ${If} $R9 != ""
+    !insertmacro LunaRefuse
+  ${EndIf}
+  Call LunaInstallDirWasChosen"#
+        ));
+        let hook = install.find("!insertmacro NSIS_HOOK_PREINSTALL").unwrap();
+        assert!(!install[..hook].contains("$PassiveMode") && !install[..hook].contains("${Silent}"));
+        for operation in ["Call LunaCheckIfRunning", "File ", "WriteUninstaller", "WriteRegStr"] {
+            assert!(hook < install.find(operation).unwrap(), "{operation} follows the hook");
+        }
+        assert!(hooks.contains("Call LunaClaimInstallDir\n!macroend"));
+        let folder_check = block(&hooks, "Function LunaInstallContentsProblem").join("\n");
+        let refusal = folder_check.find("already holds files that are not Luna's").unwrap();
+        assert!(folder_check[refusal..].contains(
+            r#"    Call LunaInstallDirWasChosen
+    ${If} $R2 = 0
+      Call LunaHasAutomaticInstall
+      ${IfThen} $R2 = 1 ${|} StrCpy $R9 "" ${|}
+      Goto done
+    ${EndIf}
+    Call LunaHasInstallFiles
+    ${If} $R2 = 1
+      StrCpy $R9 ""
+    ${Else}
+      ; The user can repair an incomplete install of this version.
+      ReadRegStr $R0 SHCTX "${UNINSTKEY}" "InstallLocation"
+      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "DisplayVersion""#
+        ));
+        let verify = block(&hooks, "Function .onVerifyInstDir").join("\n");
+        assert!(verify.contains(
+            r#"  Call LunaPathProblem
+  ${If} $R9 == ""
+    Call LunaInstallContentsProblem
+  ${EndIf}
+  ${If} $R9 != ""
+    Pop $R9
+    Pop $R4
+    Abort"#
+        ));
+        let claim = block(&hooks, "Function LunaClaimInstallDir").join("\n");
+        let refusal = claim.find("Call LunaInstallContentsProblem\n  ${If} $R9 != \"\"").unwrap();
+        let permission_change = claim.find("!insertmacro LunaIcacls").unwrap();
+        assert!(claim[refusal..permission_change].contains(r#"FileWrite $R0 "$R9$\n""#));
+        assert!(claim[refusal..permission_change].contains("!insertmacro LunaRefuse"));
+        assert!(hooks.contains("MessageBox MB_ICONSTOP|MB_OK \"$R9\" /SD IDOK\n  DetailPrint \"$R9\"\n  SetErrorLevel 2\n  Abort \"$R9\""));
+    }
+
+    #[test]
+    fn installer_uninstall_keeps_the_fresh_default_out_of_fallback_cleanup() {
+        let nsi = include_str!("../../windows/installer.nsi");
+        let hooks = include_str!("../../windows/hooks.nsh").replace("\r\n", "\n");
+        // The default only chooses the setup destination. The uninstaller
+        // works from its own folder and the separate data fallback.
+        assert_eq!(nsi.matches("${DEFAULTINSTALLDIR}").count(), 1);
+        assert!(!hooks.contains("${DEFAULTINSTALLDIR}"));
+        assert!(hooks.contains(
+            r#"${If} $LunaLocalData = 1
+      RMDir /r /REBOOTOK "$LOCALAPPDATA\${LOCALDIR}\core""#
+        ));
+        assert!(hooks.contains(
+            r#"${If} $LunaLocalData = 1
+      RMDir /r "$LOCALAPPDATA\${LOCALDIR}\webview""#
+        ));
     }
 
     /// The setup starts Luna again after an update (`/R`) from the end of

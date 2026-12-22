@@ -78,22 +78,12 @@ const CODEX: &[Command] = &[
             "-c",
             "--ask-for-approval",
             "--sandbox",
-            "--approve-for-me",
             "--dangerously-bypass-approvals-and-sandbox",
         ],
     },
     Command {
         path: &["resume"],
-        flags: &[
-            "-C",
-            "--no-daemon",
-            "--model",
-            "-c",
-            "--ask-for-approval",
-            "--sandbox",
-            "--approve-for-me",
-            "--dangerously-bypass-approvals-and-sandbox",
-        ],
+        flags: &["-C", "--no-daemon", "--model", "-c", "--ask-for-approval", "--sandbox", "--dangerously-bypass-approvals-and-sandbox"],
     },
     Command { path: &["app-server"], flags: &["-c", "--listen"] },
     Command { path: &["login"], flags: &["--device-auth"] },
@@ -451,10 +441,12 @@ mod tests {
     /// `--help` of every command, as the versions checked print it: Claude
     /// Code 2.1.319 and 2.1.322 print 2.1.318's line for line, 2.1.323 its
     /// own (only `claude rm`'s text differs) and 2.1.325, the floor,
-    /// 2.1.323's; Codex 0.169.0, the floor, prints 0.167.0's for the commands
-    /// a chat, a login and the model list use.
+    /// 2.1.323's; 2.1.354 prints 2.1.353's, reworded since. Codex 0.169.0,
+    /// the floor, prints 0.167.0's for the commands a chat, a login and the
+    /// model list use.
     const CLAUDE_HELP: &[(&str, &str)] = &[("", include_str!("testdata/claude-2.1.318-help.txt"))];
     const CLAUDE_2_1_323_HELP: &[(&str, &str)] = &[("", include_str!("testdata/claude-2.1.323-help.txt"))];
+    const CLAUDE_2_1_354_HELP: &[(&str, &str)] = &[("", include_str!("testdata/claude-2.1.354-help.txt"))];
     const CODEX_HELP: &[(&str, &str)] = &[
         ("", include_str!("testdata/codex-0.167.0-help.txt")),
         ("resume", include_str!("testdata/codex-0.167.0-resume-help.txt")),
@@ -487,6 +479,7 @@ mod tests {
         for (provider, helps) in [
             (Provider::Claude, CLAUDE_HELP),
             (Provider::Claude, CLAUDE_2_1_323_HELP),
+            (Provider::Claude, CLAUDE_2_1_354_HELP),
             (Provider::Codex, CODEX_HELP),
             (Provider::Codex, CODEX_0_178_0_HELP),
         ] {

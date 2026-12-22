@@ -690,6 +690,8 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   hook writes what the host holds before anything else, and marks
   the run as ended on purpose only once it has, with how that went
   (`sysmenu.rs`, native-window.md, "Desktop services").
+  The detached Windows core has a hidden top-level window and records
+  the confirmed session-end reason when the OS notifies it.
 - **`LUNA_DEV_TOKEN`** (a scripted test build beside the Luna in use) turns
   off the single-instance claim and the run record and registers the dev
   caller (agents.md), in the test build alone (`lifecycle::dev_beside`,
@@ -818,8 +820,9 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
 `luna.log` beside the exe (or in the data dir fallback) takes warnings, errors
 and INFO events only: session start / exit / delete, helper turns, one line per
 MCP call (caller, tool, target, outcome, duration, steering arguments, never
-text), notices, the awake hold (INFO; the countdown and what fires it are
-WARN). Successful launch handovers, announced exits, ordinary build-to-build
+text), notices, and the awake hold at INFO. The automatic restart countdown
+is INFO, and countdown cancellation or action failure still warns.
+Successful launch handovers, announced exits, ordinary build-to-build
 core replacements, and event-loop recovery are INFO. A stalled event loop, a
 lost core connection, and an unannounced exit are WARN.
 

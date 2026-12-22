@@ -1,9 +1,25 @@
+use crate::editor::{arguments, resolve, BLANK};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub(super) fn saved_command(file: &Path) -> Result<String, String> {
-    let mut kept = super::super::private_kept_at(file).map_err(|_| "The saved editor command could not be read privately.")?;
+    let mut kept = match super::super::private_kept_at(file) {
+        Ok(kept) => kept,
+        #[cfg(windows)]
+        Err(_) => {
+            static LOG_FALLBACK: std::sync::Once = std::sync::Once::new();
+            LOG_FALLBACK.call_once(|| {
+                crate::log::warn(
+                    "window",
+                    "The editor setting in window.json could not be read privately. Open in editor is using Notepad.",
+                );
+            });
+            return Ok(String::new());
+        }
+        #[cfg(not(windows))]
+        Err(_) => return Err("The saved editor command could not be read privately.".into()),
+    };
     Ok(kept.remove("editor").and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default())
 }
 
@@ -125,10 +141,7 @@ fn spawn(command: Command) -> io::Result<()> {
 }
 
 fn command(setting: &str, file: &Path, resolve: impl FnOnce(&Path) -> Result<PathBuf, String>) -> Result<Command, String> {
-    let setting = setting.trim();
-    if setting.is_empty() {
-        return Err("Set an editor in Settings first.".into());
-    }
+    let setting = Some(setting.trim()).filter(|s| !s.is_empty()).or(BLANK).ok_or("Set an editor in Settings first.")?;
     if setting.contains('\0') {
         return Err("The editor command contains an invalid character.".into());
     }
@@ -140,99 +153,30 @@ fn command(setting: &str, file: &Path, resolve: impl FnOnce(&Path) -> Result<Pat
     Ok(command)
 }
 
-#[cfg(unix)]
-fn arguments(setting: &str) -> Result<Vec<String>, String> {
-    shell_words::split(setting).map_err(|_| "Check the quotes in the editor command.".into())
-}
-
-#[cfg(windows)]
-fn arguments(setting: &str) -> Result<Vec<String>, String> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::UI::Shell::CommandLineToArgvW;
-
-    let mut count = 0;
-    let setting = HSTRING::from(setting);
-    // SAFETY: setting is NUL terminated. A successful call yields count
-    // pointers to NUL-terminated strings in one LocalFree allocation.
-    unsafe {
-        let argv = CommandLineToArgvW(&setting, &mut count);
-        if argv.is_null() {
-            return Err("Could not read the editor command.".into());
-        }
-        let words = std::slice::from_raw_parts(argv, count as usize).iter().map(|arg| arg.to_string()).collect::<Result<_, _>>();
-        let _ = LocalFree(Some(HLOCAL(argv.cast())));
-        words.map_err(|_| "The editor command contains an invalid character.".into())
-    }
-}
-
-fn resolve(program: &Path) -> Result<PathBuf, String> {
-    let resolved = if program.is_absolute() {
-        program.to_owned()
-    } else {
-        if program.file_name() != Some(program.as_os_str()) {
-            return Err("Use an editor name on PATH or the full path to its program.".into());
-        }
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        on_path(program, &path).ok_or("The editor program was not found on PATH.")?
-    };
-    #[cfg(windows)]
-    let resolved = windows_program(&resolved)?;
-    Ok(resolved)
-}
-
-#[cfg(windows)]
-fn windows_program(program: &Path) -> Result<PathBuf, String> {
-    let program = std::path::absolute(program).map_err(|err| err.to_string())?;
-    let spelling = program.as_os_str().to_string_lossy();
-    // Rust tests the suffix, including a file named just ".cmd" or ".bat".
-    let batch = spelling.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
-    // The pinned standard library escapes argv, but not these characters
-    // in the batch launcher's own pathname.
-    if batch && spelling.contains(['%', '^']) {
-        return Err("The batch editor's path cannot contain % or ^.".into());
-    }
-    Ok(program)
-}
-
-#[cfg(unix)]
-fn on_path(program: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    use nix::unistd::{access, AccessFlags};
-
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file() && access(candidate.as_path(), AccessFlags::X_OK).is_ok())
-}
-
-#[cfg(windows)]
-fn on_path(program: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    on_windows_path(program, path, &extensions)
-}
-
-#[cfg(windows)]
-fn on_windows_path(program: &Path, path: &std::ffi::OsStr, extensions: &str) -> Option<PathBuf> {
-    let names = if program.extension().is_some() {
-        vec![program.to_owned()]
-    } else {
-        extensions
-            .split(';')
-            .map(str::trim)
-            .filter(|ext| [".exe", ".cmd", ".bat", ".com"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
-            .map(|ext| program.with_extension(&ext[1..]))
-            .collect()
-    };
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::editor::{on_windows_path, system_notepad, windows_program};
     use std::ffi::OsStr;
+
+    #[test]
+    fn editor_blank_uses_the_system_notepad_only_on_windows() {
+        let file = Path::new("notes.txt");
+        #[cfg(windows)]
+        {
+            let notepad = system_notepad().unwrap();
+            assert!(notepad.is_absolute());
+            assert!(notepad.to_string_lossy().to_ascii_lowercase().ends_with(r"\system32\notepad.exe"), "{notepad:?}");
+            for setting in ["", "  ", "notepad", "NOTEPAD.EXE"] {
+                let cmd = command(setting, file, resolve).unwrap();
+                assert_eq!(cmd.get_program(), notepad.as_os_str());
+                assert_eq!(cmd.get_args().collect::<Vec<_>>(), [file.as_os_str()]);
+            }
+        }
+        #[cfg(not(windows))]
+        assert_eq!(command(" ", file, resolve).unwrap_err(), "Set an editor in Settings first.");
+    }
 
     #[test]
     fn editor_argv_puts_file_last_as_one_argument() {
@@ -262,7 +206,7 @@ mod tests {
         if owns_its_files {
             assert_eq!(saved_command(&settings).unwrap(), "code");
         } else {
-            assert!(saved_command(&settings).is_err());
+            assert_eq!(saved_command(&settings).unwrap(), "");
         }
         std::fs::remove_file(&settings).unwrap();
         std::fs::write(&settings, json).unwrap();
@@ -273,6 +217,14 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(Command::new("icacls").arg(&settings).args(["/grant", "*S-1-1-0:(R)"]).output().unwrap().status.success());
+        #[cfg(windows)]
+        {
+            let setting = saved_command(&settings).unwrap();
+            assert!(setting.is_empty());
+            let command = command(&setting, Path::new("notes.txt"), resolve).unwrap();
+            assert_eq!(command.get_program(), system_notepad().unwrap().as_os_str());
+        }
+        #[cfg(unix)]
         assert!(saved_command(&settings).is_err());
         assert_eq!(read_kept_at(&settings).unwrap()["sound"], false);
         assert!(!read_kept_at(&settings).unwrap().contains_key("editor"));

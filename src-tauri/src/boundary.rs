@@ -344,6 +344,17 @@ pub const SETTINGS_MAX: u64 = 4 << 20;
 /// device a link leads to opens without waiting and is refused alike.)
 pub fn read_settings_file(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
+    let Some(file) = open_settings_file(path)? else { return Ok(None) };
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::other(format!("{} is over {max} bytes: not read", path.display())));
+    }
+    Ok(Some(bytes))
+}
+
+/// Open a plain file without waiting on a special file planted in its place.
+pub(crate) fn open_settings_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
@@ -359,12 +370,7 @@ pub fn read_settings_file(path: &Path, max: u64) -> std::io::Result<Option<Vec<u
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other(format!("{} is not a plain file: not read", path.display())));
     }
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max {
-        return Err(std::io::Error::other(format!("{} is over {max} bytes: not read", path.display())));
-    }
-    Ok(Some(bytes))
+    Ok(Some(file))
 }
 
 #[cfg(test)]

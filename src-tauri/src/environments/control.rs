@@ -1,7 +1,7 @@
 //! Private, directional host-to-guest protocol. A fresh pipe binds one
 //! coordinator, one guest process and a strictly increasing request number.
 //! The application build and the ordinary command protocol play no part.
-use super::{hex, seed, EnvironmentId};
+use super::{facts::Facts, hex, seed, store::Entry, EnvironmentId};
 use crate::library::exchange as library;
 use crate::{
     corelink::transport::Relay,
@@ -18,11 +18,13 @@ const ASK: u8 = 7;
 const REPLY: u8 = 8;
 const LIMIT: usize = 4096;
 const NAMED_REFUSAL: u16 = 4;
-const VERSION: u16 = NAMED_REFUSAL;
+const ENVIRONMENT_FACTS: u16 = 5;
+const VERSION: u16 = ENVIRONMENT_FACTS;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
 const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Update or Refresh.";
-const INVALID: &str = "Invalid guest control response.";
+pub(super) const INVALID: &str = "Invalid guest control response.";
+pub(super) const CLOSED: &str = "The guest control relay closed.";
 const REFUSED: &str = "luna relay: maintenance refused: ";
 
 #[derive(Serialize, Deserialize)]
@@ -112,6 +114,7 @@ enum Action {
     PowerCommit { epoch: u64 },
     Quit { epoch: u64, persist: bool },
     Library { size: usize },
+    EnvironmentFacts(Facts),
     // Reserved for a future control protocol.
     Seed,
 }
@@ -156,6 +159,7 @@ enum Outcome {
     PowerCommitted,
     More,
     Library { size: usize },
+    FactsApplied,
     Applied(seed::Revision),
     Rejected(seed::Failure),
     Stopping,
@@ -222,7 +226,7 @@ fn invalid() -> io::Error {
 }
 
 fn receive<T: serde::de::DeserializeOwned>(reader: &mut impl Read, expected: u8) -> io::Result<T> {
-    let (kind, body) = ipc::read_frame_within(reader, LIMIT)?;
+    let (kind, body) = ipc::read_next_frame_within(reader, LIMIT)?.ok_or(io::ErrorKind::BrokenPipe)?;
     if kind != expected {
         return Err(invalid());
     }
@@ -300,6 +304,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
     static PEERS: std::sync::LazyLock<std::sync::Mutex<Peers>> = std::sync::LazyLock::new(Default::default);
     let open: Open = serde_json::from_slice(body).map_err(|_| invalid())?;
     let coordinator = open.coordinator.clone();
+    let environment = open.guest.environment_id.clone();
     let welcome = open.accept(expected)?;
     let _peer =
         matches!(welcome, Welcome::Accepted { .. }).then(|| PEERS.lock().unwrap_or_else(|e| e.into_inner()).admit(stream)).transpose()?;
@@ -320,6 +325,13 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
             return Err(invalid());
         }
         let result = match action {
+            Action::EnvironmentFacts(facts) if accepts_facts(version) => {
+                if super::facts::receive(facts, &environment, connection, dir) {
+                    Outcome::FactsApplied
+                } else {
+                    Outcome::Busy
+                }
+            }
             Action::Settings { .. } if version < 3 => Outcome::Rejected(seed::Failure::Refresh),
             Action::Settings { offset, data, last } => match transfer.append(version, offset, data, last)? {
                 None => Outcome::More,
@@ -368,7 +380,7 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 let _time = crate::diagnostics::time("library-exchange", "respond");
                 pipe.extend(Duration::from_secs(12));
                 let body = read_body(&mut pipe, OFFER, size)?;
-                match library::respond(&body, connection) {
+                match library::respond(&body, connection, accepts_facts(version)) {
                     Ok(bytes) => {
                         ipc::send(&mut pipe, REPLY, &Response { seq, result: Outcome::Library { size: bytes.len() } })?;
                         write_body(&mut pipe, RECEIPT, &bytes)?;
@@ -405,7 +417,9 @@ fn session(stream: &crate::endpoint::Stream, body: &[u8], expected: Option<Guest
                 let _ = ipc::send(&mut pipe, REPLY, &Response { seq, result: if clean { Outcome::Stopping } else { Outcome::Busy } });
                 crate::coreproc::leave("guest sessions ended by This PC");
             }
-            Action::Activity { .. } | Action::PowerCommit { .. } | Action::Quit { .. } | Action::Seed => Outcome::Unsupported,
+            Action::Activity { .. } | Action::PowerCommit { .. } | Action::Quit { .. } | Action::EnvironmentFacts(_) | Action::Seed => {
+                Outcome::Unsupported
+            }
         };
         pipe.extend(Duration::from_secs(2));
         ipc::send(&mut pipe, REPLY, &Response { seq, result })?;
@@ -424,11 +438,16 @@ pub(super) struct Link {
     pub build_matches: bool,
     last_pulse: u64,
     library: Option<library::Cursor>,
+    facts: Option<Facts>,
     version: u16,
     reader: ChildStdout,
     writer: ChildStdin,
     incarnation: String,
     seq: u64,
+}
+
+fn accepts_facts(version: u16) -> bool {
+    version >= ENVIRONMENT_FACTS
 }
 
 // No frame is expected between exchanges. Readability (including
@@ -463,6 +482,7 @@ impl Link {
             writer,
             power: false,
             library: None,
+            facts: None,
             build_matches: false,
             last_pulse: 0,
             version: 0,
@@ -501,14 +521,32 @@ impl Link {
                 .map_err(|e| e.to_string())?;
             let result = work(&mut self.writer, &mut self.reader);
             done.send(()).map_err(|_| "The guest control link timed out.")?;
-            result.map_err(|_| INVALID.to_owned())
+            result.map_err(|e| if e.kind() == io::ErrorKind::BrokenPipe { CLOSED } else { INVALID }.to_owned())
         })
+    }
+
+    pub fn environment_facts(&mut self, entry: &Entry) -> Result<(), String> {
+        if !accepts_facts(self.version) {
+            return Ok(());
+        }
+        let id = &entry.record.id;
+        let folders = super::store::Store::host_read_folders(&crate::paths::data_dir(), id);
+        let facts = Facts::new(id.clone(), entry.record.name.clone(), folders);
+        if self.facts.as_ref() != Some(&facts) {
+            match self.ask(Action::EnvironmentFacts(facts.clone()))? {
+                Outcome::FactsApplied => self.facts = Some(facts),
+                // Retry a guest cache write on the next heartbeat.
+                Outcome::Busy => self.facts = None,
+                _ => return Err(INVALID.into()),
+            }
+        }
+        Ok(())
     }
 
     pub fn library(&mut self, target: &str, name: &str) -> Result<String, String> {
         let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs Refresh".into()) };
         let _time = crate::diagnostics::time("library-exchange", "offer");
-        let Ok(body) = library::outbound(target, &mut cursor) else {
+        let Ok(body) = library::outbound(target, &mut cursor, accepts_facts(self.version)) else {
             self.library = Some(library::Cursor::connected());
             return Ok("Library failed · Check the source on This PC".into());
         };
@@ -763,7 +801,8 @@ mod tests {
             (2, 9, true),
             (3, 9, true),
             (4, 9, true),
-            (5, 9, false),
+            (5, 9, true),
+            (6, 9, false),
             (2, 1, false),
         ] {
             let client = Open { min, max, ..open() };
@@ -785,7 +824,7 @@ mod tests {
             library: version >= 2,
         };
         assert_eq!(open().verify(reply(3, ipc::incarnation())).unwrap().1, 3);
-        assert!(open().verify(reply(5, ipc::incarnation())).is_err());
+        assert!(open().verify(reply(6, ipc::incarnation())).is_err());
         assert!(open().verify(reply(0, ipc::incarnation())).is_err());
         assert!(open().verify(reply(1, "wrong".into())).is_err());
         assert!(open().accept(None).is_err());
@@ -798,6 +837,29 @@ mod tests {
         assert!(client.verify(serde_json::from_value(answer).unwrap()).is_ok());
         hello["role"] = json!("guest-ui");
         assert!(serde_json::from_value::<Open>(hello).is_err());
+    }
+
+    #[test]
+    fn older_control_peers_keep_their_protocol_without_environment_facts() {
+        let client = Open { max: NAMED_REFUSAL, ..open() };
+        let welcome = Open { max: client.max, ..open() }.accept(Some(client.guest.clone())).unwrap();
+        let (_, version) = open().verify(welcome).unwrap();
+        assert_eq!(version, NAMED_REFUSAL);
+        assert!(!accepts_facts(version));
+        assert!(accepts_facts(VERSION));
+    }
+
+    #[test]
+    fn environment_facts_fit_the_control_frame_with_json_escapes() {
+        let guest = open().guest;
+        let id = EnvironmentId::try_from(guest.environment_id).unwrap();
+        let name = super::super::EnvironmentName::try_from("x".repeat(super::super::EnvironmentName::MAX)).unwrap();
+        let paths = vec!["\u{0001}".repeat(512); 128];
+        let action = Action::EnvironmentFacts(Facts::new(id, name, Some(paths)));
+        let frame = ipc::encode(ASK, &Request { seq: u64::MAX, action }).unwrap();
+        assert!(frame.len() < LIMIT);
+        assert!(matches!(request(&mut frame.as_slice(), u64::MAX, false), Ok(Action::EnvironmentFacts(_))));
+        assert!(request(&mut frame.as_slice(), u64::MAX, true).is_err());
     }
 
     #[test]

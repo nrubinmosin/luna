@@ -163,8 +163,8 @@ impl Snapshot {
     }
 
     pub(crate) fn prompt_for_spawn(&self, approval: Option<&str>, account: &str) -> bool {
-        use super::config::{cloud_approval_is_absent, requirements_clear};
-        if approval != Some("never") || !requirements_clear() || !cloud_approval_is_absent(Path::new(account)) {
+        use super::config::{cloud_config_is_absent, requirements_clear};
+        if approval != Some("never") || !requirements_clear() || !cloud_config_is_absent(Path::new(account)) {
             return true;
         }
         self.loaded().any(|layer| {

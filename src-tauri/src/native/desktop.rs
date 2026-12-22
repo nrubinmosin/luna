@@ -8,8 +8,8 @@
 use super::{NativeHost, Writer};
 use crate::desktop::{clipboard, dialog, notify, tray, updater, window_state};
 use luna_window::desktop::{
-    event, Clip, CoreId, LocalPending, Notice, Offer, OnDisplay, Parent, Pending, Pick, PickKind, Placement, Rect, Screen, UpdateCheck,
-    CORE_CHANGED,
+    event, Clip, ClipboardCheck, CoreId, LocalPending, Notice, Offer, OnDisplay, Parent, Pending, Pick, PickKind, Placement, Rect, Screen,
+    UpdateCheck, CORE_CHANGED,
 };
 use luna_window::{Host, Mailbox, Request};
 use serde::Deserialize;
@@ -45,28 +45,28 @@ static TRAY_UP: AtomicBool = AtomicBool::new(false);
 /// database. Where it stays on, one line in the log and one in the window;
 /// where another profile holds the exe's name, the window asks whether to
 /// turn it off there (`event::GSYNC_OFFER`, `gsync_turn_off`).
-fn gsync_off() {
-    let spawned = std::thread::Builder::new().name("luna-gsync".into()).spawn(|| {
+fn check_gsync_on_start() {
+    static CHECKED: OnceLock<()> = OnceLock::new();
+    CHECKED.get_or_init(|| {
         use crate::desktop::gsync::{self, Outcome};
         let said = match gsync::ensure(&crate::paths::data_dir(), gsync::may_write()) {
-            Outcome::NoNvidia => return,
+            Outcome::NoNvidia | Outcome::Kept(_) => return,
             Outcome::ReadOnly => "G-SYNC is not off for this exe in NVIDIA's profiles; the test build leaves them as they are".to_owned(),
             Outcome::Elevated(why) => format!("NVIDIA's profiles are left as they are: {why}"),
             Outcome::Off(profile) => format!("G-SYNC is off for Luna in the NVIDIA profile \"{profile}\""),
             Outcome::Theirs(profile) => format!("Luna's exe has an NVIDIA profile of its own, \"{profile}\"; left as it is"),
             Outcome::Made(profile) => format!("G-SYNC turned off for Luna in its own NVIDIA profile \"{profile}\""),
             Outcome::Added(profile) => format!("this exe's path added to Luna's NVIDIA profile \"{profile}\""),
-            Outcome::Kept(profile) => format!("Luna's NVIDIA profile \"{profile}\" is as it was set or as it was changed since"),
             Outcome::Gone(profile) => format!("Luna's NVIDIA profile \"{profile}\" was removed; it is not made again"),
             Outcome::SetIn(profile) => {
-                format!("G-SYNC is off in the NVIDIA profile \"{profile}\", set there on the person's yes; not set again")
+                format!("G-SYNC was turned off in the NVIDIA profile \"{profile}\" on the person's yes")
             }
-            Outcome::Ask { profile, exe } => {
+            Outcome::Ask { profile, exe, apps } => {
                 crate::log::info(
                     "window",
                     &format!("the NVIDIA profile \"{profile}\" holds {exe}, so Luna has no profile of its own; the window asks"),
                 );
-                crate::emit::to_ui(event::GSYNC_OFFER, json!({ "profile": profile, "exe": exe }));
+                crate::emit::to_ui(event::GSYNC_OFFER, json!({ "profile": profile, "exe": exe, "apps": apps }));
                 return;
             }
             Outcome::NotOff(why) => {
@@ -78,30 +78,28 @@ fn gsync_off() {
         };
         crate::log::info("window", &said);
     });
-    if let Err(e) = spawned {
-        crate::log::warn("window", &format!("the G-SYNC check did not start: {e}"));
-    }
 }
 
-/// `gsync_turn_off` `{ profile }`: the person's yes to the window's offer,
-/// Force Off set in that profile (desktop/gsync.rs `turn_off`, which acts
-/// only where the exe resolves to it by its name). Answers `{ profile }`.
+pub(super) fn gsync_status(_args: Value) -> Result<Value, String> {
+    check_gsync_on_start();
+    Ok(json!(crate::desktop::gsync::status(&crate::paths::data_dir())))
+}
+
+/// The person's yes in Settings or the notice. The driver rechecks which
+/// profile applies before writing.
 pub(super) fn gsync_turn_off(args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]
     struct Args {
         profile: String,
+        #[serde(default)]
+        own: bool,
     }
-    let Args { profile } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    let Args { profile, own } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
     use crate::desktop::gsync::{self, Outcome};
-    match gsync::turn_off(&crate::paths::data_dir(), &profile) {
-        Ok(Outcome::SetIn(profile)) => {
-            crate::log::info("window", &format!("G-SYNC turned off in the NVIDIA profile \"{profile}\" on the person's yes"));
-            Ok(json!({ "profile": profile }))
-        }
-        Ok(Outcome::Off(profile)) => {
-            crate::log::info("window", &format!("G-SYNC is off in the NVIDIA profile \"{profile}\" already; nothing changed"));
-            Ok(json!({ "profile": profile }))
-        }
+    check_gsync_on_start();
+    let data = crate::paths::data_dir();
+    match gsync::turn_off(&data, &profile, own) {
+        Ok(Outcome::SetIn(_) | Outcome::Off(_)) => Ok(json!(gsync::status(&data))),
         Ok(other) => Err(format!("unexpected: {other:?}")),
         Err(why) => {
             crate::log::warn("window", &format!("G-SYNC not turned off in the NVIDIA profile \"{profile}\": {why}"));
@@ -116,7 +114,9 @@ pub(super) fn gsync_turn_off(args: Value) -> Result<Value, String> {
 /// instance was claimed before anything started (lib.rs `run`).
 pub(super) fn start(mailbox: Mailbox) {
     let _ = WINDOW.set(mailbox);
-    gsync_off();
+    if let Err(e) = std::thread::Builder::new().name("luna-gsync".into()).spawn(check_gsync_on_start) {
+        crate::log::warn("window", &format!("the G-SYNC check did not start: {e}"));
+    }
     crate::desktop::on_bring_up(|| {
         request(Request::Show);
     });
@@ -125,7 +125,11 @@ pub(super) fn start(mailbox: Mailbox) {
     notify::on_click(|click| {
         request(Request::Show);
         if let Some(inbox) = WINDOW.get() {
-            super::environments::notification_click(inbox, click);
+            if click.review {
+                inbox.request(Request::OpenReview);
+            } else {
+                super::environments::notification_click(inbox, click);
+            }
         }
     });
     let actions = tray::Actions {
@@ -325,14 +329,6 @@ fn placement_writer() -> &'static Arc<Writer<window_state::WindowState>> {
 }
 
 impl luna_window::Desktop for NativeHost {
-    fn supports_frosted_title_bar(&self) -> bool {
-        luna_window::desktop::supports_frosted_title_bar()
-    }
-
-    fn set_frosted_title_bar(&self, window: &luna_window::desktop::Window, height: u32) {
-        luna_window::desktop::set_frosted_title_bar(window, height);
-    }
-
     fn has_tray(&self) -> bool {
         TRAY_UP.load(Ordering::SeqCst)
     }
@@ -354,7 +350,7 @@ impl luna_window::Desktop for NativeHost {
         let notice = notify::Notice {
             title: n.title,
             body: n.body,
-            click: luna_window::desktop::ToastClick { origin: n.origin, chat_id: n.chat_id },
+            click: luna_window::desktop::ToastClick { origin: n.origin, chat_id: n.chat_id, review: n.review },
             sound: n.sound,
         };
         // Elsewhere the call stays as it was: macOS wants its notifications
@@ -403,15 +399,21 @@ impl luna_window::Desktop for NativeHost {
         })
     }
 
-    fn write_clipboard_text(&self, text: String) -> Pending<()> {
+    fn write_clipboard_text_if(&self, text: String, allowed: ClipboardCheck) -> Pending<bool> {
         let _activity = luna_window::diagnostics::doing(luna_window::diagnostics::Activity::Clipboard);
+        let approve = move || futures::executor::block_on(allowed()).ok().flatten();
         #[cfg(luna_test)]
         if let Some(file) = test_clipboard() {
-            return off_thread("write the test clipboard", move || test_clip::write(&file, &text));
+            return off_thread("write the test clipboard", move || {
+                if !approve().is_some_and(|guard| guard()) {
+                    return Ok(false);
+                }
+                test_clip::write(&file, &text).map(|()| true)
+            });
         }
         off_thread("write the clipboard", move || {
             let _time = crate::diagnostics::time("clipboard", "write");
-            clipboard::write_text(&text)
+            clipboard::write_text_if(&text, &approve)
         })
     }
 

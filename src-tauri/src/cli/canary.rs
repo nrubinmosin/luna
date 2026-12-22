@@ -61,6 +61,7 @@ const SIGN_IN: &str = "a sign-in missing or expired";
 const LIMIT: &str = "a usage limit";
 const SERVICE: &str = "the network or the provider's service";
 const ACCOUNT_REFUSED: &str = "the provider blocked the account";
+const GUEST_SANDBOX: &str = "the Docker environment denied the Codex sandbox's user namespace";
 
 /// What a CLI gives as the failure a turn ended on, for want of a sign-in,
 /// of usage left, or of the network or the API: none of it the version's
@@ -132,6 +133,60 @@ pub(crate) fn cause_outside(words: &LastWords) -> Option<&'static str> {
         }
         OUTSIDE_ANYWHERE.iter().find(|(words, _)| failure.contains(words)).map(|&(_, cause)| cause)
     })
+}
+
+fn guest_sandbox_refusal(provider: Provider, guest: bool, words: &LastWords) -> Option<&'static str> {
+    if !guest || provider != Provider::Codex {
+        return None;
+    }
+    (words.failure.as_deref().is_some_and(guest_sandbox_thread_open) || words.namespace_bootstrap).then_some(GUEST_SANDBOX)
+}
+
+const OPEN_ERRORS: [&str; 2] = ["error creating thread: ", "error resuming thread: "];
+const NAMESPACE_ERROR: &str = "bwrap: No permissions to create a new namespace";
+
+pub(crate) fn guest_sandbox_thread_open(failure: &str) -> bool {
+    let Some(failure) = failure.strip_prefix("the thread would not open: ") else { return false };
+    OPEN_ERRORS.into_iter().any(|open| failure.starts_with(open) && has_namespace_error(failure, open))
+}
+
+fn has_namespace_error(text: &str, open: &str) -> bool {
+    let Some((_, rest)) = text.split_once(open) else { return false };
+    let Some(rest) = rest.strip_prefix("failed to load AGENTS.md instructions for environment local: fs sandbox helper failed") else {
+        return false;
+    };
+    rest.contains(NAMESPACE_ERROR)
+}
+
+/// Codex 0.179's TUI wraps the RPC error, and its final nonblank row can
+/// be a location or the end of bubblewrap's advice. Require the complete
+/// bootstrap diagnosis in the retained output, with start and resume
+/// matched to their respective RPC errors.
+pub(crate) fn guest_sandbox_bootstrap(screen: &str) -> bool {
+    let clean = without_escapes(screen);
+    let boundary = clean
+        .lines()
+        .rev()
+        .take_while(|line| {
+            let line = line.trim_start();
+            !line.starts_with("Fatal:") && !line.starts_with("thread '")
+        })
+        .count();
+    let lines: Vec<_> = clean.lines().collect();
+    let lines = &lines[lines.len() - boundary..];
+    for (i, line) in lines.iter().enumerate() {
+        let line = line.trim_start();
+        let line = line.strip_prefix("0: ").or_else(|| line.strip_prefix("Error: ")).unwrap_or(line);
+        for (method, open) in ["thread/start", "thread/resume"].into_iter().zip(OPEN_ERRORS) {
+            if line.strip_prefix(method).is_some_and(|line| line.starts_with(" failed during TUI bootstrap:")) {
+                let text = lines[i..].iter().take(16).flat_map(|line| line.split_whitespace()).collect::<Vec<_>>().join(" ");
+                if has_namespace_error(&text, open) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn verification_refusal(line: &str) -> bool {
@@ -453,6 +508,8 @@ pub struct LastWords {
     /// For a helper with structured evidence, only stderr received after
     /// that evidence can explain a separate failure.
     pub account_diagnostics: Option<String>,
+    /// The PTY's retained output includes Codex's namespace bootstrap error.
+    pub namespace_bootstrap: bool,
 }
 
 impl LastWords {
@@ -460,7 +517,7 @@ impl LastWords {
     /// what a CLI prints as it gives up.
     pub fn of_screen(screen: String) -> LastWords {
         let failure = screen.lines().map(without_escapes).rev().find(|l| !l.trim().is_empty());
-        LastWords { said: screen, failure, account_diagnostics: None }
+        LastWords { said: screen, failure, account_diagnostics: None, namespace_bootstrap: false }
     }
 }
 
@@ -468,6 +525,10 @@ impl LastWords {
 /// exit code is one). `last_words`: what it said, read only for a watched
 /// session's early error, for a cause outside the CLI.
 pub fn session_ended(session: &str, error: bool, last_words: impl FnOnce() -> LastWords) {
+    session_ended_in(session, error, crate::core_volume::root().is_some(), last_words);
+}
+
+fn session_ended_in(session: &str, error: bool, guest: bool, last_words: impl FnOnce() -> LastWords) {
     let Some(s) = watching().lock().unwrap_or_else(|e| e.into_inner()).remove(session) else { return };
     let ran = s.ran();
     let blocked = s.account.and_then(|o| o.blocked);
@@ -480,6 +541,7 @@ pub fn session_ended(session: &str, error: bool, last_words: impl FnOnce() -> La
     let account = blocked.filter(|&reason| account_refusal_explains(&words, reason));
     let cause = account
         .map(|_| ACCOUNT_REFUSED)
+        .or_else(|| error.then(|| guest_sandbox_refusal(s.provider, guest, &words)).flatten())
         .or_else(|| error.then(|| cause_outside(&words)).flatten().filter(|&cause| blocked.is_none() || cause != ACCOUNT_REFUSED));
     match cause {
         Some(cause) => {
@@ -702,6 +764,59 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_guest_namespace_refusal_gives_back_its_watch_and_a_crash_counts() {
+        const REFUSAL: &str =
+            "the thread would not open: error creating thread: failed to load AGENTS.md instructions for environment local: \
+                               fs sandbox helper failed: bwrap: No permissions to create a new namespace, likely because the kernel \
+                               does not allow non-privileged user namespaces";
+        let root = scratch("guest-namespace");
+        reset_in(&root, "2.0.0").unwrap();
+        let words = |failure: &str| LastWords {
+            said: REFUSAL.into(),
+            failure: Some(failure.into()),
+            account_diagnostics: None,
+            namespace_bootstrap: false,
+        };
+        let resumed = REFUSAL.replace("error creating thread", "error resuming thread");
+        assert_eq!(guest_sandbox_refusal(Provider::Codex, true, &words(&resumed)), Some(GUEST_SANDBOX));
+        assert_eq!(guest_sandbox_refusal(Provider::Codex, false, &words(REFUSAL)), None);
+        assert_eq!(guest_sandbox_refusal(Provider::Claude, true, &words(REFUSAL)), None);
+        session_started(Provider::Codex, &root, "2.0.0", "canary-guest-namespace");
+        session_ended_in("canary-guest-namespace", true, true, || words(REFUSAL));
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.failures.len()), (0, 0), "{c:?}");
+        session_started(Provider::Codex, &root, "2.0.0", "canary-guest-broken");
+        session_ended_in("canary-guest-broken", true, true, || words("the app-server sent malformed startup JSON"));
+        let c = read_in(&root).unwrap();
+        assert_eq!((c.watched, c.failures.len()), (1, 1), "{c:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guest_canary_matches_tui_bootstrap_and_requires_both_diagnostics() {
+        let refusal = |method, open| {
+            format!(
+                "Error:\n  0: {method} failed during TUI bootstrap: request failed: {open}failed to load AGENTS.md instructions \
+                     for environment local: fs sandbox helper failed\n     {NAMESPACE_ERROR}, likely because the kernel does not allow \
+                     non-privileged user namespaces.\nLocation:\n    app_server_session.rs:1"
+            )
+        };
+        for (method, open) in ["thread/start", "thread/resume"].into_iter().zip(OPEN_ERRORS) {
+            let screen = refusal(method, open);
+            let mut words = LastWords::of_screen(screen.clone());
+            words.namespace_bootstrap = guest_sandbox_bootstrap(&screen);
+            assert_eq!(words.failure.as_deref(), Some("    app_server_session.rs:1"));
+            assert_eq!(guest_sandbox_refusal(Provider::Codex, true, &words), Some(GUEST_SANDBOX));
+            assert_eq!(guest_sandbox_refusal(Provider::Claude, true, &words), None);
+            assert_eq!(guest_sandbox_refusal(Provider::Codex, false, &words), None);
+            assert!(!guest_sandbox_bootstrap(&screen.replace(NAMESPACE_ERROR, "bwrap: other failure")));
+            assert!(!guest_sandbox_bootstrap(&format!("{screen}\nFatal: corrupted runtime state")));
+        }
+        assert!(!guest_sandbox_bootstrap(NAMESPACE_ERROR));
+        assert!(!guest_sandbox_bootstrap(&refusal("thread/start", OPEN_ERRORS[1])));
+    }
+
     /// A Codex helper's server that never starts its turn fails its version
     /// however late its end, and one whose start went through settles.
     #[test]
@@ -881,7 +996,12 @@ mod tests {
         // A helper: only what its stream gave as the turn's failure counts,
         // not what its stderr said on the way.
         let helper = |said: &str, failure: Option<&str>| {
-            cause_outside(&LastWords { said: said.into(), failure: failure.map(str::to_string), account_diagnostics: None })
+            cause_outside(&LastWords {
+                said: said.into(),
+                failure: failure.map(str::to_string),
+                account_diagnostics: None,
+                namespace_bootstrap: false,
+            })
         };
         assert_eq!(helper("Reconnecting... waiting for network\noverloaded, retrying", None), None);
         assert_eq!(helper("overloaded, retrying", Some("thread 'main' panicked")), None);
@@ -1002,6 +1122,7 @@ mod tests {
             said: "Earlier warning: optional cache missing".into(),
             failure: Some("verification_required".into()),
             account_diagnostics: Some(String::new()),
+            namespace_bootstrap: false,
         });
         let c = read_in(&root).unwrap();
         assert_eq!((c.watched, c.settled, c.failures.len()), (0, 0, 0), "{c:?}");

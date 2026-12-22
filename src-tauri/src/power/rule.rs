@@ -325,7 +325,11 @@ pub fn tick(summary: &Summary, fresh: impl FnOnce() -> Summary) {
             }
             Effect::Countdown { quiet_for_s } => {
                 let a = action.unwrap_or(Action::Log);
-                crate::log::warn("power", &format!("no session active for {quiet_for_s}s; {} in {}s", a.as_str(), COUNTDOWN_MS / 1000));
+                crate::log::write(
+                    countdown_level(a),
+                    "power",
+                    &format!("no session active for {quiet_for_s}s; {} in {}s", a.as_str(), COUNTDOWN_MS / 1000),
+                );
                 let (title, body) = countdown_notice(a, dry());
                 notify(&title, body);
             }
@@ -382,6 +386,19 @@ pub fn tick(summary: &Summary, fresh: impl FnOnce() -> Summary) {
     }
 
     publish(&mut st, summary);
+}
+
+fn countdown_level(action: Action) -> &'static str {
+    if action == Action::Restart {
+        "INFO"
+    } else {
+        "WARN"
+    }
+}
+
+#[test]
+fn an_automatic_restart_countdown_is_informational() {
+    assert_eq!(countdown_level(Action::Restart), "INFO");
 }
 
 /// What the log says as an armed rule takes the hold, or finds it set.

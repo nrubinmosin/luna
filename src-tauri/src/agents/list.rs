@@ -43,7 +43,7 @@ fn models_of(provider: Provider, path: &str) -> Vec<Value> {
         Provider::Claude => crate::claude::models::models_known(path)
             .into_iter()
             .map(|m| {
-                serde_json::json!({ "id": m.slug, "name": m.display_name, "efforts": m.efforts, "defaultEffort": m.default_effort, "more": m.more })
+                serde_json::json!({ "id": m.id(), "name": m.display_name, "efforts": m.efforts, "defaultEffort": m.default_effort, "more": m.more })
             })
             .collect(),
         Provider::Codex => crate::codex::models::models_known(path)
@@ -384,7 +384,12 @@ pub fn session_get(caller: &str, id: &str, all: bool, include: &[String]) -> Res
         out.insert("places".into(), json!(places(caller)));
     }
     if wants("settings") {
-        out.insert("settings".into(), known.settings);
+        let mut settings = known.settings;
+        if let Some(o) = settings.as_object_mut() {
+            o.remove(crate::agents::authority::UNRESTRICTED);
+            o.remove(crate::agents::authority::REPORTED_OTHER);
+        }
+        out.insert("settings".into(), settings);
     }
     let pty = crate::pty::manager();
     if wants("paths") {
@@ -508,25 +513,30 @@ pub(crate) fn session_properties(id: String) -> Result<Option<luna_window::dto::
     };
     let id_value = |value: String| identifier(&value);
     let text = |key| known.settings[key].as_str().filter(|value| !value.is_empty()).map(identifier);
+    // Nobody named one, and Luna passed none.
+    let own = known.settings["modeFrom"] == "cli";
     let mode = || match known.provider {
-        Provider::Claude => text("permissionMode").map(|mode| match mode.as_str() {
-            "claude" => "Effective mode unavailable — Claude Code uses its own settings".into(),
-            _ => format!("At launch: {mode}"),
-        }),
+        Provider::Claude => match text("permissionMode").filter(|mode| mode != crate::claude::defaults::OWN_MODE) {
+            Some(mode) => Some(format!("At launch: --permission-mode {mode}")),
+            None => own.then(|| "Not set in Luna: Claude Code uses its own settings".into()),
+        },
         Provider::Codex => {
-            let (approval, sandbox) = (text("approval"), text("sandbox"));
-            if approval.as_deref() == Some("codex") || sandbox.as_deref() == Some("codex") {
-                return Some("Effective mode unavailable — Codex uses its own settings".into());
+            // `read-only` with the network goes as a permission profile, not
+            // as a `sandbox_mode` (codex/launch.rs `READ_ONLY_NET`).
+            let network = known.settings["networkEnabled"] == true;
+            let mut set: Vec<String> =
+                [("approval_policy", "approval"), ("approvals_reviewer", "approvalsReviewer"), ("sandbox_mode", "sandbox")]
+                    .into_iter()
+                    .filter(|(_, setting)| !(network && *setting == "sandbox"))
+                    .filter_map(|(key, setting)| Some(format!("{key} {}", text(setting).filter(|v| v != crate::codex::defaults::OWN)?)))
+                    .collect();
+            if network {
+                set.push("a permission profile: extends :read-only, network.enabled true".into());
             }
-            if approval.is_some() || sandbox.is_some() {
-                Some(format!(
-                    "At launch: {} · {}",
-                    approval.unwrap_or_else(|| "approval unavailable".into()),
-                    sandbox.unwrap_or_else(|| "sandbox unavailable".into())
-                ))
-            } else {
-                None
+            if set.is_empty() {
+                return own.then(|| "Not set in Luna: Codex uses its own config".into());
             }
+            Some(format!("At launch: {}", set.join(" · ")))
         }
     };
     let constraints = super::spawn::constraints_of(&known.settings)
@@ -710,13 +720,13 @@ mod tests {
         };
         let codex = defaults(Provider::Codex);
         assert_eq!(codex["modeFrom"], "luna");
-        assert_eq!(codex["approval"], "auto-review");
+        assert_eq!(codex["approval"], "on-request");
         assert_eq!(codex["sandbox"], "workspace-write");
         std::fs::write(root.join("config.toml"), "default_permissions = \":workspace\"\n").unwrap();
         let codex = defaults(Provider::Codex);
         assert_eq!(codex["modeFrom"], "cli");
-        assert_eq!(codex["approval"], "codex");
-        assert_eq!(codex["sandbox"], "codex");
+        assert_eq!(codex["approval"], Value::Null, "not set in its config");
+        assert_eq!((&codex["sandbox"], &codex["defaultPermissions"]), (&Value::Null, &":workspace".into()));
         if !crate::claude::defaults::managed_mode_for_test() {
             let claude = defaults(Provider::Claude);
             assert_eq!(claude["modeFrom"], "luna");

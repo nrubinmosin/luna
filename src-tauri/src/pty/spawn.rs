@@ -4,11 +4,11 @@
 
 use super::control::end_leftovers;
 use super::screen::{as_key_events, backlog_at, drawn_screen, render_screen, Drawn, Modes, Scrollback, Sent};
-use super::{manager, now_ms, write_input, Input, InputTx, ReaderEnd, Session, READER_WAIT};
+use super::{filter_suspend, manager, now_ms, Input, InputTx, ReaderEnd, Session, READER_WAIT};
 use crate::provider::Provider;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::Serialize;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,6 +129,8 @@ struct PtyExit<'a> {
     id: &'a str,
     code: Option<u32>,
     generation: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sandbox_unavailable: bool,
 }
 
 /// What a start answers: what the session has printed so far (empty for one
@@ -152,8 +154,6 @@ pub struct Attached {
     pub alternate: Option<[bool; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<luna_window::dto::BacklogPart>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub permission: Option<luna_window::dto::ResolvedPermission>,
     #[serde(skip_serializing_if = "is_zero")]
     pub skills_unhidden: usize,
 }
@@ -164,7 +164,7 @@ fn is_zero(count: &usize) -> bool {
 
 impl Attached {
     /// A session just started: nothing printed, nothing sent yet.
-    fn fresh(generation: u64, permission: Option<luna_window::dto::ResolvedPermission>, skills_unhidden: usize) -> Attached {
+    fn fresh(generation: u64, skills_unhidden: usize) -> Attached {
         Attached {
             backlog: String::new(),
             generation,
@@ -172,14 +172,9 @@ impl Attached {
             modes: None,
             alternate: None,
             parts: Vec::new(),
-            permission,
             skills_unhidden,
         }
     }
-}
-
-fn resolved_permission(id: &str) -> Option<luna_window::dto::ResolvedPermission> {
-    serde_json::from_value(crate::agents::settings_of(id)).ok()
 }
 
 /// Everything a spawn needs that is not the provider's business to work out.
@@ -187,6 +182,7 @@ pub(super) struct Launch {
     pub(super) guard: Option<crate::environments::guard::Launch>,
     pub(super) provider: Provider,
     pub(super) account_sign_in: bool,
+    pub(super) codex_trust_key: Option<String>,
     /// Where the process starts: the project folder, `--worktree` and all, or
     /// a worktree the CLI made earlier that a resumed session goes back to.
     pub(super) cwd: String,
@@ -441,7 +437,6 @@ pub(super) async fn spawn(
                 modes: Some(snapshot.modes),
                 alternate: Some(snapshot.alternate),
                 parts: snapshot.parts,
-                permission: resolved_permission(&id),
                 skills_unhidden,
             });
         }
@@ -467,15 +462,28 @@ pub(super) async fn spawn(
     // process-local transcript ID below.
     let launch = launch()?.finished();
     let skills_unhidden = launch.skills_unhidden;
-    let permission = resolved_permission(&id);
     #[cfg(test)]
     said::note(&format!("launch {id}"));
     // A test reads what a start would run, and nothing runs (`capture`).
     #[cfg(test)]
     let Some(launch) = capture::keep(&id, launch) else {
-        return Ok(Attached::fresh(generation, permission, skills_unhidden));
+        return Ok(Attached::fresh(generation, skills_unhidden));
     };
-    let Launch { provider, account_sign_in, cwd, account_path, args, envs, resume, describe, reserved, mut applied, guard, .. } = launch;
+    let Launch {
+        provider,
+        account_sign_in,
+        codex_trust_key,
+        cwd,
+        account_path,
+        args,
+        envs,
+        resume,
+        describe,
+        reserved,
+        mut applied,
+        guard,
+        ..
+    } = launch;
 
     // portable-pty starts a process whose cwd is not there in the user
     // profile instead, without a word: a chat whose worktree had been removed
@@ -519,7 +527,13 @@ pub(super) async fn spawn(
     };
     // Claude Code at a version seen to say so is watched for its worktree's
     // removal on its way out (removal.rs).
-    let watch_removal = super::removal::watched(provider, crate::cli::session_version(&id).as_deref());
+    let cli_version = crate::cli::session_version(&id);
+    let watch_removal = super::removal::watched(provider, cli_version.as_deref());
+    let undo = if cfg!(unix) && !account_sign_in && !is_fixture {
+        super::undo::Undo::at_launch(provider, cli_version.as_deref(), &account_path, &cwd, codex_trust_key, &args)
+    } else {
+        None
+    };
     // An exiting Claude process removes its registry entry. Give a fresh
     // conversation a UUID we can still resolve when no hook or poll saw it.
     let claude_thread = (provider == Provider::Claude).then(|| {
@@ -664,13 +678,19 @@ pub(super) async fn spawn(
             for msg in input_rx {
                 let len = msg.len();
                 match msg {
-                    Input::Bytes(_) | Input::Traced(..) if writable => {
+                    Input::Bytes(_) | Input::Traced(..) | Input::Undo(_) if writable => {
                         let _time = crate::diagnostics::time("pty-write", "pty-writer");
-                        let (chunk, key) = match msg {
+                        let (mut chunk, key) = match msg {
                             Input::Bytes(chunk) => (chunk, None),
                             Input::Traced(chunk, key) => (chunk, Some(key)),
+                            Input::Undo(key) => (undo.as_ref().and_then(super::undo::Undo::key).unwrap_or_default().to_vec(), key),
                             Input::Resize(_) => unreachable!(),
                         };
+                        filter_suspend(&mut chunk, cfg!(unix), account_sign_in);
+                        if chunk.is_empty() {
+                            input_waiting.release(len);
+                            continue;
+                        }
                         // Key events only where ConPTY reads them (see `as_key_events`).
                         let chunk = if cfg!(windows) && provider == Provider::Codex { as_key_events(&chunk) } else { chunk };
                         let traced = key.is_some_and(|key| key_output.begin(key, crate::diagnostics::keys::monotonic_us()));
@@ -678,7 +698,7 @@ pub(super) async fn spawn(
                         if traced {
                             slow_test_write();
                         }
-                        let wrote = write_input(&mut writer, &chunk);
+                        let wrote = writer.write_all(&chunk).and_then(|()| writer.flush());
                         if traced {
                             key_output.written(wrote.is_ok().then(crate::diagnostics::keys::monotonic_us));
                         }
@@ -687,7 +707,7 @@ pub(super) async fn spawn(
                             writable = false;
                         }
                     }
-                    Input::Bytes(_) | Input::Traced(..) => {}
+                    Input::Bytes(_) | Input::Traced(..) | Input::Undo(_) => {}
                     Input::Resize(size) => {
                         if let Err(e) = master.resize(size) {
                             crate::log::warn("pty", &format!("resize of {id} failed: {e}"));
@@ -869,17 +889,33 @@ pub(super) async fn spawn(
             // For the canary over a new CLI version's first sessions, with the
             // screen it left for what it said as it went. An exit whose code
             // cannot be read counts as one with an error.
-            crate::cli::session_ended(&id, code != Some(0), || {
+            let last_words = || {
                 let (rows, cols) = *size.lock().unwrap_or_else(|e| e.into_inner());
                 crate::cli::LastWords::of_screen(last_screen(
                     &scrollback.lock().unwrap_or_else(|e| e.into_inner()).last(LAST_SCREEN),
                     rows,
                     cols,
                 ))
-            });
+            };
+            let guest_words = (provider == Provider::Codex && !account_sign_in && crate::core_volume::root().is_some() && code != Some(0))
+                .then(|| {
+                    // Raw output preserves diagnostics across terminal soft wraps.
+                    let raw = scrollback.lock().unwrap_or_else(|e| e.into_inner()).last(LAST_SCREEN);
+                    let raw = String::from_utf8_lossy(&raw);
+                    let mut words = last_words();
+                    words.namespace_bootstrap =
+                        crate::cli::guest_sandbox_bootstrap(&raw) || crate::cli::guest_sandbox_bootstrap(&words.said);
+                    words
+                });
+            let sandbox_unavailable = guest_words.as_ref().is_some_and(|words| words.namespace_bootstrap);
+            crate::cli::session_ended(&id, code != Some(0), || guest_words.unwrap_or_else(last_words));
             crate::log::info("pty", &format!("session {} exited, code {code:?}", crate::agents::label(&id)));
             let pm = manager();
-            reader_exited(&id, generation, code, &reader_end);
+            if sandbox_unavailable {
+                reader_end.finish(|| exit_word_with_sandbox(&id, generation, code, true));
+            } else {
+                reader_exited(&id, generation, code, &reader_end);
+            }
             if removing.load(Ordering::SeqCst) {
                 pm.publish_removals();
             }
@@ -954,6 +990,9 @@ pub(super) async fn spawn(
             draft: Arc::new(AtomicU64::new(0)),
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
+            editing: Arc::default(),
+            ctrl_x: Arc::default(),
+            aways: Arc::default(),
             removing,
         },
     )?;
@@ -966,7 +1005,7 @@ pub(super) async fn spawn(
     }
     drop(launching);
 
-    Ok(Attached::fresh(generation, permission, skills_unhidden))
+    Ok(Attached::fresh(generation, skills_unhidden))
 }
 
 /// The text an output event carries for `carry`, and how many of its bytes
@@ -1055,21 +1094,31 @@ pub(super) fn reader_exited(id: &str, generation: u64, code: Option<u32>, end: &
 /// The reader's word itself, under the spawn numbers' lock: said only while
 /// `generation` is still `id`'s.
 pub(super) fn exit_word(id: &str, generation: u64, code: Option<u32>) {
+    exit_word_with_sandbox(id, generation, code, false);
+}
+
+fn exit_word_with_sandbox(id: &str, generation: u64, code: Option<u32>, sandbox_unavailable: bool) {
     let mut generations = manager().generations.lock().unwrap_or_else(|e| e.into_inner());
     if generations.get(id) == Some(&generation) {
-        say_exit(&mut generations, id, generation, code);
+        say_exit(&mut generations, id, generation, code, sandbox_unavailable);
     }
 }
 
 /// Says that `id`'s session of spawn `generation`, still the one in
 /// `generations`, exited with `code`: to the registry and to the window,
 /// and once, its number taken away under the same lock.
-pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>, id: &str, generation: u64, code: Option<u32>) {
+pub(super) fn say_exit(
+    generations: &mut std::collections::HashMap<String, u64>,
+    id: &str,
+    generation: u64,
+    code: Option<u32>,
+    sandbox_unavailable: bool,
+) {
     generations.remove(id);
     crate::agents::session_exited(id, code);
     #[cfg(all(luna_test, target_os = "linux"))]
     crate::environments::acceptance_test::exit(id, code);
-    crate::emit::to_ui("pty://exit", PtyExit { id, code, generation });
+    crate::emit::to_ui("pty://exit", PtyExit { id, code, generation, sandbox_unavailable });
     #[cfg(test)]
     said::note(&format!("exit {id}"));
 }
@@ -1258,7 +1307,13 @@ pub(crate) fn removed_env() -> Vec<&'static str> {
         out.push("NO_COLOR");
     }
     out.push(crate::claude::launch::NO_FLICKER_ENV);
-    for key in [crate::environments::GUEST_ENV, crate::environments::GUEST_VOLUME, crate::environments::PROXY_MARKER] {
+    out.push(crate::environments::SESSION_ENV);
+    for key in [
+        crate::environments::GUEST_ENV,
+        crate::environments::GUEST_VOLUME,
+        crate::environments::PROXY_MARKER,
+        crate::environments::facts::NAME_ENV,
+    ] {
         if std::env::var_os(key).is_some() {
             out.push(key);
         }
@@ -1593,6 +1648,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         ))
         .unwrap();
         assert!(manager().alive(id));
@@ -1655,6 +1712,8 @@ mod tests {
                     None,
                     true,
                     Some(false),
+                    None,
+                    None,
                     None,
                     None,
                     None,
@@ -1895,6 +1954,17 @@ mod tests {
         clean_env(&mut cmd);
         let got = cmd.get_envs().find(|(k, _)| *k == "CLAUDE_CODE_NO_FLICKER").map(|(_, v)| v.map(|v| v.to_owned()));
         assert_eq!(got, Some(None), "removed from the child's environment, not left set");
+    }
+
+    #[test]
+    fn an_inherited_environment_id_is_removed_before_a_session_gets_its_own() {
+        let key = crate::environments::SESSION_ENV;
+        let mut cmd = Command::new("claude");
+        cmd.env(key, "inherited");
+        clean_env(&mut cmd);
+        assert_eq!(cmd.get_envs().find(|(k, _)| *k == key).unwrap().1, None);
+        cmd.env(key, "assigned");
+        assert_eq!(cmd.get_envs().find(|(k, _)| *k == key).unwrap().1, Some(std::ffi::OsStr::new("assigned")));
     }
 
     #[test]

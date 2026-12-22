@@ -59,9 +59,11 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
         "effort",
         "permissionMode",
         "sandbox",
+        "networkEnabled",
         "readOnly",
         "agent",
         "approval",
+        "approvalsReviewer",
         "folder",
         "tools",
         "autoDelete",
@@ -380,7 +382,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             .map(|s| json!(s)),
         "luna_session_spawn" => folder_arg(a)
             .and_then(|_| serde_json::from_value::<agents::SpawnParams>(a.clone()).map_err(|e| format!("bad arguments: {e}")))
-            .and_then(|p| crate::power::admitted(|| agents::spawn(caller, p)))
+            .and_then(|p| agents::spawn_asking(caller, p, &|| this.canceled()))
             .map(|s| json!(s)),
         // Admitted for the whole send, the turn it starts included: a
         // power-off counts it as at work until it is through.
@@ -397,20 +399,13 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         })
         .map(|s| json!(s)),
         "luna_session_answer" => agents::in_scope(caller, &id, scope, "answer").and_then(|()| {
-            let entered = crate::power::enter();
-            if let Some(why) = entered.shut() {
-                return Err(why);
-            }
-            agents::answer(
-                caller,
-                &id,
-                a["askId"].as_str().filter(|k| !k.is_empty()),
-                &strings(&a["answers"]),
-                a["allow"].as_bool(),
-                a["note"].as_str(),
-                entered.draining(),
-            )
-            .map(|r| json!(r))
+            let given = agents::Given {
+                ask_id: a["askId"].as_str().filter(|k| !k.is_empty()),
+                answers: &strings(&a["answers"]),
+                allow: a["allow"].as_bool(),
+                note: a["note"].as_str(),
+            };
+            agents::answer_asking(caller, &id, given, &|| this.canceled()).map(|r| json!(r))
         }),
         "luna_session_wait" if !a["ids"].is_null() => wait_several(caller, a, this),
         "luna_session_wait" => agents::in_scope(caller, &id, scope, "wait on")

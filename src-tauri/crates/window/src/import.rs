@@ -269,8 +269,12 @@ fn provider(v: &Value) -> Option<Provider> {
     }
 }
 
-/// One stored chat; None for one with no id, CLI or account.
+/// One stored chat, its settings in its CLI's words; None for one with no
+/// id, CLI or account.
 fn chat(c: &Value) -> Option<Chat> {
+    let mut c = c.clone();
+    crate::state::carry_settings(&mut c);
+    let c = &c;
     let id = str_of(c, "id").filter(|s| !s.is_empty())?;
     let provider = provider(c.get("provider")?)?;
     let account = str_of(c, "account").filter(|s| !s.is_empty())?;
@@ -309,9 +313,9 @@ fn chat(c: &Value) -> Option<Chat> {
         effort: str_of(c, "effort").unwrap_or_default(),
         perm: (provider == Provider::Claude).then(|| str_of(c, "perm")).flatten(),
         approval: (provider == Provider::Codex).then(|| str_of(c, "approval")).flatten(),
+        reviewer: (provider == Provider::Codex).then(|| str_of(c, "reviewer")).flatten(),
         sandbox: (provider == Provider::Codex).then(|| str_of(c, "sandbox")).flatten(),
-        default_mode: false,
-        resolved_permission: None,
+        network: c.get("network").and_then(Value::as_bool).unwrap_or(false),
         read_only: flag("readOnly"),
         agent: str_of(c, "agent"),
         model_seen: str_of(c, "modelSeen"),

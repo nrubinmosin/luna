@@ -44,6 +44,7 @@ mod attachment;
 mod keys;
 pub(crate) mod links;
 mod mouse;
+mod osc_copy;
 mod parser;
 pub mod paste;
 #[cfg(luna_test)]
@@ -54,7 +55,8 @@ pub mod bench;
 #[cfg(test)]
 mod tests;
 
-use crate::desktop::Clip;
+use crate::desktop::{Clip, ClipboardGuard, Pending};
+use crate::dialogs::choice::{self, CodexDefaults};
 use crate::dto::LinkState;
 use crate::host::{Attachment, cmd};
 use crate::models::Models;
@@ -87,9 +89,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
-#[cfg(feature = "shots")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 actions!(terminal, [Copy, CopyOrInterrupt, Paste]);
@@ -190,8 +190,6 @@ struct Attached {
     #[serde(default)]
     parts: Vec<crate::dto::BacklogPart>,
     #[serde(default)]
-    permission: Option<crate::dto::ResolvedPermission>,
-    #[serde(default)]
     skills_unhidden: usize,
 }
 
@@ -269,6 +267,12 @@ struct Marked {
     selected: Range<usize>,
 }
 
+struct ReportedSelection {
+    start: (usize, usize),
+    multiple_click: bool,
+    dragged: bool,
+}
+
 pub struct TermPane {
     models: Models,
     spec: SessionSpec,
@@ -305,13 +309,17 @@ pub struct TermPane {
     /// refusing with no version while the status bar has one (a copy
     /// damaged since) ends the pane after `CLI_RESTARTS` rather than loop.
     cli_restarts: u8,
+    sandbox_refused: bool,
+    /// The approval the chat would run with on that retry, in words
+    /// (`retry_approval`); None until it is known.
+    retry_with: Option<String>,
     /// An adopted orphan's first start was refused, its session gone: this
     /// pane starts nothing again by itself (a core come up or replaced, a
     /// start-over, a CLI's download), as each would launch a CLI nobody
     /// asked for. The pane that shows the chat next is a new one.
     adopt_gone: bool,
     /// Exits heard while the start was in flight, by spawn number.
-    heard: Vec<u64>,
+    heard: Vec<(u64, bool)>,
     /// The code of the last exit heard, for the one `exited` tells of.
     exit_code: Option<u32>,
     /// The start (`asked`) whose backlog and modes are on their way to the
@@ -320,6 +328,10 @@ pub struct TermPane {
     /// The parser's number for the last hold (`Parser::hold`), which a gap
     /// it tells of carries.
     round: u64,
+    /// Whether the theme was dark when the program last heard of it from this
+    /// pane, or could ask; None when a report could not be sent
+    /// (`follow_theme`).
+    theme_told: Option<bool>,
     marked: Option<Marked>,
     /// Input held behind a paste still reading the clipboard, in order.
     queue: VecDeque<Queued>,
@@ -330,6 +342,11 @@ pub struct TermPane {
     pastes: u64,
     attachment: Option<attachment::Status>,
     selecting: bool,
+    /// Start cell of a left selection reported to the CLI, and whether it
+    /// grew into a drag or multiple click.
+    reported_selection: Option<ReportedSelection>,
+    cli_selection: bool,
+    copy_hint: Option<(String, Task<()>)>,
     /// Buttons pressed while the program reports the mouse, by
     /// `button_index`, so overlapping presses release the right one.
     pressed: [bool; 3],
@@ -387,16 +404,24 @@ impl TermPane {
         }
         let focus = cx.focus_handle();
         let subscriptions = vec![
-            cx.observe(&models.shell, |_, _, cx| cx.notify()),
+            cx.observe(&models.shell, |this, _, cx| {
+                this.follow_theme(false, cx);
+                cx.notify();
+            }),
             cx.observe(&models.core, |this, _, cx| this.on_core(cx)),
             cx.observe(&models.status, |this, _, cx| this.on_cli(cx)),
             cx.subscribe(&models.core, |this, _, _: &crate::models::NewEpoch, cx| this.on_core(cx)),
             cx.on_focus_in(&focus, window, |this, _, cx| this.report_focus(true, cx)),
             cx.on_focus_out(&focus, window, |this, _, _, cx| this.report_focus(false, cx)),
+            cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    this.cancel_osc_copy();
+                }
+            }),
         ];
         models.panes.borrow_mut().push(cx.weak_entity());
         let cli_installed = models.status.read(cx).clis().iter().find(|s| s.provider == Some(spec.provider)).map(|s| s.version.is_some());
-        let events = cx.spawn(async move |this, cx| pump(this, rx, cx).await);
+        let events = cx.spawn_in(window, async move |this, cx| pump(this, rx, cx).await);
         let (retry_tx, retry_rx) = futures::channel::mpsc::unbounded();
         cx.spawn(async move |this, cx| retry_sizes(this, retry_rx, cx).await).detach();
         let scope = login_scope.clone().unwrap_or_else(|| Attachment::capture(&models.host));
@@ -421,17 +446,23 @@ impl TermPane {
             cli_absent: false,
             cli_installed,
             cli_restarts: 0,
+            sandbox_refused: false,
+            retry_with: None,
             adopt_gone: false,
             heard: Vec::new(),
             exit_code: None,
             attaching: None,
             round: 0,
+            theme_told: None,
             marked: None,
             queue: VecDeque::new(),
             queue_full: false,
             pastes: 0,
             attachment: None,
             selecting: false,
+            reported_selection: None,
+            cli_selection: false,
+            copy_hint: None,
             pressed: [false; 3],
             last_cell: None,
             link_start_folder,
@@ -596,6 +627,7 @@ impl TermPane {
         if self.phase == Phase::Closing {
             return;
         }
+        self.cancel_osc_copy();
         let scope = self.login_scope.as_ref().map(Attachment::refreshed_reader).unwrap_or_else(|| Attachment::capture(&self.models.host));
         if !self.scope.same(&scope) || scope.ensure_current().is_err() {
             self.attachment_link_lost();
@@ -621,6 +653,7 @@ impl TermPane {
         self.queue.retain(|entry| matches!(entry, Queued::Attachment(_)));
         self.attaching = None;
         self.phase = Phase::Starting;
+        self.sandbox_refused = false;
         self.heard.clear();
         if self.ran {
             // What the session before showed goes, as the page's new terminal
@@ -657,7 +690,7 @@ impl TermPane {
         let id = self.spec.id.clone();
         let adopting = self.spec.args.get("attach").is_some_and(|a| !a.is_null());
         let attached = answer.and_then(|v| serde_json::from_value::<Attached>(v).map_err(|e| e.to_string()));
-        let Attached { backlog, generation, backlog_end, modes, alternate, mut parts, permission, skills_unhidden } = match attached {
+        let Attached { backlog, generation, backlog_end, modes, alternate, mut parts, skills_unhidden } = match attached {
             Ok(a) => a,
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
@@ -691,7 +724,7 @@ impl TermPane {
         };
         // An adopted orphan's first start attached, or any other started:
         // the starts after it are any chat's (`Workspace::start_answered`).
-        self.models.workspace.update(cx, |w, cx| w.start_answered(&id, permission, cx));
+        self.models.workspace.update(cx, |w, cx| w.start_answered(&id, cx));
         self.ran = true;
         self.cli_restarts = 0;
         self.attachment_generation(generation);
@@ -699,10 +732,10 @@ impl TermPane {
         self.skills_unhidden = skills_unhidden;
         // It ended before its start had answered: what it printed, then that;
         // what came meanwhile only where there is no backlog to have it.
-        if self.heard.contains(&generation) {
+        if let Some((_, sandbox_unavailable)) = self.heard.iter().find(|(g, _)| *g == generation).copied() {
             let fresh = backlog.is_empty();
             self.parser.attach(backlog.into_bytes(), fresh);
-            self.exited(cx);
+            self.exited(sandbox_unavailable, cx);
             return;
         }
         if backlog.is_empty() && backlog_end.unwrap_or(0) == 0 {
@@ -722,6 +755,8 @@ impl TermPane {
             }
             self.io.set_live(true);
             self.io.set_typing(true);
+            // Its queries are answered from here on, with this theme.
+            self.theme_told = Some(self.models.shell.read(cx).dark());
             self.drain_input(cx);
             cx.notify();
             return;
@@ -754,6 +789,14 @@ impl TermPane {
     /// starts it again; otherwise, or with no status to go by, the start
     /// failed and the pane says why.
     fn refused(&mut self, asked: u64, why: String, cx: &mut Context<Self>) {
+        if self.scope.session_paths().is_guest()
+            && self.spec.provider == Provider::Codex
+            && why == crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE
+        {
+            self.offer_full_access(cx);
+            self.start_failed(&why, cx);
+            return;
+        }
         let status = self.scope.call(crate::status::cmd::CLI_STATUS, json!({ "provider": provider_key(self.spec.provider) }));
         cx.spawn(async move |this, cx| {
             let status = status.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok());
@@ -782,14 +825,65 @@ impl TermPane {
                         return;
                     }
                 }
-                this.parser.attach(Vec::new(), true);
-                this.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
-                this.cancel_attachment("start-failed");
-                this.phase = Phase::Ended;
-                cx.notify();
+                this.start_failed(&why, cx);
             });
         })
         .detach();
+    }
+
+    fn start_failed(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.parser.attach(Vec::new(), true);
+        self.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
+        self.cancel_attachment("start-failed");
+        self.phase = Phase::Ended;
+        cx.notify();
+    }
+
+    /// Offers `retry_full_access`, which passes the sandbox alone: the
+    /// approval that goes with it is said beside it.
+    fn offer_full_access(&mut self, cx: &mut Context<Self>) {
+        self.sandbox_refused = true;
+        self.retry_with = retry_approval(&self.spec.args, None);
+        if self.retry_with.is_some() {
+            return;
+        }
+        let args = json!({
+            "accountPath": self.spec.args["accountPath"],
+            "folder": self.spec.args["folder"],
+            "trustFolder": self.spec.args["trustFolder"],
+        });
+        let said = crate::panels::ask::<CodexDefaults>(&self.scope, crate::dialogs::cmd::CODEX_DEFAULTS, args);
+        let asked = self.asked;
+        cx.spawn(async move |this, cx| {
+            let said = said.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.asked == asked {
+                    this.retry_with = retry_approval(&this.spec.args, Some(said.ok()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The same, for the shots.
+    #[cfg(feature = "shots")]
+    pub(crate) fn demo_sandbox_refused(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Ended;
+        (self.spec.args["approval"], self.spec.args["resume"]) = (json!(""), Value::Null);
+        self.parser.notice(&format!("\r\n{}\r\n", crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
+        self.offer_full_access(cx);
+    }
+
+    fn retry_full_access(&mut self, cx: &mut Context<Self>) {
+        if !self.sandbox_refused || self.phase != Phase::Ended || self.scope.ensure_current().is_err() {
+            return;
+        }
+        let id = &self.spec.id;
+        match self.models.workspace.update(cx, |w, cx| w.choose_codex_full_access(id, cx)) {
+            Ok(()) => self.start_over(cx),
+            Err(why) => self.parser.notice(&format!("\r\n[{why}]\r\n")),
+        }
     }
 
     /// The CLI's status, as the status bar keeps it, of this pane's provider.
@@ -818,6 +912,7 @@ impl TermPane {
     /// A pane waiting for its CLI or a connection resumes when visible.
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on {
+            self.cancel_osc_copy();
             crate::diagnostics::keys::detach(self.parser.route());
         }
         self.shown = on;
@@ -979,8 +1074,31 @@ impl TermPane {
         self.attaching = None;
         self.io.set_typing(true);
         self.drain_input(cx);
+        self.follow_theme(true, cx);
         self.nudge_repaint(end, cx);
         cx.notify();
+    }
+
+    /// Tells the program that the theme changed, if it asked to be told (mode
+    /// 2031): once a change, and once as the pane has `attached` to a running
+    /// session, since nobody could tell it of a change while no pane was
+    /// there. Claude Code takes a report as a reason to ask for the colors
+    /// again, and draws nothing when they are the same. With the mode off
+    /// nothing goes: while an editor has the terminal, the report would be
+    /// typed into it. A change made then is not made up for: Claude Code turns
+    /// the mode on again after it, but asks for no colors.
+    ///
+    /// Each pane on a session reports for itself, and each answers the
+    /// program's queries with its own colors. With two windows in different
+    /// themes, which of them the program goes by is not defined.
+    fn follow_theme(&mut self, attached: bool, cx: &App) {
+        let dark = self.models.shell.read(cx).dark();
+        // An attach under way reports at its end, by the modes it brings.
+        if !matches!(self.phase, Phase::Live(_)) || self.attaching.is_some() || (!attached && self.theme_told == Some(dark)) {
+            return;
+        }
+        let told = !self.parser.reports_theme() || self.io.reply(self.io.relay(), theme_report(dark));
+        self.theme_told = told.then_some(dark);
     }
 
     /// Makes the CLI paint its screen again: it paints on input or on a
@@ -1005,24 +1123,29 @@ impl TermPane {
     }
 
     /// `pty://exit` for this session.
-    pub(crate) fn on_exit(&mut self, generation: u64, code: Option<u32>, cx: &mut Context<Self>) {
+    pub(crate) fn on_exit(&mut self, generation: u64, code: Option<u32>, sandbox_unavailable: bool, cx: &mut Context<Self>) {
         self.attachment_ended(generation, cx);
         self.exit_code = code;
         match self.phase {
-            Phase::Starting => self.heard.push(generation),
-            Phase::Live(g) if g == generation => self.exited(cx),
+            Phase::Starting => self.heard.push((generation, sandbox_unavailable)),
+            Phase::Live(g) if g == generation => self.exited(sandbox_unavailable, cx),
             _ => {}
         }
     }
 
     /// Its own spawn exited: said in the pane, and the chat rests
     /// (`Workspace::on_exit`).
-    fn exited(&mut self, cx: &mut Context<Self>) {
+    fn exited(&mut self, sandbox_unavailable: bool, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         self.cancel_attachment("session-ended");
         self.io.set_live(false);
         self.attaching = None;
         self.queue.clear();
         self.phase = Phase::Ended;
+        if sandbox_unavailable && self.scope.session_paths().is_guest() && self.spec.provider == Provider::Codex {
+            self.offer_full_access(cx);
+            self.parser.notice(&format!("\r\n{}\r\n", crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
+        }
         if self.exit_code.is_some_and(|code| code != 0)
             && self.spec.provider == Provider::Codex
             && self.spec.args["login"] == true
@@ -1065,10 +1188,11 @@ impl TermPane {
         cx.notify();
     }
 
-    fn on_msgs(&mut self, batch: Vec<UiMsg>, cx: &mut Context<Self>) {
+    fn on_msgs(&mut self, batch: Vec<UiMsg>, window: &Window, cx: &mut Context<Self>) {
         let (mut redraw, mut gap) = (false, false);
         for msg in batch {
             match msg {
+                UiMsg::Copy(permit, text) => self.copy_from_guest(permit, text, window, cx),
                 // Of this start's attach, and the session runs.
                 UiMsg::Gap(round) => gap |= round == self.round && matches!(self.phase, Phase::Live(_)),
                 UiMsg::Wake => {
@@ -1085,7 +1209,9 @@ impl TermPane {
                 UiMsg::Reply(event, cost, relay) => {
                     self.parser.took_reply(cost);
                     match event {
-                        Event::PtyWrite(text) => self.io.reply(relay, &text),
+                        Event::PtyWrite(text) => {
+                            self.io.reply(relay, &text);
+                        }
                         Event::TextAreaSizeRequest(reply) => {
                             let g = self.geom.get();
                             let s = g.pty_size();
@@ -1103,6 +1229,10 @@ impl TermPane {
                         }
                         _ => {}
                     }
+                }
+                UiMsg::ThemeQuery(cost, relay) => {
+                    self.parser.took_reply(cost);
+                    self.io.reply(relay, theme_report(self.models.shell.read(cx).dark()));
                 }
             }
         }
@@ -1125,6 +1255,7 @@ impl TermPane {
     /// paste waits for the clipboard, after it; dropped while the session
     /// takes none.
     fn send_input(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
+        self.cancel_osc_copy();
         if !self.accepts_input(cx) {
             return false;
         }
@@ -1153,11 +1284,13 @@ impl TermPane {
     /// The modes keys are encoded by, as the program has them now.
     fn key_modes(&self) -> keys::Modes {
         let mode = self.mode();
+        let windows_console = self.scope.session_paths().windows();
         keys::Modes {
             app_cursor: mode.contains(TermMode::APP_CURSOR),
             app_keypad: mode.contains(TermMode::APP_KEYPAD),
             newline: mode.contains(TermMode::LINE_FEED_NEW_LINE),
-            windows_console: self.scope.session_paths().windows(),
+            windows_console,
+            unix_chat: !windows_console && self.login_scope.is_none(),
         }
     }
 
@@ -1169,9 +1302,24 @@ impl TermPane {
     /// Input typed into the session: the view goes back to the bottom and a
     /// selection is dropped.
     fn type_in(&mut self, text: &str, key: bool, cx: &mut Context<Self>) -> bool {
+        self.type_in_as(text, key, false, cx)
+    }
+
+    fn type_key(&mut self, key: &keys::Key, cx: &mut Context<Self>) {
+        let modes = self.key_modes();
+        if let Some(bytes) = keys::encode(key, modes) {
+            if modes.requests_undo(&bytes) {
+                self.type_in_as("", true, true, cx);
+            } else {
+                self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
+            }
+        }
+    }
+
+    fn type_in_as(&mut self, text: &str, key: bool, undo: bool, cx: &mut Context<Self>) -> bool {
         let changed = self.follow_input();
         let trace = (key && self.shown).then(|| (self.parser.route(), !matches!(self.scope.target(), crate::identity::Target::ThisPc)));
-        let sent = self.io.write_timed(text, trace);
+        let sent = if undo { self.io.write_undo(trace) } else { self.io.write_timed(text, trace) };
         if changed {
             cx.notify();
         }
@@ -1193,6 +1341,7 @@ impl TermPane {
     /// keys (docs/cli-compatibility.md, 2.1.325).
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
         if !focused {
+            self.cancel_osc_copy();
             crate::diagnostics::keys::detach(self.parser.route());
         }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
@@ -1214,9 +1363,9 @@ impl TermPane {
         ws.boards(cx).home_chat() == Some(&ws.place(&self.spec.id, cx))
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let _input = crate::diagnostics::keys::input_time(0);
-        if self.take_key(ev, cx) {
+        if self.take_key(ev, Some(window), cx) {
             cx.stop_propagation();
         }
     }
@@ -1226,7 +1375,7 @@ impl TermPane {
     /// all.
     pub(crate) fn forward_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus(window, cx);
-        if !self.take_key(ev, cx)
+        if !self.take_key(ev, None, cx)
             && let Some(text) = ev.keystroke.key_char.as_deref().filter(|_| !ev.keystroke.modifiers.control)
         {
             self.send_input(text, true, cx);
@@ -1235,7 +1384,9 @@ impl TermPane {
 
     /// A key the terminal sends, sent: false for one it leaves to others
     /// (text, which comes through the IME, or one it has no encoding for).
-    fn take_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    fn take_key(&mut self, ev: &KeyDownEvent, window: Option<&Window>, cx: &mut Context<Self>) -> bool {
+        let selected = self.cli_selection && mouse::reporting(self.mode());
+        self.cancel_osc_copy();
         let ks = &ev.keystroke;
         if !ev.prefer_character_input && is_paste_key(ks) {
             if !ev.is_held || !self.scope.session_paths().is_guest() {
@@ -1275,7 +1426,26 @@ impl TermPane {
         if !self.queue.is_empty() {
             self.enqueue(Queued::Key(HeldKey::of(&key)), cx);
         } else if let Some(bytes) = keys::encode(&key, self.key_modes()) {
-            self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
+            if self.key_modes().requests_undo(&bytes) {
+                self.type_in_as("", true, true, cx);
+            } else {
+                let copy = selected
+                    && !ev.is_held
+                    && !ev.prefer_character_input
+                    && mods == (Mods { ctrl: true, ..Mods::NONE })
+                    && ks.key
+                        == match self.spec.provider {
+                            Provider::Claude => "c",
+                            Provider::Codex => "o",
+                        }
+                    && window.is_some_and(|window| self.can_osc_copy(window, cx));
+                if copy {
+                    self.parser.arm_copy();
+                }
+                if !self.type_in(&String::from_utf8_lossy(&bytes), true, cx) && copy {
+                    self.cancel_osc_copy();
+                }
+            }
         }
         true
     }
@@ -1286,6 +1456,7 @@ impl TermPane {
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         if let Some(text) = self.selection() {
             self.write_clipboard(text, cx);
         }
@@ -1293,10 +1464,98 @@ impl TermPane {
 
     /// `text` onto the host's clipboard, off the window's thread.
     fn write_clipboard(&self, text: String, cx: &mut Context<Self>) {
+        self.parser.cancel_copy();
         let written = self.scope.write_clipboard_text(text);
         cx.background_spawn(async move {
             if let Err(e) = written.await {
                 log::warn!("copy: {e}");
+            }
+        })
+        .detach();
+    }
+
+    fn can_osc_copy(&self, window: &Window, cx: &App) -> bool {
+        self.shown
+            && self.login_scope.is_none()
+            && self.scope.session_paths().is_guest()
+            && window.is_window_active()
+            && self.focus.is_focused(window)
+            && self.accepts_input(cx)
+    }
+
+    fn cancel_osc_copy(&mut self) {
+        self.parser.cancel_copy();
+        self.reported_selection = None;
+        self.cli_selection = false;
+    }
+
+    fn copy_from_guest(&self, permit: osc_copy::Permit, text: String, window: &Window, cx: &mut Context<Self>) {
+        if !permit.valid_at(Instant::now()) || !self.can_osc_copy(window, cx) {
+            return;
+        }
+        // Focus-out notifications are delivered at draw time. The desktop
+        // worker obtains a short-lived focus observation before opening the
+        // clipboard. Publication itself must use a nonblocking guard.
+        let (check, mut checks) = futures::channel::mpsc::unbounded::<oneshot::Sender<Option<Instant>>>();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(answer) = checks.next().await {
+                let allowed = cx
+                    .update(|window, cx| this.upgrade().filter(|pane| pane.read(cx).can_osc_copy(window, cx)).map(|_| Instant::now()))
+                    .ok()
+                    .flatten();
+                let _ = answer.send(allowed);
+            }
+        })
+        .detach();
+        let background = cx.background_executor().clone();
+        let scope = self.scope.clone();
+        #[cfg(windows)]
+        let hwnd = crate::desktop::hwnd(window).map(|hwnd| hwnd.0 as isize);
+        let allowed = Box::new(move || -> Pending<Option<ClipboardGuard>> {
+            if !permit.valid_at(Instant::now()) {
+                return Box::pin(async { Ok(None) });
+            }
+            let (answer, response) = oneshot::channel();
+            if check.unbounded_send(answer).is_err() {
+                return Box::pin(async { Ok(None) });
+            }
+            let timeout = Box::pin(background.timer(permit.remaining()));
+            let permit = permit.clone();
+            let scope = scope.clone();
+            Box::pin(async move {
+                let Either::Left((Ok(Some(observed)), _)) = futures::future::select(response, timeout).await else { return Ok(None) };
+                if scope.ensure_current().is_err() {
+                    return Ok(None);
+                }
+                let guard: ClipboardGuard = Box::new(move || {
+                    #[cfg(windows)]
+                    if hwnd.is_some_and(|hwnd| {
+                        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+                        // SAFETY: this reads the current HWND without changing focus.
+                        (unsafe { GetForegroundWindow() }).0 as isize != hwnd
+                    }) {
+                        return false;
+                    }
+                    permit.can_publish(observed, Instant::now())
+                });
+                Ok(guard().then_some(guard))
+            })
+        });
+        let summary = osc_copy::summary(&text);
+        let written = self.models.host.write_clipboard_text_if(text, allowed);
+        cx.spawn(async move |this, cx| {
+            if written.await == Ok(true) {
+                let _ = this.update(cx, |pane, cx| {
+                    let dismiss = cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(4)).await;
+                        let _ = this.update(cx, |pane, cx| {
+                            pane.copy_hint = None;
+                            cx.notify();
+                        });
+                    });
+                    pane.copy_hint = Some((summary, dismiss));
+                    cx.notify();
+                });
             }
         })
         .detach();
@@ -1309,6 +1568,7 @@ impl TermPane {
             cx.propagate();
             return;
         };
+        self.cancel_osc_copy();
         self.write_clipboard(text, cx);
         self.parser.term.lock().selection = None;
         cx.notify();
@@ -1323,6 +1583,7 @@ impl TermPane {
     }
 
     fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         if !self.accepts_input(cx) {
             return;
         }
@@ -1397,6 +1658,7 @@ impl TermPane {
             Queued::Attachment(Some(_)) => self.io.takes_input(),
             _ => true,
         }) {
+            self.cancel_osc_copy();
             match self.queue.pop_front() {
                 Some(Queued::Paste { clip: Some(Some(clip)), guest_busy, .. }) => match (clip, guest_busy) {
                     (Clip::Files(paths), Some(busy)) => {
@@ -1416,9 +1678,7 @@ impl TermPane {
                     self.type_in(&text, key, cx);
                 }
                 Some(Queued::Key(key)) => {
-                    if let Some(bytes) = keys::encode(&key.key(), self.key_modes()) {
-                        self.type_in(&String::from_utf8_lossy(&bytes), true, cx);
-                    }
+                    self.type_key(&key.key(), cx);
                 }
                 Some(Queued::Attachment(Some(paths))) => self.paste_attachment(paths, cx),
                 _ => {}
@@ -1450,6 +1710,7 @@ impl TermPane {
     /// Files dropped: their paths, quoted, as a paste, after any paste still
     /// reading the clipboard.
     fn paste_paths(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         let target = self.models.host.session_paths();
         if target.is_guest() {
             self.start_attachment(attachment::Source::Files(paths.to_vec()), false, cx);
@@ -1513,7 +1774,7 @@ impl TermPane {
     }
 
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = (!self.models.host.session_paths().is_guest() && links::modifier(window.modifiers()))
+        let cell = (self.links_open() && links::modifier(window.modifiers()))
             .then(|| self.geom.get().link_cell(window.mouse_position()))
             .flatten();
         if self.link_cell != cell {
@@ -1523,8 +1784,14 @@ impl TermPane {
         }
     }
 
+    /// The file viewer reads only This PC's files, so a pane of a Docker
+    /// environment offers no file links until it can read the guest's.
+    pub(super) fn links_open(&self) -> bool {
+        !self.models.host.session_paths().is_guest()
+    }
+
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
-        if self.models.host.session_paths().is_guest() || !links::modifier(mods) {
+        if !self.links_open() || !links::modifier(mods) {
             return None;
         }
         let (col, row) = self.geom.get().link_cell(pos)?;
@@ -1540,13 +1807,12 @@ impl TermPane {
         self.link_preview_scroll.as_ref().filter(|(scrolled, _)| scrolled == link).map_or(0, |(_, offset)| *offset)
     }
 
-    fn report(&mut self, button: mouse::Button, action: mouse::Action, mods: Mods, col: usize, row: usize) {
-        if let Some(text) = mouse::encode(self.mode(), button, action, mods, col, row) {
-            self.io.write(&text);
-        }
+    fn report(&self, button: mouse::Button, action: mouse::Action, mods: Mods, col: usize, row: usize) -> bool {
+        mouse::encode(self.mode(), button, action, mods, col, row).is_some_and(|text| self.io.write(&text))
     }
 
     fn mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         self.focus(window, cx);
         if ev.button == MouseButton::Left
             && let Some(link) = self.file_at(ev.position, ev.modifiers)
@@ -1560,7 +1826,11 @@ impl TermPane {
         // Shift bypasses the program's mouse mode, for selecting.
         if mouse::reporting(self.mode()) && !ev.modifiers.shift {
             let Some((i, button)) = button_index(ev.button) else { return };
-            self.report(button, mouse::Action::Press, mods, col, row);
+            let sent = self.report(button, mouse::Action::Press, mods, col, row);
+            if button == mouse::Button::Left && self.scope.session_paths().is_guest() {
+                self.reported_selection =
+                    sent.then_some(ReportedSelection { start: (col, row), multiple_click: ev.click_count > 1, dragged: false });
+            }
             self.pressed[i] = true;
             self.last_cell = Some((col, row));
             return;
@@ -1590,7 +1860,15 @@ impl TermPane {
                 .find_map(|(b, down)| down.then_some(b));
             if self.last_cell != Some((col, row)) && mouse::wants(mode, mouse::Action::Motion, held.is_some()) {
                 let button = held.unwrap_or(mouse::Button::None);
-                self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row);
+                if self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row) {
+                    if button == mouse::Button::Left
+                        && let Some(selection) = self.reported_selection.as_mut()
+                    {
+                        selection.dragged = selection.start != (col, row);
+                    } else if self.cli_selection {
+                        self.cancel_osc_copy();
+                    }
+                }
                 self.last_cell = Some((col, row));
             }
             return;
@@ -1621,7 +1899,25 @@ impl TermPane {
             // turned off since the press: encode drops what was not asked for.)
             let cell = self.cell_at(ev.position).map(|(col, row, _)| (col, row)).or(self.last_cell);
             if let Some((col, row)) = cell {
-                self.report(button, mouse::Action::Release, mods_of(&ev.modifiers), col, row);
+                let copy = button == mouse::Button::Left
+                    && self
+                        .reported_selection
+                        .take()
+                        .is_some_and(|selection| selection.multiple_click || (selection.dragged && selection.start != (col, row)))
+                    && !ev.modifiers.shift
+                    && mouse::reporting(self.mode())
+                    && self.can_osc_copy(window, cx);
+                if copy {
+                    self.parser.arm_copy();
+                }
+                let sent = self.report(button, mouse::Action::Release, mods_of(&ev.modifiers), col, row);
+                if copy {
+                    if sent {
+                        self.cli_selection = true;
+                    } else {
+                        self.cancel_osc_copy();
+                    }
+                }
             }
             return;
         }
@@ -1640,6 +1936,7 @@ impl TermPane {
     }
 
     fn scroll_wheel(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_osc_copy();
         let g = self.geom.get();
         if g.line_h <= px(0.) {
             return;
@@ -1726,7 +2023,7 @@ impl TermPane {
 /// The parser's messages to the pane, `UI_BATCH` at most in one update of
 /// it; after a full one the rest of the window's thread (input, frames)
 /// runs before the next.
-async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>, cx: &mut gpui::AsyncApp) {
+async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>, cx: &mut gpui::AsyncWindowContext) {
     while let Some(first) = rx.next().await {
         let mut batch = vec![first];
         while batch.len() < UI_BATCH
@@ -1735,7 +2032,7 @@ async fn pump(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver<UiMsg>
             batch.push(more);
         }
         let full = batch.len() >= UI_BATCH;
-        if this.update(cx, |view, cx| view.on_msgs(batch, cx)).is_err() {
+        if !matches!(cx.update(|window, cx| this.update(cx, |view, cx| view.on_msgs(batch, window, cx))), Ok(Ok(()))) {
             break;
         }
         if full {
@@ -1765,6 +2062,11 @@ async fn retry_sizes(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver
     }
 }
 
+/// Dark or light, as a terminal reports it (`CSI ? 997 ; 1 n`, `; 2 n`).
+fn theme_report(dark: bool) -> &'static str {
+    if dark { "\x1b[?997;1n" } else { "\x1b[?997;2n" }
+}
+
 fn button_index(b: MouseButton) -> Option<(usize, mouse::Button)> {
     match b {
         MouseButton::Left => Some((0, mouse::Button::Left)),
@@ -1776,6 +2078,27 @@ fn button_index(b: MouseButton) -> Option<(usize, mouse::Button)> {
 
 fn mods_of(m: &gpui::Modifiers) -> Mods {
     Mods { shift: m.shift, alt: m.alt, ctrl: m.control }
+}
+
+/// The approval a Codex chat started with `args` runs with, in Codex's words
+/// and where it is from: the one picked, the one saved with the conversation
+/// it resumes, or what the files say (`said`: None before they were asked,
+/// `Some(None)` where there was no answer). None: the files are to be asked.
+fn retry_approval(args: &Value, said: Option<Option<CodexDefaults>>) -> Option<String> {
+    if let Some(picked) = args["approval"].as_str().filter(|a| !a.is_empty()) {
+        return Some(format!("approval_policy {picked}, picked for this chat"));
+    }
+    if args["resume"].is_string() {
+        return Some("the approval_policy saved with its conversation".into());
+    }
+    Some(match said? {
+        Some(CodexDefaults { unread: Some(file), .. }) => format!("an approval_policy Luna does not know: it cannot read {file}"),
+        Some(CodexDefaults { approval: Some(s), .. }) => {
+            format!("approval_policy {}, from {}", s.value, choice::source(Provider::Codex, &s.source))
+        }
+        Some(_) => "Codex's own approval_policy, as none is set".into(),
+        None => "an approval_policy Luna does not know".into(),
+    })
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -1830,22 +2153,24 @@ impl Render for TermPane {
         let shell = self.models.shell.read(cx).palette();
         let palette = self.palette(cx);
         let attachment = self.attachment_strip(cx);
-        let strip = self.waiting(cx).map(|said| {
-            div()
-                .id("term-waiting")
-                .selector(|| "term-waiting".into())
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .px(u(8.))
-                .py(u(2.))
-                .bg(shell.info)
-                .text_color(shell.on_status)
-                .border_b_1()
-                .border_color(shell.frame)
-                .child(SharedString::from(said))
-        });
+        let strip =
+            self.waiting(cx).map(str::to_owned).or_else(|| self.copy_hint.as_ref().map(|(summary, _)| summary.clone())).map(|said| {
+                div()
+                    .id("term-waiting")
+                    .selector(|| "term-waiting".into())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .px(u(8.))
+                    .py(u(2.))
+                    .truncate()
+                    .bg(shell.info)
+                    .text_color(shell.on_status)
+                    .border_b_1()
+                    .border_color(shell.frame)
+                    .child(SharedString::from(said))
+            });
         // Waiting for the CLI's first download, or told it failed, with Retry.
         let for_cli = self.cli_wait(cx).map(|(said, failed)| {
             let retry = failed.then(|| {
@@ -1928,7 +2253,41 @@ impl Render for TermPane {
                 bench: self.bench.clone(),
             })
             .children(strip)
-            .children(for_cli);
+            .children(for_cli)
+            .when(self.sandbox_refused && self.phase == Phase::Ended, |term| {
+                let with = self.retry_with.as_deref().unwrap_or("an approval_policy Luna is reading");
+                term.child(
+                    div()
+                        .id("term-sandbox")
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .items_center()
+                        .gap(u(8.))
+                        .px(u(8.))
+                        .py(u(2.))
+                        .bg(shell.info)
+                        .text_color(shell.on_status)
+                        .border_t_1()
+                        .border_color(shell.frame)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(SharedString::from(format!("Retrying changes only the sandbox. With it goes {with}."))),
+                        )
+                        .child(
+                            div()
+                                .id("term-sandbox-retry")
+                                .selector(|| "term-sandbox-retry".into())
+                                .flex_none()
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_full_access(cx)))
+                                .child(crate::kit::face(&shell, "Retry with danger-full-access")),
+                        ),
+                )
+            });
         // The transfer buttons sit over the terminal without sending
         // mouse presses into the CLI beneath them.
         let terminal = if let Some(attachment) = attachment {

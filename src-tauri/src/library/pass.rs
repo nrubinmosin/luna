@@ -16,7 +16,7 @@ pub(super) struct Unit {
     pub(super) skill: Option<String>,
     /// Which instructions, for instructions.
     pub(super) instructions: Option<String>,
-    target: Target,
+    pub(super) target: Target,
     /// What the library has for it, or why it has nothing fit to lay out.
     pub(super) source: Result<Files, String>,
 }
@@ -99,6 +99,25 @@ pub(super) fn pass(
     ledger: &mut Ledger,
     act: bool,
 ) -> Pass {
+    pass_with_cleanup(dirs, accounts, folders, units, instructions, ledger, if act { CopyPass::Apply } else { CopyPass::Look })
+}
+
+pub(super) enum CopyPass {
+    Look,
+    Apply,
+    Prepare,
+}
+
+pub(super) fn pass_with_cleanup(
+    dirs: &Dirs,
+    accounts: &[AccountInfo],
+    folders: &[LibraryFolder],
+    units: &[Unit],
+    instructions: &Result<Instructions, String>,
+    ledger: &mut Ledger,
+    mode: CopyPass,
+) -> Pass {
+    let act = !matches!(mode, CopyPass::Look);
     // The ledger names the place, not where a link on the way to it leads: a
     // copy goes only where no link between leads its removal elsewhere.
     let removable = |dest: &Path| -> Result<(), String> {
@@ -142,7 +161,7 @@ pub(super) fn pass(
             }
         }
         let want = hashes(source);
-        let read = read_at(&u.dest, u.file);
+        let read = no_link_between(&u.top, &u.dest).and_then(|()| read_at(&u.dest, u.file));
         let noted = ledger.written.get(&key).cloned();
         // An account's copy an earlier Luna laid out for the chats alone and
         // edited there since, where other instructions go now: the person's
@@ -229,10 +248,20 @@ pub(super) fn pass(
             }
             other => other,
         };
+        let status = match (&u.target, status) {
+            (Target::Folder { path, provider: Provider::Codex, .. }, Ok(Status::Current)) if act => {
+                let plugin = u.dest.parent().and_then(Path::parent).expect("folder skill is in a plugin");
+                ensure_codex_manifest(&u.top, plugin, path, ledger).map(|()| Status::Current)
+            }
+            (_, status) => status,
+        };
         match status {
             Ok(s) => out.places.push(place(s, None)),
             Err(e) => out.places.push(place(Status::Failed, Some(e))),
         }
+    }
+    if matches!(mode, CopyPass::Prepare) {
+        return out;
     }
     let mut gone = ledger.written.keys().filter(|k| {
         let id = ident(Path::new(k));
@@ -241,8 +270,8 @@ pub(super) fn pass(
     if act {
         let gone: Vec<_> = gone.cloned().collect();
         for key in gone {
-            let h = ledger.written.remove(&key).unwrap_or_default();
             let dest = PathBuf::from(&key);
+            let h = ledger.written.remove(&key).unwrap_or_default();
             let id = ident(&dest);
             let file = is_file(&h);
             // Another spelling of a copy still wanted is that copy's file:
@@ -485,6 +514,8 @@ pub(super) fn units(
     skills: &Result<Skills, String>,
     instructions: &Result<Instructions, String>,
 ) -> Vec<Unit> {
+    // Where an entry runs comes before every rule below.
+    let lib = &lib.at(here());
     let mut out = Vec::new();
     let account = |a: &AccountInfo| Target::Account { provider: a.provider, name: a.name.clone() };
     // A skill's files; while the skills will not list, every one a failure.
@@ -535,12 +566,20 @@ pub(super) fn units(
             });
         }
     }
+    let scopes = folder_scope::ScopeIndex::new(&lib.folders, None, crate::core_volume::root().map(|p| p.join("projects")));
     for (f, slug) in folder_slugs(&lib.folders) {
-        let there = Path::new(&f.path).is_dir();
+        if scopes.ignored(f) {
+            continue;
+        }
+        let problem = match scopes.get(f) {
+            Some(path) if !path.checked => Some(format!("{} could not be checked. Try again.", f.path)),
+            Some(path) if path.found => None,
+            _ => Some(format!("{} is not there", f.path)),
+        };
         // Claude Code's are made for each session as a plugin of its own
         // (session_plugin.rs): none waits anywhere.
         for a in accounts.iter().filter(|a| a.provider == Provider::Codex) {
-            for name in f.skills.keys().filter(|n| folder_copy_for(lib, f, n, a)) {
+            for name in f.skills.keys().filter(|n| folder_copy_for(&scopes, lib, f, n, a)) {
                 let Some(files) = files_of(name) else { continue };
                 out.push(Unit {
                     dest: codex_plugin_dir(a, &slug).join("skills").join(name),
@@ -549,7 +588,7 @@ pub(super) fn units(
                     skill: Some(name.clone()),
                     instructions: None,
                     target: Target::Folder { path: f.path.clone(), provider: a.provider, name: a.name.clone() },
-                    source: if there { files } else { Err(format!("{} is not there", f.path)) },
+                    source: problem.clone().map_or(files, Err),
                 });
             }
         }
@@ -1465,7 +1504,7 @@ mod tests {
         f.run(&lib, &mut ledger, true);
         assert_eq!(f.read(0, "CLAUDE.md"), "For everyone.\n");
 
-        give_instructions(&mut lib, Some("work"), reach(&["claude/work"]));
+        choose(&mut lib, Some("work"), "claude/work");
         let p = f.run(&lib, &mut ledger, false);
         assert_eq!(Fixture::status(&p, &f.account(0).join("CLAUDE.md")), Status::Behind);
         f.run(&lib, &mut ledger, true);
@@ -1474,7 +1513,7 @@ mod tests {
         // Changed by hand, then given other instructions: replaced, what was
         // there backed up.
         std::fs::write(f.account(2).join("CLAUDE.md"), "Mine now.\n").unwrap();
-        give_instructions(&mut lib, Some("work"), reach(&["claude/work", "claude/home"]));
+        choose(&mut lib, Some("work"), "claude/home");
         let p = f.run(&lib, &mut ledger, true);
         let place = p.places.iter().find(|x| Path::new(&x.dest) == f.account(2).join("CLAUDE.md")).unwrap();
         assert_eq!((place.status, place.instructions.as_deref()), (Status::Current, Some("work")));
@@ -1482,7 +1521,8 @@ mod tests {
         assert_eq!(backed_up(&f.dirs), ["Mine now.\n"]);
 
         // Back to the first: Luna's copy follows again.
-        give_instructions(&mut lib, Some("work"), Vec::new());
+        inherit(&mut lib, Some("work"), "claude/work");
+        inherit(&mut lib, Some("work"), "claude/home");
         f.run(&lib, &mut ledger, true);
         assert_eq!(f.read(0, "CLAUDE.md"), "For everyone.\n");
     }

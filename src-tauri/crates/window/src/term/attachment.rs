@@ -163,7 +163,7 @@ fn local_file(path: &Path) -> Result<Input, &'static str> {
         File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(|_| UNREADABLE)?
     };
     let name = path.file_name().ok_or(UNREADABLE)?.to_string_lossy();
-    Ok(Input { item: Item { name: wire::clean_name(&name), size: m.len() }, bytes: Box::new(file) })
+    Ok(Input { item: Item { name: name.into_owned(), size: m.len() }, bytes: Box::new(file) })
 }
 
 #[cfg(windows)]
@@ -237,7 +237,10 @@ async fn upload(
     p: Arc<Progress>,
     executor: BackgroundExecutor,
 ) -> Result<(String, Vec<Item>), &'static str> {
-    let (files, streams) = prepare(source, &p)?;
+    let (mut files, streams) = prepare(source, &p)?;
+    for file in &mut files {
+        file.name = wire::short_name(&file.name);
+    }
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|_| REFUSED)?;
     let ticket = random.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -245,7 +248,7 @@ async fn upload(
         let mut active = p.ticket.lock().unwrap();
         p.check()?;
         *active = Some(ticket.clone());
-        let request = Request::Begin {
+        let request = Request::BeginShort {
             chat,
             generation,
             files: files.clone(),
@@ -256,10 +259,13 @@ async fn upload(
         let timer = Box::pin(executor.timer(wire::BEGIN_WAIT));
         (link.call(wire::COMMAND, args), timer)
     };
-    match select(begin, timer).await {
-        Either::Left((Ok(value), _)) if matches!(serde_json::from_value(value.clone()), Ok(Reply::Begun { ticket: returned }) if returned == ticket) =>
-            {}
+    let begun = match select(begin, timer).await {
+        Either::Left((Ok(value), _)) => value,
+        Either::Left((Err(error), _)) if error == wire::UNUSABLE_PASTED => return Err(wire::UNUSABLE_PASTED),
         _ => return Err(REFUSED),
+    };
+    if !matches!(serde_json::from_value(begun), Ok(Reply::Begun { ticket: returned }) if returned == ticket) {
+        return Err(REFUSED);
     }
     copy(link, &ticket, &files, streams, &p).await?;
     p.check()?;
@@ -358,6 +364,7 @@ impl TermPane {
     }
 
     pub(super) fn attachment_link_lost(&mut self) {
+        self.cancel_osc_copy();
         self.cancel_attachment("link-lost");
     }
 
@@ -405,8 +412,7 @@ impl TermPane {
         let (sender, state) = (link.clone(), progress.clone());
         let ticks = cx.background_executor().clone();
         let executor = ticks.clone();
-        let transfer_chat = chat.clone();
-        let worker = cx.background_spawn(async move { upload(&sender, transfer_chat, generation, source, state, executor).await });
+        let worker = cx.background_spawn(async move { upload(&sender, chat, generation, source, state, executor).await });
         cx.spawn(async move |this, cx| {
             let mut worker = Box::pin(worker);
             let uploaded = loop {
@@ -455,7 +461,11 @@ impl TermPane {
                     .map_err(|_| CANCELED)?;
                 queued?;
                 let reply = ask(&link, Request::Publish { ticket: ticket.clone() }).await?;
-                if wire::verify_paths(&chat, &ticket, &files, &reply) { Ok(wire::paths(&chat, &ticket, &files)) } else { Err(REFUSED) }
+                let verified = wire::verify_short_paths(&ticket, &files, &reply);
+                match reply {
+                    Reply::Published { paths } if verified => Ok(paths),
+                    _ => Err(REFUSED),
+                }
             }
             .await;
             let _ = this.update(cx, |pane, cx| {

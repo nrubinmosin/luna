@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 pub const INPUTS: &[&str] = &[
     "build.rs",
     "crates/docker-proxy/Cargo.toml",
+    "resources/system/environment.md",
     "resources/system/role-lead.md",
     "resources/system/role-helper.md",
     "resources/system/note.md",

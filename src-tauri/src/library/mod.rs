@@ -38,6 +38,8 @@
 //! - `audience`: whose sessions one is for — every session, or some of the
 //!   roles (the person's chats, leads, helpers) — and how each CLI keeps it
 //!   from the others.
+//! - `runs_on`: where one runs, on This PC, in environments or both, which
+//!   every other rule comes after.
 //! - `role`: what a session is told of its role at memory level: Luna's
 //!   default for it, the library's entries for it and its constraints,
 //!   composed for each CLI.
@@ -56,7 +58,7 @@
 
 use crate::accounts::AccountInfo;
 use crate::provider::Provider;
-use crate::settings::{Audience, LibraryFolder, LibrarySettings, Reach};
+use crate::settings::{Audience, LibraryFolder, LibrarySettings, Reach, RunPlace, RunsOn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -67,11 +69,13 @@ mod audience;
 mod commands;
 pub(crate) mod exchange;
 mod files;
+mod folder_scope;
 mod folders;
 mod overview;
 mod pass;
 mod reach;
 mod role;
+mod runs_on;
 mod session_plugin;
 mod skills;
 mod system;
@@ -88,6 +92,7 @@ pub(crate) use overview::*;
 pub(crate) use pass::*;
 pub(crate) use reach::*;
 pub(crate) use role::*;
+pub(crate) use runs_on::*;
 pub(crate) use session_plugin::*;
 pub(crate) use skills::*;
 
@@ -343,6 +348,9 @@ struct Ledger {
     /// take out again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     manifests: BTreeSet<String>,
+    /// What Luna wrote. Older path-only notes do not authorize removal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    manifest_hashes: BTreeMap<String, Hashes>,
     /// 0.19's `kept`, as it read: moved into `disowned` at the load, and
     /// named in the log once the ledger is saved without it. (0.19's
     /// `worded`, the line it wrote into each copy for a copy taken back into
@@ -377,6 +385,7 @@ impl Ledger {
             map.extend(values);
         }
         rekey(&mut self.written, &new);
+        rekey(&mut self.manifest_hashes, &new);
         for set in [&mut self.disowned, &mut self.manifests] {
             let moving: Vec<(String, String)> = set.iter().filter_map(|k| Some((k.clone(), new(k)?))).collect();
             for (old, new) in moving {
@@ -393,6 +402,7 @@ impl Ledger {
         self.written.retain(|k, _| !within(Path::new(k), dir));
         self.disowned.retain(|k| !within(Path::new(k), dir));
         self.manifests.retain(|k| !within(Path::new(k), dir));
+        self.manifest_hashes.retain(|k, _| !within(Path::new(k), dir));
         before != count(self)
     }
 }

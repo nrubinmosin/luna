@@ -90,6 +90,7 @@ impl LunaWindow {
                 this.rescale(window, cx);
             } else {
                 crate::diagnostics::keys::unfocused();
+                crate::library::signal::backgrounded(cx);
             }
         }));
         let mut this = LunaWindow {
@@ -108,6 +109,7 @@ impl LunaWindow {
             #[cfg(feature = "shots")]
             gallery: false,
         };
+        crate::library::signal::watch(&this.models, cx);
         this.follow_focus(cx);
         this.rescale(window, cx);
         this
@@ -254,7 +256,6 @@ impl Render for LunaWindow {
         let board = StyleRefinement::default().h_full().flex_1().min_w_0();
         let status = StyleRefinement::default().w_full().h(status::height()).flex_none();
         let controls = &self.title_bar.read(cx).controls;
-        let frosted = self.primary.workspace.read(cx).prefs().frosted_title_bar && self.primary.host.supports_frosted_title_bar();
         let mut notices = Vec::new();
         let mut reported = Vec::new();
         for (index, (_, models)) in targets.iter().enumerate() {
@@ -271,6 +272,11 @@ impl Render for LunaWindow {
         }
         self.reported_notices = reported;
         let unavailable = crate::focused_models(cx).is_none();
+        let checking_target = unavailable
+            && self.primary.host.offers_environments()
+            && self.primary.workspace.read(cx).state.focus_target().is_some_and(|target| {
+                matches!(target, Target::Docker(id) if cx.try_global::<crate::Registry>().is_none_or(|registry| registry.0.contains(&id)))
+            });
         // GPUI paints a div's border after its children. Finish the frame
         // together with the main content, then paint overlays above both.
         let body = div()
@@ -283,7 +289,7 @@ impl Render for LunaWindow {
             .border_color(p.raise)
             .child(self.title_bar.clone().cached(bar))
             // Uncached: the bar's control areas, in every frame (title_bar.rs).
-            .child(title_bar::ControlAreas { controls: controls.clone(), host: self.primary.host.clone(), frosted })
+            .child(title_bar::ControlAreas(controls.clone()))
             .child(self.banner.clone())
             .when(unavailable, |body| {
                 body.child(
@@ -292,9 +298,13 @@ impl Render for LunaWindow {
                         .selector(|| "target-unavailable".into())
                         .px(u(6.))
                         .py(u(3.))
-                        .bg(crate::kit::bar(p.attention))
+                        .bg(crate::kit::bar(if checking_target { p.info } else { p.attention }))
                         .text_color(p.on_status)
-                        .child("Focused environment unavailable. Select a connected pane to use New chat or Accounts."),
+                        .child(if checking_target {
+                            "Checking the focused environment…"
+                        } else {
+                            "Focused environment unavailable. Select a connected pane to use New chat or Accounts."
+                        }),
                 )
             })
             .children(notices)
@@ -391,11 +401,6 @@ impl Render for LunaWindow {
             .text_size(scale::text())
             .text_color(p.text)
             .child(body)
-            .map(|root| {
-                #[cfg(windows)]
-                let root = root.children(frosted.then(|| controls.frosted_marker()));
-                root
-            })
             .child(overlays)
     }
 }

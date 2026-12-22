@@ -78,8 +78,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   provider reports: a window missing there was not sent, it is not at 0%.
 - `luna_account_get` gives one: `defaults` (what a helper gets there unless the spawn says
   otherwise, from the account's and the project's settings, in `folder`, default yours; Claude
-  Code's effort is per model, `effortByModel`), `usage`
-  and `models` (Claude Code's aliases, a full id works too; Codex's catalog with each model's
+  Code's effort is per model, `effortByModel`; null or left out, as for an alias: the CLI
+  picks), `usage` and `models` (Claude Code's by full id, an alias works too; Codex's catalog with each model's
   efforts).
 - `account` as a list, of one provider: the first signed in with every usage window under 95%
   or unknown, else the most room. `accountChoice` says which and why.
@@ -96,10 +96,26 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   Git refs/config are shared. Folder defaults to yours; keep it outside, and never above, Luna's data folder.
 - Wait on the returned `id` (first `afterTurn: 0`, also the default) or end your turn.
   `sameFolder` counts peers in reach sharing those files and the git index.
-- Exact mode → CLI config → Luna Auto or Auto-review; unreadable Codex config → closed (`modeFrom`).
-- Codex commits need `danger-full-access`. `readOnly` still allows Claude
-  Bash writes and conflicts with write modes and auto-review. `agent` must name an existing Claude agent.
-- Codex `read-only-net` allows reads and network; Windows schannel TLS fails.
+- Model, effort and modes are the CLI's own, passed exactly as named: `luna_account_get` lists the
+  models by id and what the account's config sets, null for not set.
+- Exact mode → CLI config → the CLI's Auto (`auto`; `on-request` with `workspace-write`, asks to
+  you); unreadable Codex config → closed (`modeFrom`).
+- Codex modes are its own keys: `approval` is `approval_policy`, `approvalsReviewer` is
+  `approvals_reviewer` (`user` or `auto_review`), `sandbox` is `sandbox_mode`. Codex reviewing its
+  own asks: `on-request`, `auto_review` and `workspace-write`.
+- Unrestricted is `bypassPermissions`, or the sandbox `danger-full-access` with any approval.
+  Unless you run so yourself, a helper named or configured so, or whose config Luna cannot read,
+  waits up to 2 minutes for the user's yes. No answer is a no: nothing starts. Name another mode
+  to avoid it. Once neither gives it leave, its next turn starts held.
+- Codex in `workspace-write` edits but cannot commit. Unless you run unrestricted, have it leave
+  its edits uncommitted and commit them yourself, or use a Claude helper. `readOnly` still allows Claude
+  Bash writes and conflicts with write modes and `auto_review`. `agent` must name an existing Claude agent.
+- Codex `read-only` with `networkEnabled: true` allows reads and network; Windows schannel TLS
+  fails.
+- When Docker blocks user namespaces, Luna refuses Codex's sandboxed
+  modes. An unresolved Codex-owned mode is left
+  to Codex. Choose `danger-full-access` explicitly to work within the
+  container's limits, or use **This PC** for a sandboxed helper.
 - Codex sandboxing does not prevent data egress; Windows proxies leave some traffic open.
 - Codex loads project config and runs trusted hooks only. `connectors: true` retains account
   integrations. Otherwise unreadable Codex config or managed integrations block the spawn.
@@ -142,7 +158,9 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   `luna_session_answer` an option's number counts from 1. Pass `askId`, so your answer cannot
   land on the next one; a stale or unknown id is refused, and so is no id with several held. It
   returns `state`, `ask` and, for a user's chat, the `screen` after it.
-- `allow`: your helpers only, any of their prompts, whatever either of you runs in. The user's
+- `allow`: your helpers only. `false` is always yours. `true` counts at once only if you run
+  unrestricted. Otherwise Luna has asked the user already: `true` only waits for their answer,
+  up to 2 minutes, and no answer is a no: the helper's prompt is refused and it goes on. The user's
   other chats (`scope: "all"`): a question their model asked, nothing else. No control chars.
   Text or a prompt starting with `/` or `!` (a CLI command, a shell as you) goes only into your
   own helpers.

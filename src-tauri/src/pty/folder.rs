@@ -15,6 +15,8 @@ use std::path::Path;
 pub struct FolderCheck {
     pub refusal: Option<String>,
     pub in_git: bool,
+    /// There is no directory at the requested path.
+    pub unavailable: bool,
 }
 
 /// The check of `folder` for a session whose start, if `worktree`, asks its
@@ -33,13 +35,13 @@ pub fn folder_check(folder: &str, worktree: bool) -> FolderCheck {
     let dir = Path::new(folder);
     if !dir.is_dir() {
         let why = if dir.exists() { format!("{folder} is a file, not a folder") } else { format!("the folder {folder} does not exist") };
-        return FolderCheck { refusal: Some(why), in_git: false };
+        return FolderCheck { refusal: Some(why), unavailable: true, ..Default::default() };
     }
     let in_git = in_git_repository(dir);
     let refusal = (worktree && !in_git).then(|| {
         format!("{folder} is not in a git repository, and a worktree needs one: start without one, or in a folder of a repository")
     });
-    FolderCheck { refusal, in_git }
+    FolderCheck { refusal, in_git, ..Default::default() }
 }
 
 /// `folder_check`'s refusal alone: what a start or a spawn goes by.
@@ -63,7 +65,7 @@ pub async fn chat_folder_check(folder: AbsPath, worktree: bool) -> FolderCheck {
     let folder = String::from(folder);
     crate::runtime::spawn_blocking(move || folder_check(&folder, worktree))
         .await
-        .unwrap_or_else(|e| FolderCheck { refusal: Some(format!("the folder could not be checked: {e}")), in_git: false })
+        .unwrap_or_else(|e| FolderCheck { refusal: Some(format!("the folder could not be checked: {e}")), ..Default::default() })
 }
 
 #[cfg(test)]
@@ -83,9 +85,13 @@ mod tests {
         let gone = dir.join("luna;C");
         let file = dir.join("a-file");
         std::fs::write(&file, "").unwrap();
-        let why = folder_refusal(&gone.to_string_lossy(), false).expect("refused");
+        let gone_check = folder_check(&gone.to_string_lossy(), false);
+        assert!(gone_check.unavailable);
+        let why = gone_check.refusal.expect("refused");
         assert!(why.contains("does not exist"), "{why}");
-        assert!(folder_refusal(&file.to_string_lossy(), false).is_some_and(|w| w.contains("not a folder")));
+        let file_check = folder_check(&file.to_string_lossy(), false);
+        assert!(file_check.unavailable);
+        assert!(file_check.refusal.is_some_and(|w| w.contains("not a folder")));
         assert_eq!(folder_refusal(&dir.to_string_lossy(), false), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -100,7 +106,7 @@ mod tests {
         let (repo_s, src_s, plain_s) =
             (repo.to_string_lossy().into_owned(), repo.join("src").to_string_lossy().into_owned(), plain.to_string_lossy().into_owned());
         for folder in [&repo_s, &src_s] {
-            assert_eq!(folder_check(folder, true), FolderCheck { refusal: None, in_git: true }, "anywhere in a repository");
+            assert_eq!(folder_check(folder, true), FolderCheck { in_git: true, ..Default::default() }, "anywhere in a repository");
         }
         assert_eq!(folder_refusal(&plain_s, false), None, "no worktree, no repository needed");
         // A temp folder inside somebody's repository (a home folder kept in git)

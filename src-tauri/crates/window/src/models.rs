@@ -32,6 +32,9 @@ pub struct CoreLink {
     /// A state other than `up` was taken since that one.
     left: bool,
     pub(crate) environment_work: std::collections::HashMap<String, crate::settings::EnvironmentWork>,
+    pub(crate) coordinator_work: Option<Vec<crate::settings::CoordinatorWork>>,
+    pub(crate) environment_outcomes: crate::settings::EnvironmentOutcomes,
+    pub(crate) environment_watch: Option<gpui::Task<()>>,
     pub(crate) expected_shutdown: Option<&'static str>,
 }
 
@@ -95,6 +98,8 @@ impl CoreLink {
             cx.notify();
         }
         if epoch != self.epoch {
+            self.coordinator_work = None;
+            self.environment_watch = None;
             cx.emit(NewEpoch);
         }
     }
@@ -215,6 +220,9 @@ impl Models {
             last_up: None,
             left: false,
             environment_work: Default::default(),
+            coordinator_work: None,
+            environment_outcomes: Default::default(),
+            environment_watch: None,
             expected_shutdown: None,
         });
         let workspace = cx.new(|cx| Workspace::new(host.clone(), core.clone(), cx));
@@ -223,7 +231,11 @@ impl Models {
         let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), workspace.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
-        Models { host, core, shell, workspace, status, viewer, home, panes }
+        let models = Models { host, core, shell, workspace, status, viewer, home, panes };
+        if models.host.offers_environments() {
+            crate::settings::watch_environment_work(&models, cx);
+        }
+        models
     }
 
     /// The panes showing `session`, the ones gone let go of.
@@ -302,6 +314,8 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
                     crate::dialogs::held::event(payload, scope, cx);
                 } else if name == event::DOCKER_GUARD_ASK {
                     crate::dialogs::docker_ask(payload, scope, cx);
+                } else if name == event::HELPER_APPROVAL {
+                    crate::dialogs::approval::event(payload, scope, cx);
                 } else {
                     on_event(models, &name, payload, cx);
                 }
@@ -329,6 +343,8 @@ pub(crate) struct PtyExit {
     /// The CLI's exit code; none when the host could not read it.
     #[serde(default)]
     code: Option<u32>,
+    #[serde(default)]
+    sandbox_unavailable: bool,
 }
 
 /// `window://state-saved`'s.
@@ -371,7 +387,10 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
         event::DOCKER_HELD => crate::dialogs::held::event(payload, crate::host::Attachment::capture(&models.host), cx),
         event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, crate::host::Attachment::capture(&models.host), cx),
-        event::LIBRARY_INCOMING if !models.host.session_paths().is_guest() => crate::panels::incoming(payload["request"].as_str(), cx),
+        event::HELPER_APPROVAL => crate::dialogs::approval::event(payload, crate::host::Attachment::capture(&models.host), cx),
+        event::LIBRARY_INCOMING if !models.host.session_paths().is_guest() => {
+            crate::panels::incoming(payload["request"].as_str(), payload["pending"].as_u64().map(|n| n as usize), cx)
+        }
         event::ENVIRONMENT_DELIVERY => match serde_json::from_value::<DeliveryChanged>(payload) {
             Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),
             Err(e) => log::warn!("{name}: {e}"),
@@ -392,7 +411,7 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
                 // workspace (term/ `TermPane::exited`): an older one's, come
                 // late, rests nothing.
                 for pane in panes {
-                    pane.update(cx, |p, cx| p.on_exit(exit.generation, exit.code, cx));
+                    pane.update(cx, |p, cx| p.on_exit(exit.generation, exit.code, exit.sandbox_unavailable, cx));
                 }
             }
             Err(e) => log::warn!("{name}: {e}"),
@@ -422,15 +441,10 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
             Some(text) => models.workspace.update(cx, |w, cx| w.on_gpu_hint(text.to_owned(), cx)),
             None => log::warn!("{name}: no text"),
         },
-        crate::desktop::event::GSYNC_OFFER => {
-            match (payload.get("profile").and_then(Value::as_str), payload.get("exe").and_then(Value::as_str)) {
-                (Some(profile), Some(exe)) => {
-                    let offer = crate::workspace::GsyncOffer { profile: profile.to_owned(), exe: exe.to_owned() };
-                    models.workspace.update(cx, |w, cx| w.on_gsync_offer(offer, cx))
-                }
-                _ => log::warn!("{name}: no profile or exe"),
-            }
-        }
+        crate::desktop::event::GSYNC_OFFER => match serde_json::from_value(payload) {
+            Ok(offer) => models.workspace.update(cx, |w, cx| w.on_gsync_offer(offer, cx)),
+            Err(e) => log::warn!("{name}: {e}"),
+        },
         // Stamped with the core that sent it (`status::event::stamp`); bare from
         // a test's or the demo's host.
         event::HELPERS => {

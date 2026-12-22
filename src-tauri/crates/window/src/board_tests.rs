@@ -418,6 +418,26 @@ fn guest_board(cx: &mut TestAppContext, defer: bool) -> W<'_> {
 }
 
 #[gpui::test]
+fn guest_accounts_retry_immediately_when_connection_races_the_reply(cx: &mut TestAppContext) {
+    use crate::{Host, identity::GUEST_NOT_CONNECTED};
+    let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), down(1), json!([]), |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        *host.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+        host.defer(cmd::LIST_ACCOUNTS);
+    });
+    assert_eq!(w.host.calls_of(cmd::LIST_ACCOUNTS).len(), 1);
+    let mut connected = up();
+    connected["revision"] = json!(2);
+    w.mailbox.local(w.host.binding().target, event::CORE_STATE, connected);
+    w.cx.run_until_parked();
+    assert!(w.host.resolve(cmd::LIST_ACCOUNTS, Err(GUEST_NOT_CONNECTED.into())));
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(cmd::LIST_ACCOUNTS).len(), 2);
+    assert!(w.host.resolve(cmd::LIST_ACCOUNTS, Ok(demo::accounts())));
+    w.cx.run_until_parked();
+}
+
+#[gpui::test]
 fn queued_guest_install_survives_rebind_and_both_clis_are_rechecked(cx: &mut TestAppContext) {
     use crate::{Host, status::cmd::CLI_STATUS};
     let w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
@@ -1015,34 +1035,13 @@ fn a_coalesced_reconnect_to_the_same_process_refreshes_workspace_snapshots(cx: &
 }
 
 #[gpui::test]
-fn sidebar_usage_warnings_stay_with_the_account_on_their_target(cx: &mut TestAppContext) {
-    use crate::term::paste::Provider;
-    let mut w = chats(cx, 1);
-    let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
-    let path = r"C:\accounts\openai\personal";
-    for (models, used) in [(&w.models, 0.30), (&guest, 0.96)] {
-        models.status.update(w.cx, |v, cx| {
-            let limits = json!({
-                "signedIn": true, "plan": "Pro", "haveUsage": true,
-                "windows": [{"id":"primary","label":"5 hours","used":used,"resetsAt":"2026-11-19T12:40:00Z"}],
-                "fetchedAtMs": 1.0, "stale": false, "rateLimited": null
-            });
-            v.took_limits(Provider::Codex, path, v.usage_gen(path), limits, cx);
-        });
-    }
-    assert!(w.models.status.read_with(w.cx, |v, _| v.limit_warning()).is_none());
-    let warning = guest.status.read_with(w.cx, |v, _| v.limit_warning()).unwrap();
-    assert!(warning.contains("personal") && warning.contains("96%"), "{warning}");
-}
-
-#[gpui::test]
 fn guest_open_waits_for_the_shared_board_and_survives_a_restamped_reader(cx: &mut TestAppContext) {
     use crate::desktop::ToastClick;
     let mut w = open_as(cx, json!({}), up(), json!([]), |host| host.defer(cmd::WINDOW_STATE));
     let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
     let origin = guest.host.binding();
     let target = origin.target.clone();
-    let click = ToastClick { origin, chat_id: Some("c-notes".into()) };
+    let click = ToastClick { origin, chat_id: Some("c-notes".into()), review: false };
     let owner = guest.host.clone();
     assert!(click.clone().open_chat(&w.mailbox, move |b| owner.binding().target == b.target));
     host.reconnect(7);
@@ -1079,7 +1078,7 @@ fn last_toast_wins_across_targets_while_the_shared_board_waits_for_retry(cx: &mu
     assert!(w.mailbox.attachment(1, "first".into(), a.clone()));
     w.cx.run_until_parked();
     for origin in [b.host.binding(), a.binding()] {
-        let click = ToastClick { origin, chat_id: Some("c-notes".into()) };
+        let click = ToastClick { origin, chat_id: Some("c-notes".into()), review: false };
         assert!(click.open_chat(&w.mailbox, |_| true));
         w.cx.run_until_parked();
     }
@@ -1206,7 +1205,7 @@ fn guest_wait_uses_the_desktop_and_opens_only_the_originating_catalog(cx: &mut T
     assert_eq!(notice.title, "guest · Claude Code is waiting");
     assert_eq!(notice.origin, binding);
     assert_eq!(notice.chat_id.as_deref(), Some("c-parser"));
-    let click = ToastClick { origin: notice.origin, chat_id: notice.chat_id };
+    let click = ToastClick { origin: notice.origin, chat_id: notice.chat_id, review: false };
     let live = guest.host.clone();
     assert!(click.clone().open_chat(&w.mailbox, move |b| live.binding() == *b));
     w.cx.run_until_parked();
@@ -1231,15 +1230,14 @@ fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx:
     let display = |generation| {
         let attachment = attachment.clone();
         let inbox = inbox.clone();
-        ToastClick { origin: crate::identity::Binding { generation, ..Default::default() }, chat_id: Some(id.clone()) }.activation(
-            move |click| {
+        ToastClick { origin: crate::identity::Binding { generation, ..Default::default() }, chat_id: Some(id.clone()), review: false }
+            .activation(move |click| {
                 let attachment = attachment.clone();
                 click.open_chat(&inbox, move |origin| {
                     let selected = attachment.load(Ordering::Acquire);
                     selected.is_multiple_of(2) && selected == origin.generation
                 });
-            },
-        )
+            })
     };
     let old_toast = display(8);
     old_toast(None); // A click admitted just before the switch.
@@ -1478,7 +1476,6 @@ fn settings_waits_for_the_import_of_0_19s_choices(cx: &mut TestAppContext) {
     w.cx.run_until_parked();
     let settled = w.models.workspace.read_with(w.cx, |w, _| w.settled_prefs().cloned()).unwrap();
     let mut expected = imported;
-    expected["frostedTitleBar"] = json!(false);
     expected["editor"] = json!("");
     assert_eq!(serde_json::to_value(settled).unwrap(), expected);
 }
@@ -3688,22 +3685,22 @@ mod clicks {
 /// The host's offer to turn G-SYNC off in the NVIDIA profile that holds
 /// luna.exe (desktop::event::GSYNC_OFFER) is a notice with three choices,
 /// asked once the preferences settle and only while they say to: Not now
-/// for this run, Don't ask again kept in the preferences (Settings turns it
-/// back on), Turn off asks the host for that profile and nothing else, and
-/// where the host could not, why takes its place.
+/// for this run, Don't ask again kept in the preferences, and Turn off
+/// asks the host for that profile and nothing else.
+/// Where the host could not, why takes its place.
 #[gpui::test]
 fn the_gsync_offer_asks_until_answered(cx: &mut TestAppContext) {
     let prefs = json!({ "sound": true, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true });
     let mut w = open_as(cx, json!({ "saved": null }), up(), json!([]), |h| h.answer(panels_cmd::WINDOW_PREFS, prefs));
-    let offer = json!({ "profile": "Luna", "exe": "luna.exe" });
+    let offer = json!({ "profile": "Luna", "exe": "luna.exe", "apps": { "kind": "count", "value": 20 } });
     assert!(w.mailbox.event(crate::desktop::event::GSYNC_OFFER, offer.clone()));
     w.cx.run_until_parked();
     let notice = |w: &mut W| w.models.workspace.read_with(w.cx, |w, _| w.notices().into_iter().find(|n| n.key == "gsync"));
     let up = notice(&mut w).expect("the offer is up");
     assert_eq!(
         up.text,
-        "NVIDIA's \"Luna\" profile holds luna.exe, so Luna can't turn G-SYNC off for itself alone. Turn it off in that profile? It \
-         also applies to any other program named luna.exe."
+        "NVIDIA's \"Luna\" profile holds luna.exe. Turn G-SYNC off in that profile? Turning it off affects every program in the \
+         NVIDIA profile \"Luna\" (20 programs)."
     );
     assert_eq!(up.choices, [("turn-off", "Turn off"), ("not-now", "Not now"), ("never", "Don't ask again")]);
     assert!(!up.ok && !up.retry);
@@ -3713,7 +3710,7 @@ fn the_gsync_offer_asks_until_answered(cx: &mut TestAppContext) {
     assert!(w.mailbox.event(crate::desktop::event::GSYNC_OFFER, offer.clone()));
     w.cx.run_until_parked();
     assert!(notice(&mut w).is_none(), "not asked again this run");
-    // Don't ask again: kept by the host, and Settings turns it back on.
+    // Don't ask again: kept by the host.
     w.ws(|w, _| w.gsync_later = false);
     assert!(notice(&mut w).is_some());
     w.ws(|w, cx| w.choose("gsync", "never", cx));
@@ -3721,7 +3718,7 @@ fn the_gsync_offer_asks_until_answered(cx: &mut TestAppContext) {
     assert_eq!(w.host.sends_of(panels_cmd::SET_WINDOW_PREFS).last().map(|a| a["prefs"]["gsyncAsk"].clone()), Some(json!(false)));
     let kept = w.models.workspace.read_with(w.cx, |w, _| w.prefs().clone());
     w.ws(|w, cx| w.take_prefs(Prefs { gsync_ask: true, ..kept }, cx));
-    assert!(notice(&mut w).is_some(), "asked again once Settings says to");
+    assert!(notice(&mut w).is_some(), "asked when preferences allow it");
     // Turn off: the host is asked for that profile; refused, why is said.
     w.host.fail(crate::desktop::cmd::GSYNC_TURN_OFF, Some("the NVIDIA driver asks for administrator rights"));
     w.ws(|w, cx| w.choose("gsync", "turn-off", cx));

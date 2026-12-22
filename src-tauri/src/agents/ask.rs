@@ -164,6 +164,18 @@ impl Ask {
         Ask { source, ..self }
     }
 
+    /// Who in the session asks, as the operator reads it.
+    pub(super) fn asker(&self) -> String {
+        match &self.source {
+            Some(AskSource { by: "subagent", agent_id, agent_type }) => {
+                let named = [agent_type.as_deref(), agent_id.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+                format!("a subagent of the helper: {named}").trim_end_matches([':', ' ']).to_owned()
+            }
+            Some(_) => "the helper itself".into(),
+            None => "the helper, or a subagent of its".into(),
+        }
+    }
+
     /// Claude Code's `AskUserQuestion` input: `questions[]` with `question`,
     /// `options[].label` and `multiSelect`.
     pub fn from_claude_questions(input: &serde_json::Value) -> Option<Ask> {

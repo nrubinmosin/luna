@@ -291,11 +291,7 @@ fn for_roots(
                             }
                         };
                         let key = format!("{path}:{label}:{g}:{h}");
-                        let mut identity = json!({"event_name": label, "hooks": [normalized]});
-                        if let Some(matcher) = &matcher {
-                            identity["matcher"] = json!(matcher);
-                        }
-                        let hash = hooks::identity_hash(identity);
+                        let hash = declaration_hash(label, matcher.as_deref(), normalized);
                         let saved = saved_state.and_then(|state| state.get(&key));
                         if saved.and_then(|s| s.get("enabled")).and_then(Item::as_bool) == Some(false) {
                             continue;
@@ -403,7 +399,9 @@ impl<'de> Deserialize<'de> for HookEvents {
     }
 }
 
-fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, &'static str> {
+/// The events of a `hooks.json`. Codex deserializes all known ones as one
+/// object before discovering any handler.
+fn json_events(text: &str) -> Option<Events> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
@@ -412,17 +410,48 @@ fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, &'static st
         #[serde(default)]
         hooks: HookEvents,
     }
+    serde_json::from_str::<File>(text).ok().map(|file| file.hooks.0)
+}
+
+/// What makes Codex load none of the hooks of one of an account's files, named
+/// by where it is. `json` is the text of a `hooks.json`, `hooks` its events or
+/// those of `config.toml`.
+pub(crate) fn not_loaded(json: Option<&str>, hooks: &Value) -> Option<String> {
+    let top = json.map(|text| serde_json::from_str::<Value>(text).unwrap_or_default());
+    let none = serde_json::Map::new();
+    let there = top.as_ref().map_or(!hooks.is_null(), |top| top.get("hooks").is_some());
+    let events = if there { hooks.as_object() } else { Some(&none) };
+    let Some(events) = events else { return Some("`hooks` is not a table of events".into()) };
+    // Fields Codex reads that `Handler` does not have.
+    let typed = |handler: &Value| {
+        let limit = &handler["additionalContextLimit"];
+        (handler["onFailure"].is_null() || matches!(handler["onFailure"].as_str(), Some("continue" | "block")))
+            && handler.get("includeWorkspaceRoots").is_none_or(Value::is_boolean)
+            && (limit.is_null() || limit.is_u64())
+    };
+    let sound = |groups: &Value| {
+        Vec::<Group>::deserialize(groups).is_ok()
+            && groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten().all(typed)
+    };
+    if let Some((event, ..)) = EVENTS.into_iter().find(|(event, ..)| events.get(*event).is_some_and(|groups| !sound(groups))) {
+        return Some(format!("something under `{event}` is not in a form Codex knows"));
+    }
+    let (text, top) = (json?, top?);
+    if let Some(key) = top.as_object().and_then(|top| top.keys().find(|k| !matches!(k.as_str(), "description" | "hooks"))) {
+        return Some(format!("it has `{key}` at the top, where Codex takes only `description` and `hooks`"));
+    }
+    json_events(text).is_none().then(|| "Codex cannot read it, for example for a key that is there twice".into())
+}
+
+fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, &'static str> {
     let mut text = String::new();
     let cap = crate::boundary::SETTINGS_MAX;
     let Some(file) = dir.open_file(name).map_err(|_| "the file is linked, inaccessible or not a plain file")? else { return Ok(vec![]) };
     if file.take(cap + 1).read_to_string(&mut text).map_err(|_| "the file could not be read as UTF-8")? as u64 > cap {
         return Err("the file is over the inspection size limit");
     }
-    // Codex deserializes all known events as one object before discovering any handler.
     if name == "hooks.json" {
-        return serde_json::from_str::<File>(&text)
-            .map(|file| file.hooks.0)
-            .map_err(|_| "invalid hooks JSON, an unknown top-level field or a malformed event");
+        return json_events(&text).ok_or("invalid hooks JSON, an unknown top-level field or a malformed event");
     }
     let doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| "invalid project TOML")?;
     let Some(hooks) = doc.get("hooks") else { return Ok(vec![]) };
@@ -454,7 +483,9 @@ fn toml_json_value(value: &toml_edit::Value) -> Value {
         toml_edit::Value::Integer(value) => json!(value.value()),
         toml_edit::Value::Float(value) => json!(value.value()),
         toml_edit::Value::Boolean(value) => json!(value.value()),
-        _ => Value::Null,
+        // Codex reads its config through `toml::Value`, which gives a date to a
+        // field of text as its text (toml 0.9.11).
+        toml_edit::Value::Datetime(value) => json!(value.value().to_string()),
     }
 }
 
@@ -476,6 +507,42 @@ const EVENTS: [Event; 14] = [
     ("Stop", "stop", false, false),
     ("Interrupt", "interrupt", false, false),
 ];
+
+fn declaration_hash(label: &str, matcher: Option<&str>, normalized: Value) -> String {
+    let mut identity = json!({"event_name": label, "hooks": [normalized]});
+    if let Some(matcher) = matcher {
+        identity["matcher"] = json!(matcher);
+    }
+    hooks::identity_hash(identity)
+}
+
+/// The label Codex keys the state of an event's hooks by.
+pub(crate) fn event_label(event: &str) -> Option<&'static str> {
+    EVENTS.into_iter().find(|e| e.0 == event).map(|e| e.1)
+}
+
+/// The hash Codex would trust `handler` by, for the window's list of an
+/// account's own hooks. None where Codex would not run it, and None within
+/// where it has a field that Codex may hash and `Handler` does not know.
+pub(crate) fn trust_identity(event: &str, matcher: Option<&str>, handler: &Value) -> Option<Option<String>> {
+    let (event, label, matcher_applies, context_applies) = EVENTS.into_iter().find(|e| e.0 == event)?;
+    let hashed = |field: &str| match handler["type"].as_str() {
+        Some("command") => matches!(
+            field,
+            "type" | "command" | "commandWindows" | "command_windows" | "timeout" | "async" | "statusMessage" | "additionalContextLimit"
+        ),
+        Some("mcp_tool") => matches!(field, "type" | "server" | "tool" | "input" | "timeout" | "statusMessage"),
+        _ => false,
+    };
+    let (_, normalized) = Handler::deserialize(handler).ok()?.normalize(event, context_applies).ok()?;
+    let known = handler.as_object()?.keys().all(|field| hashed(field));
+    Some(known.then(|| declaration_hash(label, matcher.filter(|_| matcher_applies), normalized)))
+}
+
+/// The `hooks` table of a Codex config as JSON.
+pub(crate) fn toml_hooks(text: &str) -> Value {
+    text.parse::<toml_edit::DocumentMut>().ok().and_then(|doc| doc.get("hooks").map(toml_json)).unwrap_or_default()
+}
 
 #[derive(Deserialize)]
 struct Group {
@@ -613,6 +680,92 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_window_offers_the_events_codex_has() {
+        let mut offered = luna_window::account_hooks::CODEX_EVENTS;
+        let mut known = EVENTS.map(|event| event.0);
+        offered.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(offered, known);
+    }
+
+    #[test]
+    fn an_accounts_hook_hashes_as_codex_reports_it() {
+        // `currentHash` of `hooks/list`, Codex 0.179.0 app-server.
+        for (event, matcher, handler, label, hash) in [
+            (
+                "Stop",
+                None,
+                json!({"type": "command", "command": "a", "timeout": 5}),
+                "stop",
+                "8ea23acde6178071459edb166ba9e6af103555180bce4fae61fb8bf15575ebd7",
+            ),
+            (
+                "PreToolUse",
+                Some("^shell$"),
+                json!({"type": "command", "command": "b", "statusMessage": "m"}),
+                "pre_tool_use",
+                "852c5d31f9d5b398ed9a46bbc805c7ec53aa4b08ac827c31fd3f5155bcfa1f8c",
+            ),
+            (
+                "UserPromptSubmit",
+                Some("x"),
+                json!({"type": "command", "command": "c"}),
+                "user_prompt_submit",
+                "7c96ebb87f4cd36cfa0db19f643ad93eb7ff4590794065279d55a6f60e1bb43c",
+            ),
+        ] {
+            assert_eq!(event_label(event), Some(label));
+            assert_eq!(trust_identity(event, matcher, &handler), Some(Some(format!("sha256:{hash}"))), "{event}");
+        }
+        for handler in [
+            json!({"type": "command", "command": "a", "onFailure": "block"}),
+            json!({"type": "mcp_tool", "server": "s", "tool": "t", "additionalContextLimit": 1}),
+        ] {
+            assert_eq!(trust_identity("Stop", None, &handler), Some(None), "{handler}");
+        }
+        for handler in [json!({"type": "prompt"}), json!({"type": "command", "command": " "}), Value::Null] {
+            assert_eq!(trust_identity("Stop", None, &handler), None, "{handler}");
+        }
+        assert_eq!(trust_identity("Someday", None, &json!({"type": "command", "command": "a"})), None);
+    }
+
+    #[test]
+    fn a_file_codex_would_drop_whole_is_told_with_what_is_wrong() {
+        let command = json!({"type": "command", "command": "a"});
+        let said = |file: Value| not_loaded(Some(&file.to_string()), &file["hooks"]);
+        let stop = |handler: Value| json!({"hooks": {"Stop": [{"hooks": [command, handler]}]}});
+        for sound in [
+            json!({"description": "d", "hooks": {"Stop": [{"hooks": [command]}], "Someday": 3}}),
+            json!({"hooks": {}}),
+            json!({}),
+            stop(json!({"type": "prompt", "prompt": "p"})),
+            stop(json!({"type": "command", "command": "a", "onFailure": "block", "includeWorkspaceRoots": true, "later": 1})),
+        ] {
+            assert_eq!(said(sound.clone()), None, "{sound}");
+        }
+        assert!(said(json!({"$schema": "x", "hooks": {"Stop": [{"hooks": [command]}]}})).unwrap().contains("`$schema`"));
+        for bad in [
+            json!({"type": "sonar"}),
+            json!({"command": "a"}),
+            json!({"type": "command"}),
+            json!({"type": "command", "command": "a", "timeout": "5"}),
+            json!({"type": "command", "command": "a", "onFailure": "maybe"}),
+            json!({"type": "command", "command": "a", "includeWorkspaceRoots": 1}),
+            json!("a"),
+        ] {
+            assert!(said(stop(bad.clone())).unwrap().contains("`Stop`"), "{bad}");
+        }
+        for odd in [json!({"hooks": []}), json!({"hooks": null})] {
+            assert!(said(odd).unwrap().contains("not a table"));
+        }
+        let twice = r#"{"hooks": {"Stop": [], "Stop": []}}"#;
+        assert!(not_loaded(Some(twice), &json!({"Stop": []})).is_some());
+        assert_eq!(not_loaded(None, &toml_hooks("model = \"gpt\"\n")), None);
+        assert_eq!(not_loaded(None, &toml_hooks("[[hooks.Stop]]\nhooks = [{ type = \"command\", command = \"a\" }]\n")), None);
+        assert!(not_loaded(None, &toml_hooks("[[hooks.Stop]]\nhooks = [{ type = \"sonar\" }]\n")).unwrap().contains("`Stop`"));
     }
 
     #[test]

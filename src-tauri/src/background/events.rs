@@ -17,6 +17,44 @@ pub(super) fn abandon(mut child: std::process::Child, pid: Option<u32>) {
     let _ = child.wait();
 }
 
+/// Its CLI says whether the turn runs unrestricted (`words`, in its own
+/// terms). `opening`: as the turn begins, the one time that gives the process
+/// its say over what helpers of its ask (`Run::standing`); anything the CLI
+/// says later can only take it. Where the helper was not let to
+/// (`Spec::unrestricted`), the turn ends: its error for whoever waits on it,
+/// its stdin closed. What is left to do is the kill, at once and not asked
+/// first: nothing of the turn is to run.
+pub(super) fn runs_in(e: &mut Entry, unrestricted: bool, opening: bool, words: &str) -> Option<Refused> {
+    let let_to = e.spec.unrestricted != Some(false);
+    let run = e.run.as_mut()?;
+    if let Some(standing) = &run.standing {
+        if !unrestricted || !let_to {
+            standing.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else if opening && !run.exited {
+            standing.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    e.observed.ran_unrestricted = Some(unrestricted);
+    if !unrestricted || let_to {
+        return None;
+    }
+    let why = crate::agents::authority::turn_refused(words);
+    note(e, &format!("error: {}", one_line(&why)));
+    e.error = Some(why);
+    Some(Refused(stop(e)))
+}
+
+/// A turn ended by `runs_in`: its process, to kill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Refused(pub(super) Option<u32>);
+
+/// The mode a Claude Code event says the turn runs in, and whether it is the
+/// one that opens the turn.
+pub(super) fn mode_said(v: &Value) -> Option<(&str, bool)> {
+    let mode = v["permissionMode"].as_str().filter(|_| v["type"] == "system")?;
+    Some((mode, v["subtype"] == "init"))
+}
+
 /// Claude Code has taken the line `uuid` in: what it carried is the model's now,
 /// wherever it was kept. Its word can come after a stop has put the text by.
 /// Whether it carried anything.
@@ -964,6 +1002,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The mode Claude Code's `init` names, against what the helper's spawn
+    /// was let run in (agents/authority.rs).
+    #[test]
+    fn a_turn_that_says_it_runs_unrestricted_without_leave_is_ended() {
+        let init = |mode: &str| json!({ "type": "system", "subtype": "init", "session_id": "s", "permissionMode": mode });
+        assert_eq!(mode_said(&init("bypassPermissions")), Some(("bypassPermissions", true)));
+        assert_eq!(mode_said(&json!({ "type": "system", "subtype": "status", "permissionMode": "plan" })), Some(("plan", false)));
+        // A model's or a tool's text naming the mode is no word of the CLI's.
+        assert_eq!(mode_said(&json!({ "type": "assistant", "permissionMode": "bypassPermissions" })), None);
+        for (let_run, ended) in [(Some(false), true), (Some(true), false), (None, false)] {
+            let mut e = entry(Provider::Claude);
+            e.spec.unrestricted = let_run;
+            let standing = crate::agents::Standing::default();
+            e.run = Some(Run { standing: Some(standing.clone()), ..Run::claimed(Some(7), 0) });
+            let refused = runs_in(&mut e, true, true, "permissionMode bypassPermissions");
+            assert_eq!(refused, ended.then_some(Refused(Some(7))));
+            assert_eq!(e.error.is_some_and(|why| why.contains("mode named")), ended);
+            assert_eq!(standing.load(std::sync::atomic::Ordering::SeqCst), !ended, "{let_run:?}");
+        }
+    }
+
+    /// A helper allows on its own word only while its CLI says, from the
+    /// turn's opening on, that it runs unrestricted: never for being let to.
+    #[test]
+    fn a_helpers_say_is_what_its_cli_reports_of_the_turn_running_now() {
+        let mut e = entry(Provider::Claude);
+        e.spec.unrestricted = Some(true);
+        let standing = crate::agents::Standing::default();
+        let says = || standing.load(std::sync::atomic::Ordering::SeqCst);
+        e.run = Some(Run { standing: Some(standing.clone()), ..Run::claimed(Some(7), 0) });
+        assert!(!says(), "let to, and nothing said yet");
+        assert_eq!(runs_in(&mut e, false, true, "permissionMode auto"), None, "it came to a held mode after all");
+        assert!(!says());
+        assert_eq!(e.observed.ran_unrestricted, Some(false));
+        runs_in(&mut e, true, false, "permissionMode bypassPermissions");
+        assert!(!says(), "only as a turn opens");
+        runs_in(&mut e, true, true, "permissionMode bypassPermissions");
+        assert!(says());
+        runs_in(&mut e, false, false, "permissionMode plan");
+        assert!(!says(), "it moved to another");
+        e.run.as_mut().unwrap().exited = true;
+        runs_in(&mut e, true, true, "permissionMode bypassPermissions");
+        assert!(!says(), "read after its process went");
+    }
+
     #[test]
     fn the_model_is_the_one_the_cli_says_it_used() {
         let mut e = entry(Provider::Claude);
@@ -1349,6 +1432,7 @@ mod tests {
                     serial: 1,
                     ask: Ask::from_claude_tool("Bash", &json!({})),
                     input: json!({}),
+                    covers: Value::Null,
                     tool_use_id: None,
                     answer: None,
                     reply: None,

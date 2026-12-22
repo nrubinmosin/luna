@@ -309,11 +309,13 @@ pub fn forget(id: &str) {
     let auto = r.auto.remove(id);
     r.known.remove(id);
     let (moved, change) = pass_up(&mut r, id, gone.and_then(|k| k.parent));
-    r.tokens.retain(|_, chat| chat != id);
+    super::registry::revoke(&mut r, id);
     r.seen.retain(|(who, chat), _| who != id && chat != id);
     r.delivery_floors.retain(|(who, chat), _| who != id && chat != id);
     r.owed.retain(|(who, chat), _| who != id && chat != id);
     r.answered.retain(|(who, chat), _| who != id && chat != id);
+    r.asks_told.retain(|(who, chat), _| who != id && chat != id);
+    r.unproven.remove(id);
     r.spawns.retain(|_, s| s.caller != id);
     r.tasks.remove(id);
     r.taken_over.retain(|chat, from| chat != id && from != id);
@@ -341,6 +343,7 @@ pub fn forget(id: &str) {
     // Off the registry's lock. A later pass-up may already have updated the helper.
     for (helper, parent) in moved {
         crate::background::set_parent(&helper, parent, change);
+        crate::agents::authority::parent_changed(&helper);
     }
     if handed {
         crate::background::changed();

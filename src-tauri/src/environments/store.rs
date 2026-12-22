@@ -432,6 +432,19 @@ impl Store {
         Ok(grants(&Self::read(root)?.current()?.extra))
     }
 
+    pub(super) fn host_read_folders(root: &Path, id: &super::EnvironmentId) -> Option<Vec<String>> {
+        let registry = Self::read(root).ok()?.current().ok()?;
+        if !registry.entries.iter().any(|e| e.record.id == *id && e.removal.is_none()) {
+            return None;
+        }
+        // A missing grant is an empty list. A damaged grant or registry is unknown.
+        let Some(rows) = registry.extra.get(GRANTS) else { return Some(Vec::new()) };
+        match rows.as_object()?.get(id.as_str()) {
+            Some(row) => serde_json::from_value::<Grants>(row.clone()).ok().map(|grant| grant.host_read),
+            None => Some(Vec::new()),
+        }
+    }
+
     pub fn edit_grants(
         root: &Path,
         id: &super::EnvironmentId,
@@ -443,9 +456,17 @@ impl Store {
             return Err("The Docker environment changed. Check Settings again.".into());
         }
         let mut all = grants(&store.extra);
-        edit(all.entry(id.as_str().into()).or_default())?;
+        let grant = all.entry(id.as_str().into()).or_default();
+        let previous = grant.host_read.clone();
+        edit(grant)?;
+        let changed = grant.host_read != previous;
         store.extra.insert(GRANTS.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
-        store.save()
+        store.save()?;
+        drop(store);
+        if changed {
+            super::monitor::facts_changed(id);
+        }
+        Ok(())
     }
 
     pub(super) fn lifecycle_failures(root: &Path) -> Result<Failures, String> {
@@ -761,6 +782,7 @@ mod tests {
         store.save().unwrap();
         drop(store);
         assert_eq!(Store::grants(dir.path()).unwrap()["other"].host_read, [r"D:\okay"]);
+        assert_eq!(Store::host_read_folders(dir.path(), &id), None);
         Target::open(dir.path(), &id).unwrap().remove().unwrap();
         let store = Store::open(dir.path()).unwrap();
         assert!(store.extra[GRANTS].get(id.as_str()).is_none());
@@ -801,6 +823,8 @@ mod tests {
         .unwrap();
         let grants = Store::grants(root).unwrap();
         assert_eq!(grants[a.as_str()].host_read, [r"E:\fixtures", r"D:\fixtures"]);
+        assert_eq!(Store::host_read_folders(root, &a).unwrap(), grants[a.as_str()].host_read);
+        assert_eq!(Store::host_read_folders(root, &b), Some(vec![]));
         assert_eq!(grants[a.as_str()].extra["futureGrant"], serde_json::json!([1]));
         assert!(!grants.contains_key(b.as_str()));
         let current = Target::open(root, &a).unwrap();

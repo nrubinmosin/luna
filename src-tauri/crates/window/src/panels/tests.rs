@@ -3,6 +3,8 @@
 //! shows what the host answers.
 
 mod accounts_targets;
+mod library_environment;
+mod library_runs_on;
 
 use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
@@ -220,7 +222,7 @@ fn placement_account_file_radio_activates_from_the_keyboard(cx: &mut TestAppCont
     press(&mut f, "lib-instructions-choice-0");
     f.cx.simulate_keystrokes("tab tab"); // Edit for this file, then the next choice.
     press_enter(&mut f);
-    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS), vec![json!({ "name": "terse", "accounts": ["claude/work", "all"] })]);
+    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": "terse", "scope": "all", "chosen": true })]);
 }
 
 #[cfg(debug_assertions)]
@@ -229,8 +231,8 @@ fn library_placement_links_activate_from_the_keyboard(cx: &mut TestAppContext) {
     let mut f = open(cx);
     f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
     let lib = f.library();
-    press(&mut f, "lib-preview-where");
-    press(&mut f, "lib-preview-where");
+    press(&mut f, "lib-preview-account");
+    press(&mut f, "lib-preview-account");
     f.cx.simulate_keystrokes("tab");
     press_enter(&mut f); // Show scope for the preview's account instructions.
     assert!(f.cx.debug_bounds("lib-instructions-inherit").is_some());
@@ -259,6 +261,26 @@ fn library_remove_folder_activates_from_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "E:\\Projects\\luna", "listed": false })]);
 }
 
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_widen_folder_picks_the_parent_from_the_core_reply(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        let mut o = demo::folder_scope_overview();
+        host.answer(cmd::LIBRARY_OVERVIEW, o.clone());
+        o["folders"].as_array_mut().unwrap().remove(0);
+        host.answer(cmd::LIBRARY_WIDEN_FOLDER, json!({ "selectedPath": demo::PROJECT_GROUP, "overview": o }));
+    });
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    f.library();
+    press(&mut f, "lib-where");
+    press(&mut f, "lib-where-2");
+    press(&mut f, "lib-folder-widen");
+    assert_eq!(f.calls(cmd::LIBRARY_WIDEN_FOLDER), vec![json!({ "path": demo::PROJECT_REPO })]);
+    assert!(f.cx.debug_bounds("lib-folder-widen").is_none());
+    press(&mut f, "lib-folder-remove");
+    assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": demo::PROJECT_GROUP, "listed": false })]);
+}
+
 #[gpui::test]
 fn opening_the_library_leaves_a_pending_replacement_for_the_operator(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| {
@@ -280,9 +302,12 @@ fn placement_preserves_a_broad_account_file_when_an_account_chooses_none(cx: &mu
     f.library();
     press(&mut f, "lib-scope-claude/work");
     press(&mut f, "lib-instructions-choice-2");
-    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS), vec![json!({ "name": null, "accounts": ["claude/work"] })]);
+    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": null, "scope": "claude/work", "chosen": true })]);
     press(&mut f, "lib-instructions-inherit");
-    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS).last(), Some(&json!({ "name": "terse", "accounts": [] })));
+    assert_eq!(
+        f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS).last(),
+        Some(&json!({ "name": "terse", "scope": "claude/work", "chosen": false }))
+    );
 }
 
 #[cfg(debug_assertions)]
@@ -682,11 +707,14 @@ fn a_folder_is_added_through_the_picker_and_says_its_own(cx: &mut TestAppContext
     let mut f = open(cx);
     let lib = f.library();
     *f.host.desktop.picked.lock().unwrap() = Some("D:\\work\\repo".into());
+    let mut reply = demo::overview();
+    reply["selectedFolder"] = json!("E:\\Projects\\luna");
+    f.host.answer(cmd::LIBRARY_SET_FOLDER, reply);
     lib.update_in(f.cx, |v, window, cx| v.add_folder(window, cx));
     f.cx.run_until_parked();
     assert_eq!(f.host.desktop.picks.lock().unwrap().len(), 1);
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "D:\\work\\repo", "listed": true })]);
-    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Folder("D:\\work\\repo".into())));
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Folder("E:\\Projects\\luna".into())));
     // Canceled: nothing.
     *f.host.desktop.picked.lock().unwrap() = None;
     lib.update_in(f.cx, |v, window, cx| v.add_folder(window, cx));
@@ -779,6 +807,38 @@ fn only_the_confirmation_action_sends_the_token_already_shown(cx: &mut TestAppCo
     assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({}), json!({}), json!({ "confirmation": "seen" })]);
 }
 
+/// A write the core could not finish keeps layout paused: the alert has the
+/// one button that tries it again, and other problems of the source none.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_unfinished_write_can_be_tried_again_from_its_alert(cx: &mut TestAppContext) {
+    let mut overview = demo::overview();
+    overview["sourceProblem"] = json!("Luna has not finished writing skills/review to the Library.");
+    let missing = overview.clone();
+    overview["unfinishedWrite"] = json!(true);
+    let mut f = open_as(cx, move |host| host.answer(cmd::LIBRARY_OVERVIEW, overview));
+    let lib = f.library();
+    let library = lib.read_with(f.cx, |v, _| v.library.clone());
+    assert!(f.calls(cmd::LIBRARY_SYNC).is_empty(), "nothing lays out unasked while it is paused");
+    let again = |f: &mut Fixture<'_>, answer: Value| {
+        f.host.answer(cmd::LIBRARY_SYNC, answer);
+        let at = f.cx.debug_bounds("lib-try-again").expect("the button is drawn").center();
+        f.cx.simulate_click(at, gpui::Modifiers::none());
+        f.cx.run_until_parked();
+    };
+    // Still unfinished, now with another reason.
+    let mut still = missing.clone();
+    still["sourceProblem"] = json!("Luna has not finished writing skills/review to the Library. Disk full.");
+    still["unfinishedWrite"] = json!(true);
+    again(&mut f, still);
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({})]);
+    let problem = library.read_with(f.cx, |l, _| l.overview.as_ref().and_then(|o| o.source_problem.clone()));
+    assert!(problem.unwrap().ends_with("Disk full."));
+    again(&mut f, missing);
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC).len(), 2);
+    assert!(!shown(f.cx, "lib-try-again"));
+}
+
 /// Sync is the core's pass alone (ADR-0030): one command, after which it
 /// says what it wrote and took out, what it left alone as not Luna's, and
 /// what it could not do.
@@ -850,57 +910,24 @@ fn settings_delivery_changes_while_open_without_polling_docker(cx: &mut TestAppC
     assert_eq!(f.calls(cmd::ENVIRONMENT_LIST), calls);
 }
 
-#[gpui::test]
-fn frosted_title_bar_writes_the_preference_and_requests_only_changed_heights(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |host| host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst));
-    let settings = f.settings();
-    let heights = || f.host.desktop.title_heights.lock().unwrap().clone();
-    assert!(heights().is_empty());
-
-    assert!(settings.update(f.cx, |v, cx| v.set_frosted_title_bar(true, cx)));
-    f.cx.run_until_parked();
-    let writes = f.host.sends_of(cmd::SET_WINDOW_PREFS);
-    assert_eq!(writes.len(), 1);
-    assert_eq!(writes[0]["prefs"]["frostedTitleBar"], true);
-    let [height] = heights().try_into().expect("one height request after enabling");
-    assert!(height > 0);
-
-    f.cx.update(|window, _| window.refresh());
-    f.cx.run_until_parked();
-    assert_eq!(heights(), [height]);
-
-    let workspace = f.view.read_with(f.cx, |view, _| view.models().workspace.clone());
-    workspace.update(f.cx, |ws, cx| ws.set_ui_scale(80, cx));
-    f.cx.run_until_parked();
-    let [_, shrunk] = heights().try_into().expect("one height request after shrinking");
-    assert!(shrunk > 0 && shrunk < height);
-    assert!(settings.update(f.cx, |v, cx| v.set_frosted_title_bar(false, cx)));
-    f.cx.run_until_parked();
-    assert_eq!(heights(), [height, shrunk, 0]);
-    workspace.update(f.cx, |ws, cx| ws.set_ui_scale(100, cx));
-    f.cx.run_until_parked();
-    assert_eq!(heights(), [height, shrunk, 0]);
-}
-
-#[gpui::test]
-fn unsupported_frosted_title_bar_cannot_be_enabled(cx: &mut TestAppContext) {
-    let mut f = open(cx);
-    crate::selector::clips::forget();
-    let settings = f.settings();
-    assert!(!settings.update(f.cx, |v, cx| v.set_frosted_title_bar(true, cx)));
-    assert!(f.host.sends_of(cmd::SET_WINDOW_PREFS).is_empty());
-    assert!(crate::selector::clips::of("settings-frosted-title-bar").is_none());
-    assert!(crate::selector::clips::of("settings-frosted-title-bar-unavailable").is_some());
-}
-
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn checking_frosted_title_bar_persists_true(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |host| host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst));
+fn settings_gsync_turn_off_is_available_after_dont_ask_again(cx: &mut TestAppContext) {
+    use crate::desktop::cmd::{GSYNC_STATUS, GSYNC_TURN_OFF};
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::WINDOW_PREFS, json!({ "gsyncAsk": false }));
+        host.answer(
+            GSYNC_STATUS,
+            json!({ "state": "available", "profile": "Luna", "shared": { "kind": "names", "value": ["luna.exe", "game-launcher.exe"] } }),
+        );
+        host.answer(GSYNC_TURN_OFF, json!({ "state": "off" }));
+    });
     f.settings();
-    assert!(f.cx.debug_bounds("settings-frosted-title-bar-unavailable").is_none());
-    press(&mut f, "settings-frosted-title-bar");
-    assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS)[0]["prefs"]["frostedTitleBar"], true);
+    assert!(f.host.calls_of(GSYNC_TURN_OFF).is_empty());
+    press(&mut f, "settings-gsync-turn-off");
+    assert_eq!(f.host.calls_of(GSYNC_TURN_OFF), [json!({ "profile": "Luna", "own": false })]);
+    assert!(f.cx.debug_bounds("settings-gsync-turn-off").is_none());
+    assert!(f.host.sends_of(cmd::SET_WINDOW_PREFS).is_empty());
 }
 
 #[cfg(debug_assertions)]
@@ -1010,8 +1037,8 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     assert_eq!(
         f.host.sends_of(cmd::SET_WINDOW_PREFS),
         vec![
-            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true, "frostedTitleBar": false, "editor": "" } }),
-            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false, "editor": "" } }),
+            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": false }, "gsyncAsk": true, "editor": "" } }),
+            json!({ "prefs": { "sound": false, "newChat": { "worktree": true, "tools": true }, "gsyncAsk": true, "editor": "" } }),
         ]
     );
 
@@ -1336,6 +1363,161 @@ fn accounts_editor_overwrite_rechecks_the_reported_revision_and_force_needs_conf
     let saves = f.calls(cmd::WRITE_ACCOUNT_CONFIG_CHECKED);
     assert_eq!((saves[3]["revision"].as_str(), saves[3]["force"].as_bool()), (Some("newer"), Some(false)));
     assert_eq!(f.host.sends_of(cmd::SET_ACCOUNT_CONFIG_DRAFT).last().unwrap()["draft"], Value::Null);
+}
+
+fn hooks_act(f: &mut Fixture<'_>, action: &str, text: &str) {
+    let panel = f.accounts();
+    assert!(panel.update_in(f.cx, |v, window, cx| v.hooks_drive(action, text, window, cx)), "{action} {text}");
+    f.cx.run_until_parked();
+}
+
+fn hooks_state(f: &mut Fixture<'_>) -> (bool, String) {
+    let panel = f.accounts();
+    let (can_save, said) = panel.read_with(f.cx, |v, cx| v.hooks_state(cx)).unwrap();
+    (can_save, said.unwrap_or_default())
+}
+
+#[gpui::test]
+fn a_hook_is_edited_with_what_the_file_had_and_follows_a_changed_file(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks"));
+    hooks_act(&mut f, "open", "0");
+    let binding = json!({ "provider": "claude", "name": "work", "accountId": "f00d:01" });
+    assert_eq!(f.calls(cmd::ACCOUNT_HOOKS), vec![binding]);
+    // Another type of hook has no form here.
+    hooks_act(&mut f, "edit", "2");
+    hooks_act(&mut f, "edit", "0");
+    assert!(!hooks_state(&mut f).0, "nothing changed yet");
+    hooks_act(&mut f, "command", " ");
+    assert!(!hooks_state(&mut f).0, "a command is needed");
+    hooks_act(&mut f, "command", "echo \"a\"");
+    hooks_act(&mut f, "timeout", " 45 ");
+    f.cx.simulate_keystrokes(&crate::keys::primary_chord("s"));
+    f.cx.run_until_parked();
+    let sent = json!({
+        "provider": "claude", "name": "work", "accountId": "f00d:01", "file": "settings.json", "revision": "opened",
+        "change": { "action": "edit", "at": { "event": "PreToolUse", "group": 0, "handler": 0 },
+            "hook": { "event": "PreToolUse", "matcher": "Bash|Edit", "command": "echo \"a\"", "timeout": "45" } },
+        "effects": { "hooks": [] },
+    });
+    assert_eq!(f.calls(cmd::CHANGE_ACCOUNT_HOOK), vec![sent]);
+    // The file changed, the hook did not: what was typed can still be saved.
+    assert_eq!(f.calls(cmd::ACCOUNT_HOOKS).len(), 2);
+    let (can_save, said) = hooks_state(&mut f);
+    assert!(can_save && said.contains("changed on disk"), "{said}");
+    f.host.answer(cmd::ACCOUNT_HOOKS, json!([]));
+    hooks_act(&mut f, "save", "");
+    let (can_save, said) = hooks_state(&mut f);
+    assert!(!can_save && said.contains("This hook changed on disk"), "{said}");
+}
+
+#[gpui::test]
+fn a_codex_hook_goes_to_the_file_that_has_them_and_is_removed_on_a_yes(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        demo::account_hooks(host, "accounts-hooks-codex");
+        host.answer(
+            cmd::CHANGE_ACCOUNT_HOOK,
+            json!({ "status": "saved", "revision": "saved", "willOverwriteOnSync": false, "durabilityError": null }),
+        );
+    });
+    hooks_act(&mut f, "open", "2");
+    hooks_act(&mut f, "remove", "3");
+    assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty(), "a removal is asked about first");
+    assert_eq!(hooks_question(&mut f).unwrap(), "This takes the hook on PreToolUse out of hooks.json.\nIt has: policy/check");
+    hooks_act(&mut f, "yes", "");
+    let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK);
+    assert_eq!(sent[0]["file"], "hooks.json");
+    assert_eq!(sent[0]["change"], json!({ "action": "remove", "at": { "event": "PreToolUse", "group": 0, "handler": 0 } }));
+    assert_eq!(f.calls(cmd::ACCOUNT_HOOKS).len(), 2, "the list is read again");
+    let only_hooks_json = json!([
+        { "file": "config.toml", "revision": "opened", "hooks": [], "error": null, "cut": false, "off": false, "willOverwriteOnSync": false },
+        { "file": "hooks.json", "revision": "opened", "error": null, "cut": false, "off": false, "willOverwriteOnSync": false, "hooks": [{
+            "at": { "event": "Stop", "group": 0, "handler": 0 }, "matcher": null, "kind": "command", "runs": "a", "timeout": null,
+            "fields": [], "editable": true, "removable": true, "missing": null, "review": null
+        }] },
+    ]);
+    let add = |f: &mut Fixture<'_>, file: &str| {
+        hooks_act(f, "add", "");
+        assert!(!hooks_state(f).0);
+        hooks_act(f, "command", "true");
+        assert!(!hooks_state(f).0, "an event is needed");
+        hooks_act(f, "event", "Stop");
+        hooks_act(f, "save", "");
+        let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK).pop().unwrap();
+        assert_eq!(sent["file"], file);
+        let hook = json!({ "event": "Stop", "matcher": "", "command": "true", "timeout": "" });
+        assert_eq!(sent["change"], json!({ "action": "add", "hook": hook }));
+    };
+    // Hooks in both, then in hooks.json alone.
+    add(&mut f, "config.toml");
+    f.host.answer(cmd::ACCOUNT_HOOKS, only_hooks_json);
+    hooks_act(&mut f, "reload", "");
+    add(&mut f, "hooks.json");
+}
+
+fn hooks_question(f: &mut Fixture<'_>) -> Option<String> {
+    let panel = f.accounts();
+    panel.read_with(f.cx, |v, cx| v.hooks_question(cx))
+}
+
+#[gpui::test]
+fn what_codex_does_to_the_other_hooks_is_asked_about_by_name(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks-remove"));
+    hooks_act(&mut f, "open", "2");
+    hooks_act(&mut f, "remove", "0");
+    let asked = hooks_question(&mut f).unwrap();
+    assert!(asked.contains("• date >> ~/codex.log – is no longer turned off and needs your review"), "{asked}");
+    assert!(asked.contains("• python3 ~/hooks/check_secrets.py – will be turned off"), "{asked}");
+    let panel = f.accounts();
+    assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+    assert!(hooks_question(&mut f).is_none() && f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
+    // A move asks in the same way, and the core hears what the person was told.
+    let hook = |own: bool, fate: &str, runs: &str| json!({ "event": "Stop", "runs": runs, "own": own, "fate": fate });
+    let mut hooks = vec![hook(true, "off", "a"), hook(false, "needsReview", "a\u{202e}b"), hook(false, "approved", "")];
+    hooks.extend(vec![hook(false, "on", "c"); 2]);
+    let effects = json!({ "hooks": hooks });
+    f.host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": effects }));
+    hooks_act(&mut f, "edit", "0");
+    hooks_act(&mut f, "event", "Interrupt");
+    hooks_act(&mut f, "save", "");
+    let asked = hooks_question(&mut f).unwrap();
+    for line in
+        ["• This hook – will be turned off", "• a\\u{202e}b – needs your review again", "• A hook on Stop – will count as approved and run"]
+    {
+        assert!(asked.lines().any(|l| l == line), "{line}: {asked}");
+    }
+    assert!(asked.ends_with(&["\n• c – is turned off and will run again"; 2].concat()), "none is left out: {asked}");
+    assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
+    hooks_act(&mut f, "yes", "");
+    let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK);
+    assert_eq!((sent.len(), &sent[0]["effects"], &sent[0]["change"]["action"]), (1, &effects, &json!("edit")));
+    // With no effect there is nothing to ask.
+    f.host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": { "hooks": [] } }));
+    hooks_act(&mut f, "command", "z");
+    hooks_act(&mut f, "save", "");
+    assert!(hooks_question(&mut f).is_none());
+    assert_eq!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).len(), 2);
+    // One that Codex trusts already does not wait for a review.
+    f.host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": { "hooks": [hook(true, "approved", "y")] } }));
+    hooks_act(&mut f, "command", "y");
+    hooks_act(&mut f, "save", "");
+    let asked = hooks_question(&mut f).unwrap();
+    assert!(asked.contains("\n• This hook – runs at once, without a review"), "{asked}");
+    assert_eq!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).len(), 2);
+}
+
+#[gpui::test]
+fn escape_leaves_the_hook_form_then_the_list(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks"));
+    hooks_act(&mut f, "open", "0");
+    hooks_act(&mut f, "add", "");
+    hooks_act(&mut f, "events", "");
+    let panel = f.accounts();
+    for (left, what) in [(true, "the events"), (true, "the form"), (false, "the list")] {
+        assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+        assert_eq!(panel.read_with(f.cx, |v, cx| v.hooks_state(cx)).is_some(), left, "{what}");
+    }
+    assert!(panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
+    assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
 }
 
 #[gpui::test]
@@ -1858,9 +2040,7 @@ fn settings_opened_during_the_import_writes_over_none_of_it(cx: &mut TestAppCont
     s.update(f.cx, |v, cx| v.set_prefs(|p| p.sound = true, cx));
     assert_eq!(
         f.host.sends_of(cmd::SET_WINDOW_PREFS),
-        vec![
-            json!({ "prefs": { "sound": true, "newChat": { "worktree": false, "tools": true }, "gsyncAsk": true, "frostedTitleBar": false, "editor": "" } })
-        ]
+        vec![json!({ "prefs": { "sound": true, "newChat": { "worktree": false, "tools": true }, "gsyncAsk": true, "editor": "" } })]
     );
 }
 
@@ -2374,4 +2554,114 @@ fn library_review_click_after_a_swap_never_sends_a_decision(cx: &mut TestAppCont
     f.cx.run_until_parked();
     lib.update(f.cx, |v, cx| assert!(!v.drive_accept("skills/one", cx)));
     assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+}
+
+/// The status bar's Review button and Review's desktop notice open Library
+/// on Review, and the signal can tell it is up.
+#[gpui::test]
+fn open_review_opens_library_on_review(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({}));
+        host.answer(cmd::LIBRARY_INBOX, json!([]));
+    });
+    assert!(!f.cx.update(|_, cx| super::review_open(cx)));
+    f.cx.update(super::open_review);
+    f.cx.run_until_parked();
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    assert!(lib.read_with(f.cx, |v, _| v.review_is_open()));
+    assert!(f.cx.update(|_, cx| super::review_open(cx)));
+}
+
+#[cfg(debug_assertions)]
+fn shown(cx: &mut VisualTestContext, id: &'static str) -> bool {
+    cx.debug_bounds(id).is_some()
+}
+
+#[cfg(debug_assertions)]
+fn review_with(cx: &mut TestAppContext, batch: impl Fn(&Value) -> Value + Send + Sync + 'static) -> Fixture<'_> {
+    let f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({}));
+        host.answer(
+            cmd::LIBRARY_INBOX,
+            json!([{"id":"a","item":"skills/a","target":"work","view":"v","pages":1},{"id":"b","item":"skills/b","target":"work","view":"v","pages":1}]),
+        );
+        host.respond(cmd::LIBRARY_BATCH, batch);
+    });
+    f.cx.update(super::open_review);
+    f.cx.run_until_parked();
+    f
+}
+
+#[cfg(debug_assertions)]
+fn batch_plan() -> Value {
+    json!({"token":"t","accept":[{"id":"a","view":"v","item":"skills/a","target":"work","paths":[["Add","SKILL.md"]],"more":[1,0,0]},
+        {"id":"b","view":"v","item":"skills/b","target":"work","paths":[["Update","SKILL.md"]]}],"hold":[]})
+}
+
+/// Esc, Cancel and the tabs leave a running Accept all alone, and what it
+/// says stays: the edits accepted, what went wrong and the saved versions.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_all_keeps_its_confirmation_while_it_runs_and_its_report_after(cx: &mut TestAppContext) {
+    let mut f = review_with(cx, |args| {
+        if args.get("token").is_none() {
+            return batch_plan();
+        }
+        json!({"accepted":1,"archive":"C:\\saved","error":"Disk full. 1 of 2 edits were accepted: skills/a from work.",
+            "items":[{"id":"a","item":"skills/a","target":"work","paths":[["Added","skills/a/SKILL.md"]]}]})
+    });
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    lib.update_in(f.cx, |v, window, cx| {
+        assert!(v.drive_accept_all(false, cx));
+        assert!(!v.may_close(window, cx), "Esc is taken");
+        assert!(v.accepting() && v.review_is_open());
+    });
+    f.cx.run_until_parked();
+    assert!(!lib.read_with(f.cx, |v, _| v.accepting()));
+    assert!(shown(f.cx, "lib-receipt-error") && shown(f.cx, "lib-open-saved"));
+    assert!(!shown(f.cx, "lib-batch"), "the confirmation is done");
+}
+
+/// Every file of an edit can be read before it is accepted.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_all_lists_the_files_past_the_first_on_request(cx: &mut TestAppContext) {
+    let mut f =
+        review_with(cx, |args| if args.get("from").is_some() { json!({"paths":[["Add","last.md"]],"more":[0,0,0]}) } else { batch_plan() });
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    lib.update(f.cx, |v, cx| assert!(v.drive_accept_all(true, cx)));
+    f.cx.run_until_parked();
+    assert!(shown(f.cx, "lib-more-files-a") && !shown(f.cx, "lib-more-files-b"));
+    let at = f.cx.debug_bounds("lib-more-files-a").unwrap().center();
+    f.cx.simulate_click(at, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_BATCH).last().unwrap()["from"], 1);
+    assert!(!shown(f.cx, "lib-more-files-a"), "nothing is left to list");
+}
+
+/// A plan the core can't make is said, not only a button that does nothing.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_all_says_why_it_is_not_available(cx: &mut TestAppContext) {
+    let mut f = review_with(cx, |_| batch_plan());
+    f.host.fail(cmd::LIBRARY_BATCH, Some("The Library is locked."));
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    lib.update(f.cx, |v, cx| v.refresh_incoming(cx));
+    f.cx.run_until_parked();
+    assert!(shown(f.cx, "lib-plan-error"));
+}
+
+/// They take another panel's place only as Esc would: a sign-in running
+/// stays where it is.
+#[gpui::test]
+fn open_review_leaves_a_running_sign_in_in_place(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let a = f.accounts();
+    let work = account_of(&mut f, &a, 0);
+    a.update_in(f.cx, |v, window, cx| v.sign_in(work.clone(), window, cx));
+    f.cx.run_until_parked();
+    drop(a);
+    f.cx.update(super::open_review);
+    f.cx.run_until_parked();
+    assert!(matches!(f.open(), Some(Open::Accounts(_))), "the sign-in's panel stays");
 }

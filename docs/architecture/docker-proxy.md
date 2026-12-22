@@ -168,7 +168,7 @@ Streaming bodies continue after response headers.
 | Exec | Inspect, start and resize an exec created here for an owned container |
 | Volumes and networks | Create, list, inspect and delete. Network connect and disconnect also verify the container |
 | Prune | Containers, networks and volumes by filtered enumeration and individual deletion. Label filters only. Volumes require explicit all. Reclaimed size is unknown and reported as zero |
-| Images | Shared list and inspect, tag, untag or delete, single-tag pull, uploaded import and load |
+| Images | Shared list and inspect, tag, untag or delete, single-tag or digest pull, uploaded import and load |
 | Build | Classic `POST /build`, h2c upgrade on `POST /grpc` and `POST /session` |
 
 Logs, stats and archive data stream directly. Attach and exec relay bytes
@@ -270,8 +270,8 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Port binding with an explicit loopback address | Normalize the address |
 | Port binding with a non-loopback or unparseable host address | Hold with the host address, host port and container port |
 | Privileged create or exec, added capabilities, devices, device requests or cgroup rules, custom runtime, host namespaces, security options beyond no-new-privileges | Hold |
-| Classic tags, image exporter names, pull and tag destinations | Allow free names and matching receipts only |
-| Image tag source, untag or delete | Require ownership. Refuse force and disable parent pruning |
+| Classic tags, image exporter names, pull and tag destinations | Allow free names and matching receipts only. A pull by digest writes no tag and needs neither |
+| Image tag source, untag or delete | Require ownership. Refuse force and disable parent pruning. Answer 404 for a `name@digest` source. Refuse deletion of an image a digest reference pins |
 | Classic build on any image store | Allow after checking the options and output tags |
 | Image load and uploaded filesystem import | Allow after checking destination names. Refuse remote import and loads lacking `manifest.json` or containing `repositories` |
 | Image push, commit, image prune, build prune and engine-wide BuildKit calls | Refuse |
@@ -485,8 +485,65 @@ Only build, load and image create accept uploads up to 64 MiB. Allow
 at most two chunked or larger-than-4-MiB uploads concurrently. Accept
 one explicit length or one chunked encoding without extensions or
 trailers. Decode and send a single length upstream. Pull one explicit
-tag (default `latest`) without forwarding registry credentials. Allow
-load and `fromSrc=-` import without an approval.
+tag (default `latest`) or one digest without forwarding registry
+credentials. Allow load and `fromSrc=-` import without an approval.
+
+A pull pinned by digest arrives in several forms. The Docker CLI and
+Compose ([`ImagePull`](https://github.com/moby/moby/blob/docker-v29.10.2/client/image_pull.go))
+send the bare repository with `tag=sha256:...` and drop the tag of
+`name:tag@digest`. docker-py and dockerode split at `@`, so `fromImage`
+keeps `name:tag` beside that digest. A raw API client can leave
+`name[:tag]@digest` in `fromImage`, with or without a tag in `tag`. The
+engine ([`postImagesCreate`](https://github.com/moby/moby/blob/docker-v29.10.2/daemon/server/router/image/image_routes.go))
+takes a `tag` that parses as a digest as the digest and drops the name's
+tag. A plain `tag` beside a digest in `fromImage` replaces the name's
+tag, as `WithTag` does, and makes `name:tag@digest`, which the containerd
+store would keep under that whole name. The proxy accepts all of these.
+A `tag` holding `:` or `@` must be a digest. The digest must be `sha256:`
+and 64 lowercase hex digits, and two different digests in one request
+are refused. The name is parsed as strictly as a tag pull's, and any tag
+beside a digest is checked, then dropped. The engine gets the normalized
+repository and `tag=<digest>` only, so it writes the reference
+`repo@digest` and no tag on either store
+([`pull_v2.go`](https://github.com/moby/moby/blob/docker-v29.10.2/daemon/internal/distribution/pull_v2.go)
+adds only a digest reference for a canonical name). There is nothing to
+reserve, check or record, and no receipt is written. The graph store
+never moves a digest reference to another image
+([`store.go`](https://github.com/moby/moby/blob/docker-v29.10.2/daemon/internal/refstore/store.go)).
+When another client pinned a multi-platform index for another platform,
+a digest pull of it fails and `docker pull` shows `cannot overwrite
+digest sha256:...`. The existing pin stays.
+
+The supported references are `[host[:port]/]path[:tag][@sha256:<hex>]`.
+A host is `localhost` or a lowercase DNS name of letters, digits and
+inner hyphens, with an optional numeric port. Path components are
+lowercase letters and digits joined by `.`, `_` or `-`, and a tag starts
+with a letter or digit. Docker also accepts bracketed IPv6 hosts,
+uppercase host names, tags starting with `_` and other digest
+algorithms. The proxy refuses those.
+
+That reference is shared like any other image. Inspect and container
+create resolve `name:tag@digest` by its digest, and `FROM name:tag@digest`
+needs no proxy route. A tag destination, build tag, exporter name, load
+or import name never takes `@`. An image tag source or deletion named
+`name@digest` answers 404, as an unowned tag does: no receipt covers it,
+and on the containerd store
+([`getSameReferences`](https://github.com/moby/moby/blob/docker-v29.10.2/daemon/containerd/image_delete.go))
+removal by digest takes every tag of the repository that points at the
+image.
+
+Both stores also remove a repository's digest references with its last
+tag or with the image, and the proxy holds no receipt for them. So it
+refuses any deletion, by ID or by an owned tag, of an image a digest
+reference pins, and the operator removes it from This PC. The
+containerd store lists such references in `RepoTags`, and derives one
+`RepoDigests` entry from the image ID for each tag, which pins nothing.
+The graph store lists them in `RepoDigests` only, under a manifest digest
+that never equals the image ID, and adds one on every registry pull, so
+there an environment cannot delete an image it pulled from a registry.
+Another client can pin the image between the check and the deletion.
+An image ID or bare `sha256:` digest still names an owned tag's image as
+a tag source or deletion.
 For loads, accept uncompressed tar with at most 8,192 entries. Reject
 links, extended headers, ambiguous paths, duplicate metadata and
 `repositories` entries. Require `manifest.json` even with an OCI index.

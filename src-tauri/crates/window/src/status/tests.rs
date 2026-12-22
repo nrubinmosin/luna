@@ -1183,7 +1183,7 @@ fn show_lists_each_orphan_and_adopt_puts_it_in_a_chat_of_its_own(cx: &mut TestAp
         (chat.provider, chat.account.as_str(), chat.name.as_str()),
         (crate::term::paste::Provider::Claude, "work", "Fix the parser")
     );
-    assert_eq!(chat.perm.as_deref(), Some("Ask"), "the most guarded mode, should it ever start again");
+    assert_eq!(chat.perm.as_deref(), Some("default"), "the most guarded mode, should it ever start again");
     assert!(chat.worktree && chat.worktree_path.as_deref() == Some("C:\\work\\api\\.claude\\worktrees\\fix-1"));
     assert_eq!(chat.session_id.as_deref(), Some("cl-1"));
     let starts = ensured(&s, host_cmd::ENSURE_CLAUDE_SESSION, "s-claude");
@@ -1271,7 +1271,7 @@ fn an_adopted_chat_keeps_what_the_registry_says_it_ran_with(cx: &mut TestAppCont
         { "id": "s-plan", "provider": "claude", "start": { "generation": 3, "core": "c1" }, "cwd": "C:\\w", "accountPath": "C:\\accounts\\anthropic\\work",
           "modes": { "model": "sonnet", "effort": "low", "permissionMode": "plan", "readOnly": true, "agent": "reviewer", "tools": true } },
         { "id": "s-wt", "provider": "codex", "start": { "generation": 4, "core": "c1" }, "cwd": "C:\\accounts\\openai\\personal\\worktrees\\1a2b\\site",
-          "accountPath": "C:\\accounts\\openai\\personal", "modes": { "approval": "untrusted", "sandbox": "workspace-write", "tools": false } }
+          "accountPath": "C:\\accounts\\openai\\personal", "modes": { "approval": "on-request", "approvalsReviewer": "auto_review", "sandbox": null, "tools": false } }
     ]);
     let mut s = open_with(cx, |h| {
         h.answer(cmd::ORPHAN_SESSIONS, rows.clone());
@@ -1286,9 +1286,10 @@ fn an_adopted_chat_keeps_what_the_registry_says_it_ran_with(cx: &mut TestAppCont
         let picked = w.state.folder_of("s-wt").map(|f| f.picked);
         (w.state.find("s-plan").cloned().unwrap(), w.state.find("s-wt").cloned().unwrap(), picked)
     });
-    assert_eq!((plan.model.as_deref(), plan.effort.as_str(), plan.perm.as_deref()), (Some("Sonnet"), "low", Some("Plan only")));
+    assert_eq!((plan.model.as_deref(), plan.effort.as_str(), plan.perm.as_deref()), (Some("sonnet"), "low", Some("plan")));
     assert!(plan.read_only && plan.tools && plan.agent.as_deref() == Some("reviewer"));
-    assert_eq!((wt.approval.as_deref(), wt.sandbox.as_deref(), wt.tools), (Some("untrusted"), Some("workspace-write"), false));
+    assert_eq!((wt.approval.as_deref(), wt.reviewer.as_deref()), (Some("on-request"), Some("auto_review")));
+    assert_eq!((wt.sandbox, wt.tools), (None, false), "left to its CLI, it stays so");
     assert!(wt.worktree && wt.worktree_path.as_deref() == Some("C:\\accounts\\openai\\personal\\worktrees\\1a2b\\site"));
     assert_eq!(picked, Some(false), "a Codex worktree's folder is not offered for new chats");
 }

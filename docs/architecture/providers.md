@@ -11,7 +11,7 @@ Version-specific observations are in [cli-compatibility.md](../cli-compatibility
 | --- | --- | --- |
 | Launch args | `launch.rs` | `launch.rs` |
 | Binary source | `cli.rs`: downloads.claude.ai, `latest` + `manifest.json`, bare exe | `cli.rs`: GitHub Releases `openai/codex`, tag `rust-v<ver>`, package tarball + `codex-package_SHA256SUMS` |
-| Defaults | `defaults.rs`: `model`, effort per model (`modelSettings.<model>.effortLevel`, `effortLevel`, the model's catalog default), `permissions.defaultMode` | `defaults.rs`: `model`, `model_reasoning_effort`, `approval_policy`, `sandbox_mode` |
+| Defaults | `defaults.rs`: `model`, effort per model (`modelSettings.<model>.effortLevel`, `effortLevel`, the model's catalog default), `permissions.defaultMode` | `defaults.rs`: `model`, `model_reasoning_effort`, `approval_policy`, `approvals_reviewer`, `sandbox_mode`, `default_permissions` |
 | Models | `models.rs`: the account's own list with per-model levels; `context.rs`: context windows from the Models API | `models.rs`: catalog with per-level descriptions |
 | Limits | `limits.rs`: OAuth usage + CLI cache | `limits.rs`: `wham/usage` + rollout fallback |
 | Auth | `oauth.rs`: refresh like the CLI | none: Codex refreshes itself |
@@ -59,7 +59,7 @@ and a why. Per provider:
 | Self-update off (Runtime) | `DISABLE_AUTOUPDATER=1` | `-c check_for_update_on_startup=false` per start, never written |
 | Renderer and TUI (Runtime) | `tui: "fullscreen"` in the `--settings` file and `CLAUDE_CODE_NO_FLICKER=1`, chats and logins | `-c tui.notifications=false`, chats only |
 | Copy on select (UserAction, Settings › Chats) | `copyOnSelect` written into `.claude.json` before a chat's start where it differs (`claude/config.rs`); off by default, nothing written for "as the account has it" | `-c tui.copy_on_select="never"` (off, the default) or `"always"` (on), none for "as the account has it"; chats only |
-| Approval of a helper (UserAction) | n/a | `-c approval_policy` only as its parent named it (`on-failure` read as `on-request`), or closed `on-request`; none otherwise; `auto-review` goes as `approvalPolicy: "on-request"` and `approvalsReviewer: "auto_review"` with `workspace-write`, and the matching `-c` overrides. What is named also goes typed in `thread/start` or `thread/resume`, and Luna checks the settings the server answers with before `turn/start`, as a resumed thread's own can outrank `-c` |
+| Approval of a helper (UserAction) | n/a | `-c approval_policy` only as its parent named it (`on-failure` read as `on-request`), or closed `on-request`; none otherwise; a reviewer named goes as `approvalsReviewer` and `-c approvals_reviewer`. What is named also goes typed in `thread/start` or `thread/resume`, and Luna checks the settings the server answers with before `turn/start`, as a resumed thread's own can outrank `-c` |
 | Windows sandbox (Workaround) | n/a | `unelevated` unless the account's `config.toml` names one, whose value goes as it is: so Codex runs commands at all, not a guarantee |
 | Trust | the CLI's prompt, or the dialog's write | the CLI's screen, the dialog's write, or a helper's `-c` for its run |
 
@@ -348,6 +348,12 @@ watched. Counting only exits after the CLI's own startup was weighed and
 left: a version that dies as it starts is what the canary is for, and a pane
 gives no sign of a finished startup both CLIs share.
 
+In a Docker environment, preflight refusals take no watch. The canary
+returns the watch for a Codex create or resume failure that names both
+the thread-open error and bubblewrap's namespace denial. For PTYs it
+looks for the matching TUI bootstrap diagnostic in retained output.
+A clipped failure without that evidence still counts.
+
 The sweep and the cleanup delete nothing through a link or junction: each
 entry is checked with `symlink_metadata` on every component from the CLI root
 down to the path (`link_free_below`), and a folder with one on the way goes by
@@ -355,49 +361,75 @@ down to the path (`link_free_below`), and a folder with one on the way goes by
 
 ## Defaults
 
-`claude/defaults.rs` and `codex/defaults.rs` read what the files say for the
-new-chat dialog and for launches that leave the permission mode to defaults.
-Claude Code gets `--effort` only where the model takes a level; Codex gets
-`--model` only when a model is known (none in the files or the catalog, and
-Codex picks its own). The files, in order:
+`claude/defaults.rs` and `codex/defaults.rs` read what the files say. For a
+chat that is only for show: the dialog gets each setting in the file's word
+with its source, or null, and `unread` for a file that did not read. The chat
+is started with what the person picked and no other flag
+([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). For a helper
+that names no mode the same files say whether one is set
+([Agents](agents.md#authority)). A helper is given a model only where its spawn names
+one, and an effort where the spawn does, or a file or the catalog names one for
+that model.
+
+For Claude Code, a helper's level from a file or the catalog goes only with a
+model named by its full id (`claude/defaults.rs` `Efforts::of`), which means the
+same model to every version of the CLI. An alias (`opus`, `opusplan`) launched
+with no effort chosen gets no `--effort` at all: which model it is depends on
+the version that runs, and on the organization, and Claude Code reads the same
+files itself. So an update between the read and the launch cannot put one
+model's effort on another. A file's level keyed by an alias
+(`modelSettings.opus`) leaves the full ids of that family to Claude Code too.
+Codex has no aliases.
+
+An effort that was chosen is passed as given, for both CLIs: Luna holds it to
+no list of its own, and the CLI takes it or answers for it. A spawn's is held
+only to being a word (`agents/spawn/background.rs` `effort_word`), so that it
+cannot be an option or, for Codex, more TOML.
+
+The files, in order:
 
 - **Claude Code**, in its order: the account's `settings.json` → the project's
   `.claude/settings.json` → `.claude/settings.local.json` → the machine-wide
-  managed file. Permission mode also reads the managed JSON drop-ins in
-  filename order. Registry and server-managed policy are outside this file
-  read. A configured mode takes effect without an override on first start.
-  An unreadable file or non-string mode leaves the choice to Claude Code.
-  With no mode set, Luna passes `--permission-mode auto`.
+  managed file and its JSON drop-ins in filename order, the managed ones as
+  one layer. Registry and server-managed policy are outside this file
+  read. The highest file that names a mode wins, except that Claude Code
+  ignores `auto` and `bypassPermissions` in the project's two files and goes
+  by the account's mode instead (`in_force`, one rule for the dialog,
+  `luna_account_get`, helpers and ADR-0046). A value that is no mode Luna
+  knows is dropped, as Claude Code does, and the file below is shown. That
+  value, or an unreadable file, leaves a helper's choice to
+  Claude Code; with no mode in force, a helper gets `--permission-mode auto`.
 - **Codex**: its system layer (`codex/config.rs` `system_layer`), the
   account's `config.toml`, then the project's `.codex/config.toml` layers
-  from its root down to the folder, found as Codex finds them. The model and
-  effort come from those Codex trusts (the first decision saved for the
+  from its root down to the folder, found as Codex finds them, then the
+  managed ones. The model and effort come from the managed ones and from
+  those Codex trusts (the first decision saved for the
   layer's folder, the project root or the repository, a run's own `-c` trust
-  counted, `codex/trust.rs` `Decisions`). No model there: the first model of
-  the catalog (sorted by `priority`; source `codex`); no effort: that model's
-  `default_reasoning_level`. Codex always gets `--model`. The approval and
-  the sandbox open on `codex` if a layer sets `approval_policy`,
-  `sandbox_mode`, `approvals_reviewer` or `default_permissions`. Managed
-  layers and project layers of either trust state count for this check. Codex
-  resolves those. With no configured mode, Luna passes Auto-review and uses
-  `workspace-write`. Where a
-  layer Codex might read, trusted or not, will not read or parse, or names
-  an approval, a sandbox or a permission profile Luna does not know, do they
-  open closed, `on-request` and `read-only` (source `closed`), passed
-  explicitly. A config whose `untrusted` approval Codex surely reads refuses
-  the chat by name (`refuses_untrusted`); where a project layer might go over
-  it, the chat starts and Codex decides. `launch_mode` puts what the window
-  asks through the same reading, an approval closed closing the sandbox with
-  it; a `granular` or `profile` recorded by 0.20's first builds starts as
-  `codex`.
-Picking another Codex model moves the effort to that model's default unless the
-effort came from a file or was picked by hand (`draft.follow`). Picking another
-Claude model moves it to that model's default only where the model does not
-take the level shown, and then whoever chose it (`draft.force`); a model that
-takes no effort shows no effort buttons and runs without `--effort`. What Codex actually ran
-is read from the rollout's `turn_context` (`modelSeen`). The core normalizes and
-supplies the values nothing names (Codex's own, or Luna's stock where it picks) so the dialog and a spawn use the same rules. The effective settings are available
-from `luna_session_get` with `include: ["settings"]`.
+  counted, `codex/trust.rs` `Decisions`), as do the approval, the reviewer
+  and the sandbox a chat's dialog shows, a `default_permissions` going over
+  `sandbox_mode` in its layer. For New chat a ticked **Trust this project for
+  this chat** counts as that trust (`for_chat`). A configured effort goes for
+  any model, one a spawn names included. No effort there: the
+  `default_reasoning_level` the catalog has for that model, else none. For a
+  helper, any layer that sets `approval_policy`, `sandbox_mode`,
+  `approvals_reviewer` or `default_permissions` leaves the mode to Codex,
+  managed layers and project layers of either trust state included. With none,
+  it gets `on-request` in `workspace-write`, its approvals going to a person.
+  Where a layer Codex might read, trusted or not, will not read or parse, or
+  names an approval, a sandbox or a permission profile Luna does not know, it
+  gets `on-request` and `read-only` (`closed`), passed explicitly. A config
+  whose `untrusted` approval Codex surely reads refuses a chat by name
+  (`refuses_untrusted`); where a project layer might go over it, the chat
+  starts and Codex decides. `chat_modes` reads what the window asks: empty is
+  none, an approval that is no setting closes both, and the values Luna once
+  had of its own come out as Codex's.
+
+The dialog's effort follows the model picked: a level a file names stays, else
+it is that model's default. A full id whose catalog entry takes no effort shows
+no effort buttons. What Codex actually ran is read from the rollout's
+`turn_context` (`modelSeen`). The settings a session was started with are
+available from `luna_session_get` with `include: ["settings"]`, null for one
+left to the CLI.
 
 ## Models
 
@@ -451,30 +483,34 @@ from `luna_session_get` with `include: ["settings"]`.
   nothing else, settings.json or another account, waits on it
   and kept per account in `claude-models.json` in the data folder for six
   hours → the four aliases. A stale catalog or answer is returned at once and
-  asked again behind; an answer newer than the catalog wins over it; a
-  signed-out answer (`account.tokenSource: none`; signed in, `account` has a
+  asked again behind; an answer newer than the catalog wins over it; an
+  answer another version of the CLI gave is stale, since each version has its
+  own model for an alias (`opus` is Opus 5.5 to 2.1.353, Opus 5.6 to 2.1.354).
+  An answer is kept with the version whose directory the ask ran from
+  (`cli/in_use.rs` `InUse`), and that version is not asked again for 10 minutes
+  after an ask that brought nothing, which is settled before a thread is
+  started for one (`begin_ask`);
+  a signed-out answer (`account.tokenSource: none`; signed in, `account` has a
   `subscriptionType` and no `tokenSource`) is used but not kept. An answer is
   kept with a hash of what those settings said of the restricting keys when
   it was given, and one given under other restrictions is dropped, current
   or stale, so a list narrowed or widened since is asked for again. Each
   format is read strictly: a surprise skips that source, logged once per
-  account. `models_known` never runs the CLI (spawn checks,
-  `claude_defaults`, and `claude_models` with
-  `ask: false`, which every start's defaults read, a quick chat's included);
-  `models_for` (`claude_models`) may.
-  What `--model` gets (`slug`): a family's main model by its alias, so the
-  chat follows the family to its next version as the CLI does; any other
-  model by its full id. A catalog model is its family's main model when it is
-  in the `main` section and the alias its `short_name` spells is one
-  `provider_alias_targets.<alias>.default` points at it; in an `initialize`
-  answer, when its `value` is an alias. The dialog keeps a family by its label
-  (`Opus`) and a model by its id (`claude-opus-4-7`), `More…` holding the
-  latter. Each model's levels are its own, plus `ultracode`, which Claude Code
-  runs at any level; the aliases offer every level. Picking a model that does
-  not take the level shown moves it to that model's default, a hand-picked
-  level too; a model that takes none (Haiku 4.5) runs with no `--effort`, in
-  a pane and as a helper. A helper's effort is checked against the model it
-  will run on, the account's or project's default model included.
+  account. `models_known` never runs the CLI (spawn checks and
+  `claude_defaults`, which every start's defaults read); a helper's launch has
+  a list that is not current asked for behind it (`refresh_for_launch`).
+  `models_for` (`claude_models`, the dialog's) may.
+  What a pick passes to `--model` is the full id (`ClaudeModel::id`), so the
+  chat stays on the model that was picked whatever its alias comes to mean.
+  The alias is known beside it (`slug`), for a name in a file: a catalog model
+  is its family's main model when it is in the `main` section and the alias
+  its `short_name` spells is one `provider_alias_targets.<alias>.default`
+  points at it; in an `initialize` answer, when its `value` is an alias. A
+  model in a form Luna does not know is left out by itself, and a source none
+  of whose models read is skipped. The dialog offers a full id its own levels,
+  plus `ultracode`, which Claude Code runs at any level; an alias, or a model
+  the list does not know, every level. Neither a helper's model nor its effort
+  is checked against the list.
 - **Claude Code context windows** from the Models API (`claude/context.rs`); a
   background thread reads the accounts root from Rust settings.
 - **Codex:** the catalog (`codex/models.rs`), sorted by priority, with
@@ -483,12 +519,9 @@ from `luna_session_get` with `include: ["settings"]`.
   one account's: what an account may run follows its plan, so another account's
   cache is never borrowed. `models_known` never runs the CLI, and is empty for
   an account whose cache is not there and that the CLI has not been asked
-  about lately. A helper's model is checked against it only where it exists;
-  with none the model goes as asked, and its effort too (any word, not
-  lowercased, given as a TOML string) unless Codex's built-in catalog was read
-  this run and lacks it (`known_efforts`); otherwise Codex is left to refuse
-  what it does not take. `models_for` may run the CLI. The built-in catalog
-  (`--bundled`) is shown to the dialog but never kept as an account's list.
+  about lately. A catalog row Luna cannot read is left out by itself. No model
+  or effort a spawn names is checked against the list. `models_for` may run the
+  CLI.
 
 ## Reading a Claude Code session
 
@@ -587,8 +620,8 @@ live registry.
 ## The Codex sandbox on Windows
 
 - Without `windows.sandbox` Codex rejects or sends for approval every command
-  under `read-only`, `read-only-net` and `workspace-write`. Those modes, and
-  Codex's own (`codex`), get `windows.sandbox="unelevated"` unless the
+  under `read-only` and `workspace-write`. Those modes, and
+  a start with none passed, get `windows.sandbox="unelevated"` unless the
   account sets `windows.sandbox`. Chats pass it with `-c` and helpers pass it
   in the thread request. Unelevated mode uses a restricted token per command
   without administrator rights or sandbox accounts. Under `workspace-write`,
@@ -596,17 +629,18 @@ live registry.
   `…\Microsoft\WindowsApps`: the Store PowerShell's app alias fails under the
   restricted token (`CreateProcessAsUserW failed: 5`), and without it Codex
   falls back to an installed PowerShell.
-- **`read-only-net`** is Luna's value: `-c default_permissions="luna-<random>"`
+- **`read-only` with `network.enabled`** goes as `-c default_permissions="luna-<random>"`
   with that profile defined in `-c` (`extends = ":read-only"`,
   `network.enabled = true`) in place of `--sandbox`, nothing written to
   `config.toml`. The name is new on every start, since Codex lays a config's
   rules for that name over these and a known name would let a project's
-  `.codex/config.toml` make it writable. `auto-review` cannot use it.
+  `.codex/config.toml` make it writable. Inside the core the pair is one value,
+  `READ_ONLY_NET`.
 - On Windows the "no network" of `read-only` and `workspace-write` is only proxy
   variables pointing at `127.0.0.1:9` and `GIT_SSH_COMMAND=cmd /c exit 1`: ssh,
   raw sockets and `gh` with those cleared still connect.
 - Under the restricted token schannel TLS fails (`SEC_E_NO_CREDENTIALS`) and
-  Git's MSYS `sh.exe` / `ssh.exe` die. In `read-only-net` Luna appends
+  Git's MSYS `sh.exe` / `ssh.exe` die. With that network on, Luna appends
   `http.sslBackend=openssl` to `GIT_CONFIG_*` (after the user's, unless they
   chose a backend), so git over
   https works; for ssh set `GIT_SSH` to Windows' own `ssh.exe`.

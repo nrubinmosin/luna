@@ -8,8 +8,11 @@
 
 mod start;
 mod view;
+mod work;
 
 pub(crate) use start::start_environment;
+pub(crate) use work::EnvironmentOutcomes;
+pub(crate) use work::watch_environment_work;
 
 pub use view::SettingsPanel;
 #[cfg(test)]
@@ -20,7 +23,46 @@ use serde::Deserialize;
 
 pub(crate) enum EnvironmentWork {
     Pending(&'static str),
-    Failed { reason: String, removal: bool },
+    Creating(String),
+    Failed { reason: String, lifecycle: Option<bool> },
+    Done(String),
+    Canceled,
+}
+
+impl EnvironmentWork {
+    fn pending(&self) -> Option<&'static str> {
+        match self {
+            Self::Pending(label) => Some(label),
+            Self::Creating(_) => Some("Preparing creation…"),
+            _ => None,
+        }
+    }
+}
+
+pub(super) const CREATE: &str = "";
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CoordinatorWork {
+    serial: u64,
+    id: Option<String>,
+    name: String,
+    phase: UpdateProgress,
+    result: Option<Result<(), String>>,
+    #[serde(default)]
+    canceled_download: bool,
+    #[serde(default)]
+    reported: bool,
+}
+
+impl CoordinatorWork {
+    fn key(&self) -> &str {
+        self.id.as_deref().unwrap_or(CREATE)
+    }
+
+    fn finished_label(&self) -> &'static str {
+        if self.id.is_none() { "Environment created" } else { "Environment maintenance finished" }
+    }
 }
 
 pub(super) struct EnvironmentSettled {
@@ -35,15 +77,20 @@ impl gpui::EventEmitter<EnvironmentGrantsChanged> for crate::models::CoreLink {}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Environments {
+pub struct Environments {
     pub revision: u64,
-    pub available: bool,
-    pub can_create: bool,
-    pub registry_error: Option<String>,
-    pub cleanup_notice: Option<String>,
-    pub update_error: Option<String>,
-    pub status_error: Option<String>,
-    pub environments: Vec<Environment>,
+    pub(crate) available: bool,
+    pub(crate) can_create: bool,
+    pub(crate) registry_error: Option<String>,
+    pub(crate) cleanup_notice: Option<String>,
+    pub(crate) update_error: Option<String>,
+    pub(crate) status_error: Option<String>,
+    #[serde(default)]
+    pub(crate) update_busy: bool,
+    #[serde(default)]
+    pub(crate) canceled_download: bool,
+    pub(crate) work: Option<CoordinatorWork>,
+    pub(crate) environments: Vec<Environment>,
 }
 
 impl Environments {
@@ -52,6 +99,7 @@ impl Environments {
             return;
         }
         self.update_error = offers.update_error.or(offers.registry_error);
+        self.update_busy = offers.update_busy;
         for row in &mut self.environments {
             if let Some(offer) = offers.environments.iter().find(|o| o.id == row.id && o.fingerprint == row.fingerprint) {
                 row.refresh_error = offer.refresh_error.clone();
@@ -80,6 +128,9 @@ pub(super) struct Environment {
     pub status: String,
     #[serde(default)]
     pub status_retry: bool,
+    pub status_detail: Option<String>,
+    #[serde(skip)]
+    pub status_read_error: Option<String>,
     #[serde(default)]
     pub control_error: Option<String>,
     #[serde(default)]
@@ -133,8 +184,29 @@ pub(super) struct RecoveryOffer {
 }
 
 impl Environment {
+    fn keep_check_from(&mut self, checked: &Self) {
+        let fresh = self.clone();
+        *self = checked.clone();
+        self.lifecycle_failure = fresh.lifecycle_failure;
+        self.host_read = fresh.host_read;
+        self.network_joins = fresh.network_joins;
+    }
+
+    fn checking(&self) -> bool {
+        self.check_label().is_some()
+    }
+
+    fn check_label(&self) -> Option<&'static str> {
+        match self.status.as_str() {
+            "Checking" | "Inspection in progress" => Some("Checking…"),
+            "Guest starting" => Some("Starting the guest…"),
+            "Waiting for Docker Desktop" => Some("Waiting for Docker Desktop…"),
+            _ => None,
+        }
+    }
+
     fn retry_status(&self) -> bool {
-        self.status_retry || matches!(self.status.as_str(), "Checking" | "Status unavailable")
+        self.status_retry || self.checking()
     }
 
     fn other_engine(&self) -> bool {
@@ -150,7 +222,7 @@ impl Environment {
             && !self.other_engine()
             && self.recovery.is_none()
             && self.provisioning.is_none()
-            && !matches!(self.status.as_str(), "Needs recovery" | "Engine unavailable")
+            && !matches!(self.status.as_str(), "Needs recovery" | "Engine unavailable" | "Restarting")
     }
 
     pub(crate) fn lifecycle(&self, revision: u64, command: &str) -> Option<serde_json::Value> {
@@ -265,6 +337,25 @@ fn the_environment_row_keeps_control_guidance() {
     assert_eq!(row.control_error.as_deref(), Some("Attach to recover."));
 }
 
+#[test]
+fn a_catalog_refresh_keeps_the_check_and_supplies_fresh_grants_for_the_same_receipt() {
+    use serde_json::json;
+    let checked: Environment = serde_json::from_value(json!({
+        "id":"a","name":"work","fingerprint":"same","status":"Running","hostRead":["old"],
+        "networkJoins":[{"id":"old","name":"old"}]
+    }))
+    .unwrap();
+    let mut catalog: Environment = serde_json::from_value(json!({
+        "id":"a","name":"work","fingerprint":"same","status":"Checking","hostRead":["new"],
+        "networkJoins":[{"id":"new","name":"new"}]
+    }))
+    .unwrap();
+    catalog.keep_check_from(&checked);
+    assert_eq!(catalog.status, "Running");
+    assert_eq!(catalog.host_read.as_deref().unwrap(), ["new"]);
+    assert_eq!(catalog.network_joins.as_ref().unwrap()[0].id, "new");
+}
+
 #[cfg(test)]
 #[test]
 fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
@@ -282,6 +373,8 @@ fn the_displayed_update_intent_does_not_become_a_recovery_intent() {
         recreate: false,
         status: "Stopped".into(),
         status_retry: false,
+        status_detail: None,
+        status_read_error: None,
         control_error: None,
         settings_delivery: None,
         host_read: None,
@@ -339,9 +432,13 @@ fn a_channel_error_does_not_disable_attachment_but_provisioning_does() {
     assert!(rows.environments[3].provisioning.unwrap().label().contains("with a different name"));
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum UpdateProgress {
+    CheckingImage,
+    PullingImage,
+    CancelingPull,
+    Creating,
     Starting,
     Removing,
     Downloading,
@@ -349,11 +446,17 @@ pub(super) enum UpdateProgress {
     Replacing,
     CheckingReplacement,
     Restoring,
+    Updating,
+    Refreshing,
 }
 
 impl UpdateProgress {
     pub fn label(self) -> &'static str {
         match self {
+            Self::CheckingImage => "Preparing creation…",
+            Self::PullingImage => "Downloading the environment image…",
+            Self::CancelingPull => "Canceling the image download…",
+            Self::Creating => "Creating the environment…",
             Self::Starting => "Starting the guest…",
             Self::Removing => "Removing the environment…",
             Self::Downloading => "Preparing the verified image…",
@@ -361,6 +464,8 @@ impl UpdateProgress {
             Self::Replacing => "Replacing the container…",
             Self::CheckingReplacement => "Checking the replacement…",
             Self::Restoring => "Recovering the environment…",
+            Self::Updating => "Updating the environment…",
+            Self::Refreshing => "Refreshing the environment…",
         }
     }
 }
@@ -408,7 +513,7 @@ pub struct HelperSettings {
 
 impl Default for HelperSettings {
     fn default() -> Self {
-        HelperSettings { max_helpers: 16, min: 1, max: 64, delegate_auto_compact_tokens: 0 }
+        HelperSettings { max_helpers: 32, min: 1, max: 64, delegate_auto_compact_tokens: 0 }
     }
 }
 

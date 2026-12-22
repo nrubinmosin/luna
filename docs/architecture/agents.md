@@ -3,9 +3,11 @@
 Sessions that run sessions. A chat started with **Luna tools** gets Luna as an
 MCP server and can spawn helpers, talk to them, answer what they ask and delete
 them. User-facing behavior is in the [user guide](../user-guide/agents.md);
-decisions in [ADR-0012](../adr/0012-agents-over-mcp-with-notices.md), and in
+decisions in [ADR-0012](../adr/0012-agents-over-mcp-with-notices.md), in
 the 2026-11-20 amendment of [ADR-0030](../adr/0030-scope-of-0-20.md): Luna
-ranks none of the CLIs' modes.
+ranks none of the CLIs' modes, and in
+[ADR-0046](../adr/0046-authority-is-one-bit.md): it tells a session that runs
+unrestricted from every other.
 
 ## Responsibility
 
@@ -35,6 +37,9 @@ ranks none of the CLIs' modes.
 | `agents/held.rs` | text held for a person's draft (`hold`, `deliver_held`; past 16 MB held for one chat a send is refused, saying why) and text a core went in the middle of typing (`reconcile_held`) |
 | `agents/handover.rs` | a helper the person opens as a chat, handed over for good (`take_over`) |
 | `agents/answer.rs`, `wait.rs`, `list.rs` | `luna_session_answer`, `luna_session_wait`, `luna_session_list` |
+| `agents/authority.rs` | whether a session runs unrestricted (`lets_itself`), what a spawn comes to (`of_spawn`) and its refusal's words |
+| `agents/operator.rs` | a request to the operator: shown in the windows, waited for up to `OPERATOR_WAIT`, answered once |
+| `agents/escalate.rs` | a helper's permission no session above it may allow, put to the operator as it is held |
 | `agents/teardown.rs` | kill, delete, the person's guarded delete (`delete_by_user`, `at_stake`), `reap` (autoDelete), `forget` |
 | `agents/persist.rs` | ties across cores: a helper's in `helpers.json`, the person's chats' debts, held sends, spawns under way and untold lines in `chat-ties.json` |
 | `agents/spawn/` | `luna_session_spawn`: `account.rs` (account lists), `background.rs`, `folder.rs` (where the caller works, who else is there), `settle.rs` (spawns that never completed) |
@@ -201,7 +206,7 @@ an unknown session or the caller itself is left to the tool's own refusal.
 
 Tool depth is 1 (a helper's helpers get no tools). A line, a person's chat and
 every session under it, has as many places for sessions at work as Settings →
-Helpers says (`Settings::max_helpers`, 16 by default, held to 1–64 by
+Helpers says (`Settings::max_helpers`, 32 by default, held to 1–64 by
 `max_descendants`); see Places below. The full matrix with code references is in the
 [threat model](../security/threat-model.md#5-mcp-authorization-matrix).
 
@@ -281,6 +286,12 @@ under way refuses the delete. An agent's delete asks `authorize` again under
 that hold, so ownership and idleness are what it removes; `remove` refuses a chat the person took over.
 
 ## Spawning
+
+A model a spawn names goes to either CLI as given, checked only for reading as
+a model's name (`agents/spawn/background.rs` `model_id`): which models an
+account may run is its CLI's to say. None named, no `--model` goes.
+An effort a spawn names goes to either CLI as given, checked only for being
+one word ([providers.md](providers.md#defaults)).
 
 Every helper runs in the core (`spawn/background.rs`, [background
 helpers](background-helpers.md)); the window takes no part. `spawn` settles the
@@ -364,15 +375,22 @@ number of helpers a line keeps between turns is not capped: each is a
 registry entry and its files, with no CLI process (but what its turns left
 running, which `luna_session_stop` ends).
 
-**Mode when omitted.** With no `permissionMode` for Claude Code or neither
-`approval` nor `sandbox` for Codex, a mode in the CLI's config gets no mode
+**Mode when omitted.** With no `permissionMode` for Claude Code or none of
+`approval`, `approvalsReviewer` and `sandbox` for Codex, a mode in the CLI's config gets no mode
 override (`background_spec`, `Spec::own_mode`, `settings.modeFrom: "cli"`).
-Otherwise Luna passes Claude Code `--permission-mode auto` or Codex's three
-Auto-review overrides (`modeFrom: "luna"`). An unreadable or unsupported
+Otherwise Luna passes Claude Code `--permission-mode auto`, or Codex
+`on-request`, `workspace-write` and the reviewer `user`
+(`codex/defaults.rs` `HELPER_APPROVAL`, `HELPER_REVIEWER`; `modeFrom:
+"luna"`). An unreadable or unsupported
 Codex layer still takes precedence and gets `on-request` and `read-only`
-(`modeFrom: "closed"`). A mode named is validated and applied without
-comparing it with the caller's. Codex approval requests come to the caller
-as held asks, except when a reviewer model answers them
+(`modeFrom: "closed"`). A mode named is validated, and compared with the
+caller's by one bit alone ([Authority](#authority)). `CodexModes::of` refuses
+`auto-review` and `read-only-net`, once values of Luna's, with the settings to
+pass instead; in the registry a session's modes are the CLI's keys and words,
+null where they are left to it (`codex/defaults.rs` `mode_settings`), and
+those an older core recorded are carried over (`carry_mode_settings`).
+Codex approval requests
+come to the caller as held asks, except when a reviewer model answers them
 ([background helpers](background-helpers.md#asks)).
 
 `account` may be a list of one provider's accounts: the first signed in with
@@ -381,8 +399,8 @@ Only the windows the provider reported count, whatever their name: one it did
 not send is neither room nor full, and an account with none at all is taken
 like one whose usage is unknown.
 `readOnly: true` takes Edit, Write and NotebookEdit from Claude Code (whose Bash
-can still write) and puts Codex in `read-only` (or `read-only-net`); it is
-refused with Claude Code's `acceptEdits`, Codex's `auto-review` or any other
+can still write) and puts Codex in `read-only` (with `networkEnabled`, its
+network on); it is refused with Claude Code's `acceptEdits` or any other
 Codex sandbox named (`agents/spawn/role.rs`). Claude's
 "read-only" is a list of tools, not an OS sandbox: Luna never confines Claude
 Code, and a session is held only by its permission mode and its rules, unless
@@ -397,16 +415,131 @@ the core refuses a client its OS marks confined, Codex's sandbox among them
   `Read(//<core>/**)` to its file tools (`claude_read_deny`; a Windows drive
   as `//e/…`). A rule, not a sandbox: Bash, where it runs unasked, reads
   anything.
-- Codex off Windows: `read-only` and `read-only-net` run under a profile of
+- Codex off Windows: `read-only`, with or without its network, runs under a profile of
   Luna's, named afresh at every start, that extends `:read-only` and denies
   `core/` (`codex/launch.rs` `denies_core`, `profile_args`), the path in the
   TOML value so its dots survive Codex's `-c` key split. `workspace-write`
-  (and `auto-review`) stays Codex's own mode, as `:workspace` drops an
+  stays Codex's own mode, as `:workspace` drops an
   account's `[sandbox_workspace_write]` roots and network.
 - Codex on Windows: no deny. The unelevated sandbox refuses every command
   under a profile with one; its restricted token is refused the core's pipe
   by the pipe's DACL.
 `agent: "<name>"` is Claude Code's `--agent`; Codex refuses it.
+
+## Authority
+
+A session is unrestricted in Claude Code's `bypassPermissions`, or in Codex's
+sandbox `danger-full-access`, whatever its approval. Every other mode is
+held, and held modes are not compared
+([ADR-0046](../adr/0046-authority-is-one-bit.md)).
+
+- **The say.** `Registry::standing` holds one flag per launch (`Standing`),
+  and `lets_itself(caller)` hands it out while it is up. A chat's is set as it
+  registers, from the bit its start wrote into its settings
+  (`authority::UNRESTRICTED`; `claude_chat`, `codex_chat` from the launch
+  flags, or from the config where the mode is the CLI's own);
+  `luna_session_get` leaves the key out. A helper's is down at each turn's
+  start (`turn_starts`) and goes up only as its CLI reports, at the opening
+  of that turn, that it runs unrestricted, and it was let to
+  (`background/events.rs` `runs_in`). `revoke` drops a session's tokens and
+  takes the flag down for good: at an exit, a replacement, a hand-over and
+  `forget`.
+- **A chat that moves.** Claude Code's hooks carry `permission_mode`. One
+  other than `bypassPermissions` takes the chat's bit for the rest of its
+  launch (`chat_reports`), and with it the say of every helper that runs on its
+  leave (`leave_lost`); so does a launch in a held mode after one that was not.
+  None gives it, and a subagent's hook is passed over. Codex's name its
+  approval alone, which has no part in the bit.
+- **A chat back from another core** is saved with its settings while a helper
+  of its may run unrestricted (`agents/persist.rs` `chats_now`), and its saved
+  bit gives nothing while it is `Known::waiting`. Its start reads the bit
+  afresh, and settles it where the mode is on the command line
+  (`passes_its_mode`; always for Codex).
+- **A Codex chat resumed with no sandbox passed** comes back in the one saved
+  with its thread. `codex_resumes_held` asks the rollout for it
+  (`codex/environment.rs` `own_sandbox`, the answer the environments' preflight
+  goes by): a narrower one makes the launch held, and one Luna cannot tell
+  leaves the config's word, since no hook would ever clear the doubt.
+- **A chat resumed in the mode of Claude Code's own settings**, in this core
+  or another, may come back in the mode it was left in instead. `pty/start.rs`
+  asks its transcript (`resumes_by_settings`: the last `permission-mode` entry
+  is `bypassPermissions` or `default`), before `register` takes the lock, in
+  the last 8 MB and for 2 s at most (`last_permission_mode`). Borne out, the
+  launch settles it. Otherwise, and whenever the last hook heard from the chat
+  named another mode (`REPORTED_OTHER`, saved with its settings), it is
+  `Registry::unproven` until a hook reports `bypassPermissions`, and
+  `lets_itself` is no for it.
+- **What a helper would run in** (`unrestricted_child`): the named mode, else
+  the config's. `claude/defaults.rs` `configured_mode` and `codex/defaults.rs`
+  `reach` read the layers for this one question. A file that will not read and
+  a value Luna does not know count as unrestricted, also where New chat shows
+  the mode of the file below it. A project's own
+  `bypassPermissions` or `auto` does not: Claude Code ignores both there and
+  goes by the account's mode (`claude/defaults.rs` `in_force`). For Codex a named approval
+  or sandbox beats every layer but the managed ones, and a layer Codex may
+  distrust adds to what it might be without settling it. For a chat, as a
+  parent, the same doubt counts as held.
+- **A spawn** (`spawn_with`) asks `of_spawn` once its account and folder are
+  settled and before anything is recorded or started. One that needs the
+  operator stops with what they are to be asked (`Asked`: both modes with
+  their origin, the account, the folder). `through_operator` puts it to them
+  and, on a yes, runs the spawn again from the top, which has to come to the
+  same `Asked`: a config, an account or a folder that changed meanwhile is
+  refused. A spawn started afresh after a core restart asks again.
+- **An ask nobody above may allow** (`escalate.rs`): each permission a
+  helper's CLI holds is watched from then on (`watch`, called in
+  `background/run.rs`). With no live session above that may allow and was told
+  of the ask, it goes to the operator at once. `Registry::asks_told` says who
+  was told and when: by a notice that went in, or a `wait` that came back with
+  the ask. One that was has it to itself for 30 s while idle and for 120 s in
+  all; one about to hear (a `wait` out, or a notice due while it is idle) gets
+  12 s to (`Times`). The answer goes to the helper itself: a yes, or a no with
+  why.
+- **An answer** (`answer_asking`): `allow: true` on a permission of an own
+  background helper needs `lets_itself(caller)`, whose flag `may_allow` reads
+  again under the helpers' lock as the answer lands. Any other caller's joins
+  the request that is up for the ask, or puts it up, and waits for its end
+  (`operator.rs` `settle`, one request per ask). `allow: false` settles the
+  ask and so takes the request back. A canceled call or a caller that no
+  longer stands leaves the ask to its watcher.
+- **Later turns.** `Spec::unrestricted` holds what the spawn settled, and
+  `Spec::operator_under` the parent under which the operator said yes. Before
+  each turn `hold_to_parent` asks whether that leave still holds
+  (`still_allowed`, up through the parents). On `Leave::No` the helper starts in
+  the CLI's own Auto from then on (`background::start_held`). On
+  `Leave::NotYet` (a chat above is waiting, unproven or not yet known again, or
+  a helper above has not run in its own mode since) it does so too, but its
+  mode is put by in `Spec::kept`, saved with it, and `let_again` brings it back
+  at the first turn that finds `Leave::Yes`. Either way its parent gets a line
+  of news, once. `resume_stopped` waits for a `NotYet` to settle, at most
+  `PARENT_WAIT` (60 s); meanwhile no notice and no `luna_session_wait` tells
+  the turn as cut short (`background::resume_waits`). A hand-over that leaves a running helper without leave takes
+  its say at once (`parent_changed`); the turn itself goes on. A turn whose
+  CLI says it runs unrestricted without leave is ended (`runs_in`): Claude
+  Code by the `permissionMode` of its `init`, Codex by the `sandbox` of its
+  opened thread, before `turn/start`. A thread on a permission profile of
+  Luna's goes by that profile. A helper from before the record is left alone.
+- **The request** (`operator.rs`) carries all a yes covers as `details`, name
+  and value: `background/ask.rs` `covered` for a Claude Code tool's input and
+  what `background/appserver.rs` keeps of a Codex request (its own `cwd`, the
+  patch, an MCP call's arguments). `reach` says how far the yes goes, by the
+  answer Luna gives the CLI: `once`, `turn` (Codex's
+  `item/permissions/requestApproval`), `planOver` (`ExitPlanMode`) or `helper`
+  (a spawn). One past `WHOLE_MAX` (192 KB) or of more parts than the guest link
+  carries (`guest_wire::event_fits`), one whose CLI did not say what it covers,
+  and a file change with a `grantRoot`, are a no without being shown
+  (`Verdict::Unshown`). It goes out as the
+  event `helper-approval://ask` with its id, the time left and the question,
+  to every window, to one that connects later as well (`show_open`), and is
+  taken back with the id alone. The answer is the window command
+  `helper_approval_answer`, taken once. The wait is on the MCP request's
+  thread or the watcher's, with no lock held and outside power admission. A
+  session may have 4 open and a core 16; past that a spawn is refused unseen
+  and a watched ask waits for room, 120 s at most, then is denied. Each core counts its own, a Docker
+  environment's apart from This PC's. With no window process This PC's core
+  raises the desktop notification itself. A guest core has no desktop: its
+  requests are told and shown only by a window attached to it, and without
+  one the wait runs out, a no.
 
 ## State and asks
 
@@ -863,8 +996,8 @@ turn, stopped on a prompt (once per stop) or exited.
 - A message past 8,000 characters reaches a chat as a file
   under `<data>/agents/` (a `Read` allow rule in a Claude Code chat's
   `--settings` when it has tools, an `--add-dir` for a Claude Code helper with
-  tools or an agent above; Codex sandboxes read anywhere, but `read-only` and
-  `read-only-net` off Windows are denied `core/` (F3) — `workspace-write` and
+  tools or an agent above; Codex sandboxes read anywhere, but `read-only`, with its
+  network or without, is off Windows denied `core/` (F3) — `workspace-write` and
   every Windows sandbox still read it, the latter through the data folder's
   private DACL), swept after a week.
 

@@ -159,22 +159,44 @@ const OPENS: &[Opens] = &[
     popup("library-skill", "lib-save", "library"),
     popup("library-instructions", "lib-save", "library"),
     popup("library-where", "lib-where-0", "lib-where-list"),
+    popup("library-environment-where", "lib-where-0", "lib-where-list"),
+    popup("library-environment-folder", "lib-folder-widen", "library"),
+    popup("library-environment-browser", "guest-folder-current", "lib-guest-folder"),
     popup("library-except", "lib-except-skill-review-0", "lib-except-skill-review-list"),
     popup("library-preview-account", "lib-preview-account-0", "lib-preview-account-list"),
     popup("library-preview-role", "lib-preview-role-0", "lib-preview-role-list"),
-    popup("library-preview-where", "lib-preview-where-0", "lib-preview-where-list"),
+    popup("library-runs-on", "lib-save", "library"),
+    popup("library-runs-on-system", "lib-save", "library"),
+    popup("library-runs-on-placement", "lib-where", "library"),
+    popup("library-runs-on-split", "lib-instructions-choice-0", "library"),
+    popup("library-runs-on-folder", "lib-folder-remove", "library"),
+    popup("library-runs-on-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
+    popup("library-runs-on-review", "lib-reject", "library"),
+    popup("library-environment-runs-on-folder", "lib-folder-remove", "library"),
+    popup("library-environment-runs-on-place", "lib-preview-place-0", "lib-preview-place-list"),
+    popup("library-environment-runs-on-preview", "lib-where", "library"),
+    popup("library-environment-runs-on-stopped", "lib-where", "library"),
     popup("library-create", "lib-create", "lib-create-sheet"),
     popup("library-split", "lib-save", "library"),
     popup("library-folder", "lib-folder-remove", "library"),
+    popup("library-folder-project", "lib-folder-remove", "library"),
+    popup("library-folder-widen", "lib-folder-widen", "library"),
     popup("library-system", "lib-compare", "library"),
-    popup("library-incoming", "lib-accept", "lib-inbox"),
+    popup("library-incoming", "lib-accept", "library"),
+    popup("library-review-confirm", "lib-batch-accept", "library"),
+    popup("library-review-saved", "lib-saved-back", "library"),
+    popup("library-review-empty", "lib-review-close", "library"),
     popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
     popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
     popup("library-paused", "lib-confirm-layout", "library"),
     popup("library-replacement", "lib-confirm-layout", "library"),
+    popup("library-unfinished", "lib-try-again", "library"),
     popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
-    popup("settings-environments", "environment-attach-0", "settings"),
+    popup("settings-environments", "environment-host-read-remove-0-0", "settings"),
+    popup("settings-environments-empty-grants", "environment-host-read-add-0", "settings"),
+    popup("settings-environments-downloading", "environment-cancel-create", "settings"),
+    popup("settings-environments-replacing", "environment-attach-0", "settings"),
     popup("settings-environments-legacy", "environment_remove-0", "settings"),
     popup("settings-environments-remove-legacy", "environment-confirm", "environment-remove"),
     popup("settings-environments-remove", "environment-confirm", "environment-remove"),
@@ -184,7 +206,8 @@ const OPENS: &[Opens] = &[
     popup("settings-environments-forget", "environment-confirm", "environment-remove"),
     popup("settings-environments-other-engine", "environment-confirm", "environment-remove"),
     popup("settings-environments-trouble", "environment-update-error", "settings"),
-    popup("settings-editor", "settings-editor-input", "settings"),
+    popup("settings-editor", "settings-gsync-turn-off", "settings"),
+    popup("settings-editor-default", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
     popup("settings-agents-browser", "guest-folder-go", "settings-trusted-browser"),
@@ -204,6 +227,14 @@ const OPENS: &[Opens] = &[
     popup("accounts-shared-single", "accounts-parent-codex", "accounts"),
     popup("accounts-delete", "accounts-ask-yes", "accounts-ask"),
     popup("accounts-signin", "login-close", "login"),
+    popup("accounts-hooks", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-none", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-codex", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-unloaded", "hooks-add", "account-hooks"),
+    popup("accounts-hooks-form", "hook-save", "account-hooks"),
+    popup("accounts-hooks-events", "hook-events-0", "hook-events-list"),
+    popup("accounts-hooks-conflict", "hook-save", "account-hooks"),
+    popup("accounts-hooks-remove", "hooks-question-yes", "hooks-question"),
     popup("accounts-editor-json", "config-check", "account-editor"),
     popup("accounts-editor-toml", "config-check", "account-editor"),
     popup("accounts-editor-invalid", "config-question-yes", "config-question"),
@@ -224,9 +255,15 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-targets", "newchat-target-2", "newchat"),
     popup("dialog-new-chat-starting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-connecting", "newchat-cancel", "newchat"),
+    popup("dialog-new-chat-environment-one-folder", "newchat-folder-0", "newchat"),
+    popup("dialog-new-chat-environment-no-folders", "newchat-browse", "newchat"),
     popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
     popup("dialog-new-chat-guest-folder-create", "guest-folder-create", "newchat"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
+    popup("dialog-new-chat-picked", "newchat-create", "newchat"),
+    popup("dialog-new-chat-codex-picked", "newchat-create", "newchat"),
+    popup("dialog-new-chat-unread", "newchat-unread", "newchat"),
+    popup("dialog-new-chat-codex-environment", "newchat-sandbox-danger-full-access", "newchat"),
     popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
     popup("dialog-new-chat-models", "newchat-model-0", "newchat-model-list"),
     popup("dialog-new-chat-codex-models", "newchat-model-0", "newchat-model-list"),
@@ -238,6 +275,11 @@ const OPENS: &[Opens] = &[
     popup("dialog-docker-held", "held-remember", "docker-held"),
     popup("dialog-docker-network-join", "held-allow", "docker-held"),
     popup("dialog-docker-guard", "docker-guard-allow", "docker-guard"),
+    popup("dialog-helper-approval", "approval-allow", "helper-approval"),
+    popup("dialog-helper-approval-spawn", "approval-allow", "helper-approval"),
+    popup("dialog-helper-approval-turn", "approval-allow", "helper-approval"),
+    popup("dialog-helper-approval-long", "approval-allow", "helper-approval"),
+    popup("dialog-new-chat-approval-waits", "approval-show", "newchat"),
     popup("dialog-delete-helpers", "delete-yes", "delete"),
     popup("dialog-helpers", "helper-h-review", "helpers"),
     popup("dialog-helpers-idle", "helper-h-done", "helpers"),
@@ -655,13 +697,82 @@ fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut Tes
     for at in SIZES {
         let (_view, vcx) = open(cx, &scene, at);
         let window = size(px(at.0), px(at.1));
-        for id in ["lib-inbox", "lib-inbox-close", "lib-reject", "lib-accept"] {
+        for id in ["library", "lib-review-close", "lib-accept-all", "lib-reject", "lib-accept", "lib-edit-sources", "lib-source-details"] {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
             assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
             assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
         }
+        let diff = vcx.debug_bounds("lib-diff-text").expect("diff");
+        let footer = vcx.debug_bounds("lib-accept").expect("footer");
+        assert!(diff.top() + px(42.) <= footer.top(), "first diff lines clipped at {at:?}");
+        assert!(vcx.debug_bounds("lib-edit-reasons").is_none());
+        let toggle = vcx.debug_bounds("lib-source-details").unwrap().center();
+        vcx.simulate_click(toggle, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("lib-edit-sources").is_some());
+        assert!(vcx.debug_bounds("lib-edit-reasons").is_some());
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
+    }
+}
+
+/// What paused layout is read whole where the window has the room, and scrolls
+/// where it has not, with the button that tries again beside it.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_unfinished_write_is_read_without_a_tip_and_tried_again_at_every_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-unfinished" && scene.theme == ThemePref::Light)
+        .expect("the unfinished write's scene");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let window = size(px(at.0), px(at.1));
+        for id in ["lib-source-problem", "lib-try-again"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
+            assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
+            assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
+        }
+        let (shown, text) = (vcx.debug_bounds("lib-source-problem").unwrap(), vcx.debug_bounds("lib-source-problem-text").unwrap());
+        assert!(text.size.height > px(30. * at.2), "wrapped at {at:?}");
+        assert!(at.2 > 1. || text.bottom() <= shown.bottom(), "cut off at {at:?}");
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn pane_menus_show_every_row_at_the_default_window_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    for scene in
+        demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && matches!(s.name, "pane-menu-bottom" | "pane-menu-narrow-left"))
+    {
+        for at in [SIZES[0], (1000., 620., 1.)] {
+            let (_, vcx) = open(cx, &scene, at);
+            let last = if scene.name == "pane-menu-bottom" { "menu-swap-4" } else { "menu-swap-2" };
+            for id in ["menu-ctx", "menu-copy-luna-id", "menu-delete", last] {
+                let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing"));
+                assert_eq!(misfit(b, clips::of(id), size(px(at.0), px(at.1))), None, "{} {id} at {at:?}", scene.name);
+            }
+            vcx.update(|window, _| window.remove_window());
+            vcx.run_until_parked();
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_new_folder_form_opens_in_view_at_the_smallest_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene =
+        demo::scenes().into_iter().find(|s| s.name == "dialog-new-chat-guest-folder-create" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    for id in ["guest-folder-name", "guest-folder-create", "guest-folder-cancel"] {
+        let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing"));
+        assert_eq!(misfit(b, clips::of(id), size(px(at.0), px(at.1))), None, "{id}");
     }
 }
 
@@ -871,7 +982,7 @@ fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
     assert!(findings.is_empty(), "{}", findings.iter().map(|f| f.why.as_str()).collect::<Vec<_>>().join("\n"));
 }
 
-/// The Accounts and Settings scenes check the whole panel. Each child popup
+/// The Accounts, Settings, and Library scenes check the whole panel. Each child popup
 /// checks the controls it brings forward. Scrolling the panel under a modal
 /// is intentionally blocked, and scrolling away from a menu dismisses it.
 fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
@@ -886,12 +997,19 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                     || matches!(selector, "environment-name" | "environment-create"))
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
-        Some("selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept") => {
+        Some(
+            "selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept" | "account-hooks"
+            | "hooks-question" | "hook-events-list",
+        ) => {
             selector == "accounts"
                 || selector.starts_with("accounts-")
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
+                || (frame == Some("hooks-question")
+                    && (selector.starts_with("hook-") || (selector.starts_with("hooks-") && !selector.starts_with("hooks-question-"))))
+                || (frame == Some("hook-events-list") && !selector.starts_with("hook-events-"))
         }
         Some("accounts-parent-claude-list") => selector.starts_with("accounts-") && !selector.starts_with("accounts-parent-claude"),
+        Some("lib-guest-folder") => selector == "library" || (selector.starts_with("lib-") && !selector.starts_with("lib-guest-folder-")),
         _ => false,
     }
 }
@@ -916,6 +1034,22 @@ fn the_paste_review_scrolls_to_the_last_key_and_keeps_its_footer(cx: &mut TestAp
     assert!(vcx.debug_bounds("paste-key-4").is_some());
     assert_eq!(out_of_reach(vcx, scene.name, &["paste-key-4"], bounds, Reach::Within("account-paste")), [],);
     assert_eq!(vcx.debug_bounds("paste-apply"), Some(footer));
+}
+
+/// What each of the other hooks turns into can be read in the smallest window,
+/// with the answers in their place.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_hooks_question_scrolls_to_its_last_line(cx: &mut TestAppContext) {
+    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-hooks-remove" && s.theme == ThemePref::Light).unwrap();
+    let at = *SIZES.last().unwrap();
+    let (_, vcx) = open(cx, &scene, at);
+    let bounds = size(px(at.0), px(at.1));
+    let yes = vcx.debug_bounds("hooks-question-yes").unwrap();
+    let last = vcx.debug_bounds("hooks-question-last").unwrap();
+    assert!(last.bottom() > yes.top(), "the lines fit, so nothing is checked: {}", rect(last));
+    assert_eq!(out_of_reach(vcx, scene.name, &["hooks-question-last"], bounds, Reach::Within("hooks-question")), []);
+    assert_eq!(vcx.debug_bounds("hooks-question-yes"), Some(yes));
 }
 
 #[cfg(debug_assertions)]

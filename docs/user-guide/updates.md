@@ -42,6 +42,17 @@
   cannot install this way. Use a standard Windows account, or restore
   [UAC Admin Approval Mode](https://learn.microsoft.com/windows/security/application-security/application-control/user-account-control/settings-and-configuration)
   and restart Windows before signing in to an account with a filtered token.
+- On a fresh Windows install, Setup offers `%LOCALAPPDATA%\Luna`. Updates and
+  reinstalls check the recorded install folder, the Windows uninstall entry,
+  and the previous default, `%LOCALAPPDATA%\rm-luna`. Setup picks the first
+  folder reached without links or junctions that contains both install
+  executables, identifies itself as Luna, and matches the recorded uninstall
+  version if that entry exists. A folder passed with `/D=` takes precedence.
+- If Setup finds unrelated files or leftovers from Luna 0.20 or earlier,
+  **Install** stays disabled on the folder page until you choose a usable
+  folder. Passive Setup (`/P`) skips that page and stops with a dialog
+  explaining the refusal. Silent Setup (`/S`) exits with code 2 and
+  reports the reason to the caller's console if it can attach.
 - The updater installs into the folder Luna was installed in, where it keeps its
   data. From 0.20 its installer never puts an older Luna over a newer one
   there: a copy of Luna run from another folder may be offered a release older
@@ -101,9 +112,8 @@ Do not install 0.21 with 0.20's update chip: 0.20 stops your sessions
 before it runs the setup, and the setup then refuses. Switch by hand, as
 below.
 
-0.21 installs under new names: the exe `rm-luna.exe`, the registry keys
-`HKCU\Software\rm.luna` and the uninstall entry `rm.luna`, and the default
-folder `%LOCALAPPDATA%\rm-luna`. It does not update 0.20 in place, and its
+0.21 introduced `rm-luna.exe`, the registry key `HKCU\Software\rm.luna`,
+and the uninstall entry `rm.luna`. It does not update 0.20 in place, and its
 setup refuses to install while 0.20 is installed. If you did click the
 chip, the setup stops with a message and changes nothing; start 0.20 again
 from the Start menu to get your sessions back. To switch, with `$old` the
@@ -112,8 +122,9 @@ folder 0.20 is installed in (Settings, Apps, Installed apps, Luna shows it),
 choice that only you can open (in your user folder, not on a shared
 drive):
 
-`$data` is `$old` itself, unless 0.20 could not write there; then it is
-`%LOCALAPPDATA%\luna`. It is the folder that holds `luna.log`.
+`$data` is `$old` itself, unless 0.20 could not write there. In that case
+it used `%LOCALAPPDATA%\luna`, the same folder as today's default on a
+case-insensitive Windows file system. It holds `luna.log`.
 
 1. Quit Luna (the tray's **Quit**), which ends its chats and helpers. Nothing
    of it should still run: `Get-Process | Where-Object { $_.Path -like
@@ -134,14 +145,15 @@ drive):
    longer read, and you may delete it.
 4. Move the old folder aside, for example `Rename-Item $old Luna-0.20`: the
    0.21 setup refuses a folder that holds files of another install.
-5. Install 0.21 with its setup, `rm-luna_<version>_x64-setup.exe`. To keep
-   Luna where it was, choose `$old` as the folder (the setup proposes
-   `%LOCALAPPDATA%\rm-luna`). On the last page untick **Run Luna**, or quit
-   it from the tray before the next step.
+5. Install 0.21 or later with its setup, `rm-luna_<version>_x64-setup.exe`.
+   To keep Luna where it was, choose `$old` as the folder. If the folder
+   you want still contains 0.20's data, choose an empty folder for the
+   new install. On the last page untick **Run Luna**, or quit it from the
+   tray before the next step.
 6. Copy the data files back from where they are now (`$moved`, the folder
-   step 4 made, or `$data` where that was `%LOCALAPPDATA%\luna`) into 0.21's
-   data folder (its install folder, or `%LOCALAPPDATA%\rm-luna` where 0.21
-   cannot write there):
+   step 4 made, or `$data` where that was `%LOCALAPPDATA%\luna`) into the new
+   Luna's data folder (its install folder, or `%LOCALAPPDATA%\rm-luna` if
+   Luna cannot write there):
    `robocopy $moved <new folder> /E /SEC /XD "$moved\core" "$moved\updates" "$moved\webview" /XF "$moved\luna.exe" "$moved\uninstall.exe" "$moved\THIRD-PARTY-NOTICES.txt" "$moved\luna.run" "$moved\luna.core.run" "$moved\update-stop.json" "$moved\nvidia-profile.json" "$moved\nvidia-setting.json"`.
    This carries your settings, window state, chats and helpers, the library
    and its record, the logs and the downloaded CLIs; the lock files come

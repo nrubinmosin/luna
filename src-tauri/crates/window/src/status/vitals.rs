@@ -450,17 +450,6 @@ impl Vitals {
         &self.power
     }
 
-    /// Surface the fullest warning meter even when another target owns
-    /// the bar. Keep equal account names in their own vitals.
-    pub(crate) fn limit_warning(&self) -> Option<String> {
-        self.accounts
-            .iter()
-            .filter_map(|a| Some((a, a.meter_window()?)))
-            .max_by_key(|(_, window)| usage::percent(window))
-            .filter(|(_, window)| usage::percent(window) >= 90)
-            .map(|(a, window)| format!("{} · {} · {} {}%", provider_key(a.provider), a.name, window.short, usage::percent(window)))
-    }
-
     pub fn accounts(&self) -> &[Usage] {
         &self.accounts
     }
@@ -1658,9 +1647,12 @@ impl Vitals {
                 if epoch != this.epoch || !this.core_up(cx) {
                     return;
                 }
+                if scope.ensure_current().is_err() {
+                    return;
+                }
                 match rows {
-                    Ok(rows) if scope.ensure_current().is_ok() => this.take_orphans(rows, id, scope, cx),
-                    Ok(_) => {}
+                    Ok(rows) => this.take_orphans(rows, id, scope, cx),
+                    Err(e) if e == Attachment::CHANGED => {}
                     Err(e) => log::warn!("orphan_sessions: {e}"),
                 }
             });

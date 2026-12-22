@@ -3,9 +3,9 @@
 //! deleting a chat, and the sessions no chat claims any more.
 
 use super::probe::{meta_from_disk, probe_of, Probe};
-use super::screen::{draft_after, paste_lapsed, typed_by_person};
+use super::screen::{draft_after, opens_editor, paste_lapsed, typed_by_person};
 use super::start::claude_instructions_dir;
-use super::{manager, now_ms, GuestUi, Input, PtyManager, Session, READER_WAIT};
+use super::{manager, now_ms, GuestUi, Input, PendingKeys, PtyManager, Session, READER_WAIT};
 use crate::provider::Provider;
 use portable_pty::PtySize;
 use serde::Serialize;
@@ -25,10 +25,11 @@ use std::sync::Arc;
 /// before.
 #[cfg(test)]
 pub fn write_session(id: String, data: String, reply: Option<bool>) -> Result<(), String> {
-    write_for(id, data, reply, None)
+    write_for(id, data, reply, None, None)
 }
 
-pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>) -> Result<(), String> {
+pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generation: Option<u64>, undo: Option<bool>) -> Result<(), String> {
+    let undo = undo == Some(true) && data.is_empty();
     let reply = reply == Some(true) && terminal_reply(&data);
     // A terminal query response is not a keystroke. A guest cannot send
     // input through a closing lease, even while another guest replies.
@@ -47,7 +48,7 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
     } else {
         None
     };
-    if !reply && typed_by_person(&data) {
+    if !reply && (undo || typed_by_person(&data)) {
         crate::activity::touch();
     }
     let state = manager();
@@ -66,12 +67,13 @@ pub(crate) fn write_for(id: String, data: String, reply: Option<bool>, generatio
         let _time = crate::diagnostics::time("lock-wait", "pty-held-keys");
         s.held_keys.lock().unwrap_or_else(|e| e.into_inner())
     };
+    let keys = PendingKeys { data, undo };
     if let Some(held) = held.as_mut() {
-        held.push(data);
+        held.push(keys);
         return Ok(());
     }
     drop(held);
-    take_keys(s, data)
+    take_keys(s, keys)
 }
 
 /// The longest terminal answer taken as one (`terminal_reply`): a color is 26
@@ -85,7 +87,8 @@ const REPLY_MAX: usize = 64;
 /// (`CSI ? m ; s $ y`), the keyboard protocol's flags (`CSI ? f u`), the text
 /// area's size (`CSI 4|8 ; h ; w t`), a color (`OSC 4|10..19 ; ... rgb:...`
 /// ended by BEL or ST), and the focus coming and going (`CSI I`, `CSI O`);
-/// and a DCS status answer (`DCS 0|1 $|+ r ... ST`). Keys never take these
+/// and a DCS status answer (`DCS 0|1 $|+ r ... ST`); and the pane's own report
+/// of a dark or light theme (`CSI ? 997 ; 1|2 n`). Keys never take these
 /// shapes but for an F3 with modifiers, which shares the cursor's; a paste
 /// is framed, or has no ESC.
 pub(super) fn terminal_reply(data: &str) -> bool {
@@ -134,7 +137,7 @@ pub(super) fn terminal_reply(data: &str) -> bool {
 
 /// A person's keys into the session, noted for `typed_ago_ms` and
 /// `has_draft`.
-fn take_keys(s: &Session, data: String) -> Result<(), String> {
+fn take_keys(s: &Session, PendingKeys { data, undo }: PendingKeys) -> Result<(), String> {
     // Keys, not what the terminal reports by itself (focus, mouse), which
     // arrives as escape sequences on the same path.
     // A paste and Esc-led keys of a person's count too: before the CLI
@@ -144,7 +147,7 @@ fn take_keys(s: &Session, data: String) -> Result<(), String> {
     let last = s.typed_ms.load(Ordering::Relaxed);
     let now = now_ms();
     s.draft.store(paste_lapsed(s.draft.load(Ordering::Relaxed), last, now), Ordering::Relaxed);
-    if typed_by_person(&data) {
+    if undo || typed_by_person(&data) {
         s.typed_ms.store(now, Ordering::Relaxed);
     }
     let draft = draft_after(s.draft.load(Ordering::Relaxed), &data);
@@ -152,9 +155,18 @@ fn take_keys(s: &Session, data: String) -> Result<(), String> {
     if s.provider == Provider::Claude && data.contains('\x13') {
         s.stashing.store(true, Ordering::Relaxed);
     }
+    let mut ctrl_x = s.ctrl_x.load(Ordering::Relaxed);
+    if opens_editor(s.provider, &data, &mut ctrl_x) {
+        s.editing.store(now, Ordering::Relaxed);
+    }
+    s.ctrl_x.store(ctrl_x, Ordering::Relaxed);
     // Queueing, so the command returns at once however busy the pty is.
+    let key = crate::diagnostics::keys::take();
+    if undo {
+        return s.input_tx.send(Input::Undo(key));
+    }
     let data = data.into_bytes();
-    s.input_tx.send(match crate::diagnostics::keys::take() {
+    s.input_tx.send(match key {
         Some(key) => Input::Traced(data, key),
         None => Input::Bytes(data),
     })
@@ -1113,8 +1125,8 @@ pub struct OrphanSession {
     pub modes: Option<OrphanModes>,
 }
 
-/// What an orphan was started with, as the CLI's flags spell it (the
-/// registry's settings, agents/registry.rs `Known::settings`), and whether it
+/// What an orphan was started with, in its CLI's words, None for a setting
+/// nobody named (the registry's settings, agents/registry.rs `Known::settings`), and whether it
 /// was given Luna's tools: what an adopted chat keeps, should its CLI start
 /// again.
 #[derive(Serialize, Debug, Default, PartialEq)]
@@ -1124,7 +1136,9 @@ pub struct OrphanModes {
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub approval: Option<String>,
+    pub approvals_reviewer: Option<String>,
     pub sandbox: Option<String>,
+    pub network_enabled: bool,
     pub read_only: bool,
     pub agent: Option<String>,
     pub tools: bool,
@@ -1141,7 +1155,9 @@ fn modes_of(id: &str) -> Option<OrphanModes> {
         effort: text("effort"),
         permission_mode: text("permissionMode"),
         approval: text("approval"),
+        approvals_reviewer: text("approvalsReviewer"),
         sandbox: text("sandbox"),
+        network_enabled: s.get("networkEnabled").and_then(serde_json::Value::as_bool).unwrap_or(false),
         read_only: s.get("readOnly").and_then(serde_json::Value::as_bool).unwrap_or(false),
         agent: text("agent"),
         tools: crate::agents::has_tools(id),
@@ -1604,6 +1620,9 @@ pub(super) mod tests {
             draft: Arc::new(AtomicU64::new(0)),
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
+            editing: Arc::default(),
+            ctrl_x: Arc::default(),
+            aways: Arc::default(),
             removing: Arc::new(AtomicBool::new(false)),
         };
         (session, quit)
@@ -1625,7 +1644,12 @@ pub(super) mod tests {
 
         pub(crate) fn typed_at(&self, at: u64) {
             let sessions = manager().sessions.lock().unwrap();
-            sessions[self.id].typed_ms.store(at, Ordering::Relaxed);
+            let s = &sessions[self.id];
+            s.typed_ms.store(at, Ordering::Relaxed);
+            // The key that opens an editor is as old as the last key.
+            if s.editing.load(Ordering::Relaxed) > 0 {
+                s.editing.store(at, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1881,6 +1905,7 @@ pub(super) mod tests {
                 Ok(Launch {
                     guard: None,
                     account_sign_in: false,
+                    codex_trust_key: None,
                     provider: Provider::Claude,
                     cwd,
                     account_path: "acc".into(),
@@ -2673,6 +2698,163 @@ pub(super) mod tests {
         assert_eq!(manager().draft_count(id), 0);
     }
 
+    /// The prompt of `provider` between its rules, `text` in it, as a CLI
+    /// that has the terminal draws it. `focused`: with its cursor, which
+    /// Claude Code hides in a pane without the focus.
+    fn prompt_on_screen(provider: Provider, text: &str, focused: bool) -> String {
+        let rule = "─".repeat(100);
+        let (mark, shown) = match provider {
+            Provider::Claude => ("❯", text),
+            Provider::Codex if text.is_empty() => ("›", "\x1b[2mAsk Codex to do anything\x1b[m"),
+            Provider::Codex => ("›", text),
+        };
+        let cursor = if focused { format!("\x1b[?25h\x1b[4;{}H", 3 + text.len()) } else { "\x1b[?25l".into() };
+        format!("\x1b[?2004h\x1b[2J\x1b[3;1H{rule}\x1b[4;1H{mark} {shown}\x1b[5;1H{rule}{cursor}")
+    }
+
+    /// The line each CLI draws while the editor has the prompt, where it does.
+    fn editor_line(provider: Provider) -> &'static str {
+        match provider {
+            Provider::Codex => "\x1b[8;3H\x1b[1mSave and close external editor to continue.\x1b[m\x1b[4;3H",
+            Provider::Claude => "\x1b[4;1H\x1b[K    Save and close the editor to continue…\x1b[?25l",
+        }
+    }
+
+    /// While the prompt is open in the person's editor nothing is typed over
+    /// it: Codex loses what comes, Claude Code sends it along with the prompt.
+    /// What comes back from the editor is a draft no key was typed for.
+    #[test]
+    fn a_prompt_open_in_the_editor_holds_and_what_comes_back_is_a_draft() {
+        for (provider, id) in [(Provider::Codex, "dr-codex-editor"), (Provider::Claude, "dr-claude-editor")] {
+            let terminal = notice_terminal(id, provider, false);
+            terminal.show_output(&prompt_on_screen(provider, "", true));
+            assert!(manager().can_type(id), "{id}");
+            write_session(id.into(), "\x07".into(), None).unwrap();
+            terminal.typed_at(1_000);
+            // Slow to draw: its prompt still stands there, empty.
+            for now in [1_100, 1_000 + 9_000] {
+                assert_eq!(manager().has_draft_at(id, now), Some(true), "{id}: before the CLI has drawn anything");
+            }
+            // The line alone, as from a CLI that kept the terminal.
+            terminal.show_output(editor_line(provider));
+            for now in [1_100, 60_000] {
+                assert_eq!(manager().has_draft_at(id, now), Some(true), "{id}");
+            }
+            // As both go on: off the terminal, Claude Code with a blank screen
+            // left to the editor, the cursor on.
+            terminal.show_output("\x1b[?2004l");
+            if provider == Provider::Claude {
+                terminal.show_output("\x1b[m\x1b[?25h\x1b[2J\x1b[H");
+            }
+            assert_eq!(manager().has_draft_at(id, 80_000), Some(true), "{id}: a blank screen");
+            // An editor in the terminal takes pastes of its own.
+            terminal.show_output("\x1b[?2004h\x1b[2J\x1b[H~\r\n~\r\n");
+            assert_eq!(manager().has_draft_at(id, 85_000), Some(true), "{id}: the editor's screen");
+            assert!(!manager().can_type(id) && !manager().at_prompt(id), "{id}");
+            terminal.show_output(&prompt_on_screen(provider, "from the editor", true));
+            assert_eq!(manager().has_draft_at(id, 90_000), Some(true), "{id}");
+            assert_eq!(manager().draft_count(id), 15, "{id}");
+            terminal.show_output(&prompt_on_screen(provider, "", true));
+            assert_eq!(manager().has_draft_at(id, 120_000), Some(false), "{id}: sent or cleared");
+        }
+    }
+
+    /// Bound to another key by the person, the editor is no key of Luna's
+    /// list: the CLI letting go of the terminal tells, also to the first look
+    /// after the editor is gone again.
+    #[test]
+    fn a_prompt_opened_in_the_editor_by_a_key_of_ones_own_holds_too() {
+        for (provider, id) in [(Provider::Codex, "dr-codex-rebound"), (Provider::Claude, "dr-claude-rebound")] {
+            let terminal = notice_terminal(id, provider, false);
+            terminal.show_output(&prompt_on_screen(provider, "", true));
+            assert!(manager().can_type(id), "{id}");
+            write_session(id.into(), "\x0f".into(), None).unwrap();
+            terminal.typed_at(1_000);
+            // Its old prompt still on the screen, and no line said.
+            terminal.show_output("\x1b[?2004l");
+            for now in [1_100, 600_000] {
+                assert_eq!(manager().has_draft_at(id, now), Some(true), "{id}");
+            }
+            assert!(!manager().can_type(id) && !manager().at_prompt(id), "{id}");
+            terminal.show_output(&prompt_on_screen(provider, "", true));
+            assert!(manager().can_type(id), "{id}: closed with nothing in it, at once");
+            // Come and gone between two looks.
+            terminal.show_output("\x1b[?2004l");
+            terminal.show_output(&prompt_on_screen(provider, "from the editor", true));
+            assert!(!manager().can_type(id), "{id}");
+            assert_eq!(manager().draft_count(id), 15, "{id}");
+        }
+    }
+
+    /// A key that opened nothing holds for a while, not until the person
+    /// comes back to the pane.
+    #[test]
+    fn a_hold_for_an_editor_ends_without_the_panes_focus() {
+        let id = "dr-claude-stale";
+        let terminal = notice_terminal(id, Provider::Claude, false);
+        terminal.show_output(&prompt_on_screen(Provider::Claude, "", false));
+        write_session(id.into(), "\x07".into(), None).unwrap();
+        terminal.typed_at(1_000);
+        assert_eq!(manager().has_draft_at(id, 5_000), Some(true));
+        assert_eq!(manager().composer(id), None, "nothing to read by the cursor");
+        assert_eq!(manager().has_draft_at(id, 12_000), Some(false));
+        // One that opened, sent since, with the pane never looked at again.
+        write_session(id.into(), "\x07".into(), None).unwrap();
+        terminal.typed_at(20_000);
+        terminal.show_output("\x1b[?2004l\x1b[2J");
+        assert_eq!(manager().has_draft_at(id, 90_000), Some(true));
+        terminal.show_output(&prompt_on_screen(Provider::Claude, "from the editor", false));
+        assert_eq!(manager().has_draft_at(id, 95_000), Some(true), "still there");
+        terminal.show_output(&prompt_on_screen(Provider::Claude, "", false));
+        assert_eq!(manager().has_draft_at(id, 99_000), Some(false));
+        assert_eq!(manager().has_draft_at(id, 99_100), Some(false), "and stays over");
+    }
+
+    /// Pressed on a question the CLI asks, the key opens nothing, and the
+    /// prompt that would say so is covered for as long as the question
+    /// stands: an answer to it must not wait for that.
+    #[test]
+    fn a_key_for_the_editor_pressed_in_a_dialog_does_not_hold_its_answer() {
+        for (provider, id) in [(Provider::Codex, "dr-codex-dialog"), (Provider::Claude, "dr-claude-dialog")] {
+            let terminal = notice_terminal(id, provider, false);
+            terminal.show_output(&prompt_on_screen(provider, "", true));
+            let dialog = "\x1b[2J\x1b[3;1HWhich one?\x1b[4;1H❯ 1. This\x1b[5;1H  2. That\x1b[?25l";
+            terminal.show_output(dialog);
+            write_session(id.into(), "\x07".into(), None).unwrap();
+            terminal.typed_at(1_000);
+            assert_eq!(manager().has_draft_at(id, 10_500), Some(true), "{id}: it may yet open");
+            for now in [11_000, 11_100, 600_000] {
+                assert_ne!(manager().has_draft_at(id, now), Some(true), "{id}");
+            }
+            assert!(!manager().has_draft(id) && !manager().may_be_in_editor(id), "{id}");
+            // Opened late all the same: the CLI's own word still counts.
+            terminal.show_output("\x1b[?2004l");
+            assert_eq!(manager().has_draft_at(id, 700_000), Some(true), "{id}");
+            assert!(manager().may_be_in_editor(id), "{id}");
+        }
+    }
+
+    /// The line in a reply, or in what is typed, is not the CLI's own.
+    #[test]
+    fn a_reply_that_quotes_the_editors_line_holds_nothing() {
+        for (provider, id) in [(Provider::Codex, "dr-codex-quote"), (Provider::Claude, "dr-claude-quote")] {
+            let terminal = notice_terminal(id, provider, false);
+            let says = match provider {
+                Provider::Codex => "Save and close external editor to continue.",
+                Provider::Claude => "Save and close the editor to continue…",
+            };
+            let prompt = prompt_on_screen(provider, "", true);
+            terminal.show_output(&prompt);
+            for at in [1, 2, 7] {
+                // Under the prompt only the CLI's bold one counts.
+                terminal.show_output(&format!("\x1b7\x1b[{at};1H  {says}\x1b8"));
+            }
+            terminal.show_output("\x1b7\x1b[2;1H\x1b[1m  Save and close external editor to continue.\x1b[m\x1b8");
+            assert!(manager().can_type(id), "{id}");
+            assert_eq!(manager().composer(id).map(|c| c.text), Some(String::new()), "{id}");
+        }
+    }
+
     #[test]
     fn esc_esc_clears_a_claude_draft_between_the_rules() {
         let id = "dr-claude-esc";
@@ -3085,7 +3267,7 @@ pub(super) mod tests {
             let s = &sessions[id];
             (s.typed_ms.load(Ordering::Relaxed), s.draft.load(Ordering::Relaxed))
         };
-        for data in ["\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "\x1b[8;30;100t", "\x1b[?62;22c"] {
+        for data in ["\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "\x1b[8;30;100t", "\x1b[?62;22c", "\x1b[?997;1n"] {
             let sent = crate::corecmd::dispatch("write_session", serde_json::json!({ "id": id, "data": data, "reply": true }));
             assert!(sent.is_ok(), "{data:?}: {sent:?}");
             assert_eq!(counts(), (0, 0), "{data:?}");
@@ -3111,6 +3293,8 @@ pub(super) mod tests {
             "\x1b[?6c",
             "\x1b[>0;2600;1c",
             "\x1b[0n",
+            "\x1b[?997;1n",
+            "\x1b[?997;2n",
             "\x1b[12;40R",
             "\x1b[?2004;1$y",
             "\x1b[4;2$y",
@@ -3170,7 +3354,7 @@ pub(super) mod tests {
         let hold = manager().hold_keys(id).expect("a hold");
         write("abc").unwrap();
         write("\x1b[?6c").unwrap();
-        assert_eq!(held(), Some(vec!["abc".to_string()]), "the answer went past the hold, the text did not");
+        assert_eq!(held(), Some(vec![PendingKeys { data: "abc".into(), undo: false }]), "the answer went past the hold, the text did not");
         assert_eq!(counts(), (0, 0));
         drop(hold);
         assert_eq!(held(), None);

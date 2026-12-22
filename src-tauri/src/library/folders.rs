@@ -86,51 +86,114 @@ pub(super) fn account_copy_for(lib: &LibrarySettings, name: &str, a: &AccountInf
     lib.skills.get(name).is_some_and(|reach| reaches(reach, a))
 }
 
+pub(super) fn same_scope(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    if let (Ok(a), Ok(b)) = (crate::held::Dir::open_followed(a), crate::held::Dir::open_followed(b)) {
+        return a.same_directory(&b);
+    }
+    ident(&resolved(a)) == ident(&resolved(b))
+}
+
 /// Whether a folder gives its sessions on the account a copy of the skill of
 /// their own: where it gives the skill to the account, unless the account
 /// has it as a whole already — twice over, the session would list it under
 /// its own name and again in the folder's plugin — or a folder this one lies
 /// in gives it a copy: every session here lies in that one too, and would
-/// list both (as `<outer>:<name>` and `<inner>:<name>`).
-pub(super) fn folder_copy_for(lib: &LibrarySettings, f: &LibraryFolder, name: &str, a: &AccountInfo) -> bool {
+/// list both (as `<outer>:<name>` and `<inner>:<name>`). An outer folder that
+/// may not give now (`ScopeIndex::gives`) does not count.
+pub(super) fn folder_copy_for(
+    scopes: &folder_scope::ScopeIndex,
+    lib: &LibrarySettings,
+    f: &LibraryFolder,
+    name: &str,
+    a: &AccountInfo,
+) -> bool {
     let gives = |g: &LibraryFolder| g.skills.get(name).is_some_and(|reach| reaches(reach, a));
-    let outer =
-        |g: &&LibraryFolder| ident(Path::new(&g.path)) != ident(Path::new(&f.path)) && within(Path::new(&f.path), Path::new(&g.path));
+    let outer = |g: &&LibraryFolder| {
+        let paths = scopes.get(f).zip(scopes.get(g)).filter(|_| scopes.gives(f) && scopes.gives(g));
+        paths.is_some_and(|(path, other)| !other.same(path) && other.contains(path))
+    };
     gives(f) && !account_copy_for(lib, name, a) && !lib.folders.iter().filter(outer).any(gives)
 }
 
-/// The deepest folder in the session's work that names a skill decides
-/// which accounts get it there.
-fn deciding<'a>(lies_in: impl IntoIterator<Item = &'a LibraryFolder>, name: &str) -> Option<&'a Reach> {
-    lies_in
-        .into_iter()
-        .filter(|f| f.skills.contains_key(name))
-        .max_by_key(|f| ident(Path::new(&f.path)).len())
-        .and_then(|f| f.skills.get(name))
-}
-
 /// Whether the sessions on an account whose work lies in these folders get
-/// the skill.
+/// the skill. The deepest setting decides, with exclusions winning ties
+/// between entries for the same directory. A folder that may not give now
+/// (`ScopeIndex::gives`) still excludes, so an exclusion stands unless a
+/// folder inside it that may give takes the skill back.
 pub(super) fn gets_in<'a>(
+    scopes: &folder_scope::ScopeIndex,
     lib: &LibrarySettings,
     lies_in: impl IntoIterator<Item = &'a LibraryFolder>,
     name: &str,
     a: &AccountInfo,
 ) -> bool {
-    match deciding(lies_in, name) {
-        Some(reach) => reaches(reach, a),
-        None => account_copy_for(lib, name, a),
+    let mut given = Vec::new();
+    let mut excluded = Vec::new();
+    for f in lies_in {
+        let Some((path, reach)) = scopes.get(f).zip(f.skills.get(name)) else { continue };
+        if !reaches(reach, a) {
+            excluded.push(path);
+        } else if scopes.gives(f) {
+            given.push(path);
+        }
+    }
+    let taken_back = |off: &&folder_scope::ScopePath| given.iter().any(|on| off.contains(on) && !off.same(on));
+    excluded.iter().all(taken_back) && (!given.is_empty() || account_copy_for(lib, name, a))
+}
+
+/// Installs the manifest before the pass treats a folder skill as current.
+/// A manifest someone else changed or put there stays theirs.
+pub(super) fn ensure_codex_manifest(top: &Path, plugin: &Path, path: &str, ledger: &mut Ledger) -> Result<(), String> {
+    let manifest = plugin.join(".codex-plugin").join("plugin.json");
+    let key = manifest.to_string_lossy().into_owned();
+    manifest_path(top, &manifest)?;
+    let slug = plugin.parent().and_then(Path::file_name).ok_or("Missing plugin name")?.to_string_lossy();
+    let json = serde_json::json!({
+        "name": slug,
+        "description": format!("Skills Luna's library gives sessions in {path}"),
+        "skills": "./skills/",
+    });
+    let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())? + "\n";
+    let desired = Files::from([(String::new(), text.into_bytes())]);
+    let there = read_at(&manifest, true)?;
+    let known = ledger.manifests.iter().find(|p| ident(Path::new(p)) == ident(&manifest)).cloned();
+    if let Some(there) = &there {
+        if *there == desired {
+            if let Some(known) = known {
+                ledger.manifest_hashes.insert(known, hashes(&desired));
+            }
+            return Ok(());
+        }
+        if known.as_ref().and_then(|k| ledger.manifest_hashes.get(k)) != Some(&hashes(there)) {
+            return Err(format!("{} holds a manifest Luna does not own", manifest.display()));
+        }
+    }
+    write_over(&manifest, true, &desired, &there.unwrap_or_default()).map_err(|e| e.to_string())?;
+    if let Some(known) = known {
+        ledger.manifests.remove(&known);
+        ledger.manifest_hashes.remove(&known);
+    }
+    ledger.manifests.insert(key.clone());
+    ledger.manifest_hashes.insert(key, hashes(&desired));
+    Ok(())
+}
+
+fn manifest_path(top: &Path, manifest: &Path) -> Result<(), String> {
+    no_link_between(top, manifest)?;
+    match std::fs::symlink_metadata(manifest) {
+        Ok(m) if crate::boundary::is_link(&m) || !m.is_file() => Err(format!("{} is a link or is not a plain file", manifest.display())),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", manifest.display())),
     }
 }
 
-/// The manifest of each folder's plugin in each Codex account: there while
-/// the plugin's `skills/` holds a copy — Codex loads a plugin by it — and
-/// gone, with the folders that leaves empty, once none does. Luna's own file
-/// in Luna's own marketplace folder, not a copy of anything: the ledger
-/// notes each one Luna wrote (`Ledger::manifests`), and only those are taken
-/// out again, so a plugin someone else put in that folder keeps its own.
-pub(super) fn codex_manifests(lib: &LibrarySettings, accounts: &[AccountInfo], ledger: &mut Ledger) {
+/// Removes empty plugins' tracked manifests. Changed manifests are backed
+/// up and left in place, and old path-only notes cannot authorize a delete.
+pub(super) fn codex_manifests(dirs: &Dirs, lib: &LibrarySettings, accounts: &[AccountInfo], ledger: &mut Ledger) -> Vec<String> {
     let slugs: BTreeMap<String, &str> = folder_slugs(&lib.folders).into_iter().map(|(f, s)| (s, f.path.as_str())).collect();
+    let mut failures = Vec::new();
     for a in accounts.iter().filter(|a| a.provider == Provider::Codex) {
         let market = codex_market_dir(a);
         let mut names: BTreeSet<String> = slugs.keys().cloned().collect();
@@ -140,55 +203,53 @@ pub(super) fn codex_manifests(lib: &LibrarySettings, accounts: &[AccountInfo], l
         for slug in names {
             let plugin = codex_plugin_dir(a, &slug);
             let manifest = plugin.join(".codex-plugin").join("plugin.json");
-            // Luna's own folders, and none that leads elsewhere: through a
-            // link on the way down from the account's folder (`plugins`,
-            // `plugins/cache` too) the manifest would be written, or taken
-            // out, wherever that leads.
-            let linked = no_link_between(Path::new(&a.path), &manifest).err().or_else(|| {
-                std::fs::symlink_metadata(&manifest)
-                    .is_ok_and(|m| crate::boundary::is_link(&m))
-                    .then(|| format!("{} is a link", manifest.display()))
-            });
-            if let Some(why) = linked {
-                if link_is_news(&manifest) {
-                    crate::log::warn("library", &format!("Luna leaves the plugin at {} alone: {why}", plugin.display()));
-                }
-                continue;
-            }
             let id = ident(&manifest);
             let noted = ledger.manifests.iter().find(|m| ident(Path::new(m)) == id).cloned();
-            let holds = std::fs::read_dir(plugin.join("skills")).is_ok_and(|mut e| e.next().is_some());
-            if holds {
-                // A folder no longer listed holds only copies left in place;
-                // its manifest stays as it was.
-                let Some(path) = slugs.get(&slug) else { continue };
-                let manifest_json = serde_json::json!({
-                    "name": slug,
-                    "description": format!("Skills Luna's library gives sessions in {path}"),
-                    "skills": "./skills/",
-                });
-                let text = serde_json::to_string_pretty(&manifest_json).unwrap_or_default() + "\n";
-                if std::fs::read(&manifest).ok().as_deref() != Some(text.as_bytes()) {
-                    if let Err(e) = write_copy(&manifest, text.as_bytes()) {
-                        crate::log::warn("library", &format!("could not write {}: {e}", manifest.display()));
-                        continue;
+            let top = Path::new(&a.path);
+            let result = (|| {
+                manifest_path(top, &manifest)?;
+                let skills = plugin.join("skills");
+                no_link_between(top, &skills.join(SKILL_FILE))?;
+                let holds = match std::fs::read_dir(&skills) {
+                    Ok(mut entries) => entries.next().is_some(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return Err(format!("{}: {e}", skills.display())),
+                };
+                if holds {
+                    if let Some(path) = slugs.get(&slug) {
+                        ensure_codex_manifest(top, &plugin, path, ledger)?;
+                    }
+                } else if let Some(noted) = &noted {
+                    if let Some(there) = read_at(&manifest, true)? {
+                        match ledger.manifest_hashes.get(noted) {
+                            Some(h) if *h == hashes(&there) => {
+                                manifest_path(top, &manifest)?;
+                                take_out(&manifest, true, &there).map_err(|e| e.to_string())?;
+                            }
+                            _ => {
+                                back_up(dirs, &manifest, &there)?;
+                            }
+                        }
+                    }
+                    ledger.manifests.remove(noted);
+                    ledger.manifest_hashes.remove(noted);
+                    for dir in [skills, plugin.join(".codex-plugin"), plugin, market.join(&slug), market.clone()] {
+                        let _ = std::fs::remove_dir(dir);
                     }
                 }
-                if noted.is_none() {
-                    ledger.manifests.insert(manifest.to_string_lossy().into_owned());
+                Ok::<_, String>(())
+            })();
+            if let Err(why) = result {
+                if noted.is_some() || slugs.contains_key(&slug) {
+                    failures.push(why.clone());
                 }
-            } else {
-                // Not Luna's: someone else's plugin, left as it is.
-                let Some(noted) = noted else { continue };
-                if std::fs::remove_file(&manifest).is_ok() || !manifest.exists() {
-                    ledger.manifests.remove(&noted);
-                }
-                for dir in [plugin.join("skills"), plugin.join(".codex-plugin"), plugin.clone(), market.join(&slug), market.clone()] {
-                    let _ = std::fs::remove_dir(dir);
+                if link_is_news(&manifest) {
+                    crate::log::warn("library", &format!("Luna leaves the plugin manifest at {} alone: {why}", manifest.display()));
                 }
             }
         }
     }
+    failures
 }
 
 /// The folders an earlier Luna made in `library-folders` for Claude Code's
@@ -275,7 +336,7 @@ pub struct SessionSkills {
 /// it belongs to: Claude Code a plugin of the session's own holding the
 /// skills that folder gives it (`FolderPlugin`), Codex a `-c` turning that
 /// folder's plugin on where the account has one; and, from either, the skills those folders keep from it
-/// (`deciding`) hidden. Due at every start, resumes and each helper turn
+/// (`gets_in`) hidden. Due at every start, resumes and each helper turn
 /// included: one started without them keeps the skills named in its
 /// conversation, and none of them answers. Its caller lays the library out
 /// first (`lay_out_for`), so the session reads its copies as the library has
@@ -290,46 +351,61 @@ pub fn session_args(provider: Provider, account_path: &str, folder: &str, role: 
         return folder_args(&dirs, &lib, &a, folder, role);
     }
     let lib = crate::settings::get().library;
-    if lib.folders.is_empty() && lib.audience.is_empty() {
-        return SessionSkills { role_text: role_text_name(role), ..Default::default() };
-    }
+    let dirs = Dirs::for_source(lib.source.as_deref());
+    let plain = lib.folders.is_empty() && lib.audience.is_empty() && lib.runs_on.is_empty();
     let account = crate::accounts::list_accounts()
         .unwrap_or_default()
         .into_iter()
         .find(|a| a.provider == provider && crate::pty::same_dir(&a.path, account_path));
-    match account {
-        Some(a) => folder_args(&Dirs::for_source(lib.source.as_deref()), &lib, &a, folder, role),
+    // With no rule at all, only a copy left of a skill gone is to be hidden.
+    match account.filter(|a| !plain || !left_behind(&dirs, &lib, a).is_empty()) {
+        Some(a) => folder_args(&dirs, &lib, &a, folder, role),
         None => SessionSkills { role_text: role_text_name(role), ..Default::default() },
     }
 }
 
-/// The library's folders a session's work lies in: those the folder it starts
-/// in lies in — in a worktree, the same folder of the project it belongs to
-/// (`<worktree>/src` is `<project>/src`), wherever the worktree itself lies.
-fn folders_of<'a>(lib: &'a LibrarySettings, folder: &str) -> Vec<(&'a LibraryFolder, String)> {
-    let work = crate::checkout::root_of_in_settings(folder, lib.folders.iter().map(|f| f.path.as_str()))
-        .and_then(|(root, project)| Path::new(folder).strip_prefix(&root).ok().map(|rel| Path::new(&project).join(rel)));
-    folder_slugs(&lib.folders)
-        .into_iter()
-        .filter(|(f, _)| {
-            let chosen = Path::new(&f.path);
-            let path = work.as_deref().unwrap_or_else(|| Path::new(folder));
-            within(path, chosen) || crate::checkout::within_settings_root(path, chosen)
-        })
-        .collect()
+pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, folder: &str, role: Role) -> SessionSkills {
+    folder_args_for_projects(dirs, lib, a, folder, role, crate::core_volume::root().map(|p| p.join("projects")))
 }
 
-pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, folder: &str, role: Role) -> SessionSkills {
+fn folder_args_for_projects(
+    dirs: &Dirs,
+    lib: &LibrarySettings,
+    a: &AccountInfo,
+    folder: &str,
+    role: Role,
+    projects: Option<PathBuf>,
+) -> SessionSkills {
     use luna_window::dto::LibraryReceiptKind::*;
-    let lies_in = folders_of(lib, folder);
+    // Where an entry runs comes first (runs_on.rs): no folder's rule, checked
+    // or not, brings back what does not run here.
+    let saved = lib;
+    let lib = &saved.at(here());
+    let scopes = folder_scope::ScopeIndex::new(&lib.folders, Some(folder), projects);
+    let listed = folder_slugs(&lib.folders);
+    let lies_in: Vec<_> = listed
+        .iter()
+        .filter(|(f, _)| scopes.get(f).zip(scopes.work.as_ref()).is_some_and(|(scope, work)| scope.contains(work)))
+        .cloned()
+        .collect();
     let content = confirmed_source(dirs).and_then(|(root, id)| {
-        let out = folder_content(dirs, &root, lib, a, &lies_in, role);
+        let out = folder_content(dirs, &root, lib, a, &scopes, &lies_in, role);
         check_source_identity(dirs, &id).ok()?;
         Some(out)
     });
-    let (hidden, by_audience, mut receipt) = hidden_here(lib, a, &lies_in, role, content.is_some());
-    if content.is_some() {
-        let wanted = |name: &str| gets_in(lib, lies_in.iter().map(|(f, _)| *f), name, a) && skill_audience(lib, name).takes(role);
+    let (hidden, by_audience, mut receipt) = hidden_here(lib, a, &scopes, &lies_in, role, content.is_some());
+    let mut hidden: BTreeSet<_> = hidden.into_iter().collect();
+    for (name, why) in left_behind(dirs, saved, a) {
+        hidden.insert(match a.provider {
+            Provider::Claude => name.clone(),
+            Provider::Codex => skill_path(&Path::new(&a.path).join("skills"), &name),
+        });
+        receipt.push(super::receipt(HiddenSkill, name, Some(why.into())));
+    }
+    let source_ready = content.is_some();
+    let mut content = content.unwrap_or_default();
+    if source_ready || a.provider == Provider::Codex {
+        let wanted = |name: &str| gets_in(&scopes, lib, lies_in.iter().map(|(f, _)| *f), name, a) && skill_audience(lib, name).takes(role);
         let installed = |name: &str, skills: &Path| {
             let file = skills.join(name).join(SKILL_FILE);
             check_skill_name(name).is_ok() && no_link_between(Path::new(&a.path), &file).is_ok() && file.is_file()
@@ -338,26 +414,47 @@ pub(super) fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, f
         let mut received: BTreeSet<_> = lib
             .skills
             .keys()
-            .filter(|name| wanted(name) && account_copy_for(lib, name, a) && installed(name, &account_skills))
+            .filter(|name| source_ready && wanted(name) && account_copy_for(lib, name, a) && installed(name, &account_skills))
             .cloned()
             .collect();
         if a.provider == Provider::Codex {
             for (folder, slug) in &lies_in {
                 let plugin = codex_plugin_dir(a, slug);
-                if plugin.join(".codex-plugin/plugin.json").is_file() {
-                    received.extend(
-                        folder
-                            .skills
-                            .keys()
-                            .filter(|name| wanted(name) && folder_copy_for(lib, folder, name, a) && installed(name, &plugin.join("skills")))
-                            .cloned(),
-                    );
+                let manifest = plugin.join(".codex-plugin").join("plugin.json");
+                let top = Path::new(&a.path);
+                if manifest_path(top, &manifest).is_err() || !manifest.is_file() {
+                    continue;
+                }
+                let skills = plugin.join("skills");
+                let mut allowed = Vec::new();
+                let mut excluded = BTreeSet::new();
+                if no_link_between(top, &skills.join(SKILL_FILE)).is_ok() {
+                    if let Ok(entries) = std::fs::read_dir(&skills) {
+                        for name in entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| installed(n, &skills)) {
+                            if source_ready && scopes.gives(folder) && wanted(&name) && folder_copy_for(&scopes, lib, folder, &name, a) {
+                                allowed.push(name);
+                            } else {
+                                excluded.insert(skill_path(&skills, &name));
+                            }
+                        }
+                    }
+                }
+                let fits = excluded.is_empty() || codex_hiding_fits(hidden.union(&excluded));
+                let enabled = !allowed.is_empty() && fits;
+                if enabled {
+                    received.extend(allowed);
+                }
+                // A plugin is off when none of its skills may be used, or
+                // when its excluded copies cannot all be hidden at startup.
+                content.args.extend(["-c".into(), format!("plugins.{slug}@{CODEX_MARKET}.enabled={enabled}")]);
+                if fits {
+                    hidden.extend(excluded);
                 }
             }
         }
         receipt.extend(received.into_iter().map(|name| super::receipt(Skill, name, None)));
     }
-    let mut out = apply_hiding(a.provider, role, content.unwrap_or_default(), hidden, by_audience);
+    let mut out = apply_hiding(a.provider, role, content, hidden.into_iter().collect(), by_audience);
     if a.provider == Provider::Codex {
         receipt.retain(|entry| {
             entry.kind != HiddenSkill
@@ -376,32 +473,24 @@ fn folder_content(
     root: &crate::held::Dir,
     lib: &LibrarySettings,
     a: &AccountInfo,
+    scopes: &folder_scope::ScopeIndex,
     lies_in: &[(&LibraryFolder, String)],
     role: Role,
 ) -> SessionSkills {
     let skills = root.read_child("skills").ok().flatten();
     let instructions = root.read_child(INSTRUCTIONS_DIR).ok().flatten();
     let mut out = SessionSkills::default();
-    for (f, slug) in lies_in {
-        match a.provider {
-            Provider::Claude => {
-                // Only what the session is to have, so there is nothing to
-                // hide afterwards (`hidden_here`).
-                let skills: BTreeMap<String, Files> = f
-                    .skills
-                    .keys()
-                    .filter(|n| folder_copy_for(lib, f, n, a) && skill_audience(lib, n).takes(role))
-                    .filter(|n| gets_in(lib, lies_in.iter().map(|(f, _)| *f), n, a))
-                    .filter_map(|n| Some((n.clone(), read_skill(skills.as_ref()?, &dirs.skills(), n).ok()?)))
-                    .collect();
-                if !skills.is_empty() {
-                    out.plugins.push(FolderPlugin { slug: slug.clone(), skills });
-                }
-            }
-            Provider::Codex => {
-                if codex_plugin_dir(a, slug).join(".codex-plugin").join("plugin.json").is_file() {
-                    out.args.extend(["-c".to_string(), format!("plugins.{slug}@{CODEX_MARKET}.enabled=true")]);
-                }
+    if a.provider == Provider::Claude {
+        for (f, slug) in lies_in {
+            let skills: BTreeMap<String, Files> = f
+                .skills
+                .keys()
+                .filter(|n| scopes.gives(f) && folder_copy_for(scopes, lib, f, n, a) && skill_audience(lib, n).takes(role))
+                .filter(|n| gets_in(scopes, lib, lies_in.iter().map(|(f, _)| *f), n, a))
+                .filter_map(|n| Some((n.clone(), read_skill(skills.as_ref()?, &dirs.skills(), n).ok()?)))
+                .collect();
+            if !skills.is_empty() {
+                out.plugins.push(FolderPlugin { slug: slug.clone(), skills });
             }
         }
     }
@@ -422,6 +511,21 @@ fn folder_content(
     out
 }
 
+fn codex_hide(path: &str) -> String {
+    format!("{{path={},enabled=false}}", toml_edit::Value::from(path))
+}
+
+fn codex_hiding_fits<'a>(paths: impl Iterator<Item = &'a String>) -> bool {
+    let mut size = command_line_units("skills.config=[]");
+    for path in paths {
+        size += command_line_units(&codex_hide(path)) + 1;
+        if size > CODEX_HIDE_MAX {
+            return false;
+        }
+    }
+    true
+}
+
 fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: Vec<String>, by_audience: Vec<String>) -> SessionSkills {
     out.audience.extend(by_audience);
     match provider {
@@ -439,7 +543,7 @@ fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: 
             let mut entries: Vec<String> = Vec::new();
             let mut trimmed = 0;
             for path in &hidden {
-                entries.push(format!("{{path={},enabled=false}}", toml_edit::Value::from(path.as_str())));
+                entries.push(codex_hide(path));
                 if command_line_units(&value(&entries)) > CODEX_HIDE_MAX {
                     entries.pop();
                     trimmed += 1;
@@ -480,6 +584,7 @@ fn apply_hiding(provider: Provider, role: Role, mut out: SessionSkills, hidden: 
 fn hidden_here(
     lib: &LibrarySettings,
     a: &AccountInfo,
+    scopes: &folder_scope::ScopeIndex,
     lies_in: &[(&LibraryFolder, String)],
     role: Role,
     source_ready: bool,
@@ -492,7 +597,7 @@ fn hidden_here(
     for name in named {
         let audience = skill_audience(lib, name);
         let not_for_it = !audience.takes(role);
-        if !not_for_it && gets_in(lib, lies_in.iter().map(|(f, _)| *f), name, a) {
+        if !not_for_it && gets_in(scopes, lib, lies_in.iter().map(|(f, _)| *f), name, a) {
             continue;
         }
         let before = out.len();
@@ -506,7 +611,7 @@ fn hidden_here(
                 Provider::Codex => skill_path(&account_skills, name),
             });
         }
-        for (_, slug) in lies_in.iter().filter(|(f, _)| source_ready && folder_copy_for(lib, f, name, a)) {
+        for (_, slug) in lies_in.iter().filter(|(f, _)| source_ready && folder_copy_for(scopes, lib, f, name, a)) {
             match a.provider {
                 Provider::Claude => withheld = true,
                 Provider::Codex => {
@@ -518,14 +623,15 @@ fn hidden_here(
             by_audience.push(kept_note("skill", name, audience));
         }
         if out.len() > before || withheld {
-            receipt.push(super::receipt(
-                luna_window::dto::LibraryReceiptKind::HiddenSkill,
-                name.clone(),
-                Some(
-                    if not_for_it { "The skill’s audience excludes this role." } else { "The folder’s scope excludes this account." }
-                        .into(),
-                ),
-            ));
+            let unchecked = lies_in.iter().any(|(f, _)| f.skills.contains_key(name) && !scopes.gives(f));
+            let why = if not_for_it {
+                "The skill’s audience excludes this role."
+            } else if unchecked {
+                "Luna could not check the folder in time, so its rule only keeps skills out."
+            } else {
+                "The folder’s scope excludes this account."
+            };
+            receipt.push(super::receipt(luna_window::dto::LibraryReceiptKind::HiddenSkill, name.clone(), Some(why.into())));
         }
     }
     (out.into_iter().collect(), by_audience, receipt)
@@ -552,6 +658,193 @@ mod tests {
     /// folders, the same for every role where no audience is set.
     fn folder_args(dirs: &Dirs, lib: &LibrarySettings, a: &AccountInfo, folder: &str) -> SessionSkills {
         super::folder_args(dirs, lib, a, folder, Role::Chat)
+    }
+
+    #[test]
+    fn another_folders_failure_does_not_keep_an_excluded_codex_copy_visible() {
+        let f = Fixture::new("unrelated-folder-failure");
+        for name in ["review", "notes"] {
+            f.skill(name, "v1");
+        }
+        let (app, listed) = repo_folder(&f, "app", &["review", "notes"]);
+        let mut lib = LibrarySettings { folders: vec![listed], ..Default::default() };
+        let mut ledger = Ledger::default();
+        f.run(&lib, &mut ledger, true);
+        let old = codex_plugin_dir(&f.accounts[1], "app").join("skills/review/SKILL.md");
+        assert!(old.is_file());
+        lib.folders[0].skills.insert("review".into(), Vec::new());
+        lib.folders.push(LibraryFolder {
+            path: f.base.join("unavailable").to_string_lossy().into_owned(),
+            skills: given(&["review"]),
+            ..Default::default()
+        });
+        let args = folder_args(&f.dirs, &lib, &f.accounts[1], &app.to_string_lossy()).args;
+        assert!(args.contains(&"plugins.app@rm-luna.enabled=true".into()));
+        assert!(args.iter().any(|arg| arg.contains(&old.to_string_lossy().replace('\\', "/")) && arg.contains("enabled=false")));
+        let pass = f.run(&lib, &mut ledger, true);
+        assert!(pass.places.iter().any(|p| p.status == Status::Failed));
+        assert!(!old.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn guest_folder_retargeted_outside_projects_no_longer_applies() {
+        let f = Fixture::new("guest-folder-repointed");
+        f.skill("review", "v1");
+        let projects = f.base.join("projects");
+        let repo = projects.join("site");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let (outside, _) = repo_folder(&f, "outside", &[]);
+        let alias = projects.join("alias");
+        link_dir(&alias, &repo);
+        let lib = LibrarySettings {
+            folders: vec![LibraryFolder { path: alias.to_string_lossy().into_owned(), skills: given(&["review"]), ..Default::default() }],
+            ..Default::default()
+        };
+        let launch = |work: &Path| {
+            folder_args_for_projects(&f.dirs, &lib, &f.accounts[0], &work.to_string_lossy(), Role::Chat, Some(projects.clone()))
+        };
+        assert_eq!(launch(&repo).plugins.len(), 1);
+        unlink_dir(&alias);
+        link_dir(&alias, &outside);
+        assert!(launch(&outside).plugins.is_empty());
+        unlink_dir(&alias);
+    }
+
+    /// `repo` gives notes, keeps review, which its accounts have as a whole,
+    /// from its sessions; `repo/web` inside it gives tidy and keeps notes.
+    fn nested_rules(f: &Fixture) -> (PathBuf, PathBuf, LibrarySettings) {
+        for name in ["notes", "review", "tidy"] {
+            f.skill(name, "v1");
+        }
+        let (repo, mut outer) = repo_folder(f, "repo", &["notes"]);
+        outer.skills.insert("review".into(), Vec::new());
+        let web = repo.join("web");
+        std::fs::create_dir_all(web.join("src")).unwrap();
+        let mut inner = LibraryFolder { path: web.to_string_lossy().into_owned(), skills: given(&["tidy"]), ..Default::default() };
+        inner.skills.insert("notes".into(), Vec::new());
+        let lib = LibrarySettings { skills: skills(&["review"]), folders: vec![outer, inner], ..Default::default() };
+        let mut ledger = Ledger::default();
+        f.run(&lib, &mut ledger, true);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
+        (repo, web, lib)
+    }
+
+    fn given_plugins(skills: &SessionSkills) -> Vec<(&str, Vec<&str>)> {
+        skills.plugins.iter().map(|p| (p.slug.as_str(), p.skills.keys().map(String::as_str).collect())).collect()
+    }
+
+    fn hides(args: &[String], file: &Path) -> bool {
+        let file = format!("path=\"{}\",enabled=false", file.to_string_lossy().replace('\\', "/"));
+        args.iter().any(|arg| arg.starts_with("skills.config=") && arg.contains(&file))
+    }
+
+    #[test]
+    fn a_late_session_folder_keeps_its_exclusions_and_is_given_nothing() {
+        let f = Fixture::new("late-session-folder");
+        let (repo, _, lib) = nested_rules(&f);
+        let work = repo.join("src");
+        std::fs::create_dir_all(&work).unwrap();
+        let launch = |i: usize| folder_args(&f.dirs, &lib, &f.accounts[i], &work.to_string_lossy());
+        let review = f.account(1).join("skills/review/SKILL.md");
+        assert!(review.is_file());
+
+        let held = folder_scope::hold::path(&work);
+        let claude = launch(0);
+        assert_eq!(claude.hidden, ["review"]);
+        assert!(claude.plugins.is_empty(), "{:?}", given_plugins(&claude));
+        assert!(claude.receipt.iter().any(|r| r.name == "review" && r.reason.as_ref().is_some_and(|why| why.contains("could not check"))));
+        let codex = launch(1).args;
+        assert!(hides(&codex, &review), "{codex:?}");
+        assert!(codex.contains(&"plugins.repo@rm-luna.enabled=false".into()), "{codex:?}");
+
+        // Slower than the wait for the listed folders, yet within its own.
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                std::thread::sleep(folder_scope::FOLDER_SCAN_TIME + std::time::Duration::from_millis(200));
+                drop(held);
+            });
+            let claude = launch(0);
+            assert_eq!((claude.hidden.clone(), given_plugins(&claude)), (vec!["review".to_string()], vec![("repo", vec!["notes"])]));
+        });
+        let codex = launch(1).args;
+        assert!(hides(&codex, &review) && codex.contains(&"plugins.repo@rm-luna.enabled=true".into()), "{codex:?}");
+    }
+
+    #[test]
+    fn a_late_inner_folder_keeps_its_exclusions_and_gives_nothing() {
+        let f = Fixture::new("late-inner-folder");
+        let (_, web, lib) = nested_rules(&f);
+        let work = web.join("src").to_string_lossy().into_owned();
+        let launch = |i: usize| folder_args(&f.dirs, &lib, &f.accounts[i], &work);
+        let notes = codex_plugin_dir(&f.accounts[1], "repo").join("skills/notes/SKILL.md");
+        assert!(notes.is_file());
+        assert_eq!(given_plugins(&launch(0)), [("web", vec!["tidy"])]);
+
+        let _held = folder_scope::hold::path(&web);
+        let claude = launch(0);
+        assert_eq!(claude.hidden, ["review"], "the outer folder's own rule holds as ever");
+        assert!(claude.plugins.is_empty(), "{:?}", given_plugins(&claude));
+        let codex = launch(1).args;
+        assert!(hides(&codex, &notes), "{codex:?}");
+        for plugin in ["repo", "web"] {
+            assert!(codex.contains(&format!("plugins.{plugin}@rm-luna.enabled=false")), "{codex:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_folder_keeps_the_copy_that_waits_for_it() {
+        let f = Fixture::new("late-folder-copy");
+        let (repo, _, lib) = nested_rules(&f);
+        let copy = codex_plugin_dir(&f.accounts[1], "repo").join("skills/notes");
+        let mut ledger = Ledger::default();
+        f.run(&lib, &mut ledger, true);
+        let _held = folder_scope::hold::path(&repo);
+        let pass = f.run(&lib, &mut ledger, true);
+        let place = pass.places.iter().find(|p| Path::new(&p.dest) == copy).unwrap();
+        assert!(place.problem.as_ref().is_some_and(|p| p.contains("could not be checked")), "{:?}", place.problem);
+        assert!(copy.join("SKILL.md").is_file());
+    }
+
+    #[test]
+    fn a_late_guest_projects_folder_keeps_exclusions_and_gives_nothing() {
+        let f = Fixture::new("late-guest-projects");
+        let (repo, _, lib) = nested_rules(&f);
+        let launch = || folder_args_for_projects(&f.dirs, &lib, &f.accounts[0], &repo.to_string_lossy(), Role::Chat, Some(f.base.clone()));
+        assert_eq!(given_plugins(&launch()), [("repo", vec!["notes"])]);
+        let _held = folder_scope::hold::path(&f.base);
+        let late = launch();
+        assert_eq!(late.hidden, ["review"]);
+        assert!(late.plugins.is_empty());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn arbitrary_linked_worktree_under_an_alias_uses_the_projects_inner_rule() {
+        let f = Fixture::new("custom-worktree");
+        f.skill("review", "v1");
+        let (repo, mut listed) = repo_folder(&f, "project", &["review"]);
+        let wt = f.base.join("my-checkout");
+        let alias = f.base.join("checkout-alias");
+        let marker = wt.join(".git");
+        let admin = repo.join(".git/worktrees/custom-name");
+        write_file(&marker, format!("gitdir: {}\n", admin.display()).as_bytes()).unwrap();
+        write_file(&admin.join("gitdir"), format!("{}\n", alias.join(".git").display()).as_bytes()).unwrap();
+        write_file(&admin.join("commondir"), b"../..\n").unwrap();
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        link_dir(&alias, &wt);
+        listed.slug = "main-project".into();
+        let nested = LibraryFolder {
+            path: repo.join("src").to_string_lossy().into_owned(),
+            skills: BTreeMap::from([("review".into(), vec![])]),
+            ..Default::default()
+        };
+        let lib = LibrarySettings { folders: vec![listed, nested], ..Default::default() };
+        let launch = |p: &Path| folder_args(&f.dirs, &lib, &f.accounts[0], &p.to_string_lossy());
+        assert_eq!(launch(&alias).plugins.len(), 1);
+        assert!(launch(&alias.join("src")).plugins.is_empty());
+        unlink_dir(&alias);
     }
 
     #[test]
@@ -606,7 +899,7 @@ mod tests {
         };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         assert!(f.account(0).join("skills/review/SKILL.md").is_file());
         assert!(!f.dirs.folders().exists(), "Claude Code's are a plugin made for each session");
         let plugin = f.account(1).join("plugins/cache/rm-luna/asuri-app/local");
@@ -622,7 +915,7 @@ mod tests {
         lib.skills.clear();
         lib.folders[0].skills = BTreeMap::from([("review".into(), reach(&["claude/work"]))]);
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         assert!(!f.account(0).join("skills/review").exists());
         assert!(!f.account(1).join("plugins/cache/rm-luna").exists(), "a plugin with nothing in it goes, manifest and all");
     }
@@ -688,7 +981,7 @@ mod tests {
         let lib = LibrarySettings { folders: vec![folder], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let codex = codex_plugin_dir(&f.accounts[1], "repo").join("skills").join("review");
         let codex_note = ledger.written.get(&*codex.to_string_lossy()).cloned().expect("Codex's copy, noted");
 
@@ -707,7 +1000,7 @@ mod tests {
         std::fs::create_dir_all(f.dirs.folders().join("old-folder/work/.claude/skills")).unwrap();
 
         let p = f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         prune_folder_dirs(&f.dirs);
         assert!(!work.exists() && !changed.exists() && !gone.exists(), "Luna's copies are taken out");
         let mut removed = p.removed.clone();
@@ -839,7 +1132,7 @@ mod tests {
             let lib = LibrarySettings { folders: vec![folder], ..Default::default() };
             let mut ledger = Ledger::default();
             f.run(&lib, &mut ledger, true);
-            codex_manifests(&lib, &f.accounts, &mut ledger);
+            codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
             let plugin = codex_plugin_dir(&f.accounts[1], "repo");
             let manifest = plugin.join(".codex-plugin").join("plugin.json");
             assert!(manifest.is_file() && ledger.manifests.contains(&*manifest.to_string_lossy()), "{tag}: noted as Luna's");
@@ -851,12 +1144,12 @@ mod tests {
             std::fs::rename(&link, &elsewhere).unwrap();
             link_dir(&link, &elsewhere);
             std::fs::write(&manifest, "theirs").unwrap();
-            codex_manifests(&lib, &f.accounts, &mut ledger);
+            codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
             assert_eq!(std::fs::read_to_string(&manifest).unwrap(), "theirs", "{tag}: not written through the link");
 
             let none = LibrarySettings::default();
             f.run(&none, &mut ledger, true);
-            codex_manifests(&none, &f.accounts, &mut ledger);
+            codex_manifests(&f.dirs, &none, &f.accounts, &mut ledger);
             assert_eq!(std::fs::read_to_string(&manifest).unwrap(), "theirs", "{tag}: nor taken out through it");
             assert!(ledger.manifests.contains(&*manifest.to_string_lossy()), "{tag}: still noted, for a later pass");
             unlink_dir(&link);
@@ -871,7 +1164,7 @@ mod tests {
         let lib = LibrarySettings { folders: vec![folder], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let repo_s = repo.to_string_lossy().into_owned();
 
         // In it, in a folder inside it, and in a worktree Claude Code made of
@@ -891,6 +1184,10 @@ mod tests {
         let codex = ["-c".to_string(), "plugins.repo@rm-luna.enabled=true".to_string()];
         assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[1], &repo_s).args, codex);
         assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[1], &wt.to_string_lossy()).args, codex);
+        // And in a submodule of that worktree, whose own .git leads elsewhere.
+        let sub = wt.join("sub");
+        write_file(&sub.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/repo/modules/sub").display()).as_bytes()).unwrap();
+        assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[1], &sub.to_string_lossy()).args, codex);
         #[cfg(windows)]
         if let Some(short) = crate::checkout::short_alias(&f.base) {
             let short = short.join(repo.file_name().unwrap());
@@ -909,7 +1206,7 @@ mod tests {
             unlink_dir(&alias);
         }
         f.run(&empty, &mut ledger, true);
-        codex_manifests(&empty, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &empty, &f.accounts, &mut ledger);
         assert!(folder_args(&f.dirs, &empty, &f.accounts[1], &repo_s).args.is_empty(), "no plugin, nothing to turn on");
 
         let elsewhere = f.base.join("elsewhere").to_string_lossy().into_owned();
@@ -930,17 +1227,36 @@ mod tests {
         f.run(&lib, &mut ledger, true);
         let theirs = codex_plugin_dir(&f.accounts[1], "theirs").join(".codex-plugin").join("plugin.json");
         write_file(&theirs, b"{}").unwrap();
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let ours = codex_plugin_dir(&f.accounts[1], "repo").join(".codex-plugin").join("plugin.json");
         assert!(ours.is_file() && ledger.manifests.contains(&*ours.to_string_lossy()));
         assert!(theirs.is_file());
 
         let none = LibrarySettings::default();
         f.run(&none, &mut ledger, true);
-        codex_manifests(&none, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &none, &f.accounts, &mut ledger);
         assert!(!ours.exists(), "Luna's, taken out");
         assert!(ledger.manifests.is_empty());
         assert_eq!(std::fs::read(&theirs).unwrap(), b"{}", "someone else's stays");
+    }
+
+    #[test]
+    fn replaced_manifest_is_backed_up_and_kept() {
+        let f = Fixture::new("manifest-replaced");
+        f.skill("review", "v1");
+        let (_, folder) = repo_folder(&f, "repo", &["review"]);
+        let lib = LibrarySettings { folders: vec![folder], ..Default::default() };
+        let mut ledger = Ledger::default();
+        f.run(&lib, &mut ledger, true);
+        let manifest = codex_plugin_dir(&f.accounts[1], "repo").join(".codex-plugin/plugin.json");
+        std::fs::write(&manifest, b"person's replacement").unwrap();
+        let none = LibrarySettings::default();
+        f.run(&none, &mut ledger, true);
+        assert!(codex_manifests(&f.dirs, &none, &f.accounts, &mut ledger).is_empty());
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"person's replacement");
+        assert!(ledger.manifests.is_empty());
+        assert!(std::fs::read_dir(f.dirs.backups()).unwrap().next().is_some());
+        assert!(codex_manifests(&f.dirs, &none, &f.accounts, &mut ledger).is_empty());
     }
 
     #[test]
@@ -965,7 +1281,7 @@ mod tests {
         };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         assert!(f.account(0).join("skills/review/SKILL.md").is_file(), "the account's copy stays where it is");
         assert!(!f.dirs.folders().join("work").exists(), "Claude Code's folder skills are a plugin made for each session");
 
@@ -1049,7 +1365,7 @@ mod tests {
         };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         assert!(f.account(0).join("skills/review/SKILL.md").is_file());
         assert!(!f.account(2).join("skills/review").exists());
         assert!(f.account(1).join("plugins/cache/rm-luna/app/local/skills/review/SKILL.md").is_file());
@@ -1111,7 +1427,7 @@ mod tests {
         let mut lib = LibrarySettings { folders: vec![outer, inner], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         assert!(!f.account(1).join("plugins/cache/rm-luna/web").exists());
         let web = repo.join("web").to_string_lossy().into_owned();
         assert_eq!(folder_args(&f.dirs, &lib, &f.accounts[1], &web).args, ["-c", "plugins.repo@rm-luna.enabled=true"]);

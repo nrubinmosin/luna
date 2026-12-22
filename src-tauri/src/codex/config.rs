@@ -108,6 +108,56 @@ fn loaded_layers(account_path: &str, folder: &str, trust_key: Option<&str>) -> R
     Ok(files)
 }
 
+/// Check every layer the session could read, including a project the user
+/// may trust at the prompt. Luna does not pass a Codex config profile.
+pub(crate) fn alt_z_undo(account: &str, folder: &str, trust_key: Option<&str>) -> bool {
+    let Ok(layers) = loaded_layers(account, folder, trust_key) else { return false };
+    layers.into_iter().map(|(path, _)| path).chain(managed_layers()).all(|file| read(&file).is_ok_and(|doc| keeps_alt_z_undo(&doc)))
+}
+
+fn keeps_alt_z_undo(doc: &DocumentMut) -> bool {
+    if doc.get("profile").is_some() {
+        return false;
+    }
+    let Some(tui) = doc.get("tui") else { return true };
+    let Some(tui) = tui.as_table_like() else { return false };
+    let Some(keymap) = tui.get("keymap") else { return true };
+    let Some(contexts) = keymap.as_table_like() else { return false };
+    contexts.iter().all(|(context, actions)| {
+        actions.as_table_like().is_some_and(|actions| {
+            actions.iter().all(|(action, binding)| {
+                let is_undo = context == "composer" && action == "undo";
+                let keeps = |binding: &str| {
+                    if is_undo {
+                        is_alt_z(binding)
+                    } else {
+                        !binding.split_whitespace().any(is_alt_z)
+                    }
+                };
+                if let Some(binding) = binding.as_str() {
+                    keeps(binding)
+                } else if let Some(bindings) = binding.as_array() {
+                    if is_undo {
+                        bindings.iter().any(|b| b.as_str().is_some_and(keeps)) && bindings.iter().all(|b| b.as_str().is_some())
+                    } else {
+                        bindings.iter().all(|b| b.as_str().is_some_and(keeps))
+                    }
+                } else {
+                    false
+                }
+            })
+        })
+    })
+}
+
+fn is_alt_z(key: &str) -> bool {
+    // Codex normalizes the stroke before assigning it (tui_keymap.rs).
+    let mut parts = key.trim().split('-').filter(|part| !part.is_empty());
+    parts.next().is_some_and(|m| m.eq_ignore_ascii_case("alt") || m.eq_ignore_ascii_case("option"))
+        && parts.next().is_some_and(|k| k.eq_ignore_ascii_case("z"))
+        && parts.next().is_none()
+}
+
 /// What Codex's config stack sets of auto-compaction for a session
 /// (codex/compact.rs), each key the highest layer's that sets it.
 #[derive(Debug, Default, PartialEq)]
@@ -334,7 +384,7 @@ pub(super) fn approval_is_unmanaged(account: &str, folder: &str) -> bool {
     let uses_file_credentials = config_files
         .map(|f| read(&f))
         .all(|doc| doc.is_ok_and(|doc| doc.get("cli_auth_credentials_store").is_none_or(|v| v.as_str() == Some("file"))));
-    uses_file_credentials && cloud_approval_is_absent(Path::new(account))
+    uses_file_credentials && cloud_config_is_absent(Path::new(account))
 }
 
 pub(super) fn requirements_clear() -> bool {
@@ -356,7 +406,41 @@ fn approval_layers_clear(files: impl IntoIterator<Item = PathBuf>) -> bool {
     })
 }
 
-pub(super) fn cloud_approval_is_absent(account: &Path) -> bool {
+pub(super) fn sandbox_requirement() -> Option<super::environment::Sandbox> {
+    use super::environment::Sandbox;
+
+    #[cfg(test)]
+    if EMPTY_MACHINE_LAYERS.get() {
+        return None;
+    }
+    let Some(doc) = system_requirements().and_then(|file| read(&file).ok()) else { return Some(Sandbox::Unknown) };
+    sandbox_requirement_in(&doc)
+}
+
+fn sandbox_requirement_in(doc: &DocumentMut) -> Option<super::environment::Sandbox> {
+    use super::environment::Sandbox;
+
+    if doc.is_empty() {
+        return None;
+    }
+    let restricted_to = |key: &str, modes: &[&str]| {
+        doc.get(key)
+            .and_then(toml_edit::Item::as_array)
+            .is_some_and(|values| !values.is_empty() && values.iter().all(|v| v.as_str().is_some_and(|s| modes.contains(&s))))
+    };
+    Some(
+        if doc.len() == 1
+            && (restricted_to("allowed_sandbox_modes", &["read-only", "workspace-write"])
+                || restricted_to("allowed_permission_profiles", &[":read-only", ":workspace"]))
+        {
+            Sandbox::Sandboxed
+        } else {
+            Sandbox::Unknown
+        },
+    )
+}
+
+pub(super) fn cloud_config_is_absent(account: &Path) -> bool {
     let read = |name| crate::boundary::read_settings_file(&account.join(name), crate::boundary::SETTINGS_MAX);
     if !matches!(read("cloud-config-bundle-cache.json"), Ok(None)) {
         return false;
@@ -500,6 +584,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_undo_recognizes_normalized_alt_z_in_undo_and_conflicting_bindings() {
+        let allowed = |action: &str, binding: &str| {
+            let doc = format!("[tui.keymap.composer]\n{action} = '{binding}'\n").parse().unwrap();
+            keeps_alt_z_undo(&doc)
+        };
+        for key in ["alt-z", "option-z", "ALT-Z", "OpTiOn-Z", " --option--Z-- "] {
+            assert!(allowed("undo", key), "{key}");
+            assert!(!allowed("submit", key), "{key}");
+            assert!(!allowed("submit", &format!("ctrl-x\u{a0}{key}")), "{key} in a chord");
+        }
+        for key in ["opt-z", "meta-z", "shift-alt-z", "alt-alt-z"] {
+            assert!(!allowed("undo", key), "{key}");
+        }
+    }
+
+    #[test]
+    fn codex_undo_checks_account_project_and_managed_layers() {
+        use_empty_machine_layers_for_test();
+        let project = crate::golden::project();
+        let root = Path::new(&project);
+        let account = root.join("account");
+        let project_config = root.join(".codex/config.toml");
+        let managed = root.join("managed.toml");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        managed_at(Some(managed.clone()));
+        let allowed = || alt_z_undo(account.to_str().unwrap(), &project, None);
+        assert!(allowed());
+
+        for file in [account.join("config.toml"), project_config, managed] {
+            for (text, expected) in [
+                ("[tui.keymap.composer]\nsubmit = 'ctrl-enter'\n", true),
+                ("[tui.keymap.composer]\nundo = ['f7', 'alt-z']\n", true),
+                ("[tui.keymap.composer]\nundo = 'f7'\n", false),
+                ("[tui.keymap.composer]\nundo = []\n", false),
+                ("[tui.keymap.composer]\nsubmit = 'alt-z'\n", false),
+                ("[tui.keymap.global]\nleader = 'alt-z'\n", false),
+                ("[tui.keymap.chat]\ninterrupt_turn = ['ctrl-x alt-z']\n", false),
+                ("tui.keymap = 'unknown'\n", false),
+                ("profile = 'work'\n", false),
+                ("[broken", false),
+            ] {
+                std::fs::write(&file, text).unwrap();
+                assert_eq!(allowed(), expected, "{}: {text}", file.display());
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+        managed_at(None);
+    }
+
+    #[test]
     fn the_delegate_auto_compaction_limit_sits_between_project_and_managed_config() {
         let project = crate::golden::project();
         let folder = Path::new(&project);
@@ -533,10 +668,27 @@ mod tests {
             std::fs::write(&requirements, body).unwrap();
             assert_eq!(approval_layers_clear([requirements.clone()]), clear, "{body}");
         }
-        assert!(cloud_approval_is_absent(&root));
+        assert!(cloud_config_is_absent(&root));
         std::fs::write(root.join("cloud-config-bundle-cache.json"), "{}").unwrap();
-        assert!(!cloud_approval_is_absent(&root));
+        assert!(!cloud_config_is_absent(&root));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_clear_sandbox_requirement_overrides_the_configured_result() {
+        use super::super::environment::Sandbox;
+
+        for (body, expected) in [
+            ("", None),
+            ("allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]", Some(Sandbox::Sandboxed)),
+            ("allowed_permission_profiles = [\":workspace\"]", Some(Sandbox::Sandboxed)),
+            ("allowed_sandbox_modes = [\"read-only\", \"danger-full-access\"]", Some(Sandbox::Unknown)),
+            ("allowed_permission_profiles = [\"custom\"]", Some(Sandbox::Unknown)),
+            ("allowed_sandbox_modes = []", Some(Sandbox::Unknown)),
+            ("allowed_sandbox_modes = [\"read-only\"]\nother = true", Some(Sandbox::Unknown)),
+        ] {
+            assert_eq!(sandbox_requirement_in(&body.parse().unwrap()), expected, "{body}");
+        }
     }
 
     /// A repository's root as Codex 0.169.0 knows one: a `.git` folder with

@@ -41,13 +41,23 @@ use serde_json::Value;
 pub mod cmd {
     pub const LIBRARY_INBOX: &str = "library_inbox";
     pub const LIBRARY_REVIEW: &str = "library_review";
+    /// The rows waiting in Review, for the status bar: `{"pending": n}`.
+    pub const LIBRARY_PENDING: &str = "library_pending";
+    /// With no arguments, the Accept all plan; with its `token` and the `ids`
+    /// shown, accepts them together.
+    pub const LIBRARY_BATCH: &str = "library_batch";
     pub const LIBRARY_OVERVIEW: &str = "library_overview";
+    pub const LIBRARY_FOLDER_OVERVIEW: &str = "library_folder_overview";
+    pub const LIBRARY_MOVE_FOLDER_RULES: &str = "library_move_folder_rules";
     pub const LIBRARY_SYNC: &str = "library_sync";
     pub const LIBRARY_SET_SOURCE: &str = "library_set_source";
+    pub const LIBRARY_CHOOSE_INSTRUCTIONS: &str = "library_choose_instructions";
     pub const LIBRARY_SET_INSTRUCTIONS: &str = "library_set_instructions";
     pub const LIBRARY_SET_ACCOUNTS: &str = "library_set_accounts";
     pub const LIBRARY_SET_AUDIENCE: &str = "library_set_audience";
+    pub const LIBRARY_SET_RUNS_ON: &str = "library_set_runs_on";
     pub const LIBRARY_SET_FOLDER: &str = "library_set_folder";
+    pub const LIBRARY_WIDEN_FOLDER: &str = "library_widen_folder";
     pub const LIBRARY_SET_FOLDER_SKILL: &str = "library_set_folder_skill";
     pub const LIBRARY_READ: &str = "library_read";
     /// `{ entry, text, root, rootId, revision, force }`: `Written`, a save bound to
@@ -114,6 +124,13 @@ pub mod cmd {
     pub const CHECK_ACCOUNT_CONFIG: &str = "check_account_config";
     pub const FORMAT_ACCOUNT_CONFIG: &str = "format_account_config";
     pub const WRITE_ACCOUNT_CONFIG_CHECKED: &str = "write_account_config_checked";
+    pub const ACCOUNT_HOOKS: &str = "account_hooks";
+    /// The account's identity with `{ file, revision, change }`
+    /// (account_hooks.rs `Change`): what it would do to other hooks.
+    pub const ACCOUNT_HOOK_EFFECTS: &str = "account_hook_effects";
+    /// The same with the `effects` the person was told of: written as Edit
+    /// settings saves.
+    pub const CHANGE_ACCOUNT_HOOK: &str = "change_account_hook";
     pub const ACCOUNT_CONFIG_DRAFT: &str = "account_config_draft";
     pub const REVIEW_ACCOUNT_CONFIG_DRAFT: &str = "review_account_config_draft";
     pub const DISCARD_ACCOUNT_CONFIG_DRAFT: &str = "discard_account_config_draft";
@@ -142,7 +159,8 @@ pub mod cmd {
     pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
     pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
-    pub const ENVIRONMENT_UPDATE_PROGRESS: &str = "environment_update_progress";
+    pub const ENVIRONMENT_WORK: &str = "environment_work";
+    pub const ENVIRONMENT_CANCEL_CREATE: &str = "environment_cancel_create";
     pub const ENVIRONMENT_HOST_READ: &str = "environment_host_read";
     pub const ENVIRONMENT_REVOKE_NETWORK: &str = "environment_revoke_network";
 
@@ -157,17 +175,25 @@ pub mod cmd {
         ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,
-        ENVIRONMENT_UPDATE_PROGRESS,
+        ENVIRONMENT_WORK,
+        ENVIRONMENT_CANCEL_CREATE,
         ENVIRONMENT_HOST_READ,
         LIBRARY_INBOX,
         LIBRARY_REVIEW,
+        LIBRARY_PENDING,
+        LIBRARY_BATCH,
         LIBRARY_OVERVIEW,
+        LIBRARY_FOLDER_OVERVIEW,
+        LIBRARY_MOVE_FOLDER_RULES,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
+        LIBRARY_CHOOSE_INSTRUCTIONS,
         LIBRARY_SET_INSTRUCTIONS,
         LIBRARY_SET_ACCOUNTS,
         LIBRARY_SET_AUDIENCE,
+        LIBRARY_SET_RUNS_ON,
         LIBRARY_SET_FOLDER,
+        LIBRARY_WIDEN_FOLDER,
         LIBRARY_SET_FOLDER_SKILL,
         LIBRARY_READ,
         LIBRARY_WRITE_CHECKED,
@@ -211,6 +237,9 @@ pub mod cmd {
         CHECK_ACCOUNT_CONFIG,
         FORMAT_ACCOUNT_CONFIG,
         WRITE_ACCOUNT_CONFIG_CHECKED,
+        ACCOUNT_HOOKS,
+        ACCOUNT_HOOK_EFFECTS,
+        CHANGE_ACCOUNT_HOOK,
         ACCOUNT_CONFIG_DRAFT,
         REVIEW_ACCOUNT_CONFIG_DRAFT,
         DISCARD_ACCOUNT_CONFIG_DRAFT,
@@ -284,13 +313,12 @@ pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut Ap
 pub struct Prefs {
     /// Desktop notifications play the system's sound.
     pub sound: bool,
-    pub frosted_title_bar: bool,
     pub editor: String,
     pub new_chat: NewChatStart,
     /// Where NVIDIA's driver takes no profile of Luna's for its exe, as
     /// another profile holds its name, the window asks whether to turn
     /// G-SYNC off there (`desktop::event::GSYNC_OFFER`): its Don't ask again
-    /// turns this off, Settings back on.
+    /// turns this off. Settings can still turn G-SYNC off.
     pub gsync_ask: bool,
 }
 
@@ -304,7 +332,7 @@ pub struct NewChatStart {
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { sound: true, frosted_title_bar: false, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
+        Prefs { sound: true, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
     }
 }
 
@@ -583,6 +611,12 @@ pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     }
 }
 
+pub(crate) fn settings_open(cx: &App) -> bool {
+    cx.try_global::<Layer>()
+        .and_then(|layer| layer.0.upgrade())
+        .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Settings(_))))
+}
+
 pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.properties_for(models, id, window, cx));
@@ -607,7 +641,39 @@ pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window
     }
 }
 
-pub(crate) fn incoming(request: Option<&str>, cx: &mut App) {
+/// Library, open on Review: the status bar's Review button and a click on
+/// Review's desktop notice. A panel in the way goes only as Esc would take
+/// it (a sign-in running, text not saved, asks first).
+pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            let go = match &l.open {
+                None | Some(Open::Library(_) | Open::Properties(_)) => true,
+                Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+                Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
+            };
+            if !go {
+                return;
+            }
+            l.open(Panel::Library, window, cx);
+            if let Some(Open::Library(v)) = &l.open {
+                v.update(cx, |v, cx| v.show_incoming(cx));
+            }
+        });
+    }
+}
+
+/// Whether Library is up on Review.
+pub(crate) fn review_open(cx: &App) -> bool {
+    cx.try_global::<Layer>()
+        .and_then(|l| l.0.upgrade())
+        .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Library(v)) if v.read(cx).review_is_open()))
+}
+
+pub(crate) fn incoming(request: Option<&str>, pending: Option<usize>, cx: &mut App) {
+    if let Some(pending) = pending {
+        crate::library::signal::set(pending, cx);
+    }
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| {
             l.library_request = request.map(str::to_owned);
@@ -708,7 +774,9 @@ pub(crate) fn describe(cx: &App) -> String {
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
 /// (the library's folder), `sync`, `menu <id>` (the library's or the
-/// accounts' drop-down open), `library-overview`, `library-problems`, `compare <system text>`,
+/// accounts' drop-down open), `library-overview`, `library-problems`,
+/// `library-runs-on` (as the entry picked's link from Placement does),
+/// `library-preview-place <name>|pc`, `library-placement-end`, `compare <system text>`,
 /// `page <key>`, `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
@@ -811,7 +879,16 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.update(cx, |v, cx| v.show_incoming(cx));
             true
         }
+        ("library-guest-place", Some(Open::Library(v))) => {
+            let (name, path) = rest.split_once(' ').map_or((rest, None), |(name, path)| (name, Some(path)));
+            v.update(cx, |v, cx| v.drive_guest_place(name, path, window, cx))
+        }
+        ("library-runs-on", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_runs_on(window, cx)),
+        ("library-placement-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_placement_end(cx)),
+        ("library-preview-place", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_preview_place(rest, cx)),
         ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
+        ("library-accept-all", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept_all(rest == "open", cx)),
+        ("library-saved", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_saved(cx)),
         ("library-overview" | "library-problems", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
             true
@@ -849,12 +926,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 v.clone().update(cx, |v, cx| v.set_prefs(|p| p.sound = on, cx));
                 true
             }
-            Some(("gsync-ask", on)) => {
-                let on = on == "on";
-                v.clone().update(cx, |v, cx| v.set_prefs(|p| p.gsync_ask = on, cx));
-                true
-            }
-            Some(("frosted-title-bar", value @ ("on" | "off"))) => v.clone().update(cx, |v, cx| v.set_frosted_title_bar(value == "on", cx)),
             Some(("copy-on-select", value)) if crate::settings::COPY_ON_SELECT.iter().any(|(k, _)| *k == value) => {
                 v.clone().update(cx, |v, cx| v.set_copy_on_select(value, cx));
                 true
@@ -911,6 +982,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("config", Some(Open::Accounts(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
+        }
+        ("hooks", Some(Open::Accounts(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.clone().update(cx, |v, cx| v.hooks_drive(action, text, window, cx))
         }
         ("accounts-target", Some(Open::Accounts(v))) => {
             v.update(cx, |v, cx| v.pick_target(rest, window, cx));

@@ -39,24 +39,58 @@ How a session is started, what it is started with, and how its terminal is run.
 | `pty/probe.rs` | `ActivityProbe::working_dir()`, `sessions_meta` (every chat's look, one call a tick) by provider, tails, sweep of hook and MCP files |
 | `stamped.rs` | what is read off a file, kept while its length and change time stand (`ByStamp`) |
 | `claude/launch.rs` | Claude Code's arguments and environment (`chat_args`), the settings file's hooks and `tui`, the helper's settings (`HelperSettings`; the helper's command itself is built in `background/command.rs` `command_and_open`) |
-| `codex/launch.rs` | Codex's arguments and environment, approval and sandbox overrides, `read-only-net`, `TUI_NOTIFICATIONS`, `copy_on_select_override`, Luna's MCP server |
+| `codex/launch.rs` | Codex's arguments and environment, approval, reviewer and sandbox overrides, the profile for `read-only` with its network, `TUI_NOTIFICATIONS`, `copy_on_select_override`, Luna's MCP server |
 | `applied.rs` | the items Luna may apply, each with its class and why |
+| `editor.rs` | the editor of Settings as a program: for Open in editor, and as `VISUAL` for a chat's Ctrl+G |
 | `golden.rs` | placeholders that make launch golden tests stable |
 
 ## Command lines
 
-The defaults readers fill the dialog from the files. A permission mode left
-at its default is resolved at the first successful launch. The start
-response carries the selected mode and its source for the window to save.
-Later launches reuse the saved choice. Luna leaves an unresolved CLI-owned
-mode to the CLI and supplies its own choice when no mode is configured;
-where a choice is left to the CLI (no effort level, no model known, a mode
-its config sets) no flag goes ([providers](providers.md#defaults)).
+A chat's model, effort and modes go as flags only where the person picked them
+for that chat, at every start and resume alike. The window sends an empty
+value for the rest, and no flag goes: the CLI goes by its own files, and on a
+resume by the modes it saved ([providers](providers.md#defaults)).
+
+**The editor for Ctrl+G.** Both CLIs open the prompt in the editor `VISUAL`
+names. The window sends the one of Settings with a chat's start on This PC
+(`editor`, none to an environment), and the core gives it as `VISUAL` where
+neither that nor `EDITOR` is in its environment or in the `env` of a Claude
+Code settings file, or where one of those files will not read and may name
+one (`editor.rs` `for_chat`): the program by its full path, as
+Open in editor finds it, so that neither CLI looks for it in the project. Helpers
+and sign-ins get none. `EDITOR` is never set: git reads it, but not `VISUAL`, in a
+terminal that says it is `dumb`, as the shell of a Codex agent does, and a `git
+commit` without a message would wait there for a window nobody told the agent
+of. In a Claude Code agent's shell `GIT_EDITOR` is `true`. Another program that
+reads `VISUAL` by itself would open the editor from either shell.
+
+While the editor is open, a message typed in would be lost (Codex) or sent with
+the prompt (Claude Code). So a chat whose prompt is in the editor counts as
+holding a draft (`pty/control.rs` `has_draft_at`). Three things say it is:
+
+- Bracketed paste went off after it had been on (`pty/screen.rs`
+  `Modes::away`). Both CLIs turn it off for as long as the editor has the
+  prompt, whatever key opened it.
+- The CLI's own line (`editor_open`), taken only where the CLI draws it: for
+  Claude Code between the composer's two rules, for Codex in bold under the
+  composer. The same words in a reply hold nothing.
+- The key itself, until the screen has answered it (`Session::editing`,
+  `opens_editor`): Ctrl+G, and for Claude Code Ctrl+E right after Ctrl+X. A
+  key in a paste or a terminal's report is none. If the CLI has not let go of
+  the terminal `EDITOR_SETTLE_MS` (10 s) later, the key opened nothing and its
+  hold is over, also where a dialog covers the prompt.
+
+Meanwhile Luna presses no Ctrl+S either, to type around a draft that a slow
+Claude Code still shows (`agents/delivery.rs` `stash_and_type`).
+
+Once the editor has had the prompt, the hold ends when the composer is back, which is read as a message is about
+to be typed in, so it needs nobody to focus the pane. The text that comes back
+is a draft like any other.
 
 **Claude Code:**
 
 ```
-claude --model <alias|id> --effort <a level of the model's, or ultracode>
+claude [--model <id|alias>] [--effort <a level of the model's, or ultracode>]
        [--permission-mode <mode>] [--resume <uuid>] [--worktree[=<name>]]
        --settings <data>/hooks/<chat>.json [--agent <name>] [--mcp-config …]
        [--append-system-prompt-file <data>/hooks/<chat>/CLAUDE.md]
@@ -102,8 +136,9 @@ passed only when the transcript exists; otherwise the chat starts afresh.
 **Codex:**
 
 ```
-codex [resume <uuid>] -C <cwd> --no-daemon [--worktree] --model <m>
-      -c model_reasoning_effort="<e>" -a <on-request|never> -s <sandbox> [-c …]
+codex [resume <uuid>] -C <cwd> --no-daemon [--worktree] [--model <m>]
+      [-c model_reasoning_effort="<e>"] [-a <on-request|never>]
+      [-c approvals_reviewer="<user|auto_review>"] [-s <sandbox>] [-c …]
       -c check_for_update_on_startup=false -c tui.notifications=false
       [-c tui.copy_on_select="never"|"always"] -c tui.terminal_title=["thread-id"]
 ```
@@ -124,8 +159,7 @@ available. The same resolved key goes to Codex and to Luna's config readers.
 The core uses its saved copy for the launch's compaction estimate. Codex consults the account's trust when there
 is no Luna grant.
 `never` + `danger-full-access` becomes
-`--dangerously-bypass-approvals-and-sandbox`; `auto-review` is
-`--approve-for-me` in place of `-a`/`-s`, in `workspace-write`.
+`--dangerously-bypass-approvals-and-sandbox`.
 `--no-daemon` keeps the session in this process and pty rather than in Codex's
 shared server (which the `-c` overrides rule out anyway). Codex refuses
 `--worktree` on resume, so a worktree chat resumes as `resume <uuid> -C
@@ -250,7 +284,7 @@ The goldens run the real start, not the builders alone.
   becomes `<sandbox-path>` only if it is this process's minus the Store's app
   aliases; the `GIT_CONFIG_*` TLS entries (Windows) become one
   `<git-ssl-backend>` only if they are exactly this process's plus the backend;
-  a `read-only-net` profile's random name becomes `<profile>`. What was applied
+  the random name of Luna's profile becomes `<profile>`. What was applied
   is checked to hold neither the session's token nor a hub URL
   (`Redact::applied`), and to name every flag and its value, every `-c` key,
   every variable set and the cwd of the process as it runs

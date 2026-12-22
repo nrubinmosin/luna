@@ -39,13 +39,22 @@ fn within(value: &Value, nodes: &mut usize) -> bool {
     }
 }
 
+/// How many JSON values an event may be made of.
+const EVENT_NODES: usize = 2048;
+
+/// Whether `valid_event` takes a payload of this many parts: a core asks
+/// before it sends one that has to arrive.
+pub fn event_fits(value: &Value) -> bool {
+    within(value, &mut { EVENT_NODES })
+}
+
 pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
     if name == event::PTY_OUTPUT {
         return Output::deserialize(value).is_ok_and(|o| {
             id(o.id) && !o.data.is_empty() && o.data.len() <= max_output && o.offset.checked_add(o.data.len() as u64).is_some()
         });
     }
-    if !within(value, &mut 2048) {
+    if !event_fits(value) {
         return false;
     }
     match name {
@@ -54,6 +63,7 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
         event::HELPERS => typed::<Vec<crate::dialogs::rows::Helper>>(value),
         event::PTY_REMOVING => typed::<Vec<workspace::Removing>>(value),
         event::DOCKER_GUARD_ASK => crate::dialogs::valid_docker_ask(value),
+        event::HELPER_APPROVAL => crate::dialogs::approval::valid_wire(value),
         panels::event::CLI_STATUS => settings::CliStatus::deserialize(value).is_ok_and(|v| v.provider.is_some() && v.path.len() <= 4096),
         panels::event::CLI_CANARY => {
             #[derive(Deserialize)]
@@ -81,6 +91,27 @@ pub fn valid_reply(name: &str, value: &Value) -> bool {
 
 pub fn has_reply_shape(name: &str) -> bool {
     reply_shape(name, &Value::Null).is_some()
+}
+
+fn library_folders_valid(o: &crate::library::Overview) -> bool {
+    use crate::guest_folders::absolute;
+    o.selected_folder.as_ref().is_none_or(|path| o.folders.iter().any(|f| &f.path == path))
+        && o.folders.iter().all(|f| {
+            absolute(&f.path)
+            && f.parents.iter().all(|p| absolute(p) && p != &f.path)
+            && f.scope_parent
+                .as_deref()
+                .is_none_or(|p| absolute(p) && f.path.trim_end_matches('/').rsplit_once('/').is_some_and(|(parent, _)| p == parent))
+            && f.repositories.len() <= 2
+            // A Linux filename can have 255 bytes before lossy UTF-8 conversion.
+            && f.repositories.iter().all(|name| !name.is_empty() && name.len() <= 255 * 3 && !name.contains('/'))
+            && f.more_repositories <= 256
+        })
+}
+
+fn library_folder_overview(value: &Value) -> bool {
+    ["folders", "skills", "accounts"].into_iter().all(|field| value.get(field).is_some_and(Value::is_array))
+        && crate::library::Overview::deserialize(value).is_ok_and(|o| library_folders_valid(&o))
 }
 
 pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
@@ -140,6 +171,12 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "list_accounts" => typed::<Vec<workspace::Account>>(value),
         "folder_children" => typed::<crate::guest_folders::Page>(value),
         "project_folder_create" => value.is_null(),
+        "library_folder_overview" | "library_set_folder" | "library_set_folder_skill" => library_folder_overview(value),
+        "library_move_folder_rules" => value.is_null(),
+        "library_widen_folder" => crate::library::Widened::deserialize(value).is_ok_and(|w| {
+            crate::guest_folders::absolute(&w.selected_path)
+                && value.get("overview").is_some_and(|o| if o.is_null() { w.layout_error.is_some() } else { library_folder_overview(o) })
+        }),
         "cli_status" => typed::<Option<settings::CliStatus>>(value),
         "cli_versions" => typed::<Option<settings::CliVersions>>(value),
         "orphan_sessions" => typed::<Vec<crate::status::dto::Orphan>>(value),
@@ -154,7 +191,9 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         }
         "read_account_config" => typed::<accounts::editor::File>(value),
         "check_account_config" => typed::<Option<accounts::editor::Problem>>(value),
-        "save_account_config" => typed::<accounts::editor::Written>(value),
+        "save_account_config" | "change_account_hook" => typed::<accounts::editor::Written>(value),
+        "account_hooks" => crate::account_hooks::valid_listing(value),
+        "account_hook_effects" => crate::account_hooks::valid_outlook(value),
         "format_account_config" => value.is_string(),
         "account_limits" => typed::<Option<crate::status::dto::ClaudeLimits>>(value),
         "codex_limits" => typed::<Option<crate::status::dto::CodexLimits>>(value),
@@ -211,6 +250,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         | "delete_account_checked"
         | "claude_trust_folder"
         | "docker_guard_answer"
+        | "helper_approval_answer"
         | "cli_update_now" => value.is_null(),
         _ => return None,
     })
@@ -282,6 +322,30 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_hook_listing_stays_within_its_bounds() {
+        use crate::account_hooks::{MAX_EFFECTS, MAX_HOOKS, MAX_TEXT};
+        use serde_json::json;
+        let hook = |runs: String| {
+            json!({"at":{"event":"Stop","group":0,"handler":0},"matcher":null,"kind":"command","runs":runs,"timeout":null,
+                "fields":[],"editable":true,"removable":true,"missing":null,"review":null})
+        };
+        let listing = |hooks: Vec<Value>| json!([{"file":"settings.json","revision":"r","hooks":hooks,"error":null,"cut":false,"off":false,"willOverwriteOnSync":false}]);
+        assert!(valid_reply("account_hooks", &listing(vec![hook("true".into())])));
+        assert!(!valid_reply("account_hooks", &listing(vec![hook("x".repeat((MAX_TEXT + 1) * 4 + 1))])));
+        assert!(!valid_reply("account_hooks", &listing(vec![hook("true".into()); MAX_HOOKS + 1])));
+        assert!(!valid_reply("account_hooks", &json!({"hooks":[]})));
+        let outlook = |n: usize| {
+            let hook = json!({"event":"Stop","runs":"a","own":false,"fate":"needsReview"});
+            json!({"status":"effects","effects":{"hooks":vec![hook; n]}})
+        };
+        assert!(valid_reply("account_hook_effects", &outlook(MAX_EFFECTS)));
+        assert!(!valid_reply("account_hook_effects", &outlook(MAX_EFFECTS + 1)));
+        assert!(valid_reply("account_hook_effects", &json!({"status":"conflict","revision":null})));
+        assert!(valid_reply("change_account_hook", &json!({"status":"conflict","revision":"r"})));
+        assert!(!valid_reply("change_account_hook", &json!({"status":"done"})));
+    }
+
+    #[test]
     fn attachments_and_settings_paste_use_their_own_reply_shapes() {
         use serde_json::json;
         let command = crate::guest_attachment::COMMAND;
@@ -306,15 +370,45 @@ mod tests {
         for command in [
             "set_agent_account",
             "library_overview",
+            "library_folder_overview",
+            "library_move_folder_rules",
             "library_read",
             "library_sync",
             "library_set_accounts",
             "library_set_audience",
+            "library_set_runs_on",
+            "library_set_folder",
             "library_set_folder_skill",
+            "library_widen_folder",
+            "library_choose_instructions",
             "library_set_instructions",
         ] {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
             assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
         }
+    }
+
+    #[test]
+    fn guest_library_folder_replies_require_a_placement_shape_and_guest_paths() {
+        let valid = panels::demo::guest_folder_scope_overview();
+        assert!(valid_reply("library_folder_overview", &valid));
+        assert!(valid_reply("library_set_folder", &valid));
+        assert!(valid_reply("library_set_folder_skill", &valid));
+        let mut lossy_name = valid.clone();
+        lossy_name["folders"][0]["repositories"] = serde_json::json!(["\u{FFFD}".repeat(255)]);
+        assert!(valid_reply("library_folder_overview", &lossy_name));
+        assert!(!valid_reply("library_overview", &valid));
+        let mut bad = valid.clone();
+        bad["folders"][0]["path"] = serde_json::json!(r"C:\work\repo");
+        assert!(!valid_reply("library_folder_overview", &bad));
+        bad = valid.clone();
+        bad["folders"][0]["scopeParent"] = serde_json::json!("/home/agent");
+        assert!(!valid_reply("library_folder_overview", &bad));
+        assert!(!valid_reply(
+            "library_widen_folder",
+            &serde_json::json!({
+                "selectedPath": "/home/agent/../elsewhere", "overview": valid
+            })
+        ));
     }
 }

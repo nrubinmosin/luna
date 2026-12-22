@@ -8,6 +8,7 @@
 //! updated by one task that drains the inbox; views observe them, and frames
 //! are drawn on demand, so an idle window draws nothing.
 
+pub mod account_hooks;
 mod accounts;
 mod banner;
 mod board;
@@ -61,6 +62,7 @@ mod fit_tests;
 mod tests;
 
 pub use desktop::{Desktop, Request};
+pub use dialogs::approval::{HELPER_APPROVAL_BODY, HELPER_APPROVAL_TITLE};
 pub use dto::ThemePref;
 pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};
@@ -338,16 +340,6 @@ pub(crate) struct TargetsChanged;
 impl gpui::EventEmitter<TargetsChanged> for models::Shell {}
 
 fn watch_target(models: &Models, cx: &mut App) {
-    let shell = models.shell.clone();
-    let mut warning = None;
-    cx.observe(&models.status, move |status, cx| {
-        let next = status.read(cx).limit_warning();
-        if warning != next {
-            warning = next;
-            shell.update(cx, |_, cx| cx.emit(TargetsChanged));
-        }
-    })
-    .detach();
     let shell = models.shell.clone();
     cx.observe(&models.core, move |_, cx| {
         diagnostic_counts(cx);

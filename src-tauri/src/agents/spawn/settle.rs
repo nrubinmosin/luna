@@ -4,7 +4,7 @@
 use crate::agents::notifier::CALLER_RETURN_MS;
 use crate::agents::registry::{is_dev, label, reg, Registry};
 use crate::agents::said::note_file;
-use crate::agents::spawn::{spawn_with, SpawnTaken};
+use crate::agents::spawn::{spawn_with, through_operator, SpawnTaken};
 use std::collections::HashMap;
 
 /// How a spawn is named to its caller, who may have several: as it was named,
@@ -56,7 +56,10 @@ fn spawn_afresh(s: SpawnTaken) {
     if let Some(worktree) = &s.in_worktree {
         params.folder = Some(worktree.clone());
     }
-    let made = named_folder_holds(&s.caller, params.folder.as_deref()).and_then(|()| spawn_with(&s.caller, params, Some(s.request)));
+    // The operator's yes to it went with the core: they are asked again.
+    let made = named_folder_holds(&s.caller, params.folder.as_deref()).and_then(|()| {
+        through_operator(&s.caller, &params, &|| false, |granted| spawn_with(&s.caller, params.clone(), Some(s.request), granted))
+    });
     let told = match &made {
         Ok(made) => {
             crate::log::warn(

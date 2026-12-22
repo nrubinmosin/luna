@@ -38,7 +38,6 @@
  --n1:#665c54;--n2:#504945;--n3:#7c6f64;--nrim:#665c54;--nts:rgba(0,0,0,.6);--nsp:.34;--ngh:30%;--ngf:.1;
  --ring:#83a598;--ringglow:rgba(131,165,152,.55);--hoverglow:rgba(131,165,152,.38);
  --barg:linear-gradient(#32302f,#1d2021);
- --glass:rgba(29,32,33,.74);--glassg:linear-gradient(rgba(251,241,199,.16),rgba(251,241,199,0) 55%);
  --scrim:rgba(29,32,33,.62);
  --c-kw:#fb4934;--c-str:#b8bb26;--c-num:#d3869b;--c-key:#83a598;--c-cm:#928374;--c-fn:#fabd2f;--errbg:rgba(251,73,52,.16)}
 [data-theme=light]{
@@ -53,7 +52,6 @@
  --n1:#a89984;--n2:#bdae93;--n3:#d5c4a1;--nrim:#7c6f64;--nts:rgba(255,255,255,.55);--nsp:.85;--ngh:50%;--ngf:.3;
  --ring:#076678;--ringglow:rgba(7,102,120,.42);--hoverglow:rgba(7,102,120,.30);
  --barg:linear-gradient(#fbf1c7,#ebdbb2);--scrim:rgba(60,56,54,.38);
- --glass:rgba(249,245,215,.74);--glassg:linear-gradient(rgba(255,255,255,.7),rgba(255,255,255,0) 55%);
  --c-kw:#9d0006;--c-str:#79740e;--c-num:#8f3f71;--c-key:#076678;--c-cm:#7c6f64;--c-fn:#b57614;--errbg:rgba(157,0,6,.12)}
 :root{--ease:cubic-bezier(.2,.7,.2,1);--spring:cubic-bezier(.34,1.56,.64,1)}
 html,body{margin:0}
@@ -155,10 +153,6 @@ a{color:var(--accent)}[hidden]{display:none!important}
 .wb:hover{background:var(--raise);color:var(--text)}.wb:active{background:var(--raise2)}
 .wb.x:hover{background:#cc241d;color:#fbf1c7}.wb.x:active{background:#9d0006;color:#fbf1c7}
 .wb:focus-visible{outline:0;box-shadow:0 0 0 2px var(--ring),0 0 8px 2px var(--ringglow)}
-
-/* ---- frosted glass bar (Aqua translucent title bar): semi-transparent ground, backdrop blur, glossy top line, soft shadow below ---- */
-.glass{background:var(--glassg),var(--glass);-webkit-backdrop-filter:blur(18px) saturate(1.5);backdrop-filter:blur(18px) saturate(1.5);
- box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 8px 16px -6px var(--sh2)}
 
 /* ---- tooltips: fade up after a short delay ---- */
 .tt,.tip{position:absolute;z-index:80;background:var(--menu);color:var(--text);border-radius:8px;padding:7px 11px;box-shadow:0 0 0 1px var(--menurim),0 10px 24px var(--sh2),0 1px 3px var(--sh1);font-weight:400;white-space:nowrap;text-align:left;text-shadow:none;

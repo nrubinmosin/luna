@@ -71,8 +71,95 @@ pub fn accounts() -> Value {
     ])
 }
 
+pub const PROJECT_GROUP: &str = r"E:\Projects\Sprouter\Asuri";
+pub const PROJECT_REPO: &str = r"E:\Projects\Sprouter\Asuri\asuri-app";
+
+pub fn folder_scope_overview() -> Value {
+    let mut o = overview();
+    o["folders"] = json!([
+        { "path": PROJECT_REPO, "found": true, "parents": [PROJECT_GROUP], "scopeParent": PROJECT_GROUP,
+          "skills": { "review": ["codex"], "release": [] } },
+        { "path": PROJECT_GROUP, "found": true, "skills": { "review": ["all"] },
+          "repositories": ["asuri-app", "asuri-landing"], "moreRepositories": 2 },
+    ]);
+    o
+}
+
+pub const GUEST_PROJECT: &str = "/home/agent/projects/Asuri";
+pub const GUEST_REPO: &str = "/home/agent/projects/Asuri/asuri-app";
+
+pub fn guest_folder_scope_overview() -> Value {
+    let mut o = folder_scope_overview();
+    o["root"] = json!("/home/agent/library");
+    o["accounts"] = json!([{ "provider": "claude", "name": "guest-work" }]);
+    o["instructionsFor"] = json!({ "claude/guest-work": "main" });
+    o["folders"][0]["path"] = json!(GUEST_REPO);
+    o["folders"][0]["parents"] = json!([GUEST_PROJECT]);
+    o["folders"][0]["scopeParent"] = json!(GUEST_PROJECT);
+    o["folders"][1]["path"] = json!(GUEST_PROJECT);
+    o
+}
+
+/// A library split by where its entries run: an account file of each place,
+/// and skills of one place beside one of both.
+pub fn runs_on_overview() -> Value {
+    let mut o = overview();
+    o["instructions"][0]["runsOn"] = json!("thisPc");
+    o["instructions"][2]["problem"] = Value::Null;
+    o["instructions"][2]["description"] = json!("How a lead reports");
+    o["instructions"][2]["accounts"] = json!(["all"]);
+    o["instructions"][2]["runsOn"] = json!("environments");
+    let instructions = o["instructions"].as_array_mut().unwrap();
+    instructions.insert(0, json!({ "name": "env-rules", "description": "Working in a container", "accounts": ["all"], "audience": "every", "runsOn": "environments" }));
+    o["skills"] = json!([
+        { "name": "deploy-check", "description": "Checks a deployment before it goes out.", "accounts": ["all"], "audience": "every", "runsOn": "environments" },
+        o["skills"][1], o["skills"][0]
+    ]);
+    o["skills"][1]["runsOn"] = json!("thisPc");
+    o["system"].as_array_mut().unwrap().push(json!({ "name": "environment", "kind": "role", "state": "luna", "version": "0.31.0",
+        "sha256": "5d1f0c3b7a9e2468bd", "path": "C:\\lib\\system\\environment\\TEXT.md", "problem": null }));
+    o
+}
+
+/// One file split in two: `main` for both places, and `pc-rules`, for This PC
+/// only, chosen for all accounts beside it.
+pub fn split_overview() -> Value {
+    let mut o = runs_on_overview();
+    o["instructions"] = json!([
+        { "name": "main", "description": "Talking to the operator", "accounts": ["all"], "audience": "every" },
+        { "name": "pc-rules", "description": "Windows, its shell and its drives", "accounts": ["all"], "audience": "every", "runsOn": "thisPc" },
+        { "name": "terse", "description": "Short answers", "accounts": [], "audience": "every" },
+    ]);
+    o["instructionsFor"] = json!({ "claude/work": "pc-rules", "claude/home": "pc-rules", "codex/main": "pc-rules" });
+    for place in o["places"].as_array_mut().unwrap().iter_mut().filter(|place| place["instructions"].is_string()) {
+        place["instructions"] = json!("pc-rules");
+    }
+    o
+}
+
+/// The same as an environment has it, which is sent nothing of This PC's own.
+pub fn guest_runs_on_overview() -> Value {
+    let mut o = runs_on_overview();
+    let guest = guest_folder_scope_overview();
+    for field in ["root", "accounts", "folders"] {
+        o[field] = guest[field].clone();
+    }
+    for kind in ["instructions", "skills"] {
+        o[kind].as_array_mut().unwrap().retain(|entry| entry["runsOn"] != "thisPc");
+    }
+    o["instructionsFor"] = json!({ "claude/guest-work": "env-rules" });
+    let account = json!({ "kind": "account", "provider": "claude", "name": "guest-work" });
+    o["places"] = json!([
+        { "instructions": "env-rules", "target": account, "status": "current" },
+        { "skill": "review", "target": account, "status": "current" },
+        { "skill": "deploy-check", "target": account, "status": "current" }
+    ]);
+    o
+}
+
 /// Every command of the panels' answered as a person's Luna might.
 pub fn answer_all(host: &FakeHost) {
+    host.answer(cmd::ENVIRONMENT_WORK, json!([]));
     host.respond(crate::cmd::SESSION_PROPERTIES, |args| match args["id"].as_str() {
         Some("c-parser") => json!({
             "title": "Mockups for UI polish", "provider": "claude", "account": "team-claude",
@@ -144,9 +231,11 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::LIBRARY_SYNC, overview());
     for c in [
         cmd::LIBRARY_SET_SOURCE,
+        cmd::LIBRARY_CHOOSE_INSTRUCTIONS,
         cmd::LIBRARY_SET_INSTRUCTIONS,
         cmd::LIBRARY_SET_ACCOUNTS,
         cmd::LIBRARY_SET_AUDIENCE,
+        cmd::LIBRARY_SET_RUNS_ON,
         cmd::LIBRARY_SET_FOLDER,
         cmd::LIBRARY_SET_FOLDER_SKILL,
         cmd::LIBRARY_SYSTEM_RESET,
@@ -178,11 +267,12 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::LIBRARY_CHECK_SYSTEM, Value::Null);
     host.answer(cmd::LIBRARY_SYSTEM_COMPARE, json!({ "luna": "You are a lead.\n", "yours": "You are a lead. Report in English.\n" }));
 
+    host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "noNvidia" }));
     host.answer(cmd::APP_VERSION, json!("0.20.0"));
     host.answer(cmd::WINDOW_PREFS, json!({ "sound": true, "newChat": { "worktree": true, "tools": false } }));
     host.answer(cmd::GET_ACCOUNTS_ROOT, json!({ "path": "C:\\Users\\me\\luna-accounts", "isDefault": true }));
     host.answer(cmd::SET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
-    let helpers = json!({ "maxHelpers": 16, "min": 1, "max": 64,
+    let helpers = json!({ "maxHelpers": 32, "min": 1, "max": 64,
         "delegateAutoCompactTokens": 0, "leadHandoff": { "on": true, "threshold": 60 } });
     for c in [cmd::HELPER_SETTINGS, cmd::SET_MAX_HELPERS] {
         host.answer(c, helpers.clone());
@@ -283,10 +373,26 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-skill", vec!["panel library", "select skill review"]),
         ("library-instructions", vec!["panel library", "select instructions terse"]),
         ("library-where", vec!["panel library", "menu lib-where"]),
+        ("library-environment-where", vec!["panel library", "menu lib-where"]),
+        ("library-environment-folder", vec!["panel library", "library-guest-place work /home/agent/projects/Asuri/asuri-app"]),
+        ("library-environment-browser", vec!["panel library", "library-guest-place work"]),
         ("library-except", vec!["panel library", "library-except"]),
         ("library-preview-account", vec!["panel library", "menu lib-preview-account"]),
         ("library-preview-role", vec!["panel library", "menu lib-preview-role"]),
-        ("library-preview-where", vec!["panel library", "menu lib-preview-where"]),
+        ("library-runs-on", vec!["panel library", "select skill deploy-check", "library-runs-on"]),
+        ("library-runs-on-system", vec!["panel library", "select system environment"]),
+        ("library-runs-on-placement", vec!["panel library"]),
+        ("library-runs-on-split", vec!["panel library"]),
+        ("library-runs-on-folder", vec!["panel library", "select folder E:\\Projects\\luna", "library-placement-end"]),
+        ("library-runs-on-overview", vec!["panel library", "library-overview"]),
+        ("library-runs-on-review", vec!["panel library", "library-incoming"]),
+        (
+            "library-environment-runs-on-folder",
+            vec!["panel library", "library-guest-place work /home/agent/projects/Asuri/asuri-app", "library-placement-end"],
+        ),
+        ("library-environment-runs-on-place", vec!["panel library", "menu lib-preview-place"]),
+        ("library-environment-runs-on-preview", vec!["panel library", "library-preview-place work", "library-placement-end"]),
+        ("library-environment-runs-on-stopped", vec!["panel library", "library-preview-place staging"]),
         (
             "library-create",
             vec![
@@ -297,15 +403,24 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         ("library-split", vec!["panel library", "select skill review", "library-split"]),
         ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
+        ("library-folder-project", vec!["panel library", r"select folder E:\Projects\Sprouter\Asuri"]),
+        ("library-folder-widen", vec!["panel library", r"select folder E:\Projects\Sprouter\Asuri\asuri-app"]),
         ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
         ("library-incoming", vec!["panel library", "library-incoming"]),
+        ("library-review-confirm", vec!["panel library", "library-incoming", "library-accept-all open"]),
+        ("library-review-saved", vec!["panel library", "library-incoming", "library-accept-all", "library-saved"]),
+        ("library-review-empty", vec!["panel library", "library-incoming"]),
         ("library-overview", vec!["panel library", "library-overview"]),
         ("library-problems", vec!["panel library", "library-problems"]),
         ("library-paused", vec!["panel library"]),
         ("library-replacement", vec!["panel library"]),
+        ("library-unfinished", vec!["panel library"]),
         ("library-source-missing", vec!["panel library"]),
         ("settings", vec!["panel settings"]),
         ("settings-environments", vec!["panel settings"]),
+        ("settings-environments-empty-grants", vec!["panel settings"]),
+        ("settings-environments-downloading", vec!["panel settings"]),
+        ("settings-environments-replacing", vec!["panel settings"]),
         ("settings-environments-legacy", vec!["panel settings"]),
         ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),
@@ -316,6 +431,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("settings-environments-other-engine", vec!["panel settings", "environment forget previous"]),
         ("settings-environments-trouble", vec!["panel settings"]),
         ("settings-editor", vec!["panel settings"]),
+        ("settings-editor-default", vec!["panel settings"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
         ("settings-agents", vec!["panel settings", "page agents"]),
         ("settings-agents-browser", vec!["panel settings", "page agents", "environment trust-folder work"]),
@@ -345,6 +461,17 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
                 "paste-settings apply",
             ],
         ),
+        ("accounts-hooks", vec!["panel accounts", "hooks open 0"]),
+        ("accounts-hooks-none", vec!["panel accounts", "hooks open 0"]),
+        ("accounts-hooks-codex", vec!["panel accounts", "hooks open 2"]),
+        ("accounts-hooks-unloaded", vec!["panel accounts", "hooks open 2"]),
+        ("accounts-hooks-form", vec!["panel accounts", "hooks open 0", "hooks edit 0", "hooks timeout 45"]),
+        ("accounts-hooks-events", vec!["panel accounts", "hooks open 2", "hooks add", "hooks events"]),
+        (
+            "accounts-hooks-conflict",
+            vec!["panel accounts", "hooks open 2", "hooks add", "hooks event Stop", "hooks command notify-send done", "hooks save"],
+        ),
+        ("accounts-hooks-remove", vec!["panel accounts", "hooks open 2", "hooks remove 0"]),
         ("accounts-editor-json", vec!["panel accounts", "edit-account 0"]),
         ("accounts-editor-toml", vec!["panel accounts", "edit-account 2"]),
         ("accounts-editor-invalid", vec!["panel accounts", "edit-account 0", "config text {", "config save"]),
@@ -406,6 +533,90 @@ pub fn account_editor(host: &FakeHost, scene: &str) {
     } else {
         host.answer(cmd::WRITE_ACCOUNT_CONFIG_CHECKED, json!({ "status": "conflict", "revision": "new-on-disk" }));
     }
+}
+
+pub fn account_hooks(host: &FakeHost, scene: &str) {
+    let hook = |event: &str, group: usize, handler: usize, kind: &str, runs: &str| {
+        json!({
+            "at": { "event": event, "group": group, "handler": handler }, "matcher": null, "kind": kind, "runs": runs, "timeout": null,
+            "fields": [], "editable": kind == "command", "removable": true, "missing": null, "review": null
+        })
+    };
+    let with = |mut hook: Value, more: Value| {
+        for (key, value) in more.as_object().unwrap() {
+            hook[key] = value.clone();
+        }
+        hook
+    };
+    let file = |name: &str, sync: bool, hooks: Vec<Value>| json!({ "file": name, "revision": "opened", "hooks": hooks, "error": null, "cut": false, "off": false, "willOverwriteOnSync": sync });
+    let files = if scene == "accounts-hooks-none" {
+        vec![file("settings.json", false, Vec::new())]
+    } else if matches!(scene, "accounts-hooks" | "accounts-hooks-form") {
+        vec![file(
+            "settings.json",
+            true,
+            vec![
+                with(
+                    hook("PreToolUse", 0, 0, "command", "python3 C:\\Users\\me\\hooks\\check_command.py --strict"),
+                    json!({ "matcher": "Bash|Edit", "timeout": "30", "fields": ["statusMessage Checking the command"] }),
+                ),
+                with(
+                    hook("Stop", 0, 0, "command", "pwsh -NoProfile -File \"C:\\Users\\me\\hooks\\notify.ps1\""),
+                    json!({ "missing": "C:\\Users\\me\\hooks\\notify.ps1" }),
+                ),
+                with(
+                    hook("PostToolUse", 0, 0, "http", "https://hooks.example.com/tools"),
+                    json!({ "matcher": "Write", "timeout": "5", "fields": ["headers {…}"] }),
+                ),
+            ],
+        )]
+    } else {
+        host.answer(cmd::EDIT_ACCOUNT_IDENTITY, json!({ "path": accounts()[2]["path"], "id": "c0de:01" }));
+        let mut files = vec![
+            file(
+                "config.toml",
+                false,
+                vec![
+                    with(hook("Stop", 0, 0, "command", "notify-send \"Codex is done\""), json!({ "timeout": "10", "review": "needed" })),
+                    with(hook("Stop", 1, 0, "command", "date >> ~/codex.log"), json!({ "review": "off" })),
+                    hook("Stop", 2, 0, "command", "python3 ~/hooks/check_secrets.py"),
+                ],
+            ),
+            file("hooks.json", false, vec![with(hook("PreToolUse", 0, 0, "mcp_tool", "policy/check"), json!({ "matcher": "^shell$" }))]),
+        ];
+        if scene == "accounts-hooks-unloaded" {
+            files[0]["hooks"] = json!([with(
+                hook("Stop", 0, 0, "command", "pwsh -NoProfile -File C:\\hooks\\notify.ps1"),
+                json!({ "runsKey": "commandWindows", "fields": ["command sh ~/hooks/notify.sh"] })
+            )]);
+            files[0]["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(with(hook("Stop", 1, 0, "prompt", "Is the work done?"), json!({ "editable": false })));
+            files[1]["notLoaded"] = json!("it has `$schema` at the top, where Codex takes only `description` and `hooks`");
+        }
+        files
+    };
+    // The first hook on Stop gone, the two after it take the places before theirs.
+    let effect = |runs: &str, fate: &str| json!({ "event": "Stop", "runs": runs, "own": false, "fate": fate });
+    let effects = match scene {
+        // More than the question has room for in a small window, some with a
+        // command too long for its line.
+        "accounts-hooks-remove" => {
+            let mut effects = vec![effect("date >> ~/codex.log", "onNeedsReview"), effect("python3 ~/hooks/check_secrets.py", "off")];
+            effects.extend(
+                ["off", "onNeedsReview", "needsReview", "needsReview", "needsReview", "approved"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, fate)| effect(&format!("python3 ~/hooks/check_{i}.py --log ~/.codex/hooks/check_{i}.log --strict"), fate)),
+            );
+            effects
+        }
+        _ => Vec::new(),
+    };
+    host.answer(cmd::ACCOUNT_HOOK_EFFECTS, json!({ "status": "effects", "effects": { "hooks": effects } }));
+    host.answer(cmd::ACCOUNT_HOOKS, json!(files));
+    host.answer(cmd::CHANGE_ACCOUNT_HOOK, json!({ "status": "conflict", "revision": "new-on-disk" }));
 }
 
 pub fn account_cards(host: &FakeHost) {

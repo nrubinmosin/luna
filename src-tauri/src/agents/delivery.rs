@@ -652,8 +652,9 @@ pub(super) fn puts_draft_aside(provider: Option<Provider>) -> bool {
 /// between, the person's keys held back meanwhile. Not when a draft is aside
 /// already (its mark over the composer, `pty::read_composer`) — the CLI keeps
 /// one, and another Ctrl+S on text replaces it, and it is lost —
-/// nor when the composer will not read or does not empty: Ok(None), and
-/// the draft is where it was.
+/// nor when the composer will not read or does not empty, nor while the
+/// person's editor may have the draft: Ok(None), and the draft is where it
+/// was.
 fn stash_and_type(
     pty: &crate::pty::PtyManager,
     id: &str,
@@ -664,7 +665,7 @@ fn stash_and_type(
     hold: crate::pty::KeyHold,
 ) -> Result<Option<bool>, String> {
     plain_text(text)?;
-    if !pty.composer(id).is_some_and(|c| !c.text.is_empty() && !c.stashed) {
+    if pty.may_be_in_editor(id) || !pty.composer(id).is_some_and(|c| !c.text.is_empty() && !c.stashed) {
         return Ok(None);
     }
     // The gate before the draft is put aside, and the whole dance one piece of
@@ -783,6 +784,30 @@ mod tests {
         assert!(puts_draft_aside(Some(Provider::Claude)));
         assert!(!puts_draft_aside(Some(Provider::Codex)), "no stash in Codex: its draft is never typed over");
         assert!(!puts_draft_aside(None), "a session that is gone is not typed into");
+    }
+
+    /// A draft on its way into the person's editor still shows in a slow
+    /// Claude Code: no Ctrl+S goes after the key that sent it there.
+    #[test]
+    fn no_draft_is_put_aside_while_the_editor_may_have_it() {
+        let id = "ty-claude-editor";
+        let terminal = crate::pty::notice_terminal(id, Provider::Claude, false);
+        let pty = crate::pty::manager();
+        let rule = "─".repeat(100);
+        terminal.show_output(&format!("\x1b[?2004h\x1b[2J\x1b[3;1H{rule}\x1b[4;1H❯ a draft\x1b[5;1H{rule}\x1b[?25h\x1b[4;10H"));
+        let keys = || terminal.input.recv_timeout(std::time::Duration::from_millis(300)).ok();
+        crate::pty::write_for(id.into(), "\x07".into(), None, None, None).unwrap();
+        assert_eq!(keys().as_deref(), Some("\x07"));
+        // Past the pause a message leaves after a person's keys.
+        terminal.typed_at(now_ms() - 6_000);
+        assert_eq!(pty.composer(id).map(|c| c.text).as_deref(), Some("a draft"));
+        assert!(pty.may_be_in_editor(id));
+        assert_eq!(type_text(pty, id, "held", &[], None, 1).unwrap(), None);
+        assert_eq!(keys(), None, "nothing is typed, Ctrl+S least of all");
+        // The key opened nothing: the draft can be put aside again.
+        terminal.typed_at(now_ms() - 11_000);
+        assert!(!pty.may_be_in_editor(id));
+        crate::activity::forget(id);
     }
 
     #[test]

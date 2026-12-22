@@ -200,6 +200,15 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
         (crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"])),
     ]);
 
+    // Library Review waits beside the activity; with many accounts their
+    // pills move into the overflow to make room.
+    let mut review = base("status-review", theme);
+    review.answers.push((crate::panels::cmd::LIBRARY_PENDING, json!({ "pending": 3 })));
+    review.events = vec![(event::POWER_STATE, two_working())];
+    let mut review_crowded = every_chip("status-review-crowded");
+    review_crowded.answers.push((host_cmd::LIST_ACCOUNTS, many()));
+    review_crowded.answers.push((crate::panels::cmd::LIBRARY_PENDING, json!({ "pending": 12 })));
+
     let helper_rows = crate::dialogs::demo::badge_helpers("c-parser");
     let mut helpers = base("status-helper-pills", theme);
     helpers.answers.push((crate::dialogs::cmd::BACKGROUND_HELPERS, helper_rows.clone()));
@@ -224,7 +233,24 @@ pub fn scenes(theme: ThemePref) -> Vec<Scene> {
     });
 
     vec![
-        bar, chips, all, more, update, unsaved, counting, panel, crowded, overflow, variants, helpers, waiting, orphan, asking, listed,
+        bar,
+        chips,
+        all,
+        more,
+        update,
+        unsaved,
+        counting,
+        panel,
+        crowded,
+        overflow,
+        variants,
+        review,
+        review_crowded,
+        helpers,
+        waiting,
+        orphan,
+        asking,
+        listed,
         asking_one,
     ]
 }

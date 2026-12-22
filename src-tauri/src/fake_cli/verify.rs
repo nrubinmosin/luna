@@ -135,7 +135,9 @@ fn start_pane(provider: Provider, account: &str, cwd: &str, resume: Option<Strin
             None,
             None,
             None,
+            None,
             crate::codex::trust::project_trust(cwd),
+            None,
         ))?,
     };
     show(&chat.0, &format!("LUNA-FAKE-SCROLL {}", chat.0))?;
@@ -482,7 +484,7 @@ pub(super) fn run() -> Result<()> {
             Provider::Claude => {
                 crate::claude::trust::trust_folder(account, cwd)?;
                 let models = crate::claude::models::from_cli(account).ok_or("fake Claude model probe failed")?;
-                assert!(models.1 && models.0.iter().any(|m| m.slug == MODEL));
+                assert!(models.signed_in && models.models.iter().any(|m| m.slug == MODEL));
             }
             Provider::Codex => assert!(crate::codex::models::models_for(account).iter().any(|m| m.slug == MODEL)),
         }

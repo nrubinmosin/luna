@@ -1,16 +1,14 @@
 //! System texts: text Luna serves at its own trigger, never laid out
-//! (docs/adr/0026-session-roles-at-memory-level.md): what a session is told
-//! of its role (role.rs), Luna's default for a lead's and a helper's role
-//! (`role-lead`, `role-helper`; a chat has none, so the person's chat is
-//! shaped by their library alone), and the note after a task from another
-//! agent (`note`, one for both). Luna's own text is compiled in, so it
+//! (docs/adr/0026-session-roles-at-memory-level.md): `environment` for Docker
+//! sessions, `role-lead` and `role-helper` for those roles, and the `note`
+//! after a task from another agent. Luna's own text is compiled in, so it
 //! cannot be missing; the person may override each with one file for everyone,
 //! `<library>/system/<name>/TEXT.md`, checked as UTF-8 within its cap (a note
 //! also as one plain line). An override that will not do is not served:
 //! Luna's own is, and the reason goes with it.
 //!
 //! What stays Luna's alone, as mechanism rather than behavior: tool schemas,
-//! refusals, the guide's facts, the tag a note opens on.
+//! refusals, the environment facts, the guide's facts, the tag a note opens on.
 //!
 //! The pass reads only `skills/` and `instructions/`, so `system/` reaches no
 //! account or folder.
@@ -29,7 +27,8 @@ use super::*;
 /// Under the library's root: the system texts' overrides, a folder each.
 const SYSTEM_DIR: &str = "system";
 
-/// The system texts of a role and of the note, by name.
+/// The system texts by name.
+pub const ENVIRONMENT: &str = "environment";
 pub const ROLE_LEAD: &str = "role-lead";
 pub const ROLE_HELPER: &str = "role-helper";
 pub const NOTE: &str = "note";
@@ -68,6 +67,7 @@ pub struct SystemText {
 
 /// The system texts there are.
 pub const SYSTEM_TEXTS: &[SystemText] = &[
+    SystemText { name: ENVIRONMENT, kind: TextKind::Role, luna: include_str!("../../resources/system/environment.md") },
     SystemText { name: ROLE_LEAD, kind: TextKind::Role, luna: include_str!("../../resources/system/role-lead.md") },
     SystemText { name: ROLE_HELPER, kind: TextKind::Role, luna: include_str!("../../resources/system/role-helper.md") },
     SystemText { name: NOTE, kind: TextKind::Note, luna: include_str!("../../resources/system/note.md") },

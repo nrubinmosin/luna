@@ -64,15 +64,17 @@ items! {
     Resume = "resume", Runtime,
         "Continues this chat's own conversation.";
     Model = "model", UserAction,
-        "As chosen for this chat: in the new-chat dialog, or from the account's settings.";
+        "As chosen in the new-chat dialog or named in the spawn. None is passed otherwise.";
     Effort = "effort", UserAction,
-        "As chosen for this chat: in the new-chat dialog, or from the account's settings.";
+        "As chosen in the new-chat dialog or named in the spawn; for a helper, else what the account's settings give its model.";
     PermissionMode = "permission-mode", UserAction,
-        "As chosen for this chat: in the new-chat dialog, or from the account's settings.";
+        "As chosen for this chat in the new-chat dialog; for a helper, as its spawn named, or what Luna starts one in where nothing names a mode.";
     Approval = "approval", UserAction,
-        "As chosen for this chat: in the new-chat dialog, or from the account's config.toml.";
+        "As chosen for this chat in the new-chat dialog; for a helper, as its spawn named, or what Luna starts one in where nothing names a mode.";
+    Reviewer = "approvals-reviewer", UserAction,
+        "As chosen for this chat in the new-chat dialog; for a helper, as its spawn named, or a person's where nothing names a mode.";
     Sandbox = "sandbox", UserAction,
-        "As chosen for this chat: in the new-chat dialog, or from the account's config.toml.";
+        "As chosen for this chat in the new-chat dialog; for a helper, as its spawn named, or what Luna starts one in where nothing names a mode.";
     Worktree = "worktree", UserAction,
         "The Git worktree box: the CLI works in a checkout of its own.";
     Fullscreen = "claude.fullscreen", Runtime,
@@ -81,6 +83,8 @@ items! {
         "Codex's TUI is told, at every start and nothing written into the account, to raise no desktop notification (Luna says when a chat waits).";
     CopyOnSelect = "copy-on-select", UserAction,
         "Settings › Chats › Copy on select: whether selecting text in a chat copies it at once. Codex is told at every start, nothing written into the account; Claude Code reads it from the account's .claude.json alone, which no start can reach, so Luna writes that one key there before the chat starts, and only where it differs.";
+    Editor = "editor", UserAction,
+        "Settings › Editor: the program that opens this chat's prompt on Ctrl+G. Given only where neither VISUAL nor EDITOR is set already.";
     FreshPrompt = "claude.fresh-prompt", Runtime,
         "Claude Code renders this chat's system prompt afresh at every start, a resume's included, rather than reusing the one its conversation began with: the role layers it is given take effect as they are now.";
     NoAutoUpdate = "no-self-update", Runtime,

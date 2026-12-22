@@ -38,8 +38,9 @@ window cannot open, for example when no usable graphics device is available,
 Luna reports the error and where to find its log. An existing core keeps
 running its sessions.
 
-**G-SYNC and other variable refresh.** Luna draws only when something
-changes. On a monitor with variable refresh (NVIDIA G-SYNC, AMD FreeSync)
+## G-SYNC and other variable refresh
+
+Luna draws only when something changes. On a monitor with variable refresh (NVIDIA G-SYNC, AMD FreeSync)
 that follows a window's frames, the whole monitor would then slow down to
 Luna's pace, its lowest refresh, and everything on it would stutter, most of
 all with Luna maximized. So, on Windows with an NVIDIA driver, Luna turns
@@ -70,30 +71,35 @@ for a game of that name) holds `luna.exe`, which is why Luna's exe is
 (a copy you renamed `luna.exe`, say), it cannot have a profile of its own
 and asks in a line at the top of the window: NVIDIA's "Luna" profile holds
 `luna.exe`, so Luna can't turn G-SYNC off for itself alone; turn it off in
-that profile? That setting then also applies to any other program of that
-name, such as that game.
+that profile? That setting applies to every program in the named NVIDIA
+profile, including programs with other exe names.
 
 - **Turn off** sets "G-SYNC - Application State" to Force Off in that
   profile, and nothing else: no other setting, no program added or removed.
-  Luna remembers what the setting was before. It does this once: if you
-  change the setting there afterwards, Luna leaves your choice alone and
-  does not ask again. Uninstalling Luna puts the setting back as it was (the
-  driver's default, or the value you had set) as long as it is still the
-  Force Off Luna set; if you changed it since, it stays as you left it.
+  Luna remembers the change and leaves later choices in the NVIDIA Control
+  Panel alone. Uninstall leaves the shared profile as it is. To change it
+  again, use the NVIDIA Control Panel's **Program Settings** for that profile.
 - **Not now** asks again the next time Luna starts.
-- **Don't ask again** stops asking. **Settings**, **General**, **Ask to turn
-  G-SYNC off** asks again (at the next start, or at once if the offer is
-  still up).
+- **Don't ask again** hides the notice on future starts. You can still
+  turn G-SYNC off in **Settings → General → Display**.
+
+The **NVIDIA G-SYNC** row reads the current setting for Luna. If you changed
+Luna's own profile, **Turn off** can reapply Force Off there. When the driver
+uses a shared profile, the row tells you which profile the change affects.
+If Luna already changed that shared profile, Settings gives the manual
+Fixed Refresh steps.
+Luna hides the row when there is no NVIDIA driver. A test build or a Luna
+running as administrator can show the status.
 
 If NVIDIA's driver does not let Luna change the setting at all, Luna says so
-in a line at the top of the window; it may want administrator rights. Then,
+in Settings and may show a notice at the top of the window. Then,
 or if you would rather leave NVIDIA's "Luna" profile alone, or if the screen
 still stutters while Luna is open, set it yourself: in the NVIDIA Control Panel, open **Manage 3D
 settings**, **Program Settings**, add Luna's exe from the folder Luna is
 installed in (`rm-luna.exe`, or the name the window's line gives), set
 **Monitor Technology** to **Fixed Refresh**, click **Apply**, and restart
 Luna. If the Control Panel then shows a profile of NVIDIA's for it, the
-setting applies to every program of that name. Choosing "Enable for
+setting applies to every program in that profile. Choosing "Enable for
 full screen mode" instead of "windowed and full screen mode" under **Set up
 G-SYNC** helps too. With another graphics card or driver, turn variable
 refresh off for `rm-luna.exe` in its own settings (AMD Software: a profile
@@ -113,9 +119,9 @@ at the first start of 0.20.1 the same way, a setting 0.20.0 still had at
 its default counting as unchanged. On Windows it reads the list from Luna's data folder
 (its `webview` folder), where every 0.6.32 to 0.19 kept it; that is the
 folder beside Luna's exe, or `%LOCALAPPDATA%\rm-luna` where Luna could not
-write beside it. A portable copy in a folder it cannot write to therefore
-uses `%LOCALAPPDATA%\rm-luna` too: it reads the installed Luna's list and
-shares all its other state with it, on purpose. Only if there is none there at all, it reads the one a
+write beside it. A portable copy in a folder it cannot write to also uses
+that fallback. It shares the chat list and other state with any install
+that keeps its data there. Only if there is none there at all, it reads the one a
 Luna last started on 0.6.31 or before left in `%LOCALAPPDATA%\rm.luna`, as
 0.19 itself took it for any copy (the test build reads its own,
 `rm.luna.test`); then, only for the Luna the installer put in place for you,
@@ -307,9 +313,11 @@ and the CLIs' chips gather under a **...** button.
   pill appears when a helper needs an answer or permission. Click it to
   open the Waiting tab. The status bar keeps both labels at narrow widths
   and moves account pills into **+N** as needed.
-- With multiple targets the bar names the focused target. The sidebar
-  also shows the fullest usage meter at 90% or more for each connected
-  target, even when its group is folded.
+- **Review N**: Library edits waiting for review on This PC. One click opens
+  **Library → Review**; the button goes once nothing waits. It keeps its
+  room the way the helper pills do; on a bar too full for it and the power
+  chip, it is listed under **…** instead. See [Library](library.md).
+- With multiple targets the bar names the focused target.
 - **Accounts**: each Claude Code account has an orange pill and each Codex
   account has a gray pill. A red dot signals an account agents are blocked
   from using. A hollow dot and muted pill signal a signed-out account.
@@ -387,6 +395,11 @@ With reverse video, Luna checks the swapped colors and can adjust the
 displayed foreground even when it comes from the theme. Concealed text
 stays hidden. Block graphics and matching colors set explicitly for both
 foreground and background keep their colors.
+
+When Luna turns from light to dark or back, a running Claude Code chat in an
+environment, or on This PC under Linux or macOS, changes its own colors with
+it, if its theme (`/theme`) is set to auto. On Windows, a Claude Code chat on This PC cannot tell: auto is dark
+there. Codex takes its colors as it starts and keeps them.
 
 - **Ctrl+Backspace** deletes the word before the cursor, on This PC and in a
   Docker environment alike.

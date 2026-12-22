@@ -872,7 +872,7 @@ impl Render for ConfigEditor {
     }
 }
 
-fn editor_scrim(p: &Palette, frame: impl IntoElement) -> impl IntoElement {
+pub(super) fn editor_scrim(p: &Palette, frame: impl IntoElement) -> impl IntoElement {
     div()
         .id("config-scrim")
         .absolute()

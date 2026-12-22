@@ -65,12 +65,11 @@ impl Sidebar {
         let pending = start.pending();
         let status = core.expected_shutdown.unwrap_or_else(|| if pending { "Starting…" } else { crate::link_label(models, cx) });
         let reason = match start {
-            _ if core.expected_shutdown.is_some() => None,
+            _ if core.expected_shutdown.is_some() || link.state == LinkState::Starting => None,
             crate::workspace::EnvironmentStart::Failed(why) => Some(format!("Start failed. {why}")),
             _ if !pending && !matches!(link.state, LinkState::Up | LinkState::Stopped | LinkState::Starting) => link.error.clone(),
             _ => None,
         };
-        let warning = if connected(models, cx) { models.status.read(cx).limit_warning() } else { None };
         let ws = models.workspace.clone();
         let fold = key(target, "group-fold".into());
         let title = key(target, "group-title".into());
@@ -147,7 +146,6 @@ impl Sidebar {
             // the header gap inside those bounds so the last row fits.
             .pt(u(4.))
             .child(head)
-            .children(warning.map(|text| div().px(u(5.)).py(u(2.)).text_size(u(12.)).bg(p.attention).text_color(p.on_status).child(text)))
             .children(reason.map(|text| div().px(u(5.)).py(u(2.)).text_size(u(12.)).text_color(p.text_dim).child(text)))
             .into_any_element()
     }

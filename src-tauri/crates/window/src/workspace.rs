@@ -43,7 +43,7 @@
 //! - What another slice adds (the new-chat, quick-chat and delete dialogs)
 //!   comes in through `Seams`.
 
-use crate::desktop::{CoreId, Notice, OpenChat};
+use crate::desktop::{CoreId, GsyncProfileApps, GsyncStatus, Notice, OpenChat};
 use crate::dialogs::{cmd as dialogs_cmd, rows::HELD_AS_HELPER};
 use crate::dto::LinkState;
 use crate::host::{Answer, Host, cmd};
@@ -125,10 +125,12 @@ pub struct StateNotice {
 /// The host's word that NVIDIA's driver takes no profile of Luna's for its
 /// exe, as the profile `profile` holds its name `exe`
 /// (`desktop::event::GSYNC_OFFER`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct GsyncOffer {
     pub profile: String,
     pub exe: String,
+    #[serde(default)]
+    pub apps: GsyncProfileApps,
 }
 
 /// What the host's answer said of the chat list's file, this run only.
@@ -297,6 +299,7 @@ struct Saver {
 pub struct ThemeTaken(pub crate::dto::ThemePref);
 
 impl gpui::EventEmitter<ThemeTaken> for Workspace {}
+impl gpui::EventEmitter<GsyncStatus> for Workspace {}
 
 /// The workspace the app's quit flushes (`flush`).
 struct Current(WeakEntity<Workspace>);
@@ -374,6 +377,7 @@ pub struct Workspace {
     /// Chats whose wait was told as a notification, until they stop waiting.
     announced: HashSet<String>,
     last_guest_notice: Option<Instant>,
+    last_guest_approval: Option<Instant>,
     /// What the core's lifecycle record says each session does, by chat id
     /// (`set_lives`, from the power state): where it has one it is the status
     /// shown, as the counts have it at once; `sessions_meta` says the same
@@ -498,7 +502,7 @@ impl Workspace {
             self.removing.clear();
             cx.notify();
         }
-        if up && self.accounts.is_none() {
+        if up && (self.accounts.is_none() || came_up && self.host.session_paths().is_guest()) {
             self.reload_accounts(cx);
         }
         if came_up {
@@ -579,6 +583,7 @@ impl Workspace {
             exits: HashMap::new(),
             announced: HashSet::new(),
             last_guest_notice: None,
+            last_guest_approval: None,
             lives: HashMap::new(),
             notices: FileNotices::default(),
             gpu_hint: None,
@@ -663,10 +668,24 @@ impl Workspace {
                         this.poll(cx);
                     }
                     Err(e) => {
-                        this.accounts_again = false;
+                        let asked_again = std::mem::take(&mut this.accounts_again);
+                        let waiting = e == crate::identity::GUEST_NOT_CONNECTED && this.host.session_paths().is_guest();
+                        // The guest link's Up event restarts the read. Keep
+                        // the timer only if the connection closed ahead of
+                        // its state notification or the error was unrelated.
+                        if waiting {
+                            if this.core.read(cx).link().state != LinkState::Up {
+                                return;
+                            }
+                            if asked_again {
+                                return this.reload_accounts(cx);
+                            }
+                        }
                         let wait = this.accounts_wait;
                         this.accounts_wait = (wait * 2).min(ACCOUNTS_RETRY_MAX);
-                        log::warn!("list_accounts: {e}; asked again in {} ms", wait.as_millis());
+                        if !waiting {
+                            log::warn!("list_accounts: {e}; asked again in {} ms", wait.as_millis());
+                        }
                         this._accounts_retry = Some(cx.spawn(async move |this, cx| {
                             cx.background_executor().timer(wait).await;
                             let _ = this.update(cx, |this, cx| this.reload_accounts(cx));
@@ -907,11 +926,8 @@ impl Workspace {
         if let Some(text) = &self.gpu_hint {
             out.push(n("gpu", text.clone(), false, true));
         }
-        if let Some(GsyncOffer { profile, exe }) = self.gsync_offer.as_ref().filter(|_| self.gsync_asks()) {
-            let text = format!(
-                "NVIDIA's \"{profile}\" profile holds {exe}, so Luna can't turn G-SYNC off for itself alone. Turn it off in that \
-                 profile? It also applies to any other program named {exe}."
-            );
+        if let Some(GsyncOffer { profile, exe, apps }) = self.gsync_offer.as_ref().filter(|_| self.gsync_asks()) {
+            let text = format!("NVIDIA's \"{profile}\" profile holds {exe}. Turn G-SYNC off in that profile? {}", apps.scope(profile));
             let choices = vec![("turn-off", "Turn off"), ("not-now", "Not now"), ("never", "Don't ask again")];
             out.push(StateNotice { choices, ..n("gsync", text, false, false) });
         }
@@ -1210,27 +1226,8 @@ impl Workspace {
 
     /// A start of `id`'s pane has answered, attached or started: an adopted
     /// orphan's next start is any chat's (`Chat::adopt`).
-    pub(crate) fn start_answered(&mut self, id: &str, permission: Option<crate::dto::ResolvedPermission>, cx: &mut Context<Self>) {
-        use crate::dto::PermissionFlags;
-
-        let Some(chat) = self.state.find_mut(id) else { return };
-        let mut changed = chat.adopt.take().is_some();
-        if let Some(permission) = permission.filter(|_| chat.default_mode) {
-            match (chat.provider, &permission.flags) {
-                (Provider::Claude, PermissionFlags::Claude { permission_mode }) => {
-                    chat.perm = perm_label(permission_mode).map(str::to_owned);
-                }
-                (Provider::Codex, PermissionFlags::Codex { approval, sandbox }) => {
-                    chat.approval = Some(approval.clone());
-                    chat.sandbox = Some(sandbox.clone());
-                }
-                _ => return,
-            }
-            chat.default_mode = false;
-            chat.resolved_permission = Some(permission);
-            changed = true;
-        }
-        if changed {
+    pub(crate) fn start_answered(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.find_mut(id).is_some_and(|chat| chat.adopt.take().is_some()) {
             self.changed(cx);
         }
     }
@@ -1290,7 +1287,7 @@ impl Workspace {
 
     /// A notice's button of its own (`StateNotice::choices`): the G-SYNC
     /// offer's Turn off, Not now (this run) and Don't ask again (kept in
-    /// the preferences, which Settings turns back on).
+    /// the preferences).
     pub fn choose(&mut self, key: &str, what: &str, cx: &mut Context<Self>) {
         match (key, what) {
             ("gsync", "turn-off") => self.gsync_turn_off(cx),
@@ -1313,10 +1310,18 @@ impl Workspace {
     /// exe still resolves to it; the notice goes, and where the host could
     /// not, why takes its place as the G-SYNC hint.
     fn gsync_turn_off(&mut self, cx: &mut Context<Self>) {
-        let Some(GsyncOffer { profile, exe }) = self.gsync_offer.take() else { return };
+        let Some(GsyncOffer { profile, exe, .. }) = self.gsync_offer.take() else { return };
         let answer = self.host.call(crate::desktop::cmd::GSYNC_TURN_OFF, json!({ "profile": profile }));
         cx.spawn(async move |this, cx| {
-            let Err(why) = answer.await else { return };
+            let why = match answer.await {
+                Ok(value) => {
+                    if let Ok(status) = serde_json::from_value::<GsyncStatus>(value) {
+                        let _ = this.update(cx, |_, cx| cx.emit(status));
+                    }
+                    return;
+                }
+                Err(why) => why,
+            };
             let _ = this.update(cx, |w, cx| {
                 w.gpu_hint = Some(format!(
                     "G-SYNC could not be turned off in NVIDIA's \"{profile}\" profile ({why}). If the screen stutters while Luna is \
@@ -1326,6 +1331,12 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    pub(crate) fn clear_gsync_offer(&mut self, cx: &mut Context<Self>) {
+        self.gsync_offer = None;
+        self.gpu_hint = None;
+        cx.notify();
     }
 
     /// A notice's OK.
@@ -1559,6 +1570,7 @@ impl Workspace {
         {
             args["selectors"] = json!({"revision":revision, "moveShared":move_shared});
         }
+        let guest_rules = if !guest { crate::library::guest_account_rule_notice(cx) } else { None };
         self.admitted += 1;
         let (tx, rx) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
@@ -1617,6 +1629,14 @@ impl Workspace {
                         cx.notify();
                     });
                 }
+            }
+            if got.is_ok()
+                && let Some(warning) = guest_rules
+            {
+                let _ = this.update(cx, |w, cx| {
+                    w.selector_error = Some(warning);
+                    cx.notify();
+                });
             }
             let _ = tx.send(got);
         })
@@ -2559,6 +2579,20 @@ impl Workspace {
 
     // ------------------------------------------------------------- sessions
 
+    /// The person chose full access after a guest core refused this chat's
+    /// sandbox. Keep the saved thread and account for the retry.
+    pub(crate) fn choose_codex_full_access(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), Why> {
+        self.unfrozen()?;
+        let spec = self.spec_of(id)?;
+        if !self.state.session_paths.is_guest() || spec.provider != Provider::Codex {
+            return Err("This choice is for a Codex chat in a Docker environment.".into());
+        }
+        let chat = self.state.find_mut(id).ok_or("This chat is no longer listed.")?;
+        (chat.sandbox, chat.network) = (Some("danger-full-access".into()), false);
+        self.changed(cx);
+        Ok(())
+    }
+
     /// The session a chat's pane starts or reattaches to, as the page's
     /// `startSession` asked for it; the reason when it cannot yet.
     pub fn spec_of(&self, id: &str) -> Result<SessionSpec, Why> {
@@ -2583,6 +2617,10 @@ impl Workspace {
         // its id, is not started in its place.
         if let Some(start) = &chat.adopt {
             spec.args["attach"] = json!(start);
+        }
+        // For the CLI's Ctrl+G. The setting names a program of This PC.
+        if self.prefs_taken && !self.state.session_paths.is_guest() {
+            spec.args["editor"] = json!(self.prefs.editor);
         }
         Ok(spec)
     }
@@ -2671,6 +2709,21 @@ impl Workspace {
         self.show_notice(title, body, chat_id, cx);
     }
 
+    /// The notification of a core's request about a helper
+    /// (dialogs/approval.rs), which shows with the window hidden to the tray.
+    /// A guest's has a budget of its own, so that a chat's wait told just
+    /// before does not use it up.
+    pub(crate) fn approval_notice(&mut self, cx: &App) {
+        if self.host.session_paths().is_guest() {
+            let now = cx.background_executor().now();
+            if self.last_guest_approval.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
+                return;
+            }
+            self.last_guest_approval = Some(now);
+        }
+        self.show_notice(crate::HELPER_APPROVAL_TITLE.into(), crate::HELPER_APPROVAL_BODY.into(), None, cx);
+    }
+
     fn show_notice(&self, title: String, body: String, chat_id: Option<String>, cx: &App) {
         let origin = self.host.binding();
         let Some((_, native)) = cx.global::<crate::Targets>().0.first() else { return };
@@ -2679,7 +2732,8 @@ impl Workspace {
         }
         let paths = self.host.session_paths();
         let title = crate::target_text(&origin.target, paths.display_message(&title).into_owned(), cx);
-        let notice = Notice { origin, title, body: paths.display_message(&body).into_owned(), chat_id, sound: self.prefs.sound };
+        let notice =
+            Notice { origin, title, body: paths.display_message(&body).into_owned(), chat_id, sound: self.prefs.sound, review: false };
         if let Err(e) = native.host.notify(notice) {
             log::warn!("notify: {e}");
         }
@@ -3065,44 +3119,19 @@ pub(crate) fn claude_worktree_folder(paths: crate::SessionPaths, cwd: &str) -> O
     (!root.is_empty() && claude_worktree_name(paths, root, Some(path)).is_some()).then(|| root.to_owned())
 }
 
-/// Luna's label for a Claude Code permission mode as the CLI takes it
-/// (`perm_cli` back); None for one it has no label for.
-pub(crate) fn perm_label(cli: &str) -> Option<&'static str> {
-    match cli {
-        "default" => Some("Ask"),
-        "acceptEdits" => Some("Edits"),
-        "plan" => Some("Plan only"),
-        "auto" => Some("Auto"),
-        "bypassPermissions" => Some("Bypass"),
-        _ => None,
-    }
-}
-
-/// Claude Code's permission mode as the CLI takes it, from Luna's label.
-fn perm_cli(perm: Option<&str>) -> &'static str {
-    match perm.unwrap_or("Ask") {
-        "Edits" => "acceptEdits",
-        "Plan only" => "plan",
-        "Auto" => "auto",
-        "Bypass" => "bypassPermissions",
-        _ => "default",
-    }
-}
-
 /// The session spec of a chat in `folder` on the account at `account`: the
 /// page's `startSession`, without the handoff 0.20 cut.
 pub fn spec(chat: &Chat, folder: &str, account: &str) -> SessionSpec {
     spec_for(crate::SessionPaths::ThisPc, chat, folder, account)
 }
 
+/// A setting not picked goes as empty or null: the core passes no flag for it
+/// (pty/start.rs).
 fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str) -> SessionSpec {
-    use crate::dto::PermissionFlags;
-
     let wt_path = chat.worktree_path.as_deref().filter(|p| !p.is_empty());
-    let mut spec = match chat.provider {
+    match chat.provider {
         Provider::Claude => {
             let name = if chat.worktree { claude_worktree_name(paths, folder, wt_path) } else { None };
-            let model = chat.model.as_deref().unwrap_or("").to_lowercase().split(' ').next().unwrap_or("").to_owned();
             SessionSpec {
                 id: chat.id.clone(),
                 provider: Provider::Claude,
@@ -3111,9 +3140,9 @@ fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str
                     "id": chat.id,
                     "folder": if name.is_some() { folder } else { wt_path.unwrap_or(folder) },
                     "accountPath": account,
-                    "model": model,
+                    "model": chat.model.as_deref().unwrap_or_default(),
                     "effort": chat.effort,
-                    "permissionMode": if chat.default_mode { "" } else { perm_cli(chat.perm.as_deref()) },
+                    "permissionMode": chat.perm.as_deref().unwrap_or_default(),
                     "worktree": chat.worktree && (wt_path.is_none() || name.is_some()),
                     "worktreeName": name,
                     "resume": chat.session_id,
@@ -3134,27 +3163,17 @@ fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str
                 "accountPath": account,
                 "model": chat.model,
                 "effort": chat.effort,
-                "approval": if chat.default_mode { "" } else { chat.approval.as_deref().unwrap_or("on-request") },
-                "sandbox": if chat.default_mode { "" } else { chat.sandbox.as_deref().unwrap_or("read-only") },
+                "approval": chat.approval.as_deref().unwrap_or_default(),
+                "approvalsReviewer": chat.reviewer,
+                "sandbox": chat.sandbox.as_deref().unwrap_or_default(),
+                "networkEnabled": chat.network,
                 "resume": chat.session_id,
                 "login": false,
                 "tools": chat.tools,
                 "trustFolder": chat.codex_trust,
             }),
         },
-    };
-    if let Some(permission) = &chat.resolved_permission {
-        match (chat.provider, &permission.flags) {
-            (Provider::Claude, PermissionFlags::Claude { permission_mode }) => spec.args["permissionMode"] = json!(permission_mode),
-            (Provider::Codex, PermissionFlags::Codex { approval, sandbox }) => {
-                spec.args["approval"] = json!(approval);
-                spec.args["sandbox"] = json!(sandbox);
-            }
-            _ => return spec,
-        }
-        spec.args["modeFrom"] = json!(permission.mode_from);
     }
-    spec
 }
 
 #[cfg(test)]

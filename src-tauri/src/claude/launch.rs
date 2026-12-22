@@ -47,10 +47,14 @@ pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, Strin
         Item::Account.with(format!("CLAUDE_CONFIG_DIR={}", s.account_path)),
         Item::NoAutoUpdate.with("DISABLE_AUTOUPDATER=1"),
         session_applied(s.id, None),
-        Item::Model.with(format!("--model {}", s.model)),
     ];
-    let mut args = vec!["--model".to_string(), s.model.to_string()];
-    // No effort for a model that takes none (claude/models.rs): no flag.
+    let mut args = Vec::new();
+    // Each only where the person named one: else Claude Code reads its own settings.
+    if !s.model.is_empty() {
+        args.extend(["--model".to_string(), s.model.to_string()]);
+        applied.push(Item::Model.with(format!("--model {}", s.model)));
+    }
+    // None for a model that takes none, or one left to the CLI (claude/defaults.rs): no flag.
     if !s.effort.is_empty() {
         args.extend(["--effort".to_string(), s.effort.to_string()]);
         applied.push(Item::Effort.with(format!("--effort {}", s.effort)));

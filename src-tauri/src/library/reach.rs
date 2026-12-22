@@ -96,42 +96,82 @@ pub(super) fn tidy_reach(mut reach: Vec<String>) -> Result<Reach, String> {
     Ok(out)
 }
 
-/// Gives one instructions (None: no instructions at all) this reach, and
-/// takes each of its entries away from every other: an account named, a
-/// provider and `all` are each one instructions' at a time, so where two
-/// reaches meet on an account the closer one decides and never a tie. An
-/// account is named beside `all` or its provider on purpose here, unlike in
-/// a skill's reach — named, it beats another's provider — so nothing but
-/// repeats is tidied away.
-pub(super) fn give_instructions(lib: &mut LibrarySettings, name: Option<&str>, mut reach: Reach) {
-    let mut seen = BTreeSet::new();
-    reach.retain(|r| seen.insert(r.clone()));
-    // Only the files laid into accounts compete for an account's own file:
-    // those given per session for some roles (audience.rs) go to every
-    // session they are for, beside each other and beside the account's.
-    let competes = name.is_none_or(|n| laid_into_accounts(lib, n));
-    let laid: BTreeSet<String> = lib.instructions.keys().filter(|n| laid_into_accounts(lib, n)).cloned().collect();
-    for (n, r) in lib.instructions.iter_mut() {
-        if Some(n.as_str()) != name && competes && laid.contains(n) && account_instruction_reach(r).is_ok() {
-            r.retain(|x| !reach.contains(x));
-        }
-    }
-    match name {
-        Some(n) => {
-            if competes && account_instruction_reach(&lib.no_instructions).is_ok() {
-                lib.no_instructions.retain(|x| !reach.contains(x));
-            }
-            lib.instructions.insert(n.to_string(), reach);
-        }
-        None => lib.no_instructions = reach,
-    }
-    lib.instructions.retain(|_, r| !r.is_empty());
+/// One click in Placement: `scope` (`all`, a provider or an account) takes
+/// instructions `name`, or none at all where that is absent, as its choice,
+/// or gives it up and goes by the wider scopes again.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstructionsChoice {
+    pub name: Option<String>,
+    pub scope: String,
+    pub chosen: bool,
 }
 
-pub(crate) fn set_instruction_reach(lib: &mut LibrarySettings, name: Option<&str>, reach: Reach) -> Result<(), String> {
-    let allow_exclusions = name.is_some_and(|name| !laid_into_accounts(lib, name));
-    check_reach(&reach, allow_exclusions)?;
-    give_instructions(lib, name, reach);
+/// Makes the choice, of those laid into accounts alone, and changes no other
+/// scope. `scope` is taken from the others that would have it in the same
+/// place: it is one instructions' at a time in one place, so where two
+/// reaches meet on an account the closer one decides and never a tie. One
+/// that runs in both places, as no instructions does, takes it from every
+/// other. One that runs in a single place takes it from those of that place;
+/// one for both keeps it for the other place (settings.rs
+/// `LibrarySettings::at`), unless a file of that place has it there, which
+/// leaves it none. An account is named beside `all` or its provider on
+/// purpose here, unlike in a skill's reach: named, it beats another's
+/// provider.
+pub(crate) fn choose_instructions(lib: &mut LibrarySettings, choice: &InstructionsChoice) -> Result<(), String> {
+    let InstructionsChoice { name, scope, chosen } = choice;
+    check_reach(std::slice::from_ref(scope), false)?;
+    if let Some(n) = name.as_ref().filter(|n| !laid_into_accounts(lib, n)) {
+        return Err(format!("{n} is for some roles only now. Set its accounts under Additional instructions."));
+    }
+    let runs_on = name.as_ref().map_or(RunsOn::Both, |n| lib.runs_on.instructions_on(n));
+    let others: Vec<(String, RunsOn)> = lib
+        .instructions
+        .iter()
+        .filter(|(n, r)| Some(*n) != name.as_ref() && laid_into_accounts(lib, n) && account_instruction_reach(r).is_ok())
+        .filter(|(_, r)| *chosen && r.contains(scope))
+        .map(|(n, _)| (n.clone(), lib.runs_on.instructions_on(n)))
+        .collect();
+    let elsewhere = others.iter().any(|(_, on)| !on.meets(runs_on));
+    let takes = |from: RunsOn| runs_on == RunsOn::Both || from == runs_on || from == RunsOn::Both && elsewhere;
+    for (n, _) in others.iter().filter(|(_, on)| takes(*on)) {
+        lib.instructions.entry(n.clone()).or_default().retain(|r| r != scope);
+    }
+    if name.is_some() && *chosen && takes(RunsOn::Both) && account_instruction_reach(&lib.no_instructions).is_ok() {
+        lib.no_instructions.retain(|r| r != scope);
+    }
+    let own = match name {
+        Some(n) => lib.instructions.entry(n.clone()).or_default(),
+        None => &mut lib.no_instructions,
+    };
+    // One that needs repair gives nothing: a choice starts it over.
+    if account_instruction_reach(own).is_err() {
+        own.clear();
+    }
+    own.retain(|r| r != scope);
+    if *chosen {
+        own.push(scope.clone());
+    }
+    lib.instructions.retain(|_, r| !r.is_empty());
+    Ok(())
+}
+
+/// Sets the whole reach of instructions given per session for some roles
+/// (audience.rs): they go beside each other and beside an account's own file,
+/// and take nothing from any. One laid into accounts is refused, as its
+/// other scopes would be set along with the one meant.
+pub(super) fn set_role_reach(lib: &mut LibrarySettings, name: &str, mut reach: Reach) -> Result<(), String> {
+    if laid_into_accounts(lib, name) {
+        return Err(format!("{name} is for every session now. Choose it in Placement, one scope at a time."));
+    }
+    check_reach(&reach, true)?;
+    let mut seen = BTreeSet::new();
+    reach.retain(|r| seen.insert(r.clone()));
+    if reach.is_empty() {
+        lib.instructions.remove(name);
+    } else {
+        lib.instructions.insert(name.to_string(), reach);
+    }
     Ok(())
 }
 
@@ -523,12 +563,12 @@ mod tests {
     fn account_instruction_reaches_refuse_exclusions() {
         let except_home = reach(&["all", "!claude/home"]);
         let mut lib = LibrarySettings::default();
-        assert!(set_instruction_reach(&mut lib, Some("main"), except_home.clone())
-            .unwrap_err()
-            .contains("Only skills and instructions for some roles"));
+        for name in [Some("main".to_owned()), None] {
+            let choice = InstructionsChoice { name, scope: "!claude/home".into(), chosen: true };
+            assert!(choose_instructions(&mut lib, &choice).unwrap_err().contains("Only skills and instructions for some roles"));
+        }
         lib.audience.instructions.insert("main".into(), Audience::CHATS);
-        assert!(set_instruction_reach(&mut lib, Some("main"), except_home.clone()).is_ok());
-        assert!(set_instruction_reach(&mut lib, None, except_home).is_err());
+        assert!(set_role_reach(&mut lib, "main", except_home).is_ok());
         let role = r#"{"instructions":{"main":["all","!claude"]},"audience":{"roles":{"instructions":{"main":["chat"]}}}}"#;
         assert_eq!(serde_json::from_str::<LibrarySettings>(role).unwrap().instructions["main"], reach(&["all", "!claude"]));
     }
@@ -635,33 +675,48 @@ mod tests {
     }
 
     #[test]
-    fn giving_instructions_a_reach_takes_it_from_the_others() {
+    fn a_scope_s_choice_is_taken_from_the_others() {
         let mut lib = LibrarySettings { instructions: first(reach(&["all", "codex/home"])), ..Default::default() };
-        give_instructions(&mut lib, Some("work"), reach(&["claude/work"]));
+        choose(&mut lib, Some("work"), "claude/work");
         assert_eq!(lib.instructions["main"], reach(&["all", "codex/home"]), "other entries stay");
         assert_eq!(lib.instructions["work"], reach(&["claude/work"]));
 
         // A provider and an account of it are two entries: both stand.
-        give_instructions(&mut lib, Some("cli"), reach(&["claude"]));
+        choose(&mut lib, Some("cli"), "claude");
         assert_eq!(lib.instructions["work"], reach(&["claude/work"]));
 
         // Main named for the work account: work loses it, and goes nowhere.
-        give_instructions(&mut lib, Some("main"), reach(&["all", "codex/home", "claude/work", "claude/work"]));
+        choose(&mut lib, Some("main"), "claude/work");
+        choose(&mut lib, Some("main"), "claude/work");
         assert_eq!(lib.instructions["main"], reach(&["all", "codex/home", "claude/work"]), "kept beside all, once");
         assert!(!lib.instructions.contains_key("work"));
 
         // None for an account takes it from instructions, and back.
-        give_instructions(&mut lib, None, reach(&["codex/home"]));
+        choose(&mut lib, None, "codex/home");
         assert_eq!(lib.instructions["main"], reach(&["all", "claude/work"]));
-        give_instructions(&mut lib, Some("cli"), reach(&["claude", "codex/home"]));
+        choose(&mut lib, Some("cli"), "codex/home");
         assert!(lib.no_instructions.is_empty());
 
         // `all` is one instructions' at a time.
-        give_instructions(&mut lib, Some("cli"), reach(&["all"]));
+        choose(&mut lib, Some("cli"), "all");
         assert_eq!(lib.instructions["main"], reach(&["claude/work"]));
-        assert_eq!(lib.instructions["cli"], all());
-        give_instructions(&mut lib, Some("cli"), Vec::new());
+        assert_eq!(lib.instructions["cli"], reach(&["claude", "codex/home", "all"]));
+        for scope in ["claude", "codex/home", "all"] {
+            inherit(&mut lib, Some("cli"), scope);
+        }
         assert!(!lib.instructions.contains_key("cli"));
+
+        // A reach that needs repair starts over with the choice.
+        lib.instructions.insert("main".into(), reach(&["all", "!claude"]));
+        choose(&mut lib, Some("main"), "codex");
+        assert_eq!(lib.instructions["main"], reach(&["codex"]));
+        let choice = |name: &str, scope: &str| InstructionsChoice { name: Some(name.into()), scope: scope.into(), chosen: true };
+        assert!(choose_instructions(&mut lib, &choice("main", "!claude")).is_err());
+        // Each kind has its own way in: neither sets the other's.
+        lib.audience.instructions.insert("lead".into(), Audience::of(&[Role::Lead]));
+        assert!(choose_instructions(&mut lib, &choice("lead", "all")).unwrap_err().contains("some roles only"));
+        assert!(set_role_reach(&mut lib, "main", all()).unwrap_err().contains("one scope at a time"));
+        assert_eq!(lib.instructions, BTreeMap::from([("main".into(), reach(&["codex"]))]));
     }
 
     /// A library laid out on a Claude Code and a Codex account with all a

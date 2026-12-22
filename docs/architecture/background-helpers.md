@@ -84,8 +84,8 @@ and live checks remain the oracle for those behaviors.
   exception. Typed settings take precedence over a resumed thread's saved
   settings. The server's answer is checked against them (`settings_differ`); a thread that
   answers with another approval, reviewer or sandbox does not start its turn
-  (fail closed), its error saying which. Luna's own profiles (read-only-net,
-  a core deny) are defined by `-c` and named typed as `permissions`, which
+  (fail closed), its error saying which. Luna's own profiles (`read-only` with
+  the network, a core deny) are defined by `-c` and named typed as `permissions`, which
   the answer's `activePermissionProfile` is checked against (0.169.0, seen
   live, a new name on every start and resume alike).
 - Each message goes with a `clientUserMessageId`: `turn/start` the id of its
@@ -426,6 +426,7 @@ elicitation) are refused at once, as nobody is there to answer them. Luna's
 MCP server is a helper's only with Luna's tools (`tools`), as for Codex: a
 helper without them has no token and no server. Several asks at once queue;
 the oldest is shown.
+Whose `allow` counts is in [Agents](agents.md#authority).
 Each has an opaque `askId`: one no longer open is refused, one never had
 (`Registry::asked`, which forgets a helper's with its turn's end) is unknown, and without an id an answer goes through only
 with a single ask held. A permission's `detail` is kept whole up to 8 KB and
@@ -452,10 +453,11 @@ ask at once, and a late answer to it is refused, saying so. An MCP server's elic
 declined and any other request (a dynamic tool, a token refresh) refused at
 once, as a Claude Code helper refuses its CLI's own requests. What it asks
 follows the named approval or the config. Where neither approval nor sandbox
-is named and the config sets no mode, Luna starts it in Auto-review. The
+is named and the config sets no mode, Luna starts it in `on-request` and
+`workspace-write` with the reviewer `user`, so its approvals come here. The
 `on-request` and `read-only` fallback still applies to unreadable or
-unsupported config. In Auto-review a reviewer model answers (the three settings
-`--approve-for-me` stands for, as `-c`, `AUTO_REVIEW_OVERRIDES`). Helpers do
+unsupported config. A reviewer the spawn names goes with every turn, as `-c`
+and typed; with `auto_review` a model answers instead. Helpers do
 not run in plan mode, the only one where 0.169.0's model has its question
 tool, so its questions come only should Codex give the tool elsewhere.
 
@@ -633,7 +635,8 @@ has read the file, so an empty registry never overwrites it.
   stays with its sender; a helper with no conversation yet needs its opening
   text, and a turn with no free place waits); debts on it move past the counted turns
   (`resumed`), and the caller gets one "cut short, resumed" notice
-  (`Settled::Resumed`). It runs only where nothing of the old turn can overlap
+  (`Settled::Resumed`). An unrestricted helper whose parent has not said its
+  mode yet waits for that, 60 s at most ([Authority](agents.md#authority)). It runs only where nothing of the old turn can overlap
   (`Entry::resumable`: the old core stopped it itself, or its processes were in
   a job tied to the core, `Entry::tied`; off Windows only if `end_last_ties`
   finds nothing left; or the old turn's CLI is gone). Otherwise the helper is
@@ -649,7 +652,7 @@ has read the file, so an empty registry never overwrites it.
 ### The person's chats: `chat-ties.json`
 
 `agents::save_chats` keeps, for each chat of the person's that an agent is owed
-an answer by or holds text for, its `Ties`, turn count and transcript, and the
+an answer by or holds text for, or with a helper that may run unrestricted, its `Ties`, turn count and transcript, and the
 sends Luna holds (`Held`); and the lines still to be told (`Registry::news`,
 such as a parent's "the person took over your helper"), so one is said once
 whatever comes between. `restore_chats` reads it; a chat is `Known::waiting`

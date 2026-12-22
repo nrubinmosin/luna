@@ -94,8 +94,12 @@ pub(super) struct Rpc {
     /// interrupted turn's get no `item/completed` (0.169.0), so Luna closes
     /// them in its log.
     pub(super) open_items: Vec<(String, String)>,
-    /// Spawn items begun before Codex's fallback approval question.
-    spawn_items: HashMap<String, Ask>,
+    /// Spawn items begun before Codex's fallback approval question, each with
+    /// its arguments.
+    spawn_items: HashMap<String, (Ask, Value)>,
+    /// The changes of each file change begun and not completed, by item: its
+    /// approval names the item alone.
+    patches: HashMap<String, Value>,
     /// `turn/interrupt` has gone out.
     pub(super) interrupting: bool,
     /// `turn/completed` came, or the turn cannot go on: stdin is closed and
@@ -127,6 +131,7 @@ impl Rpc {
             turn: None,
             open_items: Vec::new(),
             spawn_items: HashMap::new(),
+            patches: HashMap::new(),
             interrupting: false,
             done: false,
             broken: None,
@@ -235,6 +240,8 @@ pub(super) struct Heard {
     /// Read the catalog for this launch after releasing the registry lock.
     pub(super) compaction: Option<(String, u64, crate::codex::config::Compaction)>,
     pub(super) config_validated: bool,
+    /// The thread runs unrestricted and may not: its process is to go.
+    pub(super) refused: Option<Refused>,
 }
 
 /// One message off a turn's server, into helper `id`, under the registry's
@@ -320,7 +327,11 @@ fn close(e: &mut Entry, heard: &mut Heard) {
 /// The turn cannot go on for `why`, a break of the protocol: its error, and
 /// a failure of its CLI's version for the canary (`went_wrong`).
 fn broke(e: &mut Entry, why: String, heard: &mut Heard) {
-    let why = crate::codex::snapshot::without_excerpts(&why);
+    let mut why = crate::codex::snapshot::without_excerpts(&why);
+    if crate::core_volume::root().is_some() && crate::cli::guest_sandbox_thread_open(&why) {
+        why.push('\n');
+        why.push_str(luna_window::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE);
+    }
     note(e, &format!("error: {}", one_line(&why)));
     if let Some(rpc) = rpc_mut(e) {
         rpc.broken = Some(why.clone());
@@ -343,7 +354,7 @@ fn start_fresh(e: &mut Entry, why: &str, heard: &mut Heard) {
     if !rpc_of(e).is_some_and(|rpc| rpc.open["method"] == "thread/resume") {
         return broke(e, format!("the thread would not open: {why}"), heard);
     }
-    let inherited_approval = !e.spec.auto_review && e.spec.approval.is_none();
+    let inherited_approval = e.spec.approval.is_none();
     heard.approval_changed = e.observed.codex_approval.take().is_some();
     let Some(rpc) = rpc_mut(e) else { return };
     rpc.open["method"] = json!("thread/start");
@@ -525,6 +536,14 @@ fn answered(e: &mut Entry, rid: &str, v: &Value, received: Instant, heard: &mut 
             if let Some(why) = settings_differ(&open["params"], r) {
                 return broke(e, why, heard);
             }
+            // A permission profile of Luna's, confirmed just above, holds the
+            // thread whatever the older sandbox field makes of it.
+            let profiled = open["params"]["permissions"].is_string();
+            let unrestricted = !profiled && r["sandbox"]["type"] == "dangerFullAccess";
+            heard.refused = runs_in(e, unrestricted, true, "sandbox_mode danger-full-access");
+            if heard.refused.is_some() {
+                return;
+            }
             if let (Some(approval), Some(sandbox)) = (r["approvalPolicy"].as_str(), r["sandbox"]["type"].as_str()) {
                 let id = crate::applied::identifier;
                 e.effective_mode = Some(format!("Reported at thread open: {} · {}", id(approval), id(sandbox)));
@@ -691,8 +710,11 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
                     && item["arguments"].is_object()
                     && rpc.spawn_items.len() < ASKS_PER_TURN
                 {
-                    rpc.spawn_items
-                        .insert(id.to_string(), Ask::permission(Some("luna_session_spawn".into()), Some(item["arguments"].to_string())));
+                    let ask = Ask::permission(Some("luna_session_spawn".into()), Some(item["arguments"].to_string()));
+                    rpc.spawn_items.insert(id.to_string(), (ask, item["arguments"].clone()));
+                }
+                if item["type"] == "fileChange" {
+                    rpc.patches.insert(id.to_string(), item["changes"].clone());
                 }
             }
         }
@@ -701,6 +723,7 @@ fn notified(e: &mut Entry, method: &str, p: &Value, heard: &mut Heard) {
             if let (Some(id), Some(rpc)) = (item["id"].as_str(), rpc_mut(e)) {
                 rpc.open_items.retain(|(open, _)| open != id);
                 rpc.spawn_items.remove(id);
+                rpc.patches.remove(id);
             }
             match item["type"].as_str() {
                 Some("agentMessage") => {
@@ -830,6 +853,29 @@ fn snake(camel: &str) -> String {
     out
 }
 
+/// What a request of the server's says beside what a yes to it covers: its
+/// numbers, Codex's own parse of the command, and answers Luna does not give.
+const NOT_COVERED: &[&str] = &[
+    "threadId",
+    "turnId",
+    "itemId",
+    "conversationId",
+    "callId",
+    "approvalId",
+    "startedAtMs",
+    "commandActions",
+    "parsedCmd",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+];
+
+/// The tool a file change's approval names.
+pub(super) const PATCH: &str = "apply_patch";
+
+/// Its request for permissions beyond its sandbox's.
+pub(super) const PERMISSIONS: &str = "item/permissions/requestApproval";
+
 /// What a server request asks, as Luna holds it: an approval as a
 /// permission, a question as a question. None for one Luna answers at once.
 fn ask_of(method: &str, p: &Value, open: &[(String, String)]) -> Option<Ask> {
@@ -849,16 +895,16 @@ fn ask_of(method: &str, p: &Value, open: &[(String, String)]) -> Option<Ask> {
         "item/fileChange/requestApproval" => {
             let what = opened(&p["itemId"]).unwrap_or_else(|| "file change".into());
             let root = p["grantRoot"].as_str().map(|r| format!(", writes under {r} for the session")).unwrap_or_default();
-            Ask::permission(Some("apply_patch".into()), Some(with_reason(format!("{what}{root}"))))
+            Ask::permission(Some(PATCH.into()), Some(with_reason(format!("{what}{root}"))))
         }
         "applyPatchApproval" => {
             let paths: Vec<&String> = p["fileChanges"].as_object().map(|o| o.keys().collect()).unwrap_or_default();
             Ask::permission(
-                Some("apply_patch".into()),
+                Some(PATCH.into()),
                 Some(with_reason(format!("file change {}", paths.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")))),
             )
         }
-        "item/permissions/requestApproval" => Ask::permission(Some("permissions".into()), Some(with_reason(p["permissions"].to_string()))),
+        PERMISSIONS => Ask::permission(Some("permissions".into()), Some(with_reason(p["permissions"].to_string()))),
         MCP_ELICITATION if p["serverName"] == "luna" && p["mode"] == "form" => {
             let meta = &p["_meta"];
             let tool = meta["tool_name"].as_str()?;
@@ -925,6 +971,17 @@ fn server_request(r: &mut Registry, id: &str, rid: &Value, method: &str, p: &Val
     // A saved token can survive a hub bind failure. Only a process launched
     // with Luna's server can relay its approvals. The name check also relies
     // on launch rejecting config collisions (see the threat model's B4).
+    // What a yes covers: the request's own arguments, or those of the item it
+    // names.
+    let mut covers = p.clone();
+    if let Some(p) = covers.as_object_mut() {
+        p.retain(|name, v| !v.is_null() && !NOT_COVERED.contains(&name.as_str()));
+    }
+    if method == "item/fileChange/requestApproval" {
+        covers["changes"] = p["itemId"].as_str().and_then(|item| rpc_of(e)?.patches.get(item)).cloned().unwrap_or_default();
+    } else if is_elicitation {
+        covers = p["_meta"].get("tool_params").cloned().unwrap_or_else(|| json!({}));
+    }
     let ask = if is_mcp && (!rpc_of(e).is_some_and(|rpc| rpc.luna_supplied) || e.held.len() >= ASKS_PER_TURN) {
         None
     } else if let Some(qid) = fallback {
@@ -933,7 +990,10 @@ fn server_request(r: &mut Registry, id: &str, rid: &Value, method: &str, p: &Val
             .and_then(|rpc| rpc.spawn_items.get(call))
             .cloned()
             .filter(|_| p["itemId"] == call && p["questions"].as_array().is_some_and(|questions| questions.len() == 1))
-            .map(|ask| ask.asked_by(Some(crate::agents::AskSource::session())))
+            .map(|(ask, arguments)| {
+                covers = arguments;
+                ask.asked_by(Some(crate::agents::AskSource::session()))
+            })
     } else {
         ask_of(method, p, &open)
     };
@@ -959,7 +1019,7 @@ fn server_request(r: &mut Registry, id: &str, rid: &Value, method: &str, p: &Val
     } else {
         json!({ "id": rid, "method": method, "params": p })
     };
-    e.held.push_back(Held { serial, ask, input, tool_use_id: None, answer: None, reply: None });
+    e.held.push_back(Held { serial, ask, input, covers, tool_use_id: None, answer: None, reply: None });
     *next_serial += 1;
     asked.insert(serial, id.to_string());
     Some(serial)
@@ -986,8 +1046,9 @@ fn reply_to(method: &str, p: &Value, answer: Option<&Value>) -> Value {
             }
             json!({ "answers": answers })
         }
-        "item/permissions/requestApproval" if allowed => json!({ "permissions": p["permissions"], "scope": "turn" }),
-        "item/permissions/requestApproval" => json!({ "permissions": {} }),
+        // For the turn alone: `background/ask.rs` `reach` says so.
+        PERMISSIONS if allowed => json!({ "permissions": p["permissions"], "scope": "turn" }),
+        PERMISSIONS => json!({ "permissions": {} }),
         // Codex's spawn approval form has no note field, and a decline has no content.
         MCP_ELICITATION => json!({ "action": if allowed { "accept" } else { "decline" } }),
         "execCommandApproval" | "applyPatchApproval" => json!({ "decision": if allowed { "approved" } else { "denied" } }),
@@ -1278,6 +1339,38 @@ mod tests {
             }
         }
         wrote
+    }
+
+    /// What a thread opens in, by what its config or a managed policy made of
+    /// it, against what its spawn was let run in (agents/authority.rs).
+    #[test]
+    fn a_thread_that_opens_unrestricted_without_leave_is_ended_before_its_turn() {
+        let id = "as-authority";
+        let opens = |approval: &str, sandbox: &str, profile: Option<&str>, unrestricted: Option<bool>| {
+            let params = profile.map_or(json!({}), |p| json!({ "permissions": p }));
+            let lines = running(id, json!({ "method": "thread/start", "params": params }));
+            {
+                let mut r = lock();
+                r.entries.get_mut(id).unwrap().spec.unrestricted = unrestricted;
+            }
+            let result = json!({
+                "thread": { "id": "t-1" }, "approvalPolicy": approval, "sandbox": { "type": sandbox },
+                "activePermissionProfile": { "id": profile }
+            });
+            let heard = hear(id, &json!({ "id": OPEN, "result": result }));
+            let e = lock().entries.remove(id).unwrap();
+            let started = lines.try_iter().any(|line| line.contains("turn/start"));
+            assert_eq!(started, heard.refused.is_none(), "a refused thread is given no turn");
+            assert_eq!(e.error.as_deref().is_some_and(|why| why.contains("unrestricted")), heard.refused.is_some(), "{:?}", e.error);
+            heard.refused.is_some()
+        };
+        assert!(opens("never", "dangerFullAccess", None, Some(false)));
+        assert!(!opens("never", "dangerFullAccess", None, Some(true)), "its parent, or the operator, let it");
+        assert!(!opens("never", "dangerFullAccess", None, None), "from before the rule");
+        assert!(!opens("never", "workspaceWrite", None, Some(false)));
+        assert!(opens("on-request", "dangerFullAccess", None, Some(false)), "no sandbox, whatever it would ask");
+        assert!(!opens("on-request", "workspaceWrite", None, Some(false)));
+        assert!(!opens("never", "dangerFullAccess", Some("luna-1"), Some(false)), "Luna's own profile holds it");
     }
 
     #[test]
@@ -1759,7 +1852,7 @@ mod tests {
         use crate::agents::{answer, forget, register};
         let (parent, other, id) = ("as-spawn-parent", "as-spawn-other", "as-spawn-lead");
         for who in [parent, other] {
-            register(who, Provider::Codex, "C:/p", "C:/acc", None, true, json!({ "approval": "on-request" }));
+            register(who, Provider::Codex, "C:/p", "C:/acc", None, true, json!({ "approval": "never", "sandbox": "danger-full-access" }));
         }
         let token = register(id, Provider::Codex, "C:/p", "C:/acc", Some(parent), true, json!({ "approval": "on-request" }));
         let lines = running_with_luna(id, Value::Null, true);
@@ -1804,7 +1897,7 @@ mod tests {
         use crate::agents::{answer, forget, register};
         let (parent, other, id) = ("as-fallback-parent", "as-fallback-other", "as-fallback-lead");
         for who in [parent, other] {
-            register(who, Provider::Codex, "C:/p", "C:/acc", None, true, json!({}));
+            register(who, Provider::Codex, "C:/p", "C:/acc", None, true, json!({ "approval": "never", "sandbox": "danger-full-access" }));
         }
         let token = register(id, Provider::Codex, "C:/p", "C:/acc", Some(parent), true, json!({}));
         let lines = running_with_luna(id, Value::Null, true);
@@ -1854,6 +1947,70 @@ mod tests {
         for who in [id, parent, other] {
             forget(who);
         }
+    }
+
+    /// The operator reads what the server asked for, not Luna's short of it:
+    /// the request's own folder, every argument, the patch.
+    #[test]
+    fn a_request_is_shown_with_all_its_yes_covers() {
+        use crate::agents::operator::Reach;
+        let id = "as-covers";
+        let _lines = running_with_luna(id, Value::Null, true);
+        let mut rid = 40;
+        let reach = std::cell::Cell::new(Reach::Helper);
+        let mut shown = |method: &str, params: Value| {
+            rid += 1;
+            let serial = hear(id, &json!({ "id": rid, "method": method, "params": params })).asks[0];
+            let covers = open_ask(id, Some(&ask_id_of(serial))).unwrap().1;
+            lock().entries.get_mut(id).unwrap().held.clear();
+            covers.map(|c| {
+                reach.set(c.reach);
+                c.details.into_iter().map(|d| (d.name, d.value)).collect::<Vec<_>>()
+            })
+        };
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        let command = "item/commandExecution/requestApproval";
+        let params = json!({
+            "threadId": "t", "itemId": "i", "startedAtMs": 1, "reason": "needs the network", "cwd": "C:/elsewhere", "command": "a\nb",
+            "commandActions": [], "availableDecisions": ["accept"], "networkApprovalContext": { "host": "x.test" }, "skill": null
+        });
+        let want = [
+            pair("command", "a\nb"),
+            pair("cwd", "C:/elsewhere"),
+            pair("reason", "needs the network"),
+            pair("networkApprovalContext", "{\"host\":\"x.test\"}"),
+        ];
+        assert_eq!(shown(command, params).unwrap(), want);
+
+        let long = "x".repeat(crate::agents::DETAIL_MAX + 1);
+        let mut elicitation = spawn_elicitation()["params"].clone();
+        elicitation["_meta"]["tool_params"] = json!({ "prompt": long, "threadId": "an argument of that name" });
+        let details = shown(MCP_ELICITATION, elicitation).unwrap();
+        assert_eq!(details, [pair("prompt", &long), pair("threadId", "an argument of that name")], "whole, past the ask's own cap");
+
+        // A file change names its item alone; the patch came with that.
+        let change = "item/fileChange/requestApproval";
+        let unseen = shown(change, json!({ "itemId": "p-1", "reason": "r" })).unwrap_err();
+        assert!(unseen.contains("did not say"), "Luna saw no patch");
+        let item = json!({ "id": "p-1", "type": "fileChange", "changes": [
+            { "path": "a.rs", "kind": { "type": "update", "move_path": null }, "diff": "@@\n-a\n+b" },
+            { "path": "b.rs", "kind": { "type": "delete" }, "diff": "" },
+        ]});
+        hear(id, &json!({ "method": "item/started", "params": { "item": item } }));
+        let details = shown(change, json!({ "itemId": "p-1", "grantRoot": null })).unwrap();
+        assert_eq!((details[0].0.as_str(), details[0].1.starts_with("a.rs (")), ("file", true), "{details:?}");
+        assert_eq!(details[1], pair("patch", "@@\n-a\n+b"));
+        assert!(details[2].1.contains("b.rs") && details[2].1.contains("delete") && details.len() == 4, "{details:?}");
+        // With a folder on top of the patch, for as long as Codex likes.
+        assert!(shown(change, json!({ "itemId": "p-1", "grantRoot": "C:/all" })).unwrap_err().contains("how long"));
+
+        let permissions = json!({ "itemId": "i", "cwd": "C:/p", "permissions": { "network": { "enabled": true } } });
+        let details = shown(PERMISSIONS, permissions).unwrap();
+        assert_eq!(details, [pair("cwd", "C:/p"), pair("permissions", "{\"network\":{\"enabled\":true}}")]);
+        assert_eq!(reach.get(), Reach::Turn, "as Luna answers it");
+        shown(command, json!({ "command": "ls" })).unwrap();
+        assert_eq!(reach.get(), Reach::Once);
+        lock().entries.remove(id);
     }
 
     #[test]

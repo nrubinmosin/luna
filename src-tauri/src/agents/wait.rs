@@ -3,6 +3,7 @@
 
 use crate::agents::ask::{ask_of, live, state_of, Ask};
 use crate::agents::delivery::{screen_of, POLL};
+use crate::agents::escalate;
 use crate::agents::held::is_held;
 use crate::agents::lost::undelivered_note;
 use crate::agents::notifier::job_end_stood;
@@ -248,6 +249,7 @@ fn wait_for(
         reach()?;
         if std::time::Instant::now() >= deadline {
             let (state, ask) = state_of(id);
+            escalate::told_of(caller, id, ask.as_ref());
             let turns_ended = crate::activity::turn_state(id).map_or(0, |t| t.turns_ended);
             let screen = screen_of(pty, id);
             return Ok((
@@ -352,6 +354,10 @@ fn wait_for(
             }
             ended = now == Verdict::TurnOver;
             job_done = job_end_stood(&key, turns_ended, now == Verdict::JobOver && alive);
+        }
+        // Its turn, cut off by the core's going, goes on in a moment.
+        if ended && crate::background::resume_waits(id) {
+            (ended, job_done) = (false, false);
         }
         if !ended {
             quiet = None;
@@ -464,6 +470,7 @@ fn wait_for(
                 }
             }
             let (state, ask) = state_of(id);
+            escalate::told_of(caller, id, ask.as_ref());
             return Ok((
                 Waited {
                     outcome,
@@ -492,6 +499,7 @@ fn wait_for(
             // next wait still waits for it.
             looked(id);
             let (state, ask) = state_of(id);
+            escalate::told_of(caller, id, ask.as_ref());
             return Ok((
                 Waited {
                     outcome: "timeout",
@@ -663,6 +671,7 @@ pub fn wait_many(
                         _ => None,
                     };
                     let (state, ask) = state_of(id);
+                    escalate::told_of(caller, id, ask.as_ref());
                     let turns_ended = crate::activity::turn_state(id).map_or(0, |t| t.turns_ended);
                     looked(id);
                     Waited {
@@ -1298,6 +1307,10 @@ mod tests {
         crate::background::test_turn_ended("wc-helper");
         crate::background::cut_for_test("wc-helper");
         let call = crate::mcp::Call::new();
+        // About to go on by itself, its turn is not over.
+        crate::background::resume_waits_for_test("wc-helper", true);
+        assert_eq!(wait("wc-caller", "wc-helper", "turn_done", 1, None, None, &call).unwrap().outcome, "timeout");
+        crate::background::resume_waits_for_test("wc-helper", false);
         let w = wait("wc-caller", "wc-helper", "turn_done", 10, None, None, &call).unwrap();
         assert_eq!(w.outcome, "turn_done");
         assert_eq!(w.reply.as_deref(), Some("Half the fix is in."));

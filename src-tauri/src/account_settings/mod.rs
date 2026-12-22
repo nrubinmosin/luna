@@ -11,7 +11,8 @@
 //! This module holds the lock every change of those files goes under. The
 //! rest is split by what it does:
 //!
-//! - `editor`: the native window's settings editor.
+//! - `editor`: the native window's settings editor, and its list of an
+//!   account's own hooks.
 //! - `files`: the shared paths and syntax checks, and writes for sync.
 //! - `sync`: a parent account's file copied onto the others.
 
@@ -33,7 +34,8 @@ mod testkit;
 // and the rest of the crate keeps its `crate::account_settings::X` paths.
 pub(crate) use editor::paste;
 pub(crate) use editor::{
-    check_account_config, edit_account_identity, format_account_config, read_account_config, write_account_config_checked,
+    account_hook_effects, account_hooks, change_account_hook, check_account_config, edit_account_identity, format_account_config,
+    read_account_config, write_account_config_checked,
 };
 use files::*;
 pub(crate) use sync::*;

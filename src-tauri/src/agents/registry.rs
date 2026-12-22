@@ -77,6 +77,17 @@ pub(super) struct Registry {
     pub(super) tokens: HashMap<[u8; 32], String>,
     pub(super) known: HashMap<String, Known>,
     pub(super) next_request: u64,
+    /// By session, whether it may allow on its own word what a helper asks
+    /// (authority.rs): its launch's own, true only while that launch is live
+    /// and known to run unrestricted.
+    pub(super) standing: HashMap<String, Standing>,
+    /// The permission each session was last told a helper asks for, by
+    /// (session, helper), and when (escalate.rs).
+    pub(super) asks_told: HashMap<(String, String), (String, std::time::Instant)>,
+    /// Claude Code chats started again in a mode Luna left to their CLI, which
+    /// may have restored another than its settings name, and that have not said
+    /// yet which one it is: the bit of their launch gives no leave until then.
+    pub(super) unproven: std::collections::HashSet<String>,
     /// Spawns taken on and not yet seen through, by request id.
     pub(super) spawns: HashMap<u64, SpawnTaken>,
     /// What each helper was spawned to do, one line of it (`first_words`), by id.
@@ -193,6 +204,44 @@ pub(super) fn reg() -> &'static Mutex<Registry> {
     r
 }
 
+/// One launch's authority (`Registry::standing`), shared with whoever decides
+/// on it: a launch that is over or replaced leaves it false for good, so a
+/// decision under any lock can ask it last.
+pub(crate) type Standing = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Ends what `id`'s launch could do: its tokens, and its say over helpers.
+pub(super) fn revoke(r: &mut Registry, id: &str) {
+    r.tokens.retain(|_, chat| chat != id);
+    if let Some(standing) = r.standing.remove(id) {
+        standing.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A background helper's turn is starting: a token of its own, where it has
+/// Luna's tools, and its standing, false until its CLI has said what it runs
+/// in. None for one the registry does not know.
+pub(crate) fn turn_starts(id: &str) -> Option<(Option<String>, Standing)> {
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    let tools = r.known.get(id)?.tools;
+    revoke(&mut r, id);
+    let standing = Standing::default();
+    r.standing.insert(id.to_string(), standing.clone());
+    let token = tools.then(mint);
+    if let Some(token) = &token {
+        r.tokens.insert(token_key(token), id.to_string());
+    }
+    Some((token, standing))
+}
+
+/// The process of the turn that `standing` is of has exited: nothing it left
+/// running speaks for the helper. Not for one that has started again since.
+pub(crate) fn turn_exited(id: &str, standing: &Standing) {
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if r.standing.get(id).is_some_and(|now| std::sync::Arc::ptr_eq(now, standing)) {
+        revoke(&mut r, id);
+    }
+}
+
 pub(super) fn account_name(account_path: &str) -> String {
     std::path::Path::new(account_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -218,6 +267,7 @@ pub fn register(
     tools: bool,
     settings: serde_json::Value,
 ) -> Option<String> {
+    use crate::agents::authority::{REPORTED_OTHER, RESUMES_BY_SETTINGS};
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
     let account = account_name(account_path);
     let previous = r.known.get(id).cloned();
@@ -231,6 +281,7 @@ pub fn register(
     let grant = settings.as_object_mut().and_then(|s| s.remove(CODEX_TRUST));
     let codex_trust =
         grant.filter(|_| provider == Provider::Codex && parent.is_none()).and_then(|grant| serde_json::from_value(grant).ok());
+    let resumes_by_settings = settings.as_object_mut().and_then(|s| s.remove(RESUMES_BY_SETTINGS)).and_then(|v| v.as_bool());
     let hook_grants = settings.as_object_mut().and_then(|s| s.remove(CODEX_PROJECT_HOOKS));
     let codex_project_hooks = if provider == Provider::Codex && parent.is_none() {
         previous.as_ref().and_then(|k| k.codex_project_hooks.clone()).or_else(|| hook_grants.and_then(|v| serde_json::from_value(v).ok()))
@@ -245,6 +296,36 @@ pub fn register(
             }
         }
     }
+    // A chat's launch is known from here; a helper's turn says it itself
+    // (`turn_starts`).
+    let chat = parent.is_none() && !orphan && settings["background"] != true;
+    let unrestricted = chat && crate::agents::authority::recorded(provider, &settings);
+    // One token per session: a respawn invalidates the last one, and what the
+    // last launch could do.
+    revoke(&mut r, id);
+    r.standing.insert(id.to_string(), std::sync::Arc::new(unrestricted.into()));
+    // A mode passed on the command line is the one it runs in from here. One
+    // left to Claude Code's own settings is theirs in a new conversation, and
+    // in a resumed one where nothing says that it was left in another: not its
+    // transcript, which the session can write, nor the last hook heard from it.
+    // Else it is known once a hook of this launch says so.
+    if crate::agents::authority::passes_its_mode(provider, &settings) {
+        r.unproven.remove(id);
+    } else if chat {
+        let other = previous.as_ref().and_then(|k| k.settings.get(REPORTED_OTHER)).cloned();
+        let by_settings = resumes_by_settings == Some(true) && other != Some(true.into());
+        if by_settings {
+            r.unproven.remove(id);
+        } else if resumes_by_settings.is_some() || previous.as_ref().is_some_and(|k| k.waiting) {
+            r.unproven.insert(id.to_string());
+        }
+        if let Some(other) = other {
+            settings[REPORTED_OTHER] = other;
+        }
+    }
+    let lost = chat
+        && (!unrestricted || r.unproven.contains(id))
+        && previous.as_ref().is_some_and(|k| crate::agents::authority::recorded(k.provider, &k.settings));
     r.known.insert(
         id.to_string(),
         Known {
@@ -263,14 +344,15 @@ pub fn register(
             orphan,
         },
     );
-    // One token per session: a respawn invalidates the last one.
-    r.tokens.retain(|_, chat| chat != id);
-    if !tools {
-        return None;
+    let token = tools.then(mint);
+    if let Some(token) = &token {
+        r.tokens.insert(token_key(token), id.to_string());
     }
-    let token = mint();
-    r.tokens.insert(token_key(&token), id.to_string());
-    Some(token)
+    drop(r);
+    if lost {
+        crate::agents::authority::leave_lost(id);
+    }
+    token
 }
 
 /// A caller that is not a session: for driving the agent layer from outside
@@ -321,9 +403,13 @@ fn dev_caller(token: Option<String>, folder: Option<String>, account_path: Optio
     Some(Ok(DevCaller { token: token.trim().to_string(), folder, account_path, provider }))
 }
 
-/// A pty session's process has gone, with this exit code if it left one.
+/// A pty session's process has gone, with this exit code if it left one: what
+/// it left running speaks for the chat no more. Said before a next launch of
+/// the chat is registered (pty/spawn.rs `reader_exited`).
 pub fn session_exited(id: &str, code: Option<u32>) {
-    reg().lock().unwrap_or_else(|e| e.into_inner()).exits.insert(id.to_string(), code);
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    r.exits.insert(id.to_string(), code);
+    revoke(&mut r, id);
 }
 
 /// The id of the dev caller (see `register_dev_caller`).
@@ -549,7 +635,8 @@ pub(crate) fn codex_chat_trust_key(id: &str, account_path: &str, folder: &str) -
 const CORE_SETTINGS: [&str; 3] = ["resumeOnRestart", "connectors", "constraints"];
 
 /// Retired handoff and context thresholds are dropped as session settings
-/// come in (`register`, persist.rs `take_up_chats`).
+/// come in (`register`, persist.rs `take_up_chats`), and modes recorded in
+/// Luna's own words are put in Codex's.
 const RETIRED_SETTINGS: [&str; 5] = ["handoff", "budgetPct", "budgetTokens", "budgetBreach", "budgetTold"];
 
 /// `settings` without `RETIRED_SETTINGS`.
@@ -559,6 +646,7 @@ pub(super) fn without_retired(mut settings: serde_json::Value) -> serde_json::Va
             o.remove(key);
         }
     }
+    crate::codex::defaults::carry_mode_settings(&mut settings);
     settings
 }
 

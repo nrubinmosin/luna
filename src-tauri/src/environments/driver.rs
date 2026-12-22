@@ -34,6 +34,16 @@ const GUARD: &str = "no-new-privileges=true";
 const ENTRYPOINT: [&str; 3] = ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"];
 const TRANSFER: Duration = Duration::from_secs(120);
 
+fn image_pull_limit(cancelable_create: bool) -> Duration {
+    Duration::from_secs(if cancelable_create { 3600 } else { 300 })
+}
+
+#[test]
+fn only_cancelable_creates_get_the_long_pull_limit() {
+    assert_eq!(image_pull_limit(true).as_secs(), 3600);
+    assert_eq!(image_pull_limit(false).as_secs(), 300);
+}
+
 pub(crate) struct Driver {
     root: PathBuf,
     docker: Docker,
@@ -64,6 +74,11 @@ pub(crate) enum RelayError {
     Unavailable(String),
 }
 
+pub(crate) enum OutageRecovery {
+    Running(Option<String>),
+    Stopped(Option<String>),
+}
+
 impl From<String> for RelayError {
     fn from(why: String) -> Self {
         Self::Unavailable(why)
@@ -76,11 +91,22 @@ impl From<String> for RelayError {
 pub(super) enum ObserveError {
     Launch(String),
     Control(String),
+    EngineUnavailable,
 }
+
+pub(super) const OBSERVATION_CHANGED: &str = "The environment changed.";
+pub(crate) const ENGINE_UNAVAILABLE: &str = "Docker Desktop Linux engine unavailable:";
+pub(super) const INVALID_ENGINE_INFO: &str = "Docker Desktop returned invalid engine information.";
+pub(super) const UNSUPPORTED_ENGINE: &str =
+    "unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory";
 
 impl From<String> for ObserveError {
     fn from(why: String) -> Self {
-        Self::Control(why)
+        if why.starts_with(ENGINE_UNAVAILABLE) {
+            Self::EngineUnavailable
+        } else {
+            Self::Control(why)
+        }
     }
 }
 
@@ -94,6 +120,30 @@ impl RelayCommand<'_> {
         Ok(entry)
     }
 
+    /// Once the same engine answers again, check the pinned guest without
+    /// starting it or attributing its exit to the engine outage.
+    pub(crate) fn inspect_after_outage(&self) -> Result<OutageRecovery, RelayError> {
+        let entry = self.current()?;
+        let engine = Engine::new(&self.driver.docker)?;
+        engine.check_entry(&entry)?;
+        let _inspection = Store::observing(&self.driver.root, &self.id)?;
+        self.current()?;
+        if !engine.has_container(&self.container)? {
+            return Err(RelayError::Changed);
+        }
+        let container = engine.inspect("container", &self.container)?;
+        if container["Id"] == self.container.as_str() && container["State"]["Status"] == "dead" {
+            return Ok(OutageRecovery::Stopped(Some("Docker reports the recorded guest container is dead".into())));
+        }
+        let state = verify_container(&entry, &self.container, false, &container)?;
+        if state != State::Running {
+            return Ok(OutageRecovery::Stopped(stopped_relay_fault(&container["State"])));
+        }
+        engine.existing(&entry)?;
+        update::verify_hash(&engine, &entry)?;
+        Ok(OutageRecovery::Running(relay_core_fault(engine.core_state(&entry)?).map(str::to_owned)))
+    }
+
     /// The attach-only relay cannot start a core. Inspect the pinned ID
     /// without competing with maintenance for the target lock. Recheck
     /// the committed receipt and journals after slow Docker calls.
@@ -104,6 +154,42 @@ impl RelayCommand<'_> {
         self.current()?;
         Ok(launch(command)?)
     }
+}
+
+fn stopped_relay_fault(state: &Value) -> Option<String> {
+    if state["OOMKilled"] == true {
+        return Some("Docker reports the guest container was killed after running out of memory".into());
+    }
+    let code = state["ExitCode"].as_i64()?;
+    // The pinned entrypoint runs sleep under Tini. During a Desktop outage,
+    // TERM and KILL are consistent with the engine shutting down containers.
+    (state["Status"] == "exited" && !matches!(code, 0 | 137 | 143)).then(|| format!("the guest container exited with code {code}"))
+}
+
+fn relay_core_fault(state: GuestState) -> Option<&'static str> {
+    match state {
+        GuestState::Idle => Some("no guest core is running"),
+        GuestState::Lost | GuestState::QuitPending => Some("the guest core's exit is unconfirmed"),
+        GuestState::Live | GuestState::Quit => None,
+    }
+}
+
+#[test]
+fn a_guest_exit_after_an_engine_outage_keeps_its_own_cause() {
+    for code in [0, 137, 143] {
+        assert_eq!(stopped_relay_fault(&serde_json::json!({"Status":"exited","ExitCode":code})), None);
+    }
+    assert_eq!(stopped_relay_fault(&serde_json::json!({"Status":"created","ExitCode":1})), None);
+    assert_eq!(
+        stopped_relay_fault(&serde_json::json!({"Status":"exited","ExitCode":42})).as_deref(),
+        Some("the guest container exited with code 42")
+    );
+    assert!(stopped_relay_fault(&serde_json::json!({"Status":"exited","ExitCode":137,"OOMKilled":true}))
+        .unwrap()
+        .contains("out of memory"));
+    assert_eq!(relay_core_fault(GuestState::Quit), None);
+    assert_eq!(relay_core_fault(GuestState::Idle), Some("no guest core is running"));
+    assert_eq!(relay_core_fault(GuestState::Lost), Some("the guest core's exit is unconfirmed"));
 }
 
 impl Driver {
@@ -163,17 +249,23 @@ impl Driver {
         Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record.id.as_str().to_owned()).collect())
     }
 
-    pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
-        self.provision(name, image, || core.bytes_for_copy())
+    pub(super) fn create(
+        &self,
+        name: EnvironmentName,
+        image: &ImageDescriptor,
+        core: &VerifiedCore,
+        work: Option<&super::work::Operation>,
+    ) -> Result<EnvironmentRecord, String> {
+        self.provision(name, image, work, || core.bytes_for_copy())
     }
 
     fn provision(
         &self,
         name: EnvironmentName,
         image: &ImageDescriptor,
+        work: Option<&super::work::Operation>,
         bytes_for_copy: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<EnvironmentRecord, String> {
-        let _floor = image::pin(&self.root, image)?;
         let engine = Engine::new(&self.docker)?;
         let mut found = Store::snapshot(&self.root)?
             .into_iter()
@@ -191,6 +283,7 @@ impl Driver {
                 return Err("this environment already has a different image; creation does not update it".into());
             }
             if e.ready {
+                let _floor = image::pin(&self.root, image)?;
                 engine.existing(e)?;
                 return Ok(e.record.clone());
             }
@@ -198,22 +291,44 @@ impl Driver {
         sidecar::preflight(found.as_ref().is_none_or(|t| t.entry.sidecar.is_some()))?;
         let bytes = bytes_for_copy()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
-        let store = match found {
+        // A slow pull does not hold up an authenticated offer for another
+        // environment. Recheck the floor before creating any resources.
+        let (store, _floor) = match found {
             Some(target) => {
+                let floor = image::pin(&self.root, image)?;
                 if target.entry.core_hash != core_hash {
                     return Err(
                         "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
                             .into(),
                     );
                 }
-                target
+                (target, floor)
             }
-            None => Target::insert(&self.root, Self::new_entry(&engine, name, image, core_hash)?)?,
+            None => {
+                let entry = Self::new_entry(&engine, name, image, core_hash, work)?;
+                let floor = image::pin(&self.root, image)?;
+                (Target::insert(&self.root, entry)?, floor)
+            }
         };
-        Self::complete(&engine, store, image, bytes)
+        let id = store.entry.record.id.clone();
+        if let Some(work) = work {
+            work.phase(super::update::Progress::Creating);
+            super::monitor::returning(&id);
+        }
+        let result = Self::complete(&engine, store, image, bytes, work);
+        if work.is_some() {
+            super::monitor::returned(&id, result.is_ok());
+        }
+        result
     }
 
-    fn new_entry(engine: &Engine<'_>, name: EnvironmentName, image: &ImageDescriptor, core_hash: String) -> Result<Entry, String> {
+    fn new_entry(
+        engine: &Engine<'_>,
+        name: EnvironmentName,
+        image: &ImageDescriptor,
+        core_hash: String,
+        work: Option<&super::work::Operation>,
+    ) -> Result<Entry, String> {
         let volume = name.volume();
         if engine.volume(&name.projects())?.is_some() {
             return Err("Docker projects volume already exists".into());
@@ -221,7 +336,7 @@ impl Driver {
         if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
             return Err(format!("Docker name {volume} is already in use"));
         }
-        let image_id = engine.select_image(image)?;
+        let image_id = engine.select_image(image, work)?;
         engine.layout_image(&image_id, image.image_version)?;
         let record = EnvironmentRecord {
             extra: Default::default(),
@@ -236,7 +351,7 @@ impl Driver {
         Ok(Entry {
             migration: None,
             sidecar: Some(super::store::Sidecar::new()),
-            extra: Default::default(),
+            extra: super::seed::environment_capability(&core_hash),
             record,
             image_id,
             core_hash,
@@ -257,7 +372,13 @@ impl Driver {
         })
     }
 
-    fn complete(engine: &Engine<'_>, mut store: Target, image: &ImageDescriptor, bytes: Vec<u8>) -> Result<EnvironmentRecord, String> {
+    fn complete(
+        engine: &Engine<'_>,
+        mut store: Target,
+        image: &ImageDescriptor,
+        bytes: Vec<u8>,
+        work: Option<&super::work::Operation>,
+    ) -> Result<EnvironmentRecord, String> {
         let mut e = store.entry.clone();
         if e.volume_created.is_none() {
             // Docker's create can return an existing volume's name. If the
@@ -352,6 +473,9 @@ impl Driver {
             e.seed_removed = true;
             checkpoint(&mut store, &e)?;
         }
+        if let Some(work) = work {
+            work.phase(super::update::Progress::Starting);
+        }
         sidecar::start(engine, &mut store, &e)?;
         e.sidecar.clone_from(&store.entry.sidecar);
         let id = e.record.container_id.as_deref().unwrap();
@@ -359,7 +483,7 @@ impl Driver {
         engine.call(&["exec", "-i", "-u", "agent", id, "/usr/local/bin/install-core.sh", &e.core_hash], Input::Copy(bytes), TRANSFER)?;
         // A crash before readiness can still leave an inspectable core.
         e.control = true;
-        e.seed_version = super::seed::VERSION;
+        super::seed::record_environment_seed(&mut e);
         checkpoint(&mut store, &e)?;
         interrupt("after-exe-install")?;
         update::verify_hash(engine, &e)?;
@@ -496,7 +620,7 @@ impl Driver {
     }
 
     fn inspect_control(&self, entry: &Entry, discover: bool, active: &mut bool) -> Result<Option<super::control::Link>, ObserveError> {
-        let engine = Engine::new(&self.docker).map_err(|_| "Docker Desktop is unavailable.".to_owned())?;
+        let engine = Engine::new(&self.docker)?;
         let Some(running) = engine.running_receipt(entry)? else {
             if discover {
                 self.retire_inactive(&engine, entry, false)?;
@@ -515,7 +639,7 @@ impl Driver {
         let current = || -> Result<(), String> {
             let before = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
             if !Store::snapshot(&self.root)?.iter().any(|e| e.record.id == *id && serde_json::to_vec(e).ok().as_ref() == Some(&before)) {
-                return Err("The environment changed.".into());
+                return Err(OBSERVATION_CHANGED.into());
             }
             Ok(())
         };
@@ -569,6 +693,9 @@ impl Driver {
                     return Ok(None);
                 }
                 if let Err(why) = engine.welcome_admitted(entry, false, || super::monitor::claim_start(entry, state)) {
+                    if why.starts_with(ENGINE_UNAVAILABLE) {
+                        return Err(ObserveError::EngineUnavailable);
+                    }
                     if super::seed::Failure::reported(&why).is_some() {
                         super::monitor::refused(entry, state);
                     }
@@ -689,11 +816,9 @@ impl<'a> Engine<'a> {
     }
 
     fn identify(docker: &Docker) -> Result<String, String> {
-        let data = docker
-            .run(&["info", "--format", "{{json .}}"], Input::None, SHORT)
-            .map_err(|e| format!("Docker Desktop Linux engine unavailable: {e}"))?;
-        let info: Value = parse(&data)?;
-        let id = string(&info["ID"])?.to_owned();
+        let data = docker.run(&["info", "--format", "{{json .}}"], Input::None, SHORT).map_err(|e| format!("{ENGINE_UNAVAILABLE} {e}"))?;
+        let info: Value = parse(&data).map_err(|_| INVALID_ENGINE_INFO)?;
+        let id = string(&info["ID"]).map_err(|_| INVALID_ENGINE_INFO)?.to_owned();
         // Validate the Desktop engine and volume layout shared by VMM and
         // WSL 2. The daemon name and Linux kernel version are not identities.
         if id.len() > 128
@@ -702,7 +827,7 @@ impl<'a> Engine<'a> {
             || info["Architecture"] != "x86_64"
             || info["DockerRootDir"] != VOLUME_PARENT.trim_end_matches("/volumes/")
         {
-            return Err("unsupported Docker engine; use local Docker Desktop Linux x86-64 with its default data directory".into());
+            return Err(UNSUPPORTED_ENGINE.into());
         }
         Ok(id)
     }
@@ -715,7 +840,7 @@ impl<'a> Engine<'a> {
         same_engine(&Self::identify(self.docker)?, &self.id)
     }
 
-    fn call(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
+    fn call(&self, args: &[&str], input: Input<'_>, within: Duration) -> Result<Vec<u8>, String> {
         self.check_current()?;
         self.docker.run(args, input, within)
     }
@@ -728,7 +853,7 @@ impl<'a> Engine<'a> {
         parse(&self.run(&[kind, "inspect", "--format", "{{json .}}", id])?)
     }
 
-    fn select_image(&self, image: &ImageDescriptor) -> Result<String, String> {
+    fn select_image(&self, image: &ImageDescriptor, work: Option<&super::work::Operation>) -> Result<String, String> {
         let reference = image.reference();
         #[cfg(luna_test)]
         let local = image.local;
@@ -737,8 +862,17 @@ impl<'a> Engine<'a> {
         let found = self.inspect("image", &reference);
         let info = match found {
             Err(_) if !local => {
-                self.call(&["image", "pull", "--platform", image.platform, &reference], Input::None, Duration::from_secs(300))
-                    .map_err(|error| format!("could not pull the authenticated environment image {reference}: {error}"))?;
+                // Docker's CLI has no structured byte-progress option.
+                // Bound the quiet pull without interpreting its display output.
+                let pull = |cancel: Option<&std::sync::atomic::AtomicBool>| {
+                    self.call(
+                        &["image", "pull", "--quiet", "--platform", image.platform, &reference],
+                        Input::Pull(cancel),
+                        image_pull_limit(work.is_some()),
+                    )
+                    .map_err(|error| format!("could not pull the authenticated environment image {reference}: {error}"))
+                };
+                if let Some(work) = work { work.pull(|cancel| pull(Some(cancel))) } else { pull(None) }?;
                 self.inspect("image", &reference)?
             }
             other => other?,
@@ -1046,7 +1180,7 @@ impl<'a> Engine<'a> {
             (String::new(), Vec::new())
         } else {
             seed_supported(e)?;
-            super::seed::Envelope::frame(&e.record.id).map_err(|why| why.message())?
+            super::seed::Envelope::frame(e, &crate::paths::data_dir()).map_err(|why| why.message())?
         };
         let hello = Hello {
             proto: ipc::PROTO,
@@ -1058,9 +1192,11 @@ impl<'a> Engine<'a> {
         let req = Req { id: 1, cmd: "hello".into(), args: serde_json::to_value(hello).map_err(|e| e.to_string())? };
         ipc::send(&mut bytes, ipc::REQ, &req).map_err(|e| e.to_string())?;
         let mut args = relay_args(id, &exe).to_vec();
+        let name = format!("{}={}", super::facts::NAME_ENV, e.record.name.as_str());
         if probe {
             args[6] = "relay-check";
         } else {
+            args.splice(4..4, ["--env", name.as_str()]);
             args.push(&start_id);
         }
         self.check_current()?;
@@ -1090,7 +1226,7 @@ impl<'a> Engine<'a> {
 
 fn seed_supported(e: &Entry) -> Result<(), String> {
     e.require_current()?;
-    if e.seed_version != super::seed::VERSION {
+    if !super::seed::supported(e.seed_version) {
         return Err(super::seed::Failure::Refresh.message().into());
     }
     Ok(())
@@ -1362,9 +1498,14 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     }
     container_state(c)
 }
+const RESTARTING: &str = "The Docker container is restarting.";
+
 fn container_state(c: &Value) -> Result<State, String> {
     let state = &c["State"];
-    if state["Paused"] == true || state["Restarting"] == true {
+    if state["Restarting"] == true {
+        return Err(RESTARTING.into());
+    }
+    if state["Paused"] == true {
         return Err("The Docker container is paused or restarting.".into());
     }
     match (state["Status"].as_str(), state["Running"].as_bool()) {
@@ -1445,6 +1586,42 @@ mod tests {
         e.record.image_version = image::PROXY_IMAGE;
         e.sidecar = Some(crate::environments::store::Sidecar::new());
         e
+    }
+
+    #[test]
+    fn a_recovered_engine_can_confirm_the_pinned_relay_container_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut entry = current_fixture("work");
+        let container = "e".repeat(64);
+        entry.record.container_id = Some(container.clone());
+        entry.seed_id = Some("d".repeat(64));
+        entry.seeded = true;
+        entry.seed_removed = true;
+        entry.ready = true;
+        entry.control = true;
+        let id = entry.record.id.clone();
+        let engine_id = entry.record.engine_id.clone();
+        resume_volume(&mut entry, tmp.path());
+        let pinned = container.clone();
+        let docker = Docker::scripted(move |args| match args {
+            ["info", ..] => Ok(engine_fixture(&engine_id).to_string().into_bytes()),
+            ["container", "ls", ..] if args.contains(&format!("id={pinned}").as_str()) => Ok(Vec::new()),
+            _ => panic!("a recovery check must use the recorded container: {args:?}"),
+        });
+        let driver = Driver { root: tmp.path().into(), docker };
+        assert!(matches!(driver.relay_command(&id, &container).inspect_after_outage(), Err(RelayError::Changed)));
+    }
+
+    #[test]
+    fn engine_info_failures_distinguish_unavailability_from_invalid_replies() {
+        let info = |answer: Result<Vec<u8>, String>| {
+            let docker = Docker::scripted(move |_| answer.clone());
+            Engine::new(&docker).map(drop).map_err(ObserveError::from)
+        };
+        assert!(matches!(info(Err("connection refused".into())), Err(ObserveError::EngineUnavailable)));
+        assert!(matches!(info(Ok(b"not JSON".to_vec())), Err(ObserveError::Control(why)) if why == INVALID_ENGINE_INFO));
+        let unsupported = serde_json::json!({"ID":"other","OperatingSystem":"Other"});
+        assert!(matches!(info(Ok(unsupported.to_string().into_bytes())), Err(ObserveError::Control(why)) if why == UNSUPPORTED_ENGINE));
     }
 
     pub(super) fn record_fixture_sidecar(e: &mut Entry) {
@@ -1637,9 +1814,10 @@ mod tests {
             let image = ImageDescriptor::local_test_image(&e.image_id).unwrap();
             let target = Target::insert(tmp.path(), e).unwrap();
             update::tests::interrupt_at(point);
-            let crash =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Driver::complete(&engine, target, &image, b"core".to_vec())))
-                    .unwrap_err();
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Driver::complete(&engine, target, &image, b"core".to_vec(), None)
+            }))
+            .unwrap_err();
             assert!(crash.downcast_ref::<String>().unwrap().contains(point));
             let target = Target::open(tmp.path(), &id).unwrap();
             assert_eq!(target.entry.sidecar.as_ref().unwrap().work_created.is_some(), point == "after-work-volume");
@@ -1647,7 +1825,7 @@ mod tests {
             if point == "after-work-volume" {
                 state.lock().unwrap().replace_projects(&target.entry);
             }
-            assert_eq!(Driver::complete(&engine, target, &image, b"core".to_vec()).unwrap_err(), RECOVERY);
+            assert_eq!(Driver::complete(&engine, target, &image, b"core".to_vec(), None).unwrap_err(), RECOVERY);
             assert!(state.lock().unwrap().has_projects(&Store::snapshot(tmp.path()).unwrap()[0]));
         }
     }
@@ -1692,7 +1870,8 @@ mod tests {
             ["exec", "-u", "agent", _, _, "inspect"] => {
                 Ok(if state.load(Ordering::SeqCst) == 2 { b"lost\n".to_vec() } else { b"idle\n".to_vec() })
             }
-            ["exec", "-i", "-u", "agent", _, _, "relay-seeded", start] => {
+            ["exec", "-i", "-u", "agent", "--env", name, _, _, "relay-seeded", start] => {
+                assert_eq!(*name, format!("LUNA_ENVIRONMENT_NAME={}", fixture.record.name.as_str()));
                 assert_eq!(start.len(), 32);
                 match launches.fetch_add(1, Ordering::SeqCst) {
                     0 => Err(crate::environments::seed::Failure::Apply.message().into()),
@@ -1809,7 +1988,7 @@ mod tests {
             _ => panic!("unexpected Docker call, replacement must not be changed: {args:?}"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(d.provision(e.record.name.clone(), &image, None, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
         assert_eq!(Store::snapshot(tmp.path()).unwrap()[0].recovery_reason, Some(RecoveryReason::ReplacedVolume));
         assert_eq!(probes.load(Ordering::Relaxed), 2);
         assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
@@ -1845,7 +2024,7 @@ mod tests {
                 _ => panic!("lookalike must not be inspected, started or removed: {args:?}"),
             });
             let d = Driver { root: tmp.path().to_owned(), docker };
-            assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+            assert_eq!(d.provision(e.record.name.clone(), &image, None, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
             assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
             let store = Store::open(tmp.path()).unwrap();
             assert_eq!(store.entries[0].recovery_reason, Some(RecoveryReason::NameConflict));
@@ -1885,7 +2064,10 @@ mod tests {
             _ => panic!("unexpected Docker call: {args:?}"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(d.provision(e.record.name, &image, || Ok(b"core".to_vec())).unwrap_err(), "stop after verifying the checkpoint order");
+        assert_eq!(
+            d.provision(e.record.name, &image, None, || Ok(b"core".to_vec())).unwrap_err(),
+            "stop after verifying the checkpoint order"
+        );
         assert_eq!(Store::open(tmp.path()).unwrap().entries[0].record.container_id.as_deref(), Some(new_id.as_str()));
     }
 
@@ -1915,7 +2097,7 @@ mod tests {
             _ => panic!("a volume without a receipt must not be used: {args:?}"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(d.provision(e.record.name.clone(), &image, None, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
         assert!(Store::snapshot(tmp.path()).unwrap()[0].missing_receipt());
         assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
     }
@@ -2017,7 +2199,7 @@ mod tests {
             .unwrap()),
             _ => panic!("unexpected Docker command {argv:?}"),
         });
-        assert!(Engine::new(&docker).unwrap().select_image(&image).unwrap_err().contains("expected Linux environment image"));
+        assert!(Engine::new(&docker).unwrap().select_image(&image, None).unwrap_err().contains("expected Linux environment image"));
     }
 
     #[test]

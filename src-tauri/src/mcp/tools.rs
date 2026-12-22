@@ -109,11 +109,13 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
                 "prompt": string,
                 "provider": provider,
                 "account": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "default: yours; a list: the first with room" },
-                "model": { "type": "string", "description": "claude also a full id" },
+                "model": { "type": "string", "description": "an id luna_account_get lists or an alias; default: the CLI's" },
                 "effort": string,
                 "permissionMode": { "type": "string", "description": "claude: default|acceptEdits|plan|auto|dontAsk|bypassPermissions" },
-                "approval": { "type": "string", "description": "codex: never|on-request|auto-review; what it asks comes to you" },
-                "sandbox": { "type": "string", "description": "codex: read-only|read-only-net|workspace-write|danger-full-access" },
+                "approval": { "type": "string", "description": "codex approval_policy: on-request|never; what it asks comes to you" },
+                "approvalsReviewer": { "type": "string", "description": "codex: user (you)|auto_review" },
+                "sandbox": { "type": "string", "description": "codex sandbox_mode: read-only|workspace-write|danger-full-access. Docker: see the spawn guide." },
+                "networkEnabled": { "type": "boolean", "description": "codex read-only: with network" },
                 "readOnly": { "type": "boolean", "description": "claude: no edit tools, Bash still writes; codex: read-only sandbox" },
                 "agent": { "type": "string", "description": "claude: its --agent" },
                 "folder": { "type": "string", "description": "default: yours" },
@@ -144,8 +146,8 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         {
             "name": "luna_session_answer",
             "description": say(
-                "Answer what a session waits on (state question or waiting; askId from its row): answers, one per question (an option's number or label, or your own words); allow true/false for your helper's permission, note: why not. Another chat's model question: scope all; never another's helper.",
-                "Answer what your helper waits on (state question or waiting; askId from its row): answers, one per question (an option's number or label, or your own words); allow true/false for its permission, note: why not."
+                "Answer a session in state question or waiting (askId from its row): answers, one per question (option number or label, or your words); allow true/false for your helper's permission (true may ask the user), note: why not. Another chat's model question: scope all; never another's helper.",
+                "Answer your helper in state question or waiting (askId from its row): answers, one per question (option number or label, or your words); allow true/false for its permission (true may ask the user), note: why not."
             ),
             "inputSchema": s(json!({ "id": string, "askId": string, "answers": strings, "allow": flag, "note": string, "scope": scope }), &["id"]),
             "annotations": acts
@@ -338,6 +340,21 @@ mod tests {
         "luna_library_get",
         "luna_library_propose",
     ];
+
+    /// `luna_session_spawn` starts a helper in the core its caller runs in:
+    /// nothing it takes names another place (agents/authority.rs).
+    #[test]
+    fn a_spawn_names_no_other_core() {
+        for (persons, guest) in [(true, false), (false, false), (true, true), (false, true)] {
+            let tools = for_target(persons, guest);
+            let spawn = tools.as_array().unwrap().iter().find(|t| t["name"] == "luna_session_spawn").unwrap();
+            let takes = spawn["inputSchema"]["properties"].as_object().unwrap();
+            assert!(takes.contains_key("folder"));
+            for place in ["target", "targetId", "environment", "environmentId", "core", "host"] {
+                assert!(!takes.contains_key(place), "{place}");
+            }
+        }
+    }
 
     #[test]
     fn guest_never_sees_or_calls_incoming_tools() {

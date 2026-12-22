@@ -339,7 +339,21 @@ pub(super) fn room_for(id: &str, e: &Entry, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn check_send_sandbox(id: &str) -> Result<(), String> {
+    if crate::codex::environment::needs_preflight() {
+        let (spec, cwd, resume, pending) = {
+            let r = lock();
+            let e = r.entries.get(id).ok_or("no such helper")?;
+            let pending = e.sandbox_history_interrupted() || (e.run.is_some() && e.session.is_none());
+            (e.spec.clone(), e.codex_turn_folder().to_owned(), e.session.clone(), pending)
+        };
+        return spec.check_environment_sandbox(&cwd, resume.as_deref(), pending);
+    }
+    Ok(())
+}
+
 fn send_as(id: &str, mut q: Queued, may_join: bool) -> Result<(Placed, bool), String> {
+    check_send_sandbox(id)?;
     let qid = q.id.clone();
     let (placed, kept_open, text) = {
         let mut r = refresh_notice(&mut q);

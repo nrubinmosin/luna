@@ -52,6 +52,7 @@ pub(crate) struct Row {
     pub fingerprint: String,
     pub removing: bool,
     pub status: &'static str,
+    pub probe_error: Option<String>,
     pub removable: bool,
     pub forget_resources: Option<Vec<String>>,
     pub recovery: Option<RecoveryOffer>,
@@ -96,6 +97,10 @@ pub(crate) fn offered_digest<'a>(record: &EnvironmentRecord, image: &'a ImageDes
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Progress {
+    CheckingImage,
+    PullingImage,
+    CancelingPull,
+    Creating,
     Starting,
     Removing,
     Downloading,
@@ -103,6 +108,8 @@ pub(crate) enum Progress {
     Replacing,
     CheckingReplacement,
     Restoring,
+    Updating,
+    Refreshing,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -8,7 +8,7 @@ as its `.crate` file on crates.io holds it. Source changes are marked
 files are kept byte for byte (`-text` in
 `.gitattributes`).
 
-45 markers cover eight Rust source files and the Cargo manifest.
+26 markers cover seven Rust source files.
 
 The first three patches were made and measured in a spike before they came
 here (frames, latency and idle CPU on this crate with and without them); they
@@ -148,32 +148,9 @@ the wallpaper showed through the title bar and the pane headers, and with
 frames on demand (patch 3) it stayed until something made the window draw
 again (a move, a resize). The patch makes the swap chain
 `DXGI_ALPHA_MODE_IGNORE`, which composition swap chains take as well, so
-alpha never reaches the compositor. The optional frosted title bar uses
-visual opacity, described below.
+alpha never reaches the compositor.
 
-## 6. A frosted title bar
-
-`src/frosted_title_bar.rs` watches Windows policy while the window has asked
-for glass. Desktop Acrylic uses `DWMWA_SYSTEMBACKDROP_TYPE` on Windows 11
-22H2 or later. High contrast, Remote Desktop, Battery Saver, and disabled
-transparency keep the original opaque visual. Window messages and a WinRT
-notification recheck those conditions without polling.
-The session check is cached until a WTS notification or a device reset.
-The frame stays unextended to avoid DWM caption glyphs behind the
-custom controls. Disabling glass restores `DWMSBT_AUTO`.
-
-`src/directx_renderer.rs` clips two visuals at the title bar's bottom edge.
-Both point to the same `DXGI_ALPHA_MODE_IGNORE` swap chain. Only the title
-visual has 75% opacity. Scene drawing, buffer count, presentation, and
-frame demand are the same in both modes. The renderer reduces or removes
-the glass clip before Present and enables or expands it after Present.
-A transparent marker in the scene identifies the end of the main window
-paint. If a later primitive covers the title band, the renderer presents
-the opaque root. A failed commit falls back to that root, and the renderer
-requires a known clip before presenting another frame. `src/events.rs`
-reapplies backdrop policy after a device reset.
-
-## 7. Draw and Present breadcrumbs
+## 6. Draw and Present breadcrumbs
 
 `src/diagnostics.rs`, `src/gpui_windows.rs`, `src/window.rs`, and
 `src/directx_renderer.rs` add an optional callback around synchronous

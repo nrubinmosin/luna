@@ -1,5 +1,7 @@
 //! The end of the Windows session, told to the window by subclassing it:
 //! hooking its window procedure for the life of the window.
+//! The detached Windows core receives the same messages through its own
+//! hidden top-level window and records a confirmed session end.
 //!
 //! On sign-out, shutdown and reboot, Windows sends every top-level window
 //! WM_ENDSESSION and then ends the process itself; Restart Manager (an
@@ -83,6 +85,73 @@ fn why(flags: u32) -> (&'static str, bool) {
     }
 }
 
+#[cfg(windows)]
+fn end_session_notice(msg: u32, confirmed: bool, flags: u32) -> Option<(&'static str, bool)> {
+    use windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+    (msg == WM_ENDSESSION && confirmed).then(|| why(flags))
+}
+
+/// The detached Windows core has no console or GPUI window to receive
+/// session messages. Give it a hidden top-level window on its own thread.
+#[cfg(windows)]
+pub(crate) fn watch_core_session_end() {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassExW, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+    };
+
+    unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if let Some((reason, close_app)) = end_session_notice(msg, wparam.0 != 0, lparam.0 as u32) {
+            crate::lifecycle::exiting(reason);
+            if close_app {
+                crate::lifecycle::end_process();
+            }
+            return LRESULT(0);
+        }
+        // SAFETY: this is the system-supplied message for our window.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn listen() -> windows::core::Result<()> {
+        let name = w!("RmLunaCoreSessionEnd");
+        // SAFETY: the module and window class belong to this process. The
+        // hidden window and its queue belong exclusively to this thread.
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(PCWSTR::null())?.0);
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(core_proc),
+                hInstance: instance,
+                lpszClassName: name,
+                ..Default::default()
+            };
+            if RegisterClassExW(&class) == 0 {
+                return Err(windows::core::Error::from_thread());
+            }
+            let _window = CreateWindowExW(WINDOW_EX_STYLE(0), name, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, None, None, Some(instance), None)?;
+            let mut msg = MSG::default();
+            loop {
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    -1 => return Err(windows::core::Error::from_thread()),
+                    0 => return Ok(()),
+                    _ => DispatchMessageW(&msg),
+                };
+            }
+        }
+    }
+
+    let started = std::thread::Builder::new().name("luna-core-session-end".into()).spawn(|| {
+        if let Err(e) = listen() {
+            crate::log::warn("app", &format!("cannot receive Windows session-end notices: {e}"));
+        }
+    });
+    if let Err(e) = started {
+        crate::log::warn("app", &format!("cannot start the Windows session-end listener: {e}"));
+    }
+}
+
 /// The session's end's reason, once the window's writers were drained
 /// (`DRAIN`), with how that went.
 #[cfg(windows)]
@@ -111,8 +180,8 @@ pub fn exit_with_session() {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetMessageTime, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CHAR, WM_ENDSESSION, WM_ENTERMENULOOP,
-        WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_KEYDOWN, WM_POWERBROADCAST, WM_SYSKEYDOWN,
+        EnumThreadWindows, GetMessageTime, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WM_CHAR, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
+        WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_IME_COMPOSITION, WM_KEYDOWN, WM_POWERBROADCAST, WM_SYSKEYDOWN,
     };
 
     /// Only has to be stable and unique among this window's subclasses.
@@ -151,12 +220,11 @@ pub fn exit_with_session() {
         }
         // wParam FALSE is a shutdown canceled after WM_QUERYENDSESSION, which
         // nothing here acted on.
-        if msg == WM_ENDSESSION && wparam.0 != 0 {
+        if let Some((why, alone)) = end_session_notice(msg, wparam.0 != 0, lparam.0 as u32) {
             // From a shutdown, Windows ends the process once this returns; from
             // Restart Manager it waits for the process to end itself, which
             // gpui's quit then does. The CLI sessions are console processes and get
             // Windows' own shutdown notice; nothing here needs to kill them.
-            let (why, alone) = why(lparam.0 as u32);
             let first = ENDING.swap(if alone { 1 } else { 2 }, Ordering::SeqCst) == 0;
             // What the host holds is written here, once, whichever window
             // Windows tells first, and the run is marked as ended on purpose
@@ -198,8 +266,18 @@ pub fn exit_with_session() {}
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::why;
-    use windows::Win32::UI::WindowsAndMessaging::{ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, ENDSESSION_LOGOFF};
+    use super::{end_session_notice, why};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ENDSESSION_CLOSEAPP, ENDSESSION_CRITICAL, ENDSESSION_LOGOFF, WM_ENDSESSION, WM_QUERYENDSESSION,
+    };
+
+    #[test]
+    fn session_end_requires_a_confirmed_windows_notice() {
+        assert_eq!(end_session_notice(WM_QUERYENDSESSION, true, 0), None);
+        assert_eq!(end_session_notice(WM_ENDSESSION, false, ENDSESSION_CLOSEAPP), None);
+        assert_eq!(end_session_notice(WM_ENDSESSION, true, 0), Some(why(0)));
+        assert_eq!(end_session_notice(WM_ENDSESSION, true, ENDSESSION_CLOSEAPP), Some(why(ENDSESSION_CLOSEAPP)));
+    }
 
     /// Restart Manager closing Luna alone is told from the whole session
     /// ending: only it waits for a model ask.

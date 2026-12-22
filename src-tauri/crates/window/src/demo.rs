@@ -50,6 +50,7 @@ impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
         let host = Arc::new(FakeHost::default());
         host.answer(crate::panels::cmd::LIBRARY_INBOX, json!([]));
+        host.answer(crate::panels::cmd::LIBRARY_PENDING, json!({"pending":0}));
         host
     }
 
@@ -291,6 +292,8 @@ pub enum TermDemo {
     Ime,
     /// A session that exited.
     Exited,
+    /// A Codex sandbox the environment cannot provide, with the way on.
+    SandboxRefused,
     /// The core being found: the pane waits and says so.
     Waiting,
     AttachmentProgress,
@@ -302,11 +305,13 @@ impl Scene {
     /// The host, and the inbox it feeds.
     pub fn host(&self) -> (Arc<FakeHost>, Mailbox, Inbox) {
         let host = FakeHost::new();
-        host.desktop.frosted.store(true, std::sync::atomic::Ordering::SeqCst);
         crate::panels::demo::answer_all(&host);
         if matches!(
             self.name,
             "settings-environments"
+                | "settings-environments-empty-grants"
+                | "settings-environments-downloading"
+                | "settings-environments-replacing"
                 | "settings-environments-remove"
                 | "settings-environments-stop"
                 | "settings-environments-update"
@@ -320,10 +325,26 @@ impl Scene {
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
                         "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
                         "networkJoins": (self.name == "settings-environments").then_some([json!({"id":"d".repeat(64),"name":"dev-dependencies"})]),
-                        "hostRead": (self.name == "settings-environments").then_some([r"E:\Projects\Work"]),
+                        "hostRead": match self.name {
+                            "settings-environments" => Some(vec![r"E:\Projects\Work"]),
+                            "settings-environments-empty-grants" => Some(Vec::new()),
+                            _ => None,
+                        },
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
+            );
+        }
+        if self.name == "settings-environments-downloading" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_WORK,
+                json!([{"serial":1,"id":null,"name":"research","phase":"pullingImage","result":null}]),
+            );
+        }
+        if self.name == "settings-environments-replacing" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_WORK,
+                json!([{"serial":1,"id":"0123456789abcdef0123456789abcdef","name":"work","phase":"replacing","result":null}]),
             );
         }
         if matches!(self.name, "settings-agents" | "settings-agents-browser") {
@@ -379,6 +400,9 @@ impl Scene {
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
+        if self.name.starts_with("accounts-hooks") {
+            crate::panels::demo::account_hooks(&host, self.name);
+        }
         crate::dialogs::demo::answer_all(&host);
         if self.name.starts_with("dialog-new-chat-guest-folder") {
             host.session_paths_as(crate::SessionPaths::GuestLinux(1));
@@ -389,9 +413,25 @@ impl Scene {
                 }),
             );
         }
+        if self.name == "dialog-new-chat-codex-environment" {
+            host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            let mut defaults = crate::dialogs::demo::codex_defaults();
+            defaults["ownSandbox"] = json!("sandboxed");
+            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, defaults);
+        }
         crate::viewer::demo::answer(&host, self.name);
         if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
             host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));
+        }
+        match self.name {
+            "settings-editor" => host.answer(
+                crate::desktop::cmd::GSYNC_STATUS,
+                json!({
+                    "state": "available", "profile": "Luna", "shared": { "kind": "names", "value": ["luna.exe", "game-launcher.exe"] },
+                }),
+            ),
+            "settings-editor-default" => host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "off" })),
+            _ => {}
         }
         if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
             host.respond(cmd::PANE_REPOSITORY, move |arg| {
@@ -406,10 +446,15 @@ impl Scene {
             });
         }
         if self.name == "dialog-new-chat" {
-            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::claude_luna_defaults());
+            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::nothing_set(Provider::Claude));
         }
-        if self.name == "dialog-new-chat-codex" {
-            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, crate::dialogs::demo::codex_luna_defaults());
+        if self.name == "dialog-new-chat-unread" {
+            let mut defaults = crate::dialogs::demo::nothing_set(Provider::Claude);
+            defaults["unread"] = json!(r"C:\accounts\anthropic\work\settings.json");
+            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, defaults);
+        }
+        if self.name == "dialog-new-chat-codex-picked" {
+            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, crate::dialogs::demo::nothing_set(Provider::Codex));
         }
         if self.name == "dialog-new-chat-untrusted" {
             host.answer(crate::dialogs::cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
@@ -440,7 +485,7 @@ impl Scene {
             // The panels' scenes list the panels' accounts.
             host.answer(cmd::LIST_ACCOUNTS, crate::panels::demo::accounts());
         }
-        if self.name.starts_with("dialog-new-chat-guest-folder") {
+        if self.name.starts_with("dialog-new-chat-guest-folder") || self.name == "dialog-new-chat-codex-environment" {
             host.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
         }
         if matches!(self.name, "accounts" | "accounts-shared-single") {
@@ -466,13 +511,17 @@ impl Scene {
                 | "accounts-paste-review"
                 | "accounts-paste-confirmation"
         );
+        let folder_placement_demo = self.name.starts_with("library-environment-");
         if accounts_demo
+            || folder_placement_demo
             || matches!(
                 self.name,
                 "chats-targets"
                     | "chats-targets-three"
                     | "dialog-new-chat-targets"
                     | "dialog-new-chat-starting"
+                    | "dialog-new-chat-environment-one-folder"
+                    | "dialog-new-chat-environment-no-folders"
                     | "chats-targets-notices"
                     | "chats-targets-empty"
                     | "settings-environments"
@@ -497,7 +546,24 @@ impl Scene {
             if self.name == "chats-targets-empty" {
                 catalog = Default::default();
             }
-            if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
+            if self.name.starts_with("dialog-new-chat-environment-") {
+                crate::dialogs::demo::answer_all(&guest);
+                catalog = Default::default();
+                if self.name == "dialog-new-chat-environment-one-folder" {
+                    catalog.folders.push(crate::state::Folder {
+                        id: "f-project".into(),
+                        path: "/home/agent/projects/Sprouter/Asuri/asuri-app".into(),
+                        open: true,
+                        chats: Vec::new(),
+                        picked: true,
+                        start: None,
+                    });
+                }
+            }
+            if accounts_demo
+                || folder_placement_demo
+                || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting")
+            {
                 crate::dialogs::demo::answer_all(&guest);
                 catalog.new_chat.last_folder = Some("/home/agent/projects/parser".into());
                 compact_catalog(&mut catalog);
@@ -526,6 +592,18 @@ impl Scene {
                 kept(&catalog)
             };
             guest.answer(cmd::WINDOW_STATE, saved);
+            if folder_placement_demo {
+                let split = self.name.starts_with("library-environment-runs-on");
+                let overview =
+                    if split { crate::panels::demo::guest_runs_on_overview() } else { crate::panels::demo::guest_folder_scope_overview() };
+                guest.answer(crate::panels::cmd::LIBRARY_FOLDER_OVERVIEW, overview);
+                guest.answer(
+                    cmd::FOLDER_CHILDREN,
+                    json!({
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Asuri"],"next":null,"id":"projects"
+                    }),
+                );
+            }
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
                 if self.name.starts_with("accounts-paste-") {
@@ -702,9 +780,9 @@ pub fn term_state() -> crate::state::WindowState {
         effort: "high".into(),
         perm: Some("Ask".into()),
         approval: None,
+        reviewer: None,
         sandbox: None,
-        default_mode: false,
-        resolved_permission: None,
+        network: false,
         read_only: false,
         agent: None,
         model_seen: None,
@@ -803,6 +881,7 @@ pub fn term_output(demo: TermDemo) -> String {
         TermDemo::Selection
         | TermDemo::Ime
         | TermDemo::Exited
+        | TermDemo::SandboxRefused
         | TermDemo::Waiting
         | TermDemo::AttachmentProgress
         | TermDemo::AttachmentError
@@ -827,6 +906,7 @@ pub fn core() -> Core {
         started: 1_763_500_000_000,
         sessions: 2,
         refused: None,
+        codex_sandbox_available: None,
     }
 }
 
@@ -983,6 +1063,7 @@ pub fn scenes() -> Vec<Scene> {
             term("term-selection", TermDemo::Selection),
             term("term-ime", TermDemo::Ime),
             term("term-exited", TermDemo::Exited),
+            term("term-sandbox-refused", TermDemo::SandboxRefused),
             term("term-waiting", TermDemo::Waiting),
             term("term-attachment-progress", TermDemo::AttachmentProgress),
             term("term-attachment-error", TermDemo::AttachmentError),
@@ -1028,7 +1109,27 @@ pub fn scenes() -> Vec<Scene> {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {
                 n if n.starts_with("properties-") => scene.kept = kept(&chats_state(2, true)),
-                "library-except" | "library-preview-account" | "library-preview-where" | "library-create" => {
+                n if n.starts_with("library-runs-on") || n.starts_with("library-environment-runs-on") => {
+                    let split = n == "library-runs-on-split";
+                    let overview = if split { crate::panels::demo::split_overview() } else { crate::panels::demo::runs_on_overview() };
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                    if n == "library-runs-on-review" {
+                        scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
+                        scene.answers.push((
+                            crate::panels::cmd::LIBRARY_BATCH,
+                            json!({"token":"demo","accept":[],"hold":[{"id":"1","view":"shown","target":"work","item":"skills/release",
+                                "paths":[["Delete","SKILL.md"]],
+                                "reason":"This item runs only on This PC. An environment cannot delete it."}]}),
+                        ));
+                        scene.answers.push((
+                            crate::panels::cmd::LIBRARY_INBOX,
+                            json!([{"id":"1","target":"work","item":"skills/release","view":"shown","page":0,"pages":1,
+                                "refused":"This item runs only on This PC. An environment cannot delete it.",
+                                "diff":"Deleted SKILL.md\n- Cut the release from master."}]),
+                        ));
+                    }
+                }
+                "library-except" | "library-preview-account" | "library-create" => {
                     let mut overview = crate::panels::demo::overview();
                     overview["accounts"].as_array_mut().expect("demo accounts").push(json!({
                         "provider": "codex", "name": "a-very-long-account-name-for-testing-narrow-placement-lists"
@@ -1038,8 +1139,30 @@ pub fn scenes() -> Vec<Scene> {
                     }));
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
-                "library-incoming" => {
+                "library-folder-project" | "library-folder-widen" => {
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, crate::panels::demo::folder_scope_overview()));
+                }
+                "library-incoming" | "library-review-confirm" | "library-review-saved" => {
                     scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
+                    // One answer for the plan and for its acceptance: each
+                    // reads the fields it knows.
+                    scene.answers.push((
+                        crate::panels::cmd::LIBRARY_BATCH,
+                        json!({
+                            "token":"demo",
+                            "accept":[{"id":"2","view":"second","target":"sandbox","item":"instructions/project.md",
+                                       "paths":[["Add","instructions/project.md"]]},
+                                      {"id":"3","view":"third","target":"sandbox","item":"skills/api-reference",
+                                       "paths":[["Update","SKILL.md"],["Add","references/accounts.md"],["Add","references/billing.md"]],
+                                       "more":[24,0,0]}],
+                            "hold":[{"id":"1","view":"shown","target":"work","item":"skills/code-review",
+                                     "paths":[["Update","SKILL.md"]],"reason":"A newer version is on This PC."}],
+                            "accepted":1,
+                            "items":[{"id":"2","target":"sandbox","item":"instructions/project.md",
+                                      "paths":[["Added","instructions/project.md"]]}],
+                            "archive":"C:\\Users\\me\\AppData\\Luna\\library-conflicts\\Review batch 2026-12-22 14-32-05"
+                        }),
+                    ));
                     scene.answers.push((
                         crate::panels::cmd::LIBRARY_INBOX,
                         json!([
@@ -1048,7 +1171,8 @@ pub fn scenes() -> Vec<Scene> {
                             "authors":[{"session":"notes","why":"Give reviewers a way to reproduce the issue."},
                                        {"session":"checks","why":"Record the tests that ran."}],"moreAuthors":2,"directEdits":true,
                             "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
-                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."}
+                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."},
+                            {"id":"3","target":"sandbox","item":"skills/api-reference","view":"third","diff":"Changed SKILL.md\n+ Read references first."}
                         ]),
                     ));
                 }
@@ -1061,6 +1185,17 @@ pub fn scenes() -> Vec<Scene> {
                         "The library has no readable skills to lay out. Confirm removal of copies no longer wanted."
                     };
                     overview["removalConfirmation"] = json!({ "token": "demo", "message": message, "replacement": replacement });
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-unfinished" => {
+                    let mut overview = crate::panels::demo::overview();
+                    overview["unfinishedWrite"] = json!(true);
+                    overview["sourceProblem"] = json!(
+                        "Luna has not finished writing skills/review to the Library. Layout is paused and the copies in accounts stay as \
+                         they are. C:\\Users\\me\\AppData\\Luna\\library\\skills\\review is in the way. Skill is missing SKILL.md. Move it \
+                         out of the library folder or repair it, then choose Try again. The previous version is at \
+                         C:\\Users\\me\\AppData\\Luna\\library\\skills\\.luna-3f1c8ab2946d70e5b1c2d3e4f5a60718.old."
+                    );
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
                 "library-source-missing" => {
@@ -1086,7 +1221,12 @@ pub fn scenes() -> Vec<Scene> {
                 // Four panes: a bottom one's badge.
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
                 "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
+                n if n.starts_with("dialog-new-chat-environment-") => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
+                "dialog-new-chat-codex-environment" => {
+                    scene.kept = kept(&guest_catalog(2));
+                    scene.core.core.as_mut().unwrap().codex_sandbox_available = Some(false);
+                }
                 n if n.starts_with("dialog-new-chat-guest-folder") => scene.kept = kept(&guest_catalog(2)),
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
                 "accounts-signin" => scene.output = Some((Qualified(Target::ThisPc, "login:codex:main"), login_output())),

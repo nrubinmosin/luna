@@ -40,7 +40,7 @@ pub(crate) mod state_file;
 mod target;
 
 use crate::corecmd::{self, Lane};
-use luna_window::identity::{Binding, Qualified, Target};
+use luna_window::identity::{Binding, Qualified, Target, GUEST_NOT_CONNECTED};
 use luna_window::{Answer, Host, Mailbox, OutputSink, ThemePref};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -69,6 +69,7 @@ const OWN: &[(&str, Command)] = &[
     ("update_check", desktop::update_check),
     ("update_download", desktop::update_download),
     ("update_install", desktop::update_install),
+    ("gsync_status", desktop::gsync_status),
     ("gsync_turn_off", desktop::gsync_turn_off),
 ];
 
@@ -274,7 +275,7 @@ impl NativeHost {
                 // A start or answer cannot borrow a future hello. The
                 // workspace asks for its initial reads again on "up".
                 if binding.incarnation.is_none() && (corecmd::lane(&what).is_some() || what == "write_account_config_checked") {
-                    return Err("the environment core is not connected".into());
+                    return Err(GUEST_NOT_CONNECTED.into());
                 }
                 return match what.as_str() {
                     "core_state" => environments::guest_state(guest.generation),
@@ -283,7 +284,7 @@ impl NativeHost {
                         None => {
                             let _time = if what == luna_window::guest_attachment::COMMAND {
                                 let activity = match args["op"].as_str() {
-                                    Some("begin") => Some("begin"),
+                                    Some("begin" | "begin_short") => Some("begin"),
                                     Some("chunk") => Some("chunk"),
                                     Some("publish") => Some("publish"),
                                     _ => None,
@@ -553,6 +554,7 @@ fn update_settings(change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> 
 fn update_settings_at(file: &std::path::Path, change: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Result<(), String> {
     let mut kept = read_kept_at(file).map_err(|e| format!("{} could not be read, and is not written over: {e}", file.display()))?;
     change(&mut kept);
+    kept.remove("frostedTitleBar");
     kept.insert("version".into(), SETTINGS_VERSION.into());
     let json = serde_json::to_vec_pretty(&kept).map_err(|e| e.to_string())?;
     crate::secret::write_private_synced(file, &json).map_err(|e| e.to_string())
@@ -937,6 +939,10 @@ pub(crate) fn drain_at_session_end() -> Result<(), String> {
 /// The window's app has begun to quit (`run`'s `on_quit`).
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn quitting() -> bool {
+    QUITTING.load(Ordering::Acquire)
+}
+
 /// What gpui logs, as an error, when the window's platform window is
 /// destroyed after its app is released: it sends the resize and move
 /// messages of its own teardown to callbacks that find no app (gpui's
@@ -944,13 +950,30 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// say nothing went wrong, so a quit does not log them; the same words
 /// before it do.
 fn is_teardown_noise(message: &str) -> bool {
-    QUITTING.load(Ordering::Acquire)
+    quitting()
         && message.ends_with(": app was released")
         && (message.starts_with("handling resize for window ") || message.starts_with("handling move for window "))
 }
 
 /// gpui's and the window's own warnings and errors, into Luna's log.
 struct ToLunaLog;
+
+// GPUI's Windows GetCursorPos call requires the input desktop. A locked
+// workstation or secure desktop may deny access until input returns.
+#[cfg(windows)]
+fn cursor_on_inaccessible_desktop(target: &str, message: &str) -> bool {
+    target.is_empty() && message.starts_with("unable to get cursor position: ") && message.ends_with("(0x80070005)")
+}
+
+#[cfg(windows)]
+#[test]
+fn cursor_filter_only_matches_access_denied_from_gpui() {
+    let message = "unable to get cursor position: Access is denied. (0x80070005)";
+    assert!(cursor_on_inaccessible_desktop("", message));
+    assert!(!cursor_on_inaccessible_desktop("other", message));
+    assert!(!cursor_on_inaccessible_desktop("", "unable to get cursor position: (0x80070006)"));
+    assert!(!cursor_on_inaccessible_desktop("", "unable to draw: Access is denied. (0x80070005)"));
+}
 
 impl log_facade::Log for ToLunaLog {
     fn enabled(&self, metadata: &log_facade::Metadata) -> bool {
@@ -961,12 +984,17 @@ impl log_facade::Log for ToLunaLog {
         if !self.enabled(record.metadata()) {
             return;
         }
-        if is_teardown_noise(&record.args().to_string()) {
+        let message = record.args().to_string();
+        if is_teardown_noise(&message) {
+            return;
+        }
+        #[cfg(windows)]
+        if record.level() == log_facade::Level::Error && cursor_on_inaccessible_desktop(record.target(), &message) {
             return;
         }
         let message = match record.target() {
-            "" => record.args().to_string(),
-            target => format!("{target}: {}", record.args()),
+            "" => message,
+            target => format!("{target}: {message}"),
         };
         match record.level() {
             log_facade::Level::Error => crate::log::error("window", &message),
@@ -1165,6 +1193,7 @@ mod tests {
             "set_agent_account",
             "library_set_accounts",
             "library_set_audience",
+            "library_set_runs_on",
             "library_overview",
             "library_write_checked",
             "read_text_file",
@@ -1220,6 +1249,46 @@ mod tests {
         QUITTING.store(false, Ordering::Release);
     }
 
+    #[test]
+    fn guest_library_folder_commands_use_only_the_bound_relay() {
+        let binding = Binding { revision: Some(5), ..Default::default() };
+        let expected = binding.clone();
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 1,
+            binding: Arc::new(|| Binding { revision: Some(5), ..Default::default() }),
+            request: Arc::new(move |origin, command, _, _| {
+                assert_eq!(origin, &expected);
+                Ok(json!(command))
+            }),
+            send: Arc::new(|_, _, _| panic!("folder placement uses the call lane")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        for cmd in [
+            "library_folder_overview",
+            "library_move_folder_rules",
+            "library_set_folder",
+            "library_set_folder_skill",
+            "library_widen_folder",
+        ] {
+            assert_eq!(
+                guest.call(&binding, cmd, json!({"path":"/home/agent/projects/site"}), |_, _| panic!("folder placement reached desktop")),
+                Ok(json!(cmd)),
+            );
+        }
+        for cmd in [
+            "library_set_accounts",
+            "library_choose_instructions",
+            "library_set_instructions",
+            "library_set_audience",
+            "library_set_runs_on",
+            "library_sync",
+            "library_set_source",
+        ] {
+            assert!(target::guard(cmd).is_err(), "{cmd}");
+        }
+    }
+
     /// Every command the window calls has an answer here, every one it
     /// sends a taker, and none of the window's own shadows one of the core's.
     #[test]
@@ -1254,7 +1323,7 @@ mod tests {
         // One name, one answer.
         let mut names: Vec<&str> =
             OWN.iter().chain(OWN_SENT).chain(panels::OWN).chain(panels::OWN_SENT).chain(dialogs::OWN).map(|(c, _)| *c).collect();
-        for (cmd, _) in environments::COMMANDS {
+        for (cmd, _) in environments::COMMANDS.iter().chain(environments::ROW_COMMANDS) {
             assert!(corecmd::lane(cmd).is_none(), "{cmd} is the core's");
             names.push(cmd);
         }
@@ -1277,6 +1346,7 @@ mod tests {
             include_str!("environments/guard/runtime.rs"),
             include_str!("environments/monitor.rs"),
             include_str!("library/exchange/host.rs"),
+            include_str!("agents/operator.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
             assert!(
@@ -1487,6 +1557,7 @@ mod tests {
             stopped_for_update: false,
             refused: Some("elevated".into()),
             guest: None,
+            codex_sandbox_available: Some(false),
             maintenance: 0,
             environment_work: false,
         };
@@ -1508,6 +1579,7 @@ mod tests {
                     continue;
                 };
                 let got = got.core.unwrap();
+                assert_eq!(got.codex_sandbox_available, core.codex_sandbox_available);
                 assert_eq!(
                     (got.pid, got.version, got.build, got.fingerprint, got.started, got.sessions, got.refused),
                     (core.pid, core.version, core.build, core.fingerprint, core.started, core.sessions, core.refused)
@@ -1531,6 +1603,31 @@ mod tests {
         assert!(serde_json::from_str::<WindowSettings>("{\"theme\":\"sepia\"}").is_err());
         assert_eq!(serde_json::from_str::<WindowSettings>("{}").unwrap().theme, ThemePref::System);
         assert!(set_window_theme(json!({ "theme": "sepia" })).unwrap_err().starts_with("bad arguments"));
+    }
+
+    #[test]
+    fn window_json_drops_the_retired_title_bar_setting_on_write_and_keeps_other_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("window.json");
+        let legacy = br#"{
+            "version": 2, "frostedTitleBar": true, "theme": "dark", "sound": false,
+            "editor": "", "newChat": { "worktree": false, "tools": true }, "gsyncAsk": false
+        }"#;
+        crate::secret::write_private(&file, legacy).unwrap();
+        let before = read_kept_at(&file).unwrap();
+        assert_eq!(before["frostedTitleBar"], true);
+        update_settings_at(&file, |_| {}).unwrap();
+        let after = read_kept_at(&file).unwrap();
+        let mut expected = before;
+        expected.remove("frostedTitleBar");
+        assert_eq!(after, expected);
+        let settings: WindowSettings = serde_json::from_value(Value::Object(after)).unwrap();
+        assert_eq!(settings.theme, ThemePref::Dark);
+        assert!(!settings.prefs.sound);
+        assert_eq!(settings.prefs.editor, "");
+        assert!(!settings.prefs.new_chat.worktree);
+        assert!(settings.prefs.new_chat.tools);
+        assert!(!settings.prefs.gsync_ask);
     }
 
     /// A write keeps what it does not change, says this build wrote it, and

@@ -120,9 +120,9 @@ next core takes them up after an update, a restart or a reboot.
 
 ## The log
 
-Both halves log to `luna.log`, next to the exe, or under `%LOCALAPPDATA%\rm-luna`
-when that folder is not writable: warnings and errors, and the events a problem
-is read back from (each session started, exited and deleted, each helper turn,
+Both halves log to `luna.log` next to the exe. If Luna cannot write there,
+it uses `%LOCALAPPDATA%\rm-luna`. The log records warnings, errors and the
+events a problem is read back from (each session started, exited and deleted, each helper turn,
 each MCP call with who called which tool on which session, how it ended and how
 long it took, each notice, the awake hold set and let go). Sessions are named by
 id and chat name, so a deleted one can still be told apart. What is said in a

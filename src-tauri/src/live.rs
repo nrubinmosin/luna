@@ -158,8 +158,10 @@ impl Live {
     /// A registered session to spawn from, in `settings`' mode, with tools,
     /// and in a turn as far as the agent layer can tell: a `wait` lets go once
     /// its caller is no live session (agents/ask.rs `live`). A helper with no
-    /// process stands in, as in the agent layer's own tests.
-    fn caller(&self, folder: &str, settings: Value) -> String {
+    /// process stands in, as in the agent layer's own tests. It counts as
+    /// unrestricted, so that what a test allows waits for no operator.
+    fn caller(&self, folder: &str, mut settings: Value) -> String {
+        settings[crate::agents::authority::UNRESTRICTED] = json!(true);
         let id = format!("live-caller-{}", crate::background::mint_id());
         let account = self.account.to_string_lossy();
         crate::agents::register(&id, self.provider, folder, &account, None, true, settings);
@@ -657,7 +659,9 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
             None,
             None,
             None,
+            None,
             crate::codex::trust::project_trust(&folder),
+            None,
         )),
     };
     struct Chat(String, String);
@@ -863,6 +867,8 @@ fn check_project_hooks(trust: HookTrust) {
             resume,
             false,
             Some(false),
+            None,
+            None,
             None,
             None,
             None,
@@ -1244,7 +1250,7 @@ fn claude_the_model_ask_leaves_a_renewed_token_saved() {
 
     let path = live.account.to_string_lossy().into_owned();
     let found = crate::claude::models::from_cli(&path);
-    assert!(found.as_ref().is_some_and(|(models, signed_in)| *signed_in && !models.is_empty()), "the ask answered signed in");
+    assert!(found.as_ref().is_some_and(|said| said.signed_in && !said.models.is_empty()), "the ask answered signed in");
     // The CLI leaves behind the answer, holding the account's lock until it is gone.
     drop(crate::account_settings::rewriting_claude_config(&path, crate::claude::models::ASK_WAIT).expect("the ask let go"));
     let after = oauth();

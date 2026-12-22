@@ -27,8 +27,22 @@ fn name(s: &str) -> bool {
     !s.is_empty() && s.len() <= 255 && !s.contains('/') && s != "." && s != ".." && !s.chars().any(char::is_control)
 }
 
-fn absolute(s: &str) -> bool {
+pub(crate) fn absolute(s: &str) -> bool {
     s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control) && s.split('/').all(|part| part != "." && part != "..")
+}
+
+fn in_projects(path: &str) -> bool {
+    let projects = crate::SessionPaths::PROJECTS;
+    path == projects || path.strip_prefix(projects).is_some_and(|tail| tail.starts_with('/'))
+}
+
+#[cfg(test)]
+#[test]
+fn placement_picker_stays_inside_projects() {
+    assert!(in_projects("/home/agent/projects"));
+    assert!(in_projects("/home/agent/projects/Asuri"));
+    assert!(!in_projects("/"));
+    assert!(!in_projects("/home/agent/projects-other"));
 }
 
 impl Page {
@@ -62,6 +76,7 @@ pub(crate) struct Browser {
     ask: u64,
     waiting: bool,
     creating: bool,
+    allow_create: bool,
 }
 
 impl Browser {
@@ -69,9 +84,25 @@ impl Browser {
         let target = Attachment::capture(&models.host);
         let label = target.session_paths().abbreviate(initial).into_owned();
         let field = cx.new(|cx| InputState::new(window, cx).placeholder("~/projects").default_value(label));
-        let mut picker = Self { models, target, field, new_name: None, page: None, error: None, ask: 0, waiting: false, creating: false };
+        let mut picker = Self {
+            models,
+            target,
+            field,
+            new_name: None,
+            page: None,
+            error: None,
+            ask: 0,
+            waiting: false,
+            creating: false,
+            allow_create: true,
+        };
         picker.browse(initial.to_owned(), None, cx);
         picker
+    }
+
+    pub(crate) fn existing(mut self) -> Self {
+        self.allow_create = false;
+        self
     }
 
     pub(crate) fn focus_path(&self, window: &mut Window, cx: &mut App) {
@@ -85,6 +116,11 @@ impl Browser {
         let path = self.target.session_paths().expand(&path).into_owned();
         if !path.is_empty() && !absolute(&path) {
             self.error = Some("Enter an absolute Linux folder path without . or .. parts, or begin it with ~/.".into());
+            cx.notify();
+            return;
+        }
+        if !self.allow_create && !path.is_empty() && !in_projects(&path) {
+            self.error = Some("Choose a folder in ~/projects.".into());
             cx.notify();
             return;
         }
@@ -102,7 +138,8 @@ impl Browser {
                 }
                 v.waiting = false;
                 match reply {
-                    Ok(p) => v.page = Some(p),
+                    Ok(p) if v.allow_create || in_projects(&p.path) => v.page = Some(p),
+                    Ok(_) => v.error = Some("Choose a folder in ~/projects.".into()),
                     Err(e) => v.error = Some(e),
                 }
                 cx.notify();
@@ -116,7 +153,10 @@ impl Browser {
             return;
         }
         let path = self.target.session_paths().expand(&path).into_owned();
-        if absolute(&path) {
+        if !self.allow_create && !in_projects(&path) {
+            self.error = Some("Choose a folder in ~/projects.".into());
+            cx.notify();
+        } else if absolute(&path) {
             cx.emit(Picked(path));
         } else {
             self.error = Some("Enter an absolute Linux folder path without . or .. parts, or begin it with ~/.".into());
@@ -125,13 +165,11 @@ impl Browser {
     }
 
     fn project_page(&self) -> Option<(&str, &str)> {
-        let page = self.page.as_ref()?;
-        let projects = crate::SessionPaths::PROJECTS;
-        if page.path == projects || page.path.strip_prefix(projects).is_some_and(|tail| tail.starts_with('/')) {
-            Some((page.path.as_str(), page.id.as_deref()?))
-        } else {
-            None
+        if !self.allow_create {
+            return None;
         }
+        let page = self.page.as_ref()?;
+        if in_projects(&page.path) { Some((page.path.as_str(), page.id.as_deref()?)) } else { None }
     }
 
     pub(crate) fn new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,6 +235,35 @@ impl Render for Browser {
         let idle = !self.waiting && !self.creating;
         let tips = ui::tips_on(window);
         let mut box_ = div().flex().flex_col().gap(u(4.)).selector(|| "guest-folders".into());
+        if let Some(name) = &self.new_name {
+            box_ = box_.child(
+                div()
+                    .flex()
+                    .gap(u(4.))
+                    .items_center()
+                    .child(ui::field(&p, Input::new(name).appearance(false)).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
+                    .child(ui::button("guest-folder-create", &p, "Create folder", idle, self.act(cx, |v, _, cx| v.create(cx))))
+                    .child(ui::button(
+                        "guest-folder-cancel",
+                        &p,
+                        "Back to browsing",
+                        idle,
+                        self.act(cx, |v, _, cx| {
+                            v.new_name = None;
+                            v.error = None;
+                            cx.notify();
+                        }),
+                    )),
+            );
+        } else if self.project_page().is_some() {
+            box_ = box_.child(div().flex().justify_end().child(ui::button(
+                "guest-folder-new",
+                &p,
+                "New folder",
+                idle,
+                self.act(cx, Self::new_folder),
+            )));
+        }
         box_ = box_.child(
             div()
                 .flex()
@@ -267,7 +334,10 @@ impl Render for Browser {
                             self.act(cx, move |v, _, cx| v.choose(current.clone(), cx)),
                         ))
                         .children(
-                            page.parent.as_ref().map(|parent| ui::button("guest-folder-up", &p, "Up", idle, alt(parent.clone(), None))),
+                            page.parent
+                                .as_ref()
+                                .filter(|parent| self.allow_create || in_projects(parent))
+                                .map(|parent| ui::button("guest-folder-up", &p, "Up", idle, alt(parent.clone(), None))),
                         )
                         .children(
                             page.next
@@ -276,35 +346,6 @@ impl Render for Browser {
                         ),
                 )
                 .child(ui::scroll("guest-folders-list", &p, rows));
-        }
-        if let Some(name) = &self.new_name {
-            box_ = box_.child(
-                div()
-                    .flex()
-                    .gap(u(4.))
-                    .items_center()
-                    .child(ui::field(&p, Input::new(name).appearance(false)).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
-                    .child(ui::button("guest-folder-create", &p, "Create", idle, self.act(cx, |v, _, cx| v.create(cx))))
-                    .child(ui::button(
-                        "guest-folder-cancel",
-                        &p,
-                        "Cancel",
-                        idle,
-                        self.act(cx, |v, _, cx| {
-                            v.new_name = None;
-                            v.error = None;
-                            cx.notify();
-                        }),
-                    )),
-            );
-        } else if self.project_page().is_some() {
-            box_ = box_.child(div().flex().justify_end().child(ui::button(
-                "guest-folder-new",
-                &p,
-                "New folder",
-                idle,
-                self.act(cx, Self::new_folder),
-            )));
         }
         box_.children(self.error.as_ref().map(|e| {
             ui::note(&p, paths.display_message(e).into_owned()).id("guest-folder-error").selector(|| "guest-folder-error".into()).tip(

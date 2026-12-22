@@ -107,6 +107,17 @@ pub(super) fn backed_up(dirs: &Dirs) -> Vec<String> {
         .collect()
 }
 
+/// The click that makes `name`, or none, the choice of `scope`.
+pub(super) fn choose(lib: &mut LibrarySettings, name: Option<&str>, scope: &str) {
+    choose_instructions(lib, &InstructionsChoice { name: name.map(Into::into), scope: scope.into(), chosen: true }).unwrap();
+}
+
+/// The click that has `scope` go by the wider ones again, `name` its choice
+/// until then.
+pub(super) fn inherit(lib: &mut LibrarySettings, name: Option<&str>, scope: &str) {
+    choose_instructions(lib, &InstructionsChoice { name: name.map(Into::into), scope: scope.into(), chosen: false }).unwrap();
+}
+
 pub(super) fn all() -> Reach {
     vec![ALL.into()]
 }
@@ -182,7 +193,7 @@ impl GoldenLibrary {
         let lib = LibrarySettings { skills: skills(hidden), folders: vec![folder], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }

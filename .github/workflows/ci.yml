@@ -73,7 +73,9 @@ jobs:
   # and for CI, so a failure here reproduces with the same command at home.
   rust-linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The window crate's scene fit test alone takes 25 to 46 minutes, depending
+    # on the runner.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -5,26 +5,13 @@
 ; sessions' history (agents.jsonl), the log, settings, attachments, the
 ; WebView's profile. Left to inherit, it takes the ACL of the folder it is in,
 ; which on a second drive commonly lets every signed-in user read all of that,
-; replace the exe or plant a DLL beside it. So before a file goes in (the
-; template runs this hook after SetOutPath, before CheckIfAppIsRunning and the
-; first File), and before anything installed runs, the folder gets a DACL of
-; its own: the installing user, SYSTEM and Administrators in full, nothing
-; inherited, everything in it reset to inherit that. By SID, so no account
-; name in any language is involved. Luna checks the same as its core starts
-; (paths.rs `protect_data_dir`), for a copy installed before this hook.
+; replace the exe or plant a DLL beside it. Setup makes a new or explicitly
+; chosen folder private before writing files. It resets existing contents
+; only in a chosen folder. An automatic update uses the permissions already
+; in place. Luna checks its data as its core starts (paths.rs `protect_data_dir`).
 !macro NSIS_HOOK_PREINSTALL
-  ; The template includes this file before it defines MAINBINARYNAME, so a
-  ; Function here, compiled where it stands, cannot name it; a macro is
-  ; expanded where it is inserted, after the defines.
-  StrCpy $LunaExeName "${MAINBINARYNAME}.exe"
-  StrCpy $LunaUninstKey "${UNINSTKEY}"
-  StrCpy $LunaVersion "${VERSION}"
   Call LunaClaimInstallDir
 !macroend
-
-Var LunaExeName
-Var LunaUninstKey
-Var LunaVersion
 
 ; A define or variable that does not resolve in Luna's own steps fails the
 ; build (warning 6000, "unknown variable/constant"), rather than leave the
@@ -61,13 +48,21 @@ Function LunaPathProblem
   Push $R2
   Push $R3
   StrCpy $R9 ""
-  StrLen $R0 "$INSTDIR"
-  ${GetParent} "$INSTDIR" $R1
+  System::Call 'kernel32::GetFullPathNameW(w d, i ${NSIS_MAX_STRLEN}, w .R1, p 0) i .R0'
+  ${If} $R0 = 0
+  ${OrIf} $R0 >= ${NSIS_MAX_STRLEN}
+    StrCpy $R9 "$INSTDIR is not a usable path. Choose a folder of its own for Luna."
+    Goto done
+  ${EndIf}
+  ; Inspect the directory itself even if the spelling ends in a separator.
+  StrCpy $R0 $R1 1 -1
+  ${IfThen} $R0 == "\" ${|} StrCpy $R1 $R1 -1 ${|}
+  StrLen $R0 "$R1"
+  ${GetParent} "$R1" $R2
   ${If} $R0 <= 3
-  ${OrIf} $R1 == ""
+  ${OrIf} $R2 == ""
     StrCpy $R9 "$INSTDIR is the root of a drive. Choose a folder of its own for Luna."
   ${EndIf}
-  StrCpy $R1 "$INSTDIR"
   ${Do}
     ${IfThen} $R9 != "" ${|} ${ExitDo} ${|}
     StrLen $R0 "$R1"
@@ -81,42 +76,111 @@ Function LunaPathProblem
     ${EndIf}
     ${GetParent} "$R1" $R1
   ${LoopUntil} $R1 == ""
+  done:
   Pop $R3
   Pop $R2
   Pop $R1
   Pop $R0
 FunctionEnd
 
-; Before the template's SetOutPath makes the folder, which it would do
-; through a junction: the directory page keeps Next off for such a path. A
-; silent install never asks (seen on NSIS 3.11): there the hook below refuses
-; it after SetOutPath, which has made the empty folder by then.
-Function .onVerifyInstDir
-  Push $R9
-  Call LunaPathProblem
-  ${If} $R9 != ""
-    Pop $R9
-    Abort
+; Whether both of Luna's installed executables are plain files, in $R2.
+Function LunaHasInstallFiles
+  Push $R0
+  Push $R1
+  StrCpy $R2 0
+  StrCpy $R0 "$INSTDIR\${MAINBINARYNAME}.exe"
+  StrCpy $R1 "$INSTDIR\uninstall.exe"
+  System::Call 'kernel32::GetFileAttributesW(w R0) i .R0'
+  System::Call 'kernel32::GetFileAttributesW(w R1) i .R1'
+  ${If} $R0 <> -1
+  ${AndIf} $R1 <> -1
+    IntOp $R0 $R0 | $R1
+    IntOp $R0 $R0 & 0x410 ; FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY
+    ${IfThen} $R0 = 0 ${|} StrCpy $R2 1 ${|}
   ${EndIf}
-  Pop $R9
+  Pop $R1
+  Pop $R0
 FunctionEnd
 
-Function LunaClaimInstallDir
-  ; The template's own steps after this hook keep their registers.
+; Whether the already checked path holds the installed executables with
+; Luna's version resource, in $R2. An existing uninstall record must agree
+; with the executable's full version, including any pre-release suffix.
+Function LunaHasAutomaticInstall
+  Call LunaHasInstallFiles
+  ${IfThen} $R2 = 0 ${|} Return ${|}
+  Push $0
+  Push $1
+  Push $R0
+  Push $R1
+  Call LunaExeVersionStrings
+  ${If} $R0 == ""
+  ${OrIf} $R1 S!= "${PRODUCTNAME}"
+  ${OrIf} $R2 S!= "${MANUFACTURER}"
+    StrCpy $R2 0
+    Goto done
+  ${EndIf}
+
+  ; Distinguish a missing key from an existing key with no usable version.
+  ; HKCU, KEY_QUERY_VALUE, in the same registry view SetContext chose.
+  StrCpy $0 0x1
+  ${IfThen} ${RunningX64} ${|} IntOp $0 $0 | 0x100 ${|}
+  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "${UNINSTKEY}", i 0, i r0, *p .r1) i .r0'
+  StrCpy $R2 0
+  ${If} $0 = 0
+    System::Call 'advapi32::RegCloseKey(p r1)'
+    ReadRegStr $1 SHCTX "${UNINSTKEY}" "DisplayVersion"
+    ${IfThen} $1 S== $R0 ${|} StrCpy $R2 1 ${|}
+  ${ElseIf} $0 = 2 ; ERROR_FILE_NOT_FOUND
+    StrCpy $R2 1
+  ${EndIf}
+  done:
+  Pop $R1
+  Pop $R0
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Whether the folder was supplied by /D= or changed on the directory page,
+; in $R2. Compare full paths so spelling alone cannot turn the default
+; into a choice.
+Function LunaInstallDirWasChosen
+  StrCpy $R2 1
+  ${IfThen} $LunaAutomaticDir == "" ${|} Return ${|}
+  StrCpy $R2 0
+  ${If} ${Silent}
+  ${OrIf} $PassiveMode = 1
+    Return
+  ${EndIf}
+  Push $R0
+  Push $R1
+  StrCpy $R0 "$INSTDIR\."
+  System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R0, p 0) i .R2'
+  ${If} $R2 > 0
+  ${AndIf} $R2 < ${NSIS_MAX_STRLEN}
+    StrCpy $R1 "$LunaAutomaticDir\."
+    System::Call 'kernel32::GetFullPathNameW(w R1, i ${NSIS_MAX_STRLEN}, w .R1, p 0) i .R2'
+    ${If} $R2 > 0
+    ${AndIf} $R2 < ${NSIS_MAX_STRLEN}
+    ${AndIf} $R0 != $R1
+      StrCpy $R2 1
+      Goto done
+    ${EndIf}
+  ${EndIf}
+  StrCpy $R2 0
+  done:
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
+; Check the contents of a folder whose path has already been checked.
+; $R9 gives the problem, if any, and $R4 tells the claim whether existing
+; files need their ACLs reset.
+Function LunaInstallContentsProblem
   Push $R0
   Push $R1
   Push $R2
-  Push $R3
-  Push $R4
   Push $R5
   Push $R6
-  Push $R7
-  Push $R8
-  Push $R9
-  Call LunaPathProblem
-  ${If} $R9 != ""
-    !insertmacro LunaRefuse
-  ${EndIf}
 
   ; Empty, or Luna already: a folder holding anything else is someone's, and
   ; making it private would take it away from them.
@@ -131,17 +195,84 @@ Function LunaClaimInstallDir
   ${Loop}
   FindClose $R5
   ${If} $R4 = 1
-    ${IfNot} ${FileExists} "$INSTDIR\$LunaExeName"
-    ${OrIfNot} ${FileExists} "$INSTDIR\uninstall.exe"
-      ; Unless it is a repair: the registry's record of the install says it
-      ; is in this very folder, of this setup's own version.
-      ReadRegStr $R0 SHCTX "$LunaUninstKey" "InstallLocation"
-      ReadRegStr $R1 SHCTX "$LunaUninstKey" "DisplayVersion"
-      ${If} $R0 != "$\"$INSTDIR$\""
-      ${OrIf} $R1 != $LunaVersion
-        StrCpy $R9 "$INSTDIR already holds files that are not Luna's. Choose an empty folder for Luna."
-        !insertmacro LunaRefuse
+    StrCpy $R9 "$INSTDIR already holds files that are not Luna's. Choose an empty folder for Luna."
+    Call LunaInstallDirWasChosen
+    ${If} $R2 = 0
+      Call LunaHasAutomaticInstall
+      ${IfThen} $R2 = 1 ${|} StrCpy $R9 "" ${|}
+      Goto done
+    ${EndIf}
+    Call LunaHasInstallFiles
+    ${If} $R2 = 1
+      StrCpy $R9 ""
+    ${Else}
+      ; The user can repair an incomplete install of this version.
+      ReadRegStr $R0 SHCTX "${UNINSTKEY}" "InstallLocation"
+      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "DisplayVersion"
+      ${If} $R0 == "$\"$INSTDIR$\""
+      ${AndIf} $R1 == "${VERSION}"
+        StrCpy $R9 ""
       ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  done:
+  Pop $R6
+  Pop $R5
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
+; Keep Install disabled until the directory page holds a usable folder.
+; Passive and silent installs skip the page; the hook still checks them.
+Function .onVerifyInstDir
+  Push $R4
+  Push $R9
+  Call LunaPathProblem
+  ${If} $R9 == ""
+    Call LunaInstallContentsProblem
+  ${EndIf}
+  ${If} $R9 != ""
+    Pop $R9
+    Pop $R4
+    Abort
+  ${EndIf}
+  Pop $R9
+  Pop $R4
+FunctionEnd
+
+Function LunaClaimInstallDir
+  ; The steps after this hook keep their registers.
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R7
+  Push $R8
+  Push $R9
+  Call LunaPathProblem
+  ${If} $R9 != ""
+    !insertmacro LunaRefuse
+  ${EndIf}
+  Call LunaInstallContentsProblem
+  ${If} $R9 != ""
+    ${If} ${Silent}
+      ; Silent mode has no dialog or visible details.
+      System::Call 'kernel32::AttachConsole(i -1) i .R0'
+      ${If} $R0 <> 0
+        System::Call 'kernel32::GetStdHandle(i -11) p .R0'
+        FileWrite $R0 "$R9$\n"
+      ${EndIf}
+    ${EndIf}
+    !insertmacro LunaRefuse
+  ${EndIf}
+
+  Call LunaInstallDirWasChosen
+  ${If} $R2 = 0
+    ${If} $LunaCreatedInstallDir <> 1
+    ${OrIf} $R4 = 1
+      Goto done
     ${EndIf}
   ${EndIf}
 
@@ -194,11 +325,10 @@ Function LunaClaimInstallDir
     ; what is theirs, whatever the folder says.
     !insertmacro LunaIcacls '"$INSTDIR\*" /setowner "*$R7" /T /C /L /Q'
   ${EndIf}
+  done:
   Pop $R9
   Pop $R8
   Pop $R7
-  Pop $R6
-  Pop $R5
   Pop $R4
   Pop $R3
   Pop $R2

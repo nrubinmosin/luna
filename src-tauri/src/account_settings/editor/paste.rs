@@ -77,7 +77,7 @@ pub(crate) fn command(request: Request) -> Result<Value, String> {
         let updates = transfer.updates()?;
         let Account { provider, name, account_id } = transfer.account;
         with_config_writer(provider, &name, &account_id, provider == Provider::Codex, |target, root| {
-            let result = apply_at(target, provider, updates, transfer.revision.as_deref(), |updated| {
+            let result = apply_at(&target, provider, updates, transfer.revision.as_deref(), |updated| {
                 sync_child(root, provider, &name, &settings_sync_state(), Some(updated.as_bytes()))
             })?;
             bounded_json(&result)

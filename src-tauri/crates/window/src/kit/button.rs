@@ -2,17 +2,18 @@
 //! or one that is on, the red gel for what destroys, a flat one that only
 //! lights under the pointer; a choice of a few as segments in a well, the
 //! chosen one a gel that pops. Each lifts and glows under the pointer and
-//! sinks while held (glow.rs).
+//! sinks while held (glow.rs). One that takes no click is a faint gray, whatever
+//! it is for.
 
-use super::paint::{Gel, H, H_SMALL, disabled_text, r, sunk};
+use super::paint::{Gel, H, H_SMALL, r, sunk};
 use crate::glow::{gel, wash};
 use crate::scale::u;
 use crate::selector::Selector;
-use crate::theme::Palette;
+use crate::theme::{Palette, gb};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, Window, div, rgb,
 };
 use std::rc::Rc;
 
@@ -130,9 +131,9 @@ impl Button {
     pub fn face(self, p: &Palette) -> Div {
         let Button { label, kind, enabled, small, width, .. } = self;
         let h = u(if small { H_SMALL } else { H });
-        let g = gel_of(p, kind);
+        let g = gel_of(p, kind, enabled);
         let fg = match (enabled, kind) {
-            (false, _) => disabled_text(p),
+            (false, _) => off_text(p),
             (true, Kind::Flat) => p.text,
             (true, _) => g.text,
         };
@@ -158,9 +159,17 @@ impl Button {
     }
 }
 
-/// A button's gel for its kind.
-fn gel_of(p: &Palette, kind: Kind) -> Gel {
+/// The text of one that takes no click: read as easily as a label, on the
+/// faint gray its face is then, and still no button's own.
+fn off_text(p: &Palette) -> Hsla {
+    rgb(if p.dark { gb::GRAY } else { gb::DARK3 }).into()
+}
+
+/// A button's gel for its kind. One that takes no click has none of its
+/// kind's color: a faint blue still looks like one to press.
+fn gel_of(p: &Palette, kind: Kind, enabled: bool) -> Gel {
     match kind {
+        _ if !enabled => Gel::neutral(p),
         Kind::Plain | Kind::Flat => Gel::neutral(p),
         Kind::Gel => Gel::primary(p),
         Kind::Danger => Gel::danger(p),
@@ -218,9 +227,9 @@ impl Segmented {
         let h = u(H - 2.);
         div().flex().flex_none().flex_wrap().gap(u(2.)).p(u(2.)).rounded(u(7.)).bg(p.well).shadow(sunk(p)).children(items.into_iter().map(
             |s| {
-                let g = Gel::primary(p);
+                let g = gel_of(p, Kind::Gel, enabled);
                 let fg = match (enabled, s.on) {
-                    (false, _) => disabled_text(p),
+                    (false, _) => off_text(p),
                     (true, true) => g.text,
                     (true, false) => p.text_dim,
                 };
@@ -311,4 +320,33 @@ pub fn segmented_tipped(
 /// lights as a row does under the pointer.
 pub fn close_box(id: impl Into<String>, p: &Palette, f: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
     Button::new(id, "×").small().flat().w(u(H_SMALL + 4.)).on_click(f).render(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glow::OFF;
+    use crate::kit::mix;
+    use crate::theme::contrast;
+
+    /// A button that takes no click can be read, looks the same whatever it is
+    /// for, and is not taken for one that does.
+    #[test]
+    fn a_button_that_is_off_is_read_and_looks_off() {
+        for p in [Palette::dark(), Palette::light()] {
+            for kind in [Kind::Gel, Kind::Danger, Kind::Plain] {
+                let off = gel_of(&p, kind, false);
+                assert_eq!(off, Gel::neutral(&p), "{kind:?}");
+                // The label stands over the middle of the face, which is
+                // painted faint over the dialog.
+                let ground = |body: Hsla| mix(p.board, body, OFF);
+                for body in [off.c2, off.c2s] {
+                    let read = contrast(off_text(&p), ground(body));
+                    assert!(read >= 3.0, "{read} dark {} {kind:?}", p.dark);
+                    let on = contrast(p.text, body);
+                    assert!(on > read * 1.4, "{on} against {read} dark {} {kind:?}", p.dark);
+                }
+            }
+        }
+    }
 }

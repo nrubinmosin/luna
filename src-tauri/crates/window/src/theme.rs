@@ -317,20 +317,21 @@ pub(crate) const GRUVBOX: [u32; 36] = [
     0x9d0006, 0x79740e, 0xb57614, 0x076678, 0x8f3f71, 0x427b58, 0xaf3a03,
 ];
 
+/// WCAG's contrast ratio of two colors.
+#[cfg(test)]
+pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let lum = |c: Hsla| {
+        let c = c.to_rgb();
+        let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// WCAG's contrast ratio of two colors.
-    fn contrast(a: Hsla, b: Hsla) -> f32 {
-        let lum = |c: Hsla| {
-            let c = c.to_rgb();
-            let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-            0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
-        };
-        let (x, y) = (lum(a), lum(b));
-        (x.max(y) + 0.05) / (x.min(y) + 0.05)
-    }
 
     /// Body text at 7:1 (WCAG AAA); the black on a status fill, bold and
     /// short, at 4.5:1 (AA) at least, which a red that still reads as red

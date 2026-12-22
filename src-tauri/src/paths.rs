@@ -1,9 +1,14 @@
 use std::path::{Path, PathBuf};
 
 /// The folder Luna's data falls back to, in the user's local data folder or
-/// the system's temp (`local_dir`, `last_resort_dir`); on Windows also the
-/// installer's default install folder (windows/installer.nsi `LOCALDIR`).
+/// the system's temp (`local_dir`, `last_resort_dir`). The Windows
+/// uninstaller uses the same fallback (windows/installer.nsi `LOCALDIR`).
 pub(crate) const APP_DIR: &str = "rm-luna";
+
+/// Where a fresh Windows install goes under LOCALAPPDATA unless a path was
+/// given (windows/installer.nsi `DEFAULTINSTALLDIR`).
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_INSTALL_DIR: &str = "Luna";
 
 /// The build scripts/test-build.ps1 makes. It runs beside the Luna in use, so it keeps
 /// everything — log, attachments, settings, downloaded CLIs — next to its exe

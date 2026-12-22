@@ -20,7 +20,7 @@ compatibility. Luna keeps its service state in `paths::data_dir()`.
 | `desktop/clipboard.rs` | `read() -> Clip`, `read_attachment() -> Clip`, `write_text` |
 | `desktop/window_state.rs` | `load`, `save`, `fit` |
 | `desktop/updater.rs` | `check`, `download`, `install`, `verify` |
-| `desktop/gsync.rs` | `ensure`, `turn_off`, `undo_from_args`: G-SYNC off for Luna's exe in NVIDIA's driver profiles |
+| `desktop/gsync.rs` | `ensure`, `status`, `turn_off`, `undo_from_args`: G-SYNC off for Luna's exe in NVIDIA's driver profiles |
 | `windows/installer.nsi` | Windows setup built by makensis |
 | `scripts/macos-app.sh` | experimental `Luna.app` bundle for macOS |
 
@@ -81,6 +81,15 @@ minutes at most, after which a new notification may wait again, and no more
 than 32 threads wait in all; a notification that finds no room goes out
 unwaited, and a click on it only brings Luna up. Linux shows it and reports
 no click.
+
+Library review's notice (`review: true`, window crate `library/signal.rs`)
+goes out once per stretch in which Review has rows, 30 seconds into it,
+while the window is not active and Review has not been opened. Its click
+carries no chat: the window comes up and opens Library on Review
+(`Request::OpenReview`). On Windows the toast also has an **Open Review**
+button (action `open-review`), the one button that counts as a click; on
+macOS the notification asks for the same action and a body click does the
+same; Linux shows the notice without a click, as above.
 
 **Single instance.** One window per identifier and data dir, which is one
 core's: the test build runs beside the Luna in use, and so does a copy of
@@ -182,7 +191,8 @@ own, loads `nvapi64.dll` from System32 (no other folder), and where there is
 an NVIDIA driver opens a session on its profiles. It never changes a profile
 it did not make without the person's yes: the one the driver resolves
 `luna.exe` to by its bare name (NVIDIA ships one named "Luna", a game's)
-applies to every exe of that name. So the installed exe is `rm-luna.exe`,
+can match any exe of that name. Setting Force Off there affects every
+program in the profile. So the installed exe is `rm-luna.exe`,
 and its core's copy `rm-luna-core.exe`, names no profile holds: 0.19 to
 0.20 installed `luna.exe`, which never had a profile of Luna's.
 Where the exe is off already, or a profile holds the exe's own full path (a
@@ -201,21 +211,20 @@ other form of the entry tried. So where NVIDIA's "Luna" is in the database, a `l
 gets no profile of Luna's and nothing is saved; see "Seen on" below. Where
 the profile that has the name is the one the exe resolves to, by that name,
 the window is told (`Outcome::Ask`, `desktop://gsync-offer` with the
-profile's name and the exe name it holds) and asks the person (below); else
+profile's name, the exe name it holds, and an application summary) and asks the person (below); else
 it says which profile has the name (`refused_entry`). A path that is no Unicode (an unpaired surrogate) or longer than an
 `NvAPI_UnicodeString` holds is not asked about at all: NVAPI would answer
 for another path.
 
 **The profile that holds the name.** The offer is a notice with Turn off,
 Not now (for this run) and Don't ask again (the window's preference
-`gsyncAsk`, in `window.json`; Settings, General turns it back on, and the
-offer still up this run shows again). It is shown only once the window's
+`gsyncAsk`, in `window.json`). It is shown only once the window's
 preferences have settled and say to ask. Turn off calls `gsync_turn_off`
-`{ profile }` (`turn_off`), which takes nothing else from the window: under
+`{ profile }` (`turn_off`). Under
 the same lock, in a session of its own, it resolves the exe's full path
 again and acts only where that gives the named profile by an entry of the
-exe's bare name; where the setting already applies there at Force Off it
-writes nothing. Else it sets `VRR_APP_OVERRIDE` at Force Off as that
+exe's bare name. It skips settings that already disable G-SYNC: Force Off,
+Disallow, ULMB, and Fixed Refresh. Else it sets `VRR_APP_OVERRIDE` at Force Off as that
 profile's own value (`NvAPI_DRS_SetSetting`), and nothing else: no entry, no
 other setting, no profile made or removed. It asks the session again that
 the exe now gets Force Off from that profile, writes
@@ -226,12 +235,26 @@ record is kept and read under the rules of `nvidia-profile.json` (below). A
 start that finds it pending settles it from the database (Force Off as the
 profile's own value means the save went through); one that finds it
 confirmed, with the exe still resolving to that profile, neither sets nor
-asks again, so a later choice in the NVIDIA Control Panel stands. The
-uninstaller's undo puts it back only while the profile's own value is still
-Force Off: `NvAPI_DRS_RestoreProfileDefaultSetting` where the driver's value
-applied before, else the person's earlier value set again; a value changed
-since, or a profile gone, is left, and the record goes. A predefined profile
-is never removed, and no other setting in it is touched.
+asks again, so a later choice in the NVIDIA Control Panel stands. NVAPI
+does not identify the original shared profile or setting write across
+sessions. Uninstall logs the shared profile named by the record and leaves
+the profile and the record untouched.
+
+**Settings.** General reads the effective profile setting off the window
+thread after the startup check. The read uses the application profile and
+the driver's global settings when it inherits them. Records control which
+changes can be offered. An existing profile of Luna's can be set to Force
+Off again on an explicit click. The write rechecks the full path, marker,
+profile ownership, and that all entries belong to Luna. The original
+profile record covers the change for uninstall. Settings also offers the
+shared-profile action and names the profile and, when available, its
+applications or their count. A shared profile Luna already changed has
+manual Fixed Refresh instructions. An elevated window can read the
+driver's setting. A test build can write with the existing
+`LUNA_TEST_NVIDIA=write` opt-in. Settings hides the row without an NVIDIA
+driver. If the driver lacks the optional global-profile call, Settings
+shows a known application setting or says it could not read the inherited
+setting.
 
 Luna's application entries are its mark: each has a friendly name "rm-luna
 (…)" with a marker of 16 random hex digits, the record's, and nothing else
@@ -246,8 +269,8 @@ name, the marker, the build's flavor, whether the profile is known to be
 saved, the exe paths it holds by Luna's doing, and the one about to be
 saved). The window's start, a Turn off and the undo each hold `<data>/nvidia-profile.lock`
 from before they read the record to after they are done with the driver's
-database, so neither reads one while the other changes it; the undo reads
-the record before it loads the database. Letting go, each removes the lock
+database, so neither reads one while the other changes it. Letting go,
+each removes the lock
 file where neither record is left (and, for the undo, all of Luna's is gone) and
 no other process has it open (`FileStore::release`); one that was waiting
 opens a fresh one. The record is written, flushed to
@@ -257,11 +280,11 @@ exe there means the save went through, none means it did not and the record
 goes. A start that finds no record, where the exe's full path resolves to
 Luna's entry in a profile of Luna's naming (the record's rename undone by a
 power cut after the save), takes that profile back into a new record. A
-confirmed record that has the running exe is the end of it: nothing is
-written again, so a choice made since in the NVIDIA Control Panel stands. An
-exe at a path the record lacks (a portable copy moved) gets that path added
-to the same profile, its setting as it now is; a profile that is gone, or no
-longer Luna's, is not made again. The record is acted on only where the data
+confirmed record that has the running exe makes the startup check leave
+the setting alone. An explicit Settings action can set it again in Luna's
+own profile. An exe at a path the record lacks (a portable copy moved)
+gets that path added to the same profile only if its effective setting
+still allows G-SYNC. Luna leaves a missing or unrecognized profile alone. The record is acted on only where the data
 folder is no link or junction and the record a private file of one name,
 owned by this user's own SID (not Administrators, SYSTEM or
 TrustedInstaller), opened without following a link
@@ -608,8 +631,8 @@ license texts are in `third-party-licenses/installer/tauri-nsis-template/`
 and its entry in `components.json` puts them in the installed
 `THIRD-PARTY-NOTICES.txt`.
 
-Compared with Tauri's template (0.21 takes over none of 0.19 to 0.20's
-names: it is installed fresh. In `.onInit` it refuses to install while
+Compared with Tauri's template (0.21 introduced its own exe name and
+registry keys and is installed fresh. In `.onInit` it refuses to install while
 0.20's uninstall record names an exe that is there (they would share the
 shortcut and the AUMID), and refuses an update, `/UPDATE`, unless its own
 uninstall key and `rm-luna.exe` in the folder are there, as when a 0.20
@@ -624,7 +647,7 @@ no file, so that that folder is this install's data folder
 | --- | --- | --- |
 | Product, identifier, publisher, exe | `Luna`, `rm.luna`, `luna`, `luna.exe` | the same, but the exe: `rm-luna.exe` |
 | Mode | per user (`currentUser`), `RequestExecutionLevel user` | the same |
-| Folder | `%LOCALAPPDATA%\Luna`, or `HKCU\Software\luna\Luna`'s last one, or `/D=` | `%LOCALAPPDATA%\rm-luna` (the data dir's fallback too), or `HKCU\Software\rm.luna`'s last one (its default value; the installer's language beside it), or `/D=` |
+| Folder | `%LOCALAPPDATA%\Luna`, or `HKCU\Software\luna\Luna`'s last one, or `/D=` | `/D=` first, then the default value of `HKCU\Software\rm.luna`, the uninstall entry's `InstallLocation`, or `%LOCALAPPDATA%\rm-luna`, in that order. Automatic candidates need both install executables, a path free of links and junctions, and Luna's product and company names in the exe's version resource. When the uninstall entry exists, its version must match the exe's. The fresh default is `%LOCALAPPDATA%\Luna`, and the data fallback is `%LOCALAPPDATA%\rm-luna`. |
 | Uninstall key | `HKCU\…\Uninstall\Luna`, its values DisplayName, DisplayIcon, DisplayVersion, Publisher, InstallLocation, UninstallString, NoModify, NoRepair, EstimatedSize, MainBinaryName | `HKCU\…\Uninstall\rm.luna`, the same values (DisplayName still Luna); EstimatedSize counts the exe, uninstaller and notices, not the folder, which is the data folder too |
 | Shortcuts | `%APPDATA%\…\Start Menu\Programs\Luna.lnk` with AUMID `rm.luna`; a desktop one on a passive or silent first install, or from the finish page | the same |
 | Command line | `/S`, `/P`, `/UPDATE`, `/R`, `/ARGS`, `/NS`, `/D=` | the same |
@@ -662,6 +685,10 @@ held for the install stays up, its sessions stopped, until a 0.20 window
 comes back (which calls the update off and resumes them) or it has had no
 window and no session for ten minutes. The switch is by hand
 ([updates](../user-guide/updates.md#switching-from-020)).
+The same applies after the fresh-install default returns to
+`%LOCALAPPDATA%\Luna`. The directory page disables **Install** for a
+folder that still holds 0.20 leftovers. The pre-install hook repeats the
+check before writing files or changing permissions.
 
 **What a partial install leaves, accepted.** The setup's checks of NSIS's
 error flag (the table above) stop it before the restart, not undo what

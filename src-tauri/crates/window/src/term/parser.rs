@@ -29,6 +29,7 @@
 //! comes after it, nor is a long one parsed under one hold of the lock.
 
 use super::colors::TermPalette;
+use super::osc_copy::{CopyInput, Permit};
 use crate::dto::{BacklogPart, MAX_REATTACHES};
 use crate::host::{OutputCharge, OutputSink};
 use alacritty_terminal::event::{Event, EventListener};
@@ -73,8 +74,8 @@ pub const REPLIES_MAX: usize = 1 << 20;
 /// against `REPLIES_MAX`.
 const REPLY_COST: usize = 64;
 
-/// The longest OSC payload passed on: a title, a link, a color are far
-/// shorter, and the program may set no clipboard (OSC 52).
+/// The longest OSC payload passed to Alacritty. Clipboard writes are
+/// bounded separately on the raw live sink.
 pub const OSC_MAX: usize = 64 << 10;
 
 /// The most a synchronized update buffers before it is drawn anyway: all of
@@ -87,9 +88,13 @@ pub type Shared = Arc<FairMutex<Term<Listener>>>;
 pub enum UiMsg {
     /// New output parsed: draw.
     Wake,
+    Copy(Permit, String),
     /// A reply to the program's query, and what it counts against
     /// `REPLIES_MAX` until the pane has taken it (`Parser::took_reply`).
     Reply(Event, usize, Option<u64>),
+    /// The program asked whether the theme is dark or light (`CSI ? 996 n`),
+    /// with the same cost and relay as a `Reply`.
+    ThemeQuery(usize, Option<u64>),
     /// Output was missed after the backlog of the attach `Parser::hold`
     /// numbered so: what comes is held, not parsed, until the pane starts
     /// over.
@@ -143,7 +148,7 @@ impl Budget {
 }
 
 /// The Term's events to the pane: only the replies to the program's queries
-/// (the title is the core's to read, the program sets no clipboard, nothing
+/// (the title is the core's to read, clipboard writes use the live sink, nothing
 /// rings or blinks). While `quiet`, they are dropped: those in a replayed
 /// backlog were answered when they were new.
 #[derive(Clone)]
@@ -161,11 +166,18 @@ impl EventListener for Listener {
             Event::ColorRequest(..) | Event::TextAreaSizeRequest(_) => REPLY_COST,
             _ => return,
         };
+        self.ask(cost, |relay| UiMsg::Reply(event, cost, relay));
+    }
+}
+
+impl Listener {
+    /// A query for the pane to answer, unless it is replayed or too many wait.
+    fn ask(&self, cost: usize, query: impl FnOnce(Option<u64>) -> UiMsg) {
         if self.quiet.load(Ordering::Acquire) || !Budget::take(&self.budget.replies, &self.budget.replies_dropped, cost, REPLIES_MAX) {
             return;
         }
         let relay = self.relay.load(Ordering::Acquire);
-        let _ = self.tx.unbounded_send(UiMsg::Reply(event, cost, (relay != 0).then_some(relay)));
+        let _ = self.tx.unbounded_send(query((relay != 0).then_some(relay)));
     }
 }
 
@@ -211,6 +223,9 @@ enum Job {
     Live(Vec<u8>, Option<u64>, Option<OutputCharge>, u64),
     Replay(Replay),
     Boundary,
+    /// The program's word on theme reports no longer counts (`ThemeMode`): the
+    /// next output is another program's, or some of this one's was dropped.
+    ForgetTheme,
     /// Output from before (a backlog) or the pane's own notices: parsed with
     /// no query answered, after any synchronized update the live output left
     /// open is drawn, and with one it leaves open drawn too, still quiet.
@@ -219,6 +234,32 @@ enum Job {
     /// Runs on the parser thread after everything before it, for the pane, a
     /// test or the bench to know where the parse is.
     Mark(Box<dyn FnOnce() + Send>),
+}
+
+/// Whether the program wants to be told when the theme changes (mode 2031).
+/// `forget` holds from the moment it is called, whatever the output queued
+/// before it still says: only what is queued after can turn the mode on.
+#[derive(Default)]
+struct ThemeMode {
+    on: AtomicBool,
+    /// `Job::ForgetTheme`s the parser has yet to reach.
+    forgetting: AtomicUsize,
+}
+
+impl ThemeMode {
+    fn on(&self) -> bool {
+        self.forgetting.load(Ordering::Acquire) == 0 && self.on.load(Ordering::Acquire)
+    }
+
+    fn set(&self, on: bool) {
+        self.on.store(on, Ordering::Release);
+    }
+
+    /// The parser reached a `Job::ForgetTheme`.
+    fn forgot(&self) {
+        self.set(false);
+        self.forgetting.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The pane's end of its parser.
@@ -232,6 +273,7 @@ pub struct Parser {
     jobs: Sender<Job>,
     sink: Arc<Sink>,
     budget: Arc<Budget>,
+    theme_mode: Arc<ThemeMode>,
     /// Set from the pane's thread when it took a wake: the next parse wakes
     /// it again.
     woken: Arc<AtomicBool>,
@@ -248,6 +290,7 @@ pub struct Sink {
     route: u64,
     state: Mutex<SinkState>,
     budget: Arc<Budget>,
+    theme_mode: Arc<ThemeMode>,
     /// The pane's end, told of a gap (`UiMsg::Gap`).
     tx: UnboundedSender<UiMsg>,
 }
@@ -258,6 +301,12 @@ struct SinkState {
     /// Output held until the start answers, with its offsets; None once it
     /// has.
     held: Option<Vec<Held>>,
+    /// The last output dropped while holding: how many chunks were held before
+    /// it, and the offset it ended at, if the core said.
+    lost: Option<(usize, Option<u64>)>,
+    /// The last thing queued is a `Job::ForgetTheme`: another would say
+    /// nothing new, and a long stretch of drops must not fill the queue.
+    forgotten: bool,
     /// After an attach at an offset (`Parser::attach_at`), until output
     /// reaches past it: where the backlog ended. Output before it is in the
     /// backlog; output that starts after it means some was missed.
@@ -269,6 +318,46 @@ struct SinkState {
     /// its output with none missing and none twice, so a chunk elsewhere is
     /// said in the log.
     next: Option<u64>,
+    copy: CopyInput,
+}
+
+impl SinkState {
+    /// Queues output or a replay, after which the mode can be on again. False
+    /// once the pane is gone.
+    fn queue(&mut self, job: Job) -> bool {
+        self.forgotten = false;
+        self.jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+
+    fn forget_theme(&mut self, mode: &ThemeMode) {
+        if let Some(jobs) = &self.jobs
+            && !std::mem::replace(&mut self.forgotten, true)
+        {
+            mode.forgetting.fetch_add(1, Ordering::AcqRel);
+            if jobs.send(Job::ForgetTheme).is_err() {
+                mode.forgot();
+            }
+        }
+    }
+
+    /// Output that ended at offset `after` was dropped. The program may have
+    /// turned theme reports off in it, as Claude Code does before an editor
+    /// has the terminal, which a report would then be typed into. Not so
+    /// where the backlog has the same output.
+    fn lose(&mut self, after: Option<u64>, mode: &ThemeMode) {
+        self.copy.cancel();
+        if let Some(held) = &self.held {
+            self.lost = Some((held.len(), after));
+        } else if !in_backlog(self.end, after) {
+            self.forget_theme(mode);
+        }
+    }
+}
+
+/// Whether output that ended at offset `after` is all in a backlog that ended
+/// at `end`.
+fn in_backlog(end: Option<u64>, after: Option<u64>) -> bool {
+    end.zip(after).is_some_and(|(end, after)| after <= end)
 }
 
 /// A chunk of output held, and where its text starts in the session's, if
@@ -313,7 +402,9 @@ impl OutputSink for Sink {
     fn dropped(&self, bytes: usize, offset: Option<u64>, relay: Option<u64>) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.relay == relay && state.jobs.is_some() {
-            state.next = offset.and_then(|at| at.checked_add(bytes as u64));
+            let after = offset.and_then(|at| at.checked_add(bytes as u64));
+            state.lose(after, &self.theme_mode);
+            state.next = after;
             // Other panes may have filled the target's allowance while
             // this parser sleeps. Wake it once for the drop notice.
             if self.budget.output_dropped.fetch_add(bytes, Ordering::AcqRel) == 0
@@ -337,21 +428,27 @@ impl OutputSink for Sink {
         timing: Option<crate::diagnostics::keys::Arrival>,
     ) -> bool {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(jobs) = s.jobs.clone() else { return false };
+        if s.jobs.is_none() {
+            return false;
+        }
         if s.relay != relay || data.is_empty() {
             return true;
         }
         if let Some(at) = offset {
             if let Some(next) = s.next.filter(|n| *n != at) {
+                s.copy.cancel();
                 let what = if at > next { "missing" } else { "twice" };
                 log::warn!("terminal output: a chunk at {at} where {next} was next, some of it {what}");
             }
             s.next = Some(at + data.len() as u64);
         }
+        let after = offset.map(|at| at + data.len() as u64);
         if !Budget::take(&self.budget.output, &self.budget.output_dropped, data.len(), OUTPUT_MAX) {
+            s.lose(after, &self.theme_mode);
             return true;
         }
         if self.budget.pieces.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < PIECES_MAX).then_some(n + 1)).is_err() {
+            s.lose(after, &self.theme_mode);
             Budget::release(&self.budget.output, data.len());
             self.budget.output_dropped.fetch_add(data.len(), Ordering::AcqRel);
             return true;
@@ -379,6 +476,7 @@ impl OutputSink for Sink {
                 }
                 // Nothing more is parsed until the pane starts over.
                 Cut::Gap => {
+                    s.copy.reset();
                     Budget::release(&self.budget.output, data.len());
                     Budget::release(&self.budget.pieces, 1);
                     s.end = None;
@@ -389,7 +487,18 @@ impl OutputSink for Sink {
             },
         };
         let trace = timing.map_or(0, |timing| crate::diagnostics::keys::arrived(self.route, timing));
-        jobs.send(Job::Live(data[from..].to_vec(), relay, charge, trace)).is_ok()
+        if !s.queue(Job::Live(data[from..].to_vec(), relay, charge, trace)) {
+            return false;
+        }
+        // A chunk that straddles the attach point can carry on an escape
+        // from the replay. Only its new bytes advance framing, with writes
+        // disabled for the whole chunk.
+        if from != 0 {
+            s.copy.replay(&data[from..]);
+        } else if let Some((permit, text)) = s.copy.receive(data, Instant::now()) {
+            let _ = self.tx.unbounded_send(UiMsg::Copy(permit, text));
+        }
+        true
     }
 }
 
@@ -406,10 +515,21 @@ impl Parser {
         let history_truncated = Arc::new(AtomicBool::new(false));
         let (jobs, work) = channel();
         let woken = Arc::new(AtomicBool::new(false));
-        let state = SinkState { jobs: Some(jobs.clone()), held: None, end: None, round: 0, next: None, relay: None };
+        let theme_mode = Arc::new(ThemeMode::default());
+        let state = SinkState {
+            jobs: Some(jobs.clone()),
+            held: None,
+            lost: None,
+            forgotten: false,
+            end: None,
+            round: 0,
+            next: None,
+            relay: None,
+            copy: CopyInput::default(),
+        };
         static NEXT_ROUTE: AtomicU64 = AtomicU64::new(1);
         let route = NEXT_ROUTE.fetch_add(1, Ordering::Relaxed);
-        let sink = Arc::new(Sink { route, state: Mutex::new(state), budget: budget.clone(), tx });
+        let sink = Arc::new(Sink { route, state: Mutex::new(state), budget: budget.clone(), theme_mode: theme_mode.clone(), tx });
         #[cfg(luna_test)]
         let signin = super::probe::Source::default();
         let thread = Thread {
@@ -420,6 +540,8 @@ impl Parser {
             term: term.clone(),
             history_truncated: history_truncated.clone(),
             listener,
+            theme: std::cell::RefCell::default(),
+            theme_mode: theme_mode.clone(),
             woken: woken.clone(),
             on_parsed: OnParsed::default(),
         };
@@ -437,6 +559,7 @@ impl Parser {
                 jobs,
                 sink,
                 budget,
+                theme_mode,
                 woken,
                 on_parsed,
             },
@@ -458,6 +581,24 @@ impl Parser {
         self.sink.route
     }
 
+    pub(super) fn arm_copy(&self) {
+        let mut state = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.held.is_none() {
+            state.copy.arm(Instant::now());
+        }
+    }
+
+    pub(super) fn cancel_copy(&self) {
+        self.sink.state.lock().unwrap_or_else(|e| e.into_inner()).copy.cancel();
+    }
+
+    /// The program wants to be told when the theme changes (mode 2031), as of
+    /// the last output parsed; not while some dropped since is not accounted
+    /// for.
+    pub fn reports_theme(&self) -> bool {
+        self.theme_mode.on()
+    }
+
     /// The pane took a wake and is about to draw what was parsed.
     pub fn took_wake(&self) {
         self.woken.store(false, Ordering::Release);
@@ -473,11 +614,16 @@ impl Parser {
     /// went away): the attach's number.
     pub fn hold_at(&self, relay: Option<u64>) -> u64 {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.copy.reset();
         if s.relay != relay {
             crate::diagnostics::keys::detach(self.route());
             let _ = self.jobs.send(Job::Boundary);
             s.relay = relay;
         }
+        // What starts now may be another program, which has asked for nothing;
+        // a session that runs on brings its modes with its backlog.
+        s.forget_theme(&self.theme_mode);
+        s.lost = None;
         if let Some(held) = s.held.replace(Vec::new()) {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
             Budget::release(&self.budget.pieces, held.len());
@@ -498,15 +644,18 @@ impl Parser {
     pub fn attach_at(&self, before: Option<Replay>, live: Vec<u8>, end: u64) -> bool {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         let held = s.held.take().unwrap_or_default();
+        // Dropped output the backlog has as well is not lost.
+        let lost = s.lost.take().filter(|(_, after)| !in_backlog(Some(end), *after)).map(|(at, _)| at);
         let pieces = held.len();
         let total: usize = held.iter().map(|h| h.data.len()).sum();
         let (mut kept, mut dropped, mut boundary) = (Vec::new(), 0, Some(end));
-        for Held { mut data, offset, charge } in held {
+        for (i, Held { mut data, offset, charge }) in held.into_iter().enumerate() {
+            let after_loss = lost.is_some_and(|at| i >= at);
             match (boundary, offset) {
-                (None, _) => kept.push((data, charge)),
+                (None, _) => kept.push((data, charge, after_loss)),
                 (Some(_), None) => {
                     boundary = None;
-                    kept.push((data, charge));
+                    kept.push((data, charge, after_loss));
                 }
                 (Some(end), Some(at)) => match cut(end, at, data.len()) {
                     Cut::Before => dropped += data.len(),
@@ -514,7 +663,7 @@ impl Parser {
                         boundary = None;
                         dropped += i;
                         data.drain(..i);
-                        kept.push((data, charge));
+                        kept.push((data, charge, after_loss));
                     }
                     Cut::Gap => {
                         Budget::release(&self.budget.output, total);
@@ -530,15 +679,27 @@ impl Parser {
         log::info!("terminal attached at {end}: {dropped} bytes held were in the backlog, {} chunks go after it", kept.len());
         s.end = boundary;
         if let Some(replay) = before {
-            let _ = self.jobs.send(Job::Replay(replay));
+            s.copy.replay(&replay.backlog);
+            s.queue(Job::Replay(replay));
         }
         if !live.is_empty() {
+            s.copy.replay(&live);
             self.budget.output.fetch_add(live.len(), Ordering::AcqRel);
             self.budget.pieces.fetch_add(1, Ordering::AcqRel);
-            let _ = self.jobs.send(Job::Live(live, s.relay, None, 0));
+            let relay = s.relay;
+            s.queue(Job::Live(live, relay, None, 0));
         }
-        for (chunk, charge) in kept {
-            let _ = self.jobs.send(Job::Live(chunk, s.relay, charge, 0));
+        let mut lost = lost.is_some();
+        for (chunk, charge, after_loss) in kept {
+            if after_loss && std::mem::take(&mut lost) {
+                s.forget_theme(&self.theme_mode);
+            }
+            s.copy.replay(&chunk);
+            let relay = s.relay;
+            s.queue(Job::Live(chunk, relay, charge, 0));
+        }
+        if lost {
+            s.forget_theme(&self.theme_mode);
         }
         true
     }
@@ -562,16 +723,30 @@ impl Parser {
     fn attach_legacy(&self, before: Option<Job>, keep_held: bool) {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         let held = s.held.take().unwrap_or_default();
+        let mut lost = s.lost.take().map(|(at, _)| at);
         if let Some(job) = before {
-            let _ = self.jobs.send(job);
+            match &job {
+                Job::Quiet(bytes) => s.copy.replay(bytes),
+                Job::Replay(replay) => s.copy.replay(&replay.backlog),
+                _ => {}
+            }
+            s.queue(job);
         }
         if keep_held {
-            for chunk in held {
-                let _ = self.jobs.send(Job::Live(chunk.data, s.relay, chunk.charge, 0));
+            for (i, chunk) in held.into_iter().enumerate() {
+                if lost.take_if(|at| i >= *at).is_some() {
+                    s.forget_theme(&self.theme_mode);
+                }
+                s.copy.replay(&chunk.data);
+                let relay = s.relay;
+                s.queue(Job::Live(chunk.data, relay, chunk.charge, 0));
             }
         } else {
             Budget::release(&self.budget.output, held.iter().map(|h| h.data.len()).sum());
             Budget::release(&self.budget.pieces, held.len());
+        }
+        if lost.is_some() {
+            s.forget_theme(&self.theme_mode);
         }
     }
 
@@ -628,6 +803,7 @@ impl Drop for Parser {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         s.jobs = None;
         s.held = None;
+        s.copy.reset();
     }
 }
 
@@ -638,6 +814,8 @@ struct Thread {
     #[cfg(luna_test)]
     signin: super::probe::Source,
     listener: Listener,
+    theme: std::cell::RefCell<ThemeScan>,
+    theme_mode: Arc<ThemeMode>,
     term: Shared,
     history_truncated: Arc<AtomicBool>,
     woken: Arc<AtomicBool>,
@@ -696,6 +874,12 @@ impl Thread {
                     self.end_sync_as(&mut parser, true);
                     parser = Processor::new();
                     osc = OscCap::default();
+                    self.theme.take();
+                    true
+                }
+                Job::ForgetTheme => {
+                    self.theme.take();
+                    self.theme_mode.forgot();
                     true
                 }
                 Job::Quiet(b) => self.quiet(&mut parser, &mut osc, &b),
@@ -744,6 +928,14 @@ impl Thread {
             term.swap_alt();
         }
         self.listener.quiet.store(true, Ordering::Release);
+        // The modes that follow say it too, except from a core too old to
+        // keep this one: then the backlog's last word on it stands, if any.
+        self.theme_mode.set(false);
+        let mut theme = ThemeScan::default();
+        for &b in &backlog {
+            self.theme_word(theme.step(b));
+        }
+        self.theme.take();
         let truncated = AtomicBool::new(false);
         let mut start = 0;
         // A previous pane blanked the viewport before live output resumed.
@@ -836,7 +1028,22 @@ impl Thread {
             let piece = osc.cap(piece);
             let before = parser.sync_bytes_count();
             let mut t = self.term.lock();
-            advance(parser, &mut t, &piece);
+            // Up to a theme query first, so its answer keeps its place among
+            // the others: programs end a batch of queries with one that every
+            // terminal answers. Not inside a synchronized update (2026): the
+            // others wait there until it is drawn, and this one, like a turn
+            // of mode 2031, is taken as it is read.
+            let mut from = 0;
+            let mut theme = self.theme.borrow_mut();
+            for (i, &b) in piece.iter().enumerate() {
+                if self.theme_word(theme.step(b)) {
+                    advance(parser, &mut t, &piece[from..=i]);
+                    from = i + 1;
+                    self.listener.ask(REPLY_COST, |relay| UiMsg::ThemeQuery(REPLY_COST, relay));
+                }
+            }
+            drop(theme);
+            advance(parser, &mut t, &piece[from..]);
             note_history(&t, &self.history_truncated);
             let visible = parser.sync_bytes_count() < before + piece.len();
             if visible && parser.sync_bytes_count() == 0 {
@@ -850,6 +1057,16 @@ impl Thread {
         }
         self.listener.quiet.store(false, Ordering::Release);
         shown
+    }
+
+    /// Keeps what the program said of the theme; true for a query.
+    fn theme_word(&self, word: Option<ThemeWord>) -> bool {
+        match word {
+            Some(ThemeWord::Reports(on)) => self.theme_mode.set(on),
+            Some(ThemeWord::Query) => return true,
+            None => {}
+        }
+        false
     }
 
     /// Draws an open synchronized update now.
@@ -953,6 +1170,60 @@ impl OscCap {
     }
 }
 
+/// What a program says about the theme, which alacritty_terminal does not know:
+/// whether to report its changes (`CSI ? 2031 h` and `l`; a full reset turns
+/// that off) and the query for it (`CSI ? 996 n`).
+#[derive(Debug, PartialEq, Eq)]
+enum ThemeWord {
+    Reports(bool),
+    Query,
+}
+
+/// Finds `ThemeWord`s in the output, byte by byte, split anywhere.
+#[derive(Default)]
+struct ThemeScan {
+    state: ThemeState,
+    params: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum ThemeState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    /// In the parameters of `CSI ?`.
+    Private,
+}
+
+impl ThemeScan {
+    /// Longer parameters than any program sends: the sequence is passed over.
+    const PARAMS_MAX: usize = 64;
+
+    fn step(&mut self, b: u8) -> Option<ThemeWord> {
+        let (state, word) = match (self.state, b) {
+            (_, 0x1b) => (ThemeState::Esc, None),
+            (ThemeState::Esc, b'[') => (ThemeState::Csi, None),
+            (ThemeState::Esc, b'c') => (ThemeState::Ground, Some(ThemeWord::Reports(false))),
+            (ThemeState::Csi, b'?') => {
+                self.params.clear();
+                (ThemeState::Private, None)
+            }
+            (ThemeState::Private, b'0'..=b'9' | b';') if self.params.len() < Self::PARAMS_MAX => {
+                self.params.push(b);
+                (ThemeState::Private, None)
+            }
+            (ThemeState::Private, b'h' | b'l') if self.params.split(|&c| c == b';').any(|p| p == b"2031") => {
+                (ThemeState::Ground, Some(ThemeWord::Reports(b == b'h')))
+            }
+            (ThemeState::Private, b'n') if self.params == b"996" => (ThemeState::Ground, Some(ThemeWord::Query)),
+            _ => (ThemeState::Ground, None),
+        };
+        self.state = state;
+        word
+    }
+}
+
 /// Where an escape sequence that `bytes` leaves unfinished starts (its ESC),
 /// or `bytes.len()` when every one is finished: a backlog taken between two
 /// reads of the CLI's output can end inside one, whose rest then comes in the
@@ -985,6 +1256,215 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_words_are_found_across_any_split_and_nowhere_else() {
+        let words = |bytes: &[u8]| {
+            let mut scan = ThemeScan::default();
+            bytes.iter().filter_map(|&b| scan.step(b)).collect::<Vec<_>>()
+        };
+        use ThemeWord::{Query, Reports};
+        assert_eq!(words(b"a\x1b[?2031hb\x1b[?996n\x1b[?1004;2031l"), [Reports(true), Query, Reports(false)]);
+        assert_eq!(words(b"\x1b[?2031h\x1bc"), [Reports(true), Reports(false)]);
+        // A sequence begun again, and one of many parameters passed over.
+        assert_eq!(words(b"\x1b[?20\x1b[?2031h"), [Reports(true)]);
+        assert_eq!(words(&[b"\x1b[?", "1;".repeat(80).as_bytes(), b"2031h"].concat()), []);
+        for no in ["[?2031h", "\x1b[2031h", "\x1b[996n", "\x1b[?2031$p", "\x1b[?20310h", "\x1b[?997;1n", "\x1b]0;?2031h\x07"] {
+            assert_eq!(words(no.as_bytes()), [], "{no:?}");
+        }
+    }
+
+    /// A parser stopped on a job until told to go on, so output queues behind.
+    fn stopped() -> (Parser, UnboundedReceiver<UiMsg>, Sender<()>) {
+        let (parser, messages) = Parser::start(80, 24);
+        let (go, gate) = channel::<()>();
+        let (held, holding) = channel();
+        parser.mark(move || {
+            let _ = held.send(());
+            let _ = gate.recv();
+        });
+        holding.recv().unwrap();
+        (parser, messages, go)
+    }
+
+    const ON: &[u8] = b"\x1b[?2031h";
+
+    /// A dropped piece may have turned the mode off: it is off from the drop
+    /// on, though output from before it is yet to be parsed, and on again only
+    /// by output after it. Whoever dropped it.
+    #[test]
+    fn dropped_output_turns_theme_reports_off_until_the_program_asks_again() {
+        let big = vec![b'x'; OUTPUT_MAX];
+        type Lose = fn(&Sink, &[u8]);
+        let ways: [Lose; 3] = [
+            |sink, big| assert!(sink.bytes(big, None)),
+            |sink, _| sink.dropped(8, None, None),
+            |sink, _| (0..PIECES_MAX).for_each(|_| assert!(sink.bytes(b"x", None))),
+        ];
+        for (n, lose) in ways.into_iter().enumerate() {
+            let (parser, _messages, go) = stopped();
+            let sink = parser.sink();
+            assert!(sink.bytes(ON, None));
+            lose(&sink, &big);
+            assert!(!parser.reports_theme());
+            go.send(()).unwrap();
+            parser.settle();
+            assert!(!parser.reports_theme(), "way {n}: the queued one is from before the drop");
+            assert!(sink.bytes(ON, None));
+            parser.settle();
+            assert!(parser.reports_theme(), "way {n}: asked again");
+            sink.dropped(8, None, None);
+            assert!(!parser.reports_theme(), "way {n}: at once");
+        }
+        // One asked for right behind the drop, both still queued.
+        let (parser, _messages, go) = stopped();
+        let sink = parser.sink();
+        sink.dropped(8, None, None);
+        assert!(sink.bytes(ON, None));
+        go.send(()).unwrap();
+        parser.settle();
+        assert!(parser.reports_theme());
+    }
+
+    #[test]
+    fn a_stretch_of_drops_queues_one_theme_job() {
+        let (parser, _messages, go) = stopped();
+        let sink = parser.sink();
+        for _ in 0..100 {
+            sink.dropped(8, None, None);
+        }
+        assert_eq!(parser.theme_mode.forgetting.load(Ordering::Acquire), 1);
+        go.send(()).unwrap();
+        parser.settle();
+        assert_eq!(parser.theme_mode.forgetting.load(Ordering::Acquire), 0);
+    }
+
+    /// Output dropped while the start is awaited counts from its place among
+    /// what was held; where the backlog has it too, nothing was lost.
+    #[test]
+    fn output_dropped_while_held_turns_theme_reports_off_in_its_place() {
+        // Held from offset 10 on: one chunk, a drop of 5 bytes, one chunk more.
+        let attach = |first: &[u8], then: &[u8], end: u64, exact: bool| {
+            let (parser, _messages) = Parser::start(80, 24);
+            let sink = parser.sink();
+            parser.hold_at(None);
+            let at = 10 + first.len() as u64;
+            assert!(sink.bytes(first, Some(10)));
+            sink.dropped(5, Some(at), None);
+            if !then.is_empty() {
+                assert!(sink.bytes(then, Some(at + 5)));
+            }
+            if exact {
+                let replay = Replay {
+                    backlog: b"old".to_vec(),
+                    modes: String::from_utf8(ON.to_vec()).unwrap(),
+                    alternate: None,
+                    parts: Vec::new(),
+                    fullscreen: false,
+                };
+                assert!(parser.attach_at(Some(replay), Vec::new(), end));
+            } else {
+                parser.attach(Vec::new(), true);
+            }
+            parser.settle();
+            parser.reports_theme()
+        };
+        for exact in [true, false] {
+            assert!(!attach(ON, b"after", 10, exact), "on before the drop, exact {exact}");
+            assert!(!attach(ON, b"", 10, exact), "nothing after the drop, exact {exact}");
+            assert!(attach(b"before", ON, 10, exact), "on after the drop, exact {exact}");
+        }
+        assert!(attach(b"before", b"after", 21, true), "the backlog has the dropped output, and its modes stand");
+        assert!(!attach(b"before", b"", 20, true), "its last byte is not in the backlog");
+    }
+
+    /// Each start begins with nothing asked for, with no word of it in the
+    /// output or the pane's notices.
+    #[test]
+    fn a_new_start_forgets_what_the_program_before_asked() {
+        let (parser, _messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        assert!(sink.bytes(ON, None));
+        parser.settle();
+        assert!(parser.reports_theme());
+        parser.hold_at(None);
+        assert!(!parser.reports_theme());
+        assert!(parser.attach_at(None, Vec::new(), 0));
+        parser.settle();
+        assert!(!parser.reports_theme());
+        assert!(sink.bytes(ON, Some(0)));
+        parser.settle();
+        assert!(parser.reports_theme());
+    }
+
+    #[test]
+    fn osc_copy_never_scans_held_output_or_a_sequence_started_before_the_gesture() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        let offer = b"\x1b]52;c;eA==\x07";
+        parser.hold_at(None);
+        parser.arm_copy();
+        assert!(sink.bytes(offer, Some(0)));
+        assert!(parser.attach_at(None, Vec::new(), 0));
+        assert!(sink.bytes(b"\x1b]52;c;", Some(offer.len() as u64)));
+        parser.arm_copy();
+        assert!(sink.bytes(b"eA==\x07", Some(offer.len() as u64 + 7)));
+        parser.settle();
+        while let Ok(message) = messages.try_recv() {
+            assert!(!matches!(message, UiMsg::Copy(..)));
+        }
+        parser.arm_copy();
+        assert!(sink.bytes(offer, Some(offer.len() as u64 + 12)));
+        assert!(std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(_, text) if text == "x")));
+    }
+
+    #[test]
+    fn osc_copy_an_open_replayed_osc_blocks_offers_until_its_terminator() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        let mut backlog = b"before\x1b]0;title\x1b[3".to_vec();
+        let end = backlog.len() as u64;
+        // The layout parser separates its last escape. Keep the enclosing
+        // OSC across that split in the clipboard scanner.
+        let live = backlog.split_off(unfinished_escape(&backlog));
+        let replay = Replay { backlog, modes: String::new(), alternate: None, parts: Vec::new(), fullscreen: false };
+        parser.hold_at(None);
+        assert!(parser.attach_at(Some(replay), live, end));
+        assert!(sink.bytes(b"3tail", Some(end - 1)));
+        parser.arm_copy();
+        let offer = b"\x1b]52;c;eA==\x07";
+        assert!(sink.bytes(offer, Some(end + 4)));
+        parser.settle();
+        assert!(!std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(..))));
+        parser.arm_copy();
+        assert!(sink.bytes(offer, Some(end + 4 + offer.len() as u64)));
+        assert!(std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(_, text) if text == "x")));
+    }
+
+    #[test]
+    fn osc_copy_legacy_replay_carries_open_control_strings() {
+        let (parser, mut messages) = Parser::start(80, 24);
+        let sink = parser.sink();
+        parser.hold_at(None);
+        parser.replay(Replay {
+            backlog: b"before\x1bPunfinished".to_vec(),
+            modes: String::new(),
+            alternate: None,
+            parts: Vec::new(),
+            fullscreen: false,
+        });
+        let offer = b"\x1b]52;c;eA==\x07";
+        for _ in 0..2 {
+            parser.arm_copy();
+            assert!(sink.bytes(offer, None));
+        }
+        parser.settle();
+        assert!(!std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(..))));
+        assert!(sink.bytes(b"\x1b\\", None));
+        parser.arm_copy();
+        assert!(sink.bytes(offer, None));
+        assert!(std::iter::from_fn(|| messages.try_recv().ok()).any(|msg| matches!(msg, UiMsg::Copy(_, text) if text == "x")));
+    }
 
     #[test]
     fn a_target_drop_counts_only_on_the_receiving_pane_and_connection() {

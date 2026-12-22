@@ -17,7 +17,11 @@ Luna checks for edits when turns and sessions end, on connection, before
 layout and about once a minute. Changes on This PC reach clean items in
 connected environments automatically. Refresh older guest builds first.
 
-Open **Library → Review** on This PC to see incoming edits. Check the
+Open **Library → Review** on This PC to see incoming edits. The **Review**
+button at the end of the Library folder's row shows how many wait, and
+Review takes the place of the tabs until you **Close** it or pick a tab. It
+lists the pending items on the left; pick one to read it on the right. With
+nothing pending it reads "No edits awaiting review." Check the
 target, the item and the diff. Guest text may include instructions
 you did not write. The unit of review is the whole skill folder, one
 instructions file or one system text. Luna lists every changed path, size and
@@ -39,6 +43,87 @@ the list without moving the open edit.
   expires. The edit stays pending until you click **Accept** or **Reject**.
 - **Confirm layout** names the environment and items involved in removing
   the last copies or using a replacement Library folder.
+
+**Accept all…** accepts every edit that a single **Accept** could take
+without a look of its own, after one confirmation. "Accept all eligible
+edits?" gives the totals (edits, files added, updated and deleted), then
+under **Will accept** each item with its source (an environment or This PC)
+and each file marked **Add**, **Update** or **Delete**. Under **Stays in
+Review** it names the items it leaves for you to review one by one, and why:
+
+- "A newer version is on This PC." The item changed here since the edit
+  was made (a conflict). Accept it on its own if the edit should win.
+- "Excluded on This PC." with the reason the item is excluded.
+- "This item runs only on This PC." with what the environment cannot do to
+  it. Review offers only **Reject** for these
+  ([Where things run](#where-things-run)).
+- "This item now runs only on This PC." An environment edited the version you
+  have here. Accept it on its own if you want the edit.
+- "Contains a binary file." Single review asks you to check each one.
+- "Several edits target this item." Two edits of one item are never
+  accepted together.
+- "Two names differ only in case. Review them separately." Two items, both
+  waiting or one of them on This PC, whose names a disk may take for one.
+- "Accepting this with the others goes over the Library limits. Review it
+  separately." While the library is already over its limits, every edit
+  waits with this reason, because any change could leave out an item your
+  sessions have now.
+- "One batch takes up to 200 edits. Accept these first, then the rest."
+- "A session asked for a decision on this edit. Decide it separately."
+- "This layout would remove the last skill copies. Confirm it separately."
+  An environment's layout confirmation, or edits after which no skill (or
+  no instructions) would be laid out where accounts still have copies, as
+  the next layout would see it with the current reach. Blank instructions
+  count as none.
+
+The button is unavailable when every item needs separate review ("These
+items need separate review."), or when Luna cannot put the batch together,
+with the reason under the heading. **Accept N edits** applies exactly the
+versions listed. If anything changed meanwhile (a new or withdrawn edit, a
+file on This PC, the layout), Luna accepts nothing and shows "Review
+changed. Refresh the list before accepting."; a reach changed in
+Placement counts too. **Refresh list** shows the batch as it stands now.
+An item with many files lists the first 100; **Show more files** lists the
+next. The confirmation shows files, not their text: open an edit in Review
+to read it first. Before
+writing anything, Luna saves the previous versions in a folder of their
+own under `library-conflicts`, named `Review batch` with the date and
+time. It then accepts the edits one at a time. If one fails, it stops
+there: the edits accepted so far stay accepted, the rest stay in Review,
+and Review says how many were accepted, which, and why it stopped, with
+**Open saved versions** as after a full batch. **Cancel** and Esc wait until
+the batch is done. Nothing is put back on its own; the saved
+folder has what was replaced. If Luna exits partway through, it finishes
+the last write when it starts and takes the accepted edits out of Review.
+
+If a write to the library is cut short, Luna finishes it before the next
+layout, or puts the previous version back and leaves the edit in Review. If
+it can do neither, it lays nothing out and the copies in your accounts stay
+as they are. Library then names the item, the reason, what to do and where
+the previous version is: for example, a folder of yours without SKILL.md
+that now has the item's name has to be moved or repaired, and a full disk
+needs room. Then choose **Try again** beside the message. Renaming the
+previous version back to the item's name also ends the pause. If you choose
+another library folder while a write is unfinished, Review can decide nothing
+until you choose the first folder again and the write there is done.
+
+After the batch, Review says "Accepted N edits. M still in Review."
+**Open saved versions** shows that folder and what it holds: each item's
+previous files at their Library paths, and `Added files.txt` listing the
+files the batch added, which the window marks **Added** (up to 100 an
+item). To reverse the batch, copy the saved items back
+into the Library and remove the listed files. There is no bulk Reject and
+no automatic restore.
+
+While edits wait, the main window's status bar shows **Review N** beside
+the activity counts, whichever pane has focus; one click opens This PC's
+Review. The count stays the same until edits are decided, and the button
+goes at zero. If edits have waited 30 seconds while Luna is in the
+background and Review has not been up, Luna shows one desktop
+notification, "Library review: N items waiting in Luna.". Clicking it, or
+its **Open Review** button on Windows and macOS, opens Review; a panel in
+the way closes only as Esc would close it, so a sign-in in progress stays. There is one notification until nothing waits again: agents save
+often, and closing Review does not bring it back.
 
 Luna keeps replaced, rejected and superseded versions in `library-conflicts`
 in its data folder. It never cleans out these archives automatically.
@@ -82,10 +167,10 @@ writes only its changed files. Deleting an item there removes its Library
 files and preserves local metadata such as `.git`. Deliveries and Reject
 also preserve that metadata in the environment. The inbox holds up to
 16 MiB of staged file content per target.
-Review shows the target and up to eight contributing sessions with their
-reasons as untrusted text. It labels names reported by an environment,
-counts further authors, and marks direct file edits. Returning an item to
-its base withdraws the pending row.
+Review shows the target, up to eight contributing sessions, the count of
+further authors, and any direct file edits. It labels names reported by an
+environment. **Show reasons** expands the sessions' untrusted explanations.
+Returning an item to its base withdraws the pending row.
 Proposals survive the session and a Luna restart. Accept or reject them using the same Review
 controls as edits from an environment. Only **Accept** applies a proposal
 to This PC and lets it reach other environments.
@@ -138,6 +223,75 @@ to This PC and lets it reach other environments.
   name is read from the front matter when there is one, and left empty when
   there is not.
 
+## Where things run
+
+Under **Runs on** on **Files**, or when you make a new file, choose **This PC**,
+**Environments**, or both. Environments means every Docker environment, those
+you add later too. Everything starts in both, and at least one place stays on.
+A file that runs in one place says **This PC only** or **Environments only** in
+the list.
+
+The place comes before accounts, folders and roles. A skill for environments
+only is on no account of This PC, whatever its reach or a folder's setting
+says, and its saved reach counts again when you turn This PC back on. So with
+two instructions files, one only for This PC and one only for Environments, you
+can choose both for **All accounts** in Placement: each account gets the one
+for where its session runs. If a scope's choice runs in one place only,
+Placement shows what the scope inherits for the other.
+
+You can split one instructions file in two without a gap. Say `main` runs in
+both places and is the choice for **All accounts**. Make `pc-rules`, turn off
+**Environments** for it and choose it for **All accounts** too: sessions on
+This PC get `pc-rules` at once, and `main` goes on in environments. Placement
+then shows `main` as **used in Environments**. In the same scope a file for
+one place always goes before one for both, and before **None**. A closer scope
+still decides first. Select `main` again to use it in both places. A choice
+changes only the scope you make it in. If you then
+choose an Environments file as well, `main` has no place left in that scope
+and is no longer chosen there.
+
+A change takes effect at once: Luna lays out copies where the file runs now
+and takes out those where it no longer does. If those are the last copies of
+their kind, layout waits for **Confirm removal** first
+([When it is laid out](#when-it-is-laid-out)). Until you confirm, sessions have
+the skills hidden, but still read the instructions file that is in their
+account. Two copies can outlast that:
+
+- If you edited `CLAUDE.md` or `AGENTS.md` in the account by hand and no other
+  file goes there, Luna leaves it, and sessions on that account keep reading
+  it. Delete it yourself if you don't want it.
+- Codex accepts only a limited list of hidden skills. With very many copies
+  waiting, a Codex chat can still see the last of them until you confirm.
+
+Luna refuses a change that would give one scope two instructions files that run
+in the same places, or that would leave any file with no account, and says
+which. Change the accounts of one of them first.
+
+If you delete a file for one place from the library folder yourself, it keeps
+its scopes there: **Session preview** says that it is missing, and sessions in
+that place get no file from that scope. Choose another file for the scope, or
+select the one for both places again.
+
+Environments receive only the files that run there. For a file that runs only
+on This PC, an environment's deletion or rename, a file it made under the same
+name, or an edit of any version but the one you have now cannot be accepted in
+Review; reject it. Nothing an environment sends changes where a file runs.
+Environments can see the names of the files that run only on This PC, not
+their text.
+
+An environment that is not connected gets the change when it is connected
+again. Until then its sessions use the copy they have and can edit it, and
+you can still accept such an edit if your version hasn't changed.
+
+An environment with an older build does not receive files for This PC only
+either, but until you **Refresh** it, its sessions can still get one it already
+has: while removing its last copies waits for you to confirm, or while it has
+an edit of that file that you have not decided on and a folder there gives the
+file. If you go back to an older Luna, it runs everything in both places and
+drops these choices when it next saves settings, so set them again afterwards.
+
+The `environment` [system text](#system-texts) runs in environments only.
+
 ## Whose sessions: chats, leads, helpers
 
 Luna starts sessions in three roles: your own **chats**; **leads**, the
@@ -172,7 +326,8 @@ one off. At least one stays on.
   every account one of its choices takes in, as closely or more (an account
   by name beats a provider, a provider beats **all**, and Claude Code and
   Codex together hold all): only one could go into the account's file, and
-  this one would reach nobody there. Change either one's accounts first.
+  this one would reach nobody there. A file that runs in both places is refused
+  only if that holds in both. Change either one's accounts first.
   Remove any exclusions from the file's reach before turning all three roles
   back on.
 - **Instructions for your chats only** go per session like any other file
@@ -211,20 +366,21 @@ Beside its account's instructions file, every session Luna starts is told of
 its role in layers of its own, at the level of an instructions file, which
 outweighs a note on a prompt and survives a compaction:
 
-1. what Luna says of its role, a [system text](#system-texts) you may change,
+1. In a Docker environment, the [environment system text](#system-texts)
+   and the facts Luna supplies about that environment.
+2. what Luna says of its role, a [system text](#system-texts) you may change,
    for a lead or a helper only: that its task comes from another agent, to answer it in the language and
    form the task asks for, to stop background work nothing needs, to keep
    caveats beside their claims, to send nothing outward and to change nothing
    machine-wide unless the task says so; a lead also that it owns what its
    helpers report;
-2. the library's instructions for its role, in name order;
-3. its **constraints**: what the agents above it asked of every session under
+3. the library's instructions for its role, in name order;
+4. its **constraints**: what the agents above it asked of every session under
    them when they spawned it, word for word ([agents](agents.md#spawning-options)).
 
-A chat of yours gets no role text and no constraints: what shapes it is your
-library alone (the instructions and skills written for chats)
-and the **Luna tools** box. A chat the library gives nothing per session is
-started with no layers at all.
+Role defaults and constraints apply to leads and helpers. A chat on
+**This PC** starts without session layers when it has no additional
+instructions for chats.
 
 Claude Code reads them from a file of Luna's, written again at every start and
 every turn of a helper: a lead or a helper as the `CLAUDE.md` of a folder of
@@ -240,7 +396,8 @@ in its data folder (`role-layers/`) and `developer_instructions` tells the
 session to read it first and again after a compaction; the session's applied
 list names the file. A Codex chat whose config's own `developer_instructions`
 leave no room even for that pointer starts without the layers, and its panel
-says so; a lead or helper is not started. The Library window marks each
+says so. Codex leads and helpers receive the full text in the thread request.
+The Library window marks each
 instructions file that could not be given to some Codex account for that
 reason. The same goes for a Claude Code session whose file Luna
 cannot write (a locked file, a full disk): a chat starts without its layers and
@@ -254,8 +411,47 @@ person do not apply. The note is a system text too.
 
 A folder you add (a repository, say) is for what belongs to one project but not
 to everyone who works on it. On **Placement**, open **Where** and choose
-**Add folder…** to select a folder with the desktop picker. A folder holding
-several repositories gives its skills to each.
+**Add folder…** to select a folder. Folder settings apply to skills only.
+Instructions follow the account and session role. Skill settings apply to
+everything inside, including repositories added later. Worktrees follow
+their original project's folder even when checked out elsewhere, and so do
+submodules and other repositories inside a worktree.
+When a listed folder inside sets a skill for itself, its setting decides
+there. Placement names those folders and previews repositories directly
+inside the selected folder. **Where** indents listed folders under their
+listed parents.
+
+With Docker environments, **Where** groups folders under **This PC** and
+each environment's name. **Add folder…** in an environment opens its own
+folder browser, with paths under its home displayed as `~`. Choose an
+existing folder under `~/projects` to edit its skill settings. Rules are
+ignored if the folder later resolves outside `~/projects`. Its accounts
+appear in **Scopes**, **Overview**, and **Session preview**. A stopped
+or connecting environment shows its state. An older build needs
+**Refresh** before you can edit its folder settings. If a folder read fails
+while connected, the group shows the reason and lets you retry.
+
+Choose **Everywhere** for shared reach. Skill files, instructions, and
+roles are edited on This PC and delivered to environments.
+If a skill rename cannot reach an environment, Luna names it in the result.
+Its folder settings can still use the old skill name. A This PC account
+rename names environments whose independent folder rules may need review.
+
+When a listed repository shares a parent with other repositories, choose
+**Use for all of <parent>** to move its skill settings to the parent in one
+step. If both folders set the same skill, each keeps its setting and
+Placement names the skills that stay on the repository. Luna removes the
+repository from the list once all of its settings have moved. Skills that
+move use the parent's plugin name when delivered from that folder. Luna
+keeps the child listed and its Codex plugin available until the moved
+skills and their manifest are ready. If preparation fails, Placement shows
+the layout error and you can retry the widen. A parent folder that does
+not answer in time is reported as one Luna could not check.
+
+If a listed folder does not answer when a session starts (a network drive
+that is away, say), Luna goes by its path alone: the skills it keeps out
+stay out, and the skills it gives are left out of that session. Luna's log
+names the folder.
 
 - **Skills per folder:** for each skill a folder can pick the accounts whose
   sessions there get it: every account, a CLI's, some by name, or none. The
@@ -390,6 +586,17 @@ owned. With a new ledger, Luna can adopt copies that match the library.
 Some texts in the library are no entries of yours to lay out but Luna's own,
 which you may override, each with one file for every session it is served to:
 
+- **`environment`** is for Docker environments only. Luna adds it to chats
+  (including quick chats), leads, and helpers on either provider. To replace the
+  built-in text, save plain Markdown up to 8 KB in
+  `system/environment/TEXT.md`. Luna adds the environment name and the
+  **Host-read folders** list from **Settings → Environments** separately.
+  An empty override leaves those facts in place. Luna keeps the last list
+  it received while This PC is disconnected or cannot read the grants.
+  If there is no known list,
+  the session starts with a note to check Settings. Long lists show how many
+  paths were omitted. The paths supplied to a CLI can become part of its
+  conversation context.
 - **`role-lead`**, **`role-helper`**: what a lead and a helper are told of
   their role ([above](#what-a-session-is-told-of-its-role)). Your override is
   `system/<name>/TEXT.md`, plain Markdown with no front matter, at most 8 KB;
@@ -412,11 +619,16 @@ which you may override, each with one file for every session it is served to:
   else your `note-lead` one, and the other goes into the backups. Only a
   folder with a `TEXT.md` counts as an override: one without is left as it is.
 
-What stays Luna's own and is not a text you can change: its tools' schemas and
-refusals, the facts of its guide, the tag a note opens on.
+After a Host-read edit reaches the guest over its regular control connection,
+Claude Code chats get the new list on their next Luna start or resume, and
+leads and helpers get it on their next turn. Luna passes the new list to
+Codex on each chat launch and in each lead or helper thread request. A fresh
+Codex thread uses it immediately. On resume, Codex can retain the previous
+developer message from the conversation until it rebuilds context after
+compaction. Docker checks the current authorization on This PC independently.
 
 The **System texts** tab lists each text and shows which version serves now.
-Each text serves the same roles across all accounts and folders. The tab
+The tab
 offers **Compare with Luna's** and **Back to Luna's...** for overrides, and
 the editor checks each text against the rules for its kind.
 
@@ -453,16 +665,22 @@ copies that need attention.
   **Use inherited reach** to go by the closest outer folder with a setting
   for that skill. A folder reach with no accounts keeps the skill out of
   every session there. Folder pages hold skills for Claude Code and Codex.
+  A skill that does not run where the folder is says so in place of its reach,
+  with a link to its **Runs on** choice.
   **Overview** shows the scope decisions for the selected location.
-- **Session preview:** choose a role and an account. Its **Where** selector
-  follows the placement view, and vice versa. Each line says what the
-  session gets, where it comes from, or why it was left out. Select
-  **Show scope** to see the deciding placement or **File** to view the
-  roles written into that entry. In a short window, choose **Show** to
+- **Session preview:** choose a place, a role and an account. **Place** is
+  This PC or one of your environments, with its own accounts; a project folder
+  in **Where** fixes it. Each line says what the
+  session gets, where it comes from, or why it was left out: "Left out · This
+  PC only" and "Left out · Environments only" come before any reach or role.
+  Select **Show scope** to see the deciding placement, **File** to view the
+  roles and places of that entry, or **System text** for the `environment`
+  text. An environment that is stopped or not connected has no preview, and
+  the line says which. In a short window, choose **Show** to
   expand the preview. Codex project configuration can affect delivery of
   additional instructions.
-- **Files:** edit skills and instructions and choose the roles they are
-  written for. **Source**, **Split**, and **Preview** switch between editing
+- **Files:** edit skills and instructions, and choose the roles they are
+  written for and [where they run](#where-things-run). **Source**, **Split**, and **Preview** switch between editing
   and rendered Markdown. **Reload** reads the latest file from disk.
   **Open Placement** opens the scope where the file is configured.
   **Copy name** copies a name you can use in a chat. **Rename**

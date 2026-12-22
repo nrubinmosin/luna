@@ -66,12 +66,16 @@ Rules for anyone (person or agent) changing Luna.
   `MSYS_NO_PATHCONV=1` before the command and give the host path with its
   drive letter (`-v E:/Projects/x:/app`).
 - The scripts:
-  - `./scripts/ci-wait.ps1` — waits for CI on GitHub to finish for a commit
-    (HEAD of this branch by default) and prints how it ended: the failed
-    jobs, their steps and the tail of their logs. Exits 0 on success, 1 on a
-    failed run, 2 on timeout, 3 when `gh` is missing or not logged in, the
-    commit, branch or repository cannot be worked out, or `gh` fails five
-    times in a row.
+  - `./scripts/ci-wait.ps1` — waits for CI on GitHub for a commit (HEAD of
+    this branch by default) and prints how it ended: the failed jobs, their
+    steps and the tail of their logs. It stops at the first failed job, with
+    the jobs still running listed, without waiting out the run (`-WaitAll`
+    waits for all of it; a job canceled while the run goes on counts as a
+    failure once seen twice in a row). It polls every 60 s (`-PollSeconds`),
+    gives up after 120 min (`-TimeoutMinutes`) and waits out a GitHub rate
+    limit. Exits 0 on success, 1 on a failed run, 2 on timeout,
+    3 when `gh` is missing or not logged in, the commit, branch or repository
+    cannot be worked out, or `gh` fails five times in a row.
   - `./scripts/gate.ps1` — the steps CI runs, locally: formatting, lints,
     PowerShell checks and Linux unit tests (`-Windows`
     adds clippy over the Windows build). `-Group` narrows it to one job's

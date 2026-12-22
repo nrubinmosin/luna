@@ -45,6 +45,10 @@ impl Attachment {
         Self { target_only: true, ..Self::capture(host) }
     }
 
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
     pub(crate) fn ensure_current(&self) -> Result<(), String> {
         if self.host.attachment_current()
             && (if self.target_only { self.host.binding().same_target(&self.binding) } else { self.host.binding() == self.binding })
@@ -471,6 +475,10 @@ pub mod event {
     pub const PTY_REMOVING: &str = "pty://removing";
     pub const DOCKER_HELD: &str = "docker-proxy://held";
     pub const DOCKER_GUARD_ASK: &str = "docker-guard://ask";
+    /// What only the person can settle about a helper (core
+    /// agents/operator.rs): `{ id, leftMs, question }`, and `{ id }` once it
+    /// is over.
+    pub const HELPER_APPROVAL: &str = "helper-approval://ask";
 
     /// Every event the inbox takes beside the desktop's and the status bar's
     /// (`desktop::event`, `status::event`); any other is dropped before it is
@@ -488,6 +496,7 @@ pub mod event {
         PTY_REMOVING,
         DOCKER_GUARD_ASK,
         DOCKER_HELD,
+        HELPER_APPROVAL,
     ];
     /// Of those, the ones where only the latest counts: one waits in the
     /// inbox at most, a newer replacing it, and where the payload carries a

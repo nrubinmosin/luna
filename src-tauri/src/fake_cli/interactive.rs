@@ -99,7 +99,11 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
                 "LUNA-FAKE-LIBRARY-PROPOSED".into()
             }
             #[cfg(target_os = "linux")]
-            _ if line.trim_matches('\'').starts_with("/home/agent/.luna/attachments/") => read_attachment(line, &chat)?,
+            _ if line.trim_matches('\'').starts_with("/home/agent/.luna/attachments/")
+                || line.trim_matches('\'').starts_with("/home/agent/pasted/") =>
+            {
+                read_attachment(line, &chat)?
+            }
             #[cfg(target_os = "linux")]
             "acceptance-power" => {
                 // Leave the registry busy until the fixture has sampled
@@ -162,18 +166,27 @@ pub(super) fn run(provider: Provider, account: &Path, cwd: &Path, args: &[String
 
 #[cfg(target_os = "linux")]
 fn read_attachment(input: &str, chat: &str) -> Result<String> {
+    use luna_window::guest_attachment as wire;
     let path = Path::new(input.trim_matches('\''));
     // The fake CLI is a child process with its own executable's data directory.
-    let relative = path.strip_prefix(crate::paths::data_dir().join("attachments").join(chat))?;
+    let data = crate::paths::data_dir();
+    let (relative, short) = if let Ok(relative) = path.strip_prefix(wire::PASTED_ROOT) {
+        (relative, true)
+    } else {
+        (path.strip_prefix(data.join("attachments").join(chat))?, false)
+    };
     let parts: Vec<_> = relative.components().map(|p| p.as_os_str().to_str().unwrap_or_default()).collect();
     let [ticket, name] = parts.as_slice() else { return Err("invalid acceptance attachment path".into()) };
-    if !luna_window::guest_attachment::valid_ticket(ticket) {
+    let valid = if short { wire::valid_short_id(ticket) && wire::short_name(name) == *name } else { wire::valid_ticket(ticket) };
+    if !valid {
         return Err("invalid acceptance attachment ticket".into());
     }
     let bytes = read_plain(path, 1024)?;
     match *name {
-        "1-image.png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok("LUNA-FAKE-ATTACHMENT-PNG".into()),
-        "1-acceptance-file.txt" if bytes == b"environment acceptance attachment" => Ok("LUNA-FAKE-ATTACHMENT-FILE".into()),
+        "image.png" | "1-image.png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok("LUNA-FAKE-ATTACHMENT-PNG".into()),
+        "acceptance-file.txt" | "1-acceptance-file.txt" if bytes == b"environment acceptance attachment" => {
+            Ok("LUNA-FAKE-ATTACHMENT-FILE".into())
+        }
         _ => Err("unexpected acceptance attachment contents".into()),
     }
 }

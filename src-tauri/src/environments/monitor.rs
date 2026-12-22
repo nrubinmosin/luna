@@ -16,6 +16,52 @@ const BEAT: Duration = Duration::from_secs(4);
 const UNKNOWN: &str = "A Docker environment is busy or its state cannot be confirmed.";
 const FAILED: &str = "The control observer stopped. Luna will retry.";
 const RETRY: Duration = Duration::from_secs(2);
+const FIRST_CONTACT_GRACE: Duration = Duration::from_secs(15);
+const UNVERIFIED: &str = "Unable to verify guest control. Check Docker Desktop and the environment in Settings.";
+const DESKTOP_UNAVAILABLE: &str = "Docker Desktop is unavailable.";
+
+#[derive(Default)]
+struct EngineOutage {
+    last_available: Option<Instant>,
+    first_unavailable: Option<Instant>,
+    warned: bool,
+}
+
+impl EngineOutage {
+    fn available(&mut self, started: Instant) {
+        if self.first_unavailable.is_none_or(|first| started >= first) {
+            self.last_available = self.last_available.max(Some(started));
+            self.first_unavailable = None;
+            self.warned = false;
+        }
+    }
+
+    fn unavailable(&mut self, started: Instant, expected_running: bool) -> Option<&'static str> {
+        if self.last_available.is_some_and(|last| started <= last) {
+            return None;
+        }
+        let Some(first) = self.first_unavailable else {
+            self.first_unavailable = Some(started);
+            return Some("INFO");
+        };
+        if !self.warned && expected_running && started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE {
+            self.warned = true;
+            return Some("WARN");
+        }
+        None
+    }
+}
+
+// Only the host core's fleet emits the warning. A window relay may describe
+// its own closure, but it does not report a second engine outage.
+static ENGINE_OUTAGE: LazyLock<Mutex<EngineOutage>> = LazyLock::new(Default::default);
+
+fn engine_unavailable(started: Instant, expected_running: bool) {
+    let level = ENGINE_OUTAGE.lock().unwrap_or_else(|e| e.into_inner()).unavailable(started, expected_running);
+    if let Some(level) = level {
+        crate::log::write(level, "core", "Docker Desktop's Linux engine is unavailable. Luna will retry.");
+    }
+}
 
 #[derive(Default)]
 struct Fleet {
@@ -55,10 +101,14 @@ struct Observation {
     incompatible: bool,
     mismatch: bool,
     connected: bool,
+    was_connected: bool,
     stopped: bool,
     valid_after: Option<Instant>,
     idle_until: Option<Instant>,
     reason: Option<&'static str>,
+    first_unverified: Option<Instant>,
+    warned: Option<&'static str>,
+    expected_running: bool,
     delivery: Delivery,
 }
 
@@ -77,8 +127,14 @@ impl Observation {
         self.delivery.disconnect();
     }
 
-    fn failed(&mut self, id: &EnvironmentId, started: Instant, error: &ObserveError) {
+    fn failed(&mut self, id: &EnvironmentId, started: Instant, error: &ObserveError, engine_absent: bool, maintenance: bool) {
+        if self.valid_after.is_some_and(|t| t >= started) {
+            return;
+        }
         self.disconnected();
+        let contention = matches!(error, ObserveError::Control(why) | ObserveError::Launch(why)
+            if matches!(why.as_str(), super::store::BUSY | super::driver::OBSERVATION_CHANGED));
+        let starting = contention || matches!(error, ObserveError::Control(why) if why == super::control::CLOSED);
         let reason = match error {
             ObserveError::Launch(why) => {
                 if let Some(failure) = Failure::reported(why) {
@@ -95,8 +151,35 @@ impl Observation {
             // The delivery query retains the last settings error. The
             // environment row shows the current problem, including a loss.
             ObserveError::Control(why) => reason_for(why),
+            ObserveError::EngineUnavailable => DESKTOP_UNAVAILABLE,
         };
-        self.set(id, started, None, Some(reason));
+        self.idle_until = None;
+        self.reason = Some(reason);
+        let engine_unverified = engine_absent || matches!(error, ObserveError::EngineUnavailable);
+        let warning = if maintenance && contention {
+            self.reset_contact();
+            None
+        } else if engine_unverified {
+            self.first_unverified = None;
+            None
+        } else if starting && !self.was_connected {
+            let first = *self.first_unverified.get_or_insert(started);
+            (started.saturating_duration_since(first) >= FIRST_CONTACT_GRACE).then_some(UNVERIFIED)
+        } else {
+            self.first_unverified = None;
+            match error {
+                ObserveError::Control(why) if why == super::control::INVALID => Some(super::control::INVALID),
+                ObserveError::Control(why) if why == super::driver::INVALID_ENGINE_INFO => Some(super::driver::INVALID_ENGINE_INFO),
+                ObserveError::Control(why) if why == super::driver::UNSUPPORTED_ENGINE => Some(super::driver::UNSUPPORTED_ENGINE),
+                _ => Some(reason),
+            }
+        };
+        self.warn(id, warning);
+    }
+
+    fn reset_contact(&mut self) {
+        self.was_connected = false;
+        self.first_unverified = None;
     }
 
     fn fresh_idle(&self) -> bool {
@@ -108,10 +191,17 @@ impl Observation {
             return;
         }
         self.idle_until = idle_for.map(|duration| started + duration);
-        if let Some(why) = reason.filter(|why| Some(*why) != self.reason) {
+        self.was_connected |= self.connected;
+        self.first_unverified = None;
+        self.warn(id, reason);
+        self.reason = reason;
+    }
+
+    fn warn(&mut self, id: &EnvironmentId, warning: Option<&'static str>) {
+        if let Some(why) = warning.filter(|why| Some(*why) != self.warned) {
             crate::log::warn("core", &format!("guest control for {}: {why}", id.as_str()));
         }
-        self.reason = reason;
+        self.warned = warning;
     }
 }
 
@@ -248,6 +338,9 @@ pub(super) fn watch() {
     if !super::image::environments_enabled() {
         return;
     }
+    if super::process::desktop_engine_absent() {
+        engine_unavailable(Instant::now(), false);
+    }
     *FLEET.lock().unwrap_or_else(|e| e.into_inner()) = Some(Fleet::default());
     refresh();
     std::thread::spawn(|| loop {
@@ -335,6 +428,14 @@ pub(super) fn hushed(id: &EnvironmentId) -> bool {
         Some(Hush::Running) => true,
         Some(Hush::Until(end)) => Instant::now() < *end,
         None => false,
+    }
+}
+
+pub(super) fn settling_for(id: &EnvironmentId) -> Option<Duration> {
+    let hushed = HUSHED.lock().unwrap_or_else(|e| e.into_inner());
+    match hushed.get(id) {
+        Some(Hush::Until(end)) => end.checked_duration_since(Instant::now()),
+        _ => None,
     }
 }
 
@@ -443,10 +544,36 @@ fn decide(checks: Checks) -> Result<Vec<Sealed>, String> {
 }
 
 pub(super) fn invalidate(id: &EnvironmentId) {
+    invalidate_observation(id, false);
+}
+
+pub(super) fn begin_maintenance(id: &EnvironmentId) {
+    invalidate_observation(id, true);
+}
+
+pub(super) fn expect_running(id: &EnvironmentId, running: bool) {
     if let Some(target) = FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f.targets.get(id)) {
         let mut report = target.report();
+        report.expected_running = running;
+        report.valid_after = Some(Instant::now());
+    }
+}
+
+fn invalidate_observation(id: &EnvironmentId, maintenance: bool) {
+    if let Some(target) = FLEET.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f.targets.get(id)) {
+        let mut report = target.report();
+        if maintenance {
+            report.reset_contact();
+        }
         report.disconnected();
         report.valid_after = Some(Instant::now());
+        let _ = target.send(Command::Wake);
+    }
+}
+
+pub(super) fn facts_changed(id: &EnvironmentId) {
+    let fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(target) = fleet.as_ref().and_then(|f| f.targets.get(id)).filter(|target| target.report().connected) {
         let _ = target.send(Command::Wake);
     }
 }
@@ -663,6 +790,9 @@ fn poll(
     match link {
         Some(link) => {
             let status = link.status()?;
+            if !status.sealed {
+                link.environment_facts(entry)?;
+            }
             if entry.layout3() && !status.sealed {
                 delivery.refresh(link)?;
                 delivery.library = Some(link.library(entry.record.id.as_str(), entry.record.name.as_str())?);
@@ -681,8 +811,8 @@ fn reason_for(error: &str) -> &'static str {
         LOST => LOST,
         super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
         "Guest control needs Update or Refresh." => "Guest control needs Update or Refresh.",
-        "Docker Desktop is unavailable." => "Docker Desktop is unavailable.",
-        _ => "Unable to verify guest control. Check Docker Desktop and the environment in Settings.",
+        DESKTOP_UNAVAILABLE => DESKTOP_UNAVAILABLE,
+        _ => UNVERIFIED,
     }
 }
 
@@ -735,13 +865,17 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut published = None;
     loop {
         // Publish the same summary as the initial registry read. Never
-        // hold the observation lock while notifying window readers.
-        let current = row_status(id);
+        // hold the observation lock while notifying window readers. A newer
+        // revision applied is told even where the summary reads as before:
+        // Session preview then asks the environment again.
+        let current = (row_status(id), delivery.applied.clone());
         if published.as_ref() != Some(&current) {
-            crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":current.0,"error":current.1}));
+            let told = &current.0;
+            crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":told.0,"error":told.1}));
             published = Some(current);
         }
         let started;
+        let inspected_engine;
         // Stopped containers park until an attachment, registry change
         // or final shutdown probe. Keep the staggered discovery cadence
         // for coreless guests and for update candidates without a receipt.
@@ -826,6 +960,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 }
                 started = Instant::now();
                 let previous = link.is_some();
+                inspected_engine = !previous && (entry.record.container_id.is_some() || entry.update.is_some());
                 let result = poll(&entry, &mut link, &mut delivery, &mut running);
                 if result.is_ok() && !previous && link.is_some() {
                     crate::log::info("core", &format!("guest control connected for {}", id.as_str()));
@@ -833,13 +968,26 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 result
             }
         };
+        let engine_absent = match &result {
+            Err(ObserveError::Control(why) | ObserveError::Launch(why)) if why == super::control::CLOSED || why.starts_with("docker ") => {
+                // Invalidate the heartbeat before waiting for a possible
+                // Desktop stop. No lock is held during the endpoint probe.
+                report.lock().unwrap_or_else(|e| e.into_inner()).disconnected();
+                super::process::wait_for_desktop_engine_stop()
+            }
+            _ => false,
+        };
+        let maintenance = result.is_err() && (hushed(id) || super::coordinator::target_busy(id));
         let mut record = report.lock().unwrap_or_else(|e| e.into_inner());
+        if record.valid_after.is_some_and(|at| at >= started) {
+            if result.is_err() {
+                link = None;
+            }
+            wait = RETRY;
+            continue;
+        }
         match result {
             Ok((idle, pulse)) => {
-                if record.valid_after.is_some_and(|at| at >= started) {
-                    wait = RETRY;
-                    continue;
-                }
                 let moved = record.connected != link.is_some()
                     || record.reason.is_some()
                     || record.pulse.as_ref().map(|(_, p)| p.stamp) != pulse.as_ref().map(|p| p.stamp);
@@ -852,15 +1000,26 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
                 wait = inactive.max(BEAT);
                 record.delivery = delivery.clone();
                 record.stopped = !running && !pending_candidate;
+                if inspected_engine {
+                    record.expected_running = running;
+                }
                 record.set(id, started, idle.then_some(inactive + FRESH), None);
                 drop(record);
+                if inspected_engine {
+                    ENGINE_OUTAGE.lock().unwrap_or_else(|e| e.into_inner()).available(started);
+                }
                 if moved {
                     crate::activity::touch();
                 }
             }
             Err(error) => {
-                record.failed(id, started, &error);
+                record.failed(id, started, &error, engine_absent, maintenance);
+                record.expected_running |= inspected_engine && running;
+                let expected_running = record.expected_running;
                 drop(record);
+                if engine_absent || matches!(error, ObserveError::EngineUnavailable) {
+                    engine_unavailable(started, expected_running);
+                }
                 link = None;
                 wait = retry.failure(&error);
                 crate::activity::touch();
@@ -876,6 +1035,87 @@ pub(crate) use power::{add_activity, quit_all, wake_links, Barrier};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_guest_control_observation_has_a_bounded_grace() {
+        let id = super::super::fresh_id();
+        let now = Instant::now();
+        let mut report = Observation::default();
+        let busy = ObserveError::Control(super::super::store::BUSY.into());
+        report.failed(&id, now, &busy, false, false);
+        assert_eq!(report.warned, None);
+        assert_eq!(report.reason, Some(UNVERIFIED));
+        assert!(!report.fresh_idle());
+        report.failed(&id, now + FIRST_CONTACT_GRACE, &busy, false, false);
+        assert_eq!(report.warned, Some(UNVERIFIED));
+        report.set(&id, now, None, Some(LOST));
+        assert_eq!(report.warned, Some(LOST));
+        report.connected = true;
+        report.set(&id, now, None, None);
+        report.disconnected();
+        report.failed(&id, now, &busy, false, false);
+        assert_eq!(report.warned, Some(UNVERIFIED));
+        let mut report = Observation::default();
+        report.failed(&id, now, &ObserveError::Control("Invalid guest control response.".into()), false, false);
+        assert_eq!(report.warned, Some(super::super::control::INVALID));
+    }
+
+    #[test]
+    fn guest_maintenance_hushes_contention_and_resets_startup_grace() {
+        let id = super::super::fresh_id();
+        let now = Instant::now();
+        let mut report = Observation { was_connected: true, ..Default::default() };
+        let busy = ObserveError::Control(super::super::store::BUSY.into());
+        report.failed(&id, now, &busy, false, true);
+        assert_eq!(report.warned, None);
+        report.failed(&id, now, &busy, false, false);
+        assert_eq!(report.warned, None);
+        report.failed(&id, now + FIRST_CONTACT_GRACE, &busy, false, false);
+        assert_eq!(report.warned, Some(UNVERIFIED));
+        for hard in [super::super::control::INVALID, super::super::driver::INVALID_ENGINE_INFO, super::super::driver::UNSUPPORTED_ENGINE] {
+            report.failed(&id, now, &hard.to_owned().into(), false, true);
+            assert_eq!(report.warned, Some(hard));
+        }
+    }
+
+    #[test]
+    fn guest_control_reports_an_unexplained_loss_when_desktop_is_present() {
+        let id = super::super::fresh_id();
+        let now = Instant::now();
+        let mut report = Observation { was_connected: true, ..Default::default() };
+        let closed = ObserveError::Control(super::super::control::CLOSED.into());
+        report.first_unverified = Some(now);
+        report.failed(&id, now, &closed, true, false);
+        assert_eq!(report.reason, Some(UNVERIFIED));
+        assert_eq!(report.warned, None);
+        assert_eq!(report.first_unverified, None);
+        // A pipe can exist before engine requests work. The outage keeps
+        // the same grace through that transition.
+        report.failed(&id, now, &ObserveError::EngineUnavailable, false, false);
+        assert_eq!(report.reason, Some(DESKTOP_UNAVAILABLE));
+        assert_eq!(report.warned, None);
+        report.failed(&id, now + FIRST_CONTACT_GRACE, &ObserveError::EngineUnavailable, false, false);
+        assert_eq!(report.warned, None);
+        report.failed(&id, now, &closed, false, false);
+        assert_eq!(report.warned, Some(UNVERIFIED));
+    }
+
+    #[test]
+    fn one_engine_outage_warns_only_when_a_guest_was_expected_running() {
+        let mut outage = EngineOutage::default();
+        let now = Instant::now();
+        let deadline = now + FIRST_CONTACT_GRACE;
+        assert_eq!(outage.unavailable(now, false), Some("INFO"));
+        assert_eq!(outage.unavailable(deadline, false), None);
+        assert_eq!(outage.unavailable(now, true), None);
+        assert_eq!(outage.unavailable(deadline, true), Some("WARN"));
+        assert_eq!(outage.unavailable(deadline, true), None);
+        outage.available(deadline);
+        assert_eq!(outage.unavailable(now, true), None);
+        let next = deadline + BEAT;
+        assert_eq!(outage.unavailable(next, true), Some("INFO"));
+        assert_eq!(outage.unavailable(next + FIRST_CONTACT_GRACE, true), Some("WARN"));
+    }
 
     #[test]
     fn live_delivery_updates_preserve_the_proxy_warning_until_it_recovers() {
@@ -969,7 +1209,7 @@ mod tests {
             assert_eq!(report.delivery.state, DeliveryState::Failed(why));
             let id = super::super::fresh_id();
             for error in [LOST, "Docker Desktop is unavailable."] {
-                report.failed(&id, Instant::now(), &ObserveError::Control(error.into()));
+                report.failed(&id, Instant::now(), &ObserveError::Control(error.into()), false, false);
                 assert_eq!(report.reason, Some(error));
                 assert_eq!(report.delivery.state, DeliveryState::Failed(why));
             }
@@ -1058,7 +1298,7 @@ mod tests {
         for reason in ["Docker inspect timed out", "Docker container is paused", "Running guest could not be verified"] {
             report.set(&id, Instant::now(), Some(FRESH), None);
             assert!(report.fresh_idle());
-            report.failed(&id, Instant::now(), &ObserveError::Control(reason.into()));
+            report.failed(&id, Instant::now(), &ObserveError::Control(reason.into()), false, false);
             assert!(!report.fresh_idle());
         }
     }

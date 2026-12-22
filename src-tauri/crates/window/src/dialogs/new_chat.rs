@@ -1,10 +1,11 @@
 //! The new-chat dialog: target, folder,
 //! account (which says the CLI), model, effort, the CLI's modes, Luna's tools,
-//! trust, and a worktree where the folder is in git. Everything opens on what
-//! the CLI's own settings files say for the account in that folder, asked of
-//! the core as the page asked (`claude_defaults`, `codex_defaults`); a value
-//! changed here is for this chat only. Create goes through create.rs, the
-//! path the quick chat takes too.
+//! trust, and a worktree where the folder is in git. The settings show what
+//! the CLI's own files say for the account in that folder, as the core reads
+//! them (`claude_defaults`, `codex_defaults`), in the CLI's keys and words, or
+//! that nothing is set; the chat is started with what is picked here alone,
+//! and the CLI reads the rest itself. Create goes through create.rs, the path
+//! the quick chat takes too.
 
 mod targets;
 
@@ -12,15 +13,14 @@ use targets::Stage;
 pub(super) use targets::initial_target;
 
 use super::choice::{
-    self, AUTO_REVIEW_SANDBOX, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_SANDBOXES, ClaudeDefaults, ClaudeModel, ClaudeSettings, CodexDefaults,
-    CodexModel, CodexSettings, ModelEntry, Origins, PERMS, Setting, Settings, codex_mode_label, effort_from_setting, model_label_of,
-    next_effort,
+    self, CLAUDE_MODES, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_REVIEWERS, CODEX_SANDBOXES, ClaudeDefaults, ClaudeModel, ClaudeSettings,
+    CodexDefaults, CodexModel, CodexSettings, ModelEntry, NOT_KNOWN, NOT_SET, Setting, Settings, Values,
 };
 use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
 use crate::SessionPaths;
 use crate::desktop::{Pick, PickKind};
-use crate::dto::{CodexFolderTrust, ProjectTrust};
+use crate::dto::{CodexFolderTrust, CodexOwnSandbox, ProjectTrust};
 use crate::host::Attachment;
 use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tipped, Tone};
 use crate::models::Models;
@@ -37,55 +37,25 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
-/// The settings a new chat will open on, for one CLI: what the files say
-/// (`resolved`, with `origins` naming the file per field) and what the dialog
-/// shows now (`settings`), the same until a control is touched. A touched
-/// control is the person's: resolving again after a change of account or
-/// folder never takes it back.
-#[derive(Clone, Debug)]
-pub struct Draft<S> {
-    pub settings: S,
-    pub resolved: S,
-    pub origins: Origins,
-    pub touched: HashSet<&'static str>,
-    /// The account and folder the files' answer is for. A chat cannot be made
-    /// before that answer arrives.
+/// A new chat's settings of one CLI: what is picked here, which the chat is
+/// started with, and what the CLI's files say, which is only shown. A pick is
+/// the person's: a change of account or folder never takes it back.
+#[derive(Clone, Debug, Default)]
+pub struct Draft<P, S> {
+    pub picked: P,
+    pub said: S,
+    /// The account, the folder and the trust given here that the files'
+    /// answer is for. A chat cannot be made before that answer arrives.
     pub ready_for: Option<String>,
 }
 
-impl<S: Clone> Draft<S> {
-    fn new(stock: S) -> Draft<S> {
-        Draft { settings: stock.clone(), resolved: stock, origins: Origins::new(), touched: HashSet::new(), ready_for: None }
-    }
-}
-
-/// What the files said for an account in a folder, and the account's models.
-struct Resolved {
-    claude: Option<(ClaudeSettings, Origins, HashMap<String, Setting>)>,
-    codex: Option<(CodexSettings, Origins)>,
-}
-
-/// The settings `account` opens on in `folder`, as a start that cannot wait
-/// on the CLI takes them: from the models as far as they are known, without
-/// asking the CLI (the quick chat's, a helper's).
-pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &str) -> Settings {
-    let args = json!({ "accountPath": account.path, "folder": folder });
-    match account.provider {
-        Provider::Claude => {
-            let dto = ask::<ClaudeDefaults>(host, cmd::CLAUDE_DEFAULTS, args).await.ok();
-            let models = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": false }))
-                .await
-                .unwrap_or_default();
-            Settings::Claude(choice::claude_settings(dto.as_ref(), &models).0)
-        }
-        Provider::Codex => {
-            let dto = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, args).await.ok();
-            Settings::Codex(choice::codex_settings(dto.as_ref()).0)
-        }
-    }
+/// What the files said for an account in a folder.
+enum Said {
+    Claude(ClaudeDefaults),
+    Codex(CodexDefaults),
 }
 
 /// A folder's last two parts, "parent / leaf".
@@ -111,22 +81,20 @@ pub struct NewChat {
     origin: Attachment,
     models: Models,
     layer: WeakEntity<DialogLayer>,
-    /// The folder the dialog was opened on, offered even if only an agent
-    /// has been there.
+    /// The opening or browsed folder, carried across a reconnect.
     also: Option<String>,
     pub folder: String,
+    /// A row clicked here takes precedence over the opening folder on reconnect.
+    folder_picked: bool,
     pub account: Option<Account>,
     pub worktree: bool,
     pub tools: bool,
-    pub claude: Draft<ClaudeSettings>,
-    pub codex: Draft<CodexSettings>,
-    /// The sandbox `auto-review` took over, to go back to when another
-    /// approval is picked: the one picked by hand, or None for the files'.
-    sandbox_before_auto: Option<Option<String>>,
+    pub claude: Draft<ClaudeSettings, ClaudeDefaults>,
+    pub codex: Draft<CodexSettings, CodexDefaults>,
+    codex_sandbox_unavailable: bool,
     claude_models: Option<Vec<ClaudeModel>>,
     codex_models: Option<Vec<CodexModel>>,
     models_for: String,
-    by_model: HashMap<String, Setting>,
     /// The trust lookup belongs to one folder and account. A tick also
     /// names the Codex project the dialog showed at that moment.
     trust: Option<(String, CodexFolderTrust)>,
@@ -148,13 +116,20 @@ pub struct NewChat {
 impl NewChat {
     pub fn new(models: Models, layer: WeakEntity<DialogLayer>, folder: Option<String>, cx: &mut Context<Self>) -> NewChat {
         let paths = models.host.session_paths();
-        let folder = folder.map(|path| paths.expand(&path).into_owned());
+        let folder = folder.filter(|path| !path.is_empty()).map(|path| paths.expand(&path).into_owned());
         let mut subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.target_changed(cx)),
             cx.observe(&models.workspace, |this, _, cx| this.accounts_came(cx)),
             // Which accounts are signed out, as the status bar learns it.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
+            cx.observe(&models.core, |v, _, cx| {
+                let unavailable = create::codex_sandbox_unavailable(&v.models, cx);
+                if v.codex_sandbox_unavailable != unavailable {
+                    v.codex_sandbox_unavailable = unavailable;
+                    v.refresh(cx);
+                }
+            }),
         ];
         let board = crate::workspace::preferences(&models.workspace, cx);
         if board != models.workspace {
@@ -162,18 +137,12 @@ impl NewChat {
         }
         let (start, last) = {
             let ws = models.workspace.read(cx);
-            let first = ws.offered_folders(folder.as_deref()).into_iter().next();
-            let start = folder.clone().unwrap_or_else(|| {
-                if paths.is_guest() {
-                    SessionPaths::PROJECTS.into()
-                } else {
-                    ws.state.new_chat.last_folder.clone().or(first).unwrap_or_default()
-                }
-            });
+            let start = ws.new_chat_folder(folder.as_deref()).unwrap_or_default();
             (start, ws.state.new_chat.last_account.clone())
         };
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
         let account = models.workspace.read(cx).new_chat_account(last.as_ref());
+        let codex_sandbox_unavailable = create::codex_sandbox_unavailable(&models, cx);
         let mut dialog = NewChat {
             stage: Stage::of(&models, cx),
             origin: Attachment::capture(&models.host),
@@ -181,16 +150,16 @@ impl NewChat {
             layer,
             also: folder,
             folder: start,
+            folder_picked: false,
             account,
             worktree,
             tools,
-            claude: Draft::new(choice::claude_stock()),
-            codex: Draft::new(choice::codex_stock()),
-            sandbox_before_auto: None,
+            claude: Draft::default(),
+            codex: Draft::default(),
+            codex_sandbox_unavailable,
             claude_models: None,
             codex_models: None,
             models_for: String::new(),
-            by_model: HashMap::new(),
             trust: None,
             ticked: None,
             check: None,
@@ -226,8 +195,7 @@ impl NewChat {
         let wait = self.models.workspace.read(cx).creation_wait(cx);
         let list_came = self.list_wait.is_some() && wait.is_none();
         if list_came && self.folder.is_empty() {
-            let ws = self.models.workspace.read(cx);
-            let start = ws.state.new_chat.last_folder.clone().or_else(|| ws.offered_folders(self.also.as_deref()).into_iter().next());
+            let start = self.models.workspace.read(cx).new_chat_folder(self.also.as_deref());
             if let Some(start) = start {
                 self.choose_folder(&start, cx);
             }
@@ -272,7 +240,14 @@ impl NewChat {
     }
 
     fn draft_key(&self) -> String {
-        format!("{}\0{}", self.account.as_ref().map_or("", |a| a.path.as_str()), self.folder)
+        format!("{}\0{}\0{}", self.account.as_ref().map_or("", |a| a.path.as_str()), self.folder, self.preview_trust().is_some())
+    }
+
+    /// The project a Codex chat made now would be told to trust: with it the
+    /// project's `.codex/config.toml` is one of the files the chat goes by.
+    /// Claude Code reads a project's settings trusted or not.
+    fn preview_trust(&self) -> Option<&ProjectTrust> {
+        (self.provider() == Provider::Codex && self.trust_it()).then(|| self.trust_project()).flatten()
     }
 
     /// Asks again for everything that depends on the account and the folder.
@@ -286,26 +261,20 @@ impl NewChat {
             cx.notify();
             return;
         };
+        if folder.is_empty() {
+            cx.notify();
+            return;
+        }
         let host = self.origin.clone();
         let key = self.key();
-        let draft = self.draft_key();
         let models_asked = self.models_for != account.path;
         if models_asked {
             self.models_for = account.path.clone();
             self.claude_models = None;
             self.codex_models = None;
         }
-        // The settings the files give, and the account's models.
-        {
-            let (host, account, folder, draft) = (host.clone(), account.clone(), folder.clone(), draft.clone());
-            cx.spawn(async move |this, cx| {
-                let got = resolve(&host, &account, &folder).await;
-                if host.ensure_current().is_ok() {
-                    let _ = this.update(cx, |v, cx| v.resolved(draft, got, cx));
-                }
-            })
-            .detach();
-        }
+        // What the files say, and the account's models.
+        self.refresh_defaults(cx);
         if models_asked {
             let (host, account) = (host.clone(), account.clone());
             cx.spawn(async move |this, cx| {
@@ -314,7 +283,6 @@ impl NewChat {
                     if host.ensure_current().is_ok() && v.models_for == account.path {
                         v.claude_models = claude.or(v.claude_models.take());
                         v.codex_models = codex.or(v.codex_models.take());
-                        v.settle_claude();
                         cx.notify();
                     }
                 });
@@ -330,7 +298,13 @@ impl NewChat {
                     .unwrap_or(CodexFolderTrust { trusted: true, project: None });
                 let _ = this.update(cx, |v, cx| {
                     if host.ensure_current().is_ok() && v.key() == key {
+                        let before = v.preview_trust().cloned();
                         v.trust = Some((key, trusted));
+                        // Back at a folder ticked before, or its project is
+                        // another now: the files are not the ones asked of.
+                        if v.preview_trust() != before.as_ref() {
+                            v.refresh_defaults(cx);
+                        }
                         cx.notify();
                     }
                 });
@@ -363,87 +337,75 @@ impl NewChat {
         cx.notify();
     }
 
-    /// The files' answer for `draft`'s account and folder is in.
-    fn resolved(&mut self, draft: String, got: Resolved, cx: &mut Context<Self>) {
-        if self.draft_key() == draft {
-            if let Some((values, origins, by_model)) = got.claude {
-                let d = &mut self.claude;
-                let before = d.settings.clone();
-                d.resolved = values.clone();
-                d.origins = origins;
-                d.settings = ClaudeSettings {
-                    model: if d.touched.contains("model") { before.model } else { values.model },
-                    effort: if d.touched.contains("effort") { before.effort } else { values.effort },
-                    perm: if d.touched.contains("perm") { before.perm } else { values.perm },
-                };
-                d.ready_for = Some(draft.clone());
-                self.by_model = by_model;
+    fn refresh_defaults(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account.clone() else { return };
+        let (host, folder, draft) = (self.origin.clone(), self.folder.clone(), self.draft_key());
+        let trust = self.preview_trust().cloned();
+        cx.spawn(async move |this, cx| {
+            let got = resolve(&host, &account, &folder, trust.as_ref()).await;
+            if host.ensure_current().is_ok() {
+                let _ = this.update(cx, |v, cx| {
+                    if v.preview_trust() == trust.as_ref() {
+                        v.resolved(draft, got, cx);
+                    }
+                });
             }
-            if let Some((values, origins)) = got.codex {
-                let d = &mut self.codex;
-                let before = d.settings.clone();
-                d.resolved = values.clone();
-                d.origins = origins;
-                let approval = if d.touched.contains("approval") {
-                    before.approval
-                } else if d.touched.contains("sandbox") && values.approval == "auto-review" {
-                    choice::CODEX_OWN.to_owned()
-                } else {
-                    values.approval
-                };
-                let sandbox = if approval == "auto-review" {
-                    AUTO_REVIEW_SANDBOX.to_owned()
-                } else if d.touched.contains("sandbox") {
-                    before.sandbox
-                } else if d.resolved.approval == "auto-review" {
-                    choice::CODEX_OWN.to_owned()
-                } else {
-                    values.sandbox
-                };
-                d.settings = CodexSettings {
-                    model: if d.touched.contains("model") { before.model } else { values.model },
-                    effort: if d.touched.contains("effort") { before.effort } else { values.effort },
-                    approval,
-                    sandbox,
-                };
-                d.ready_for = Some(draft);
+        })
+        .detach();
+    }
+
+    /// The files' answer for `draft`'s account and folder is in.
+    fn resolved(&mut self, draft: String, got: Said, cx: &mut Context<Self>) {
+        if self.draft_key() == draft {
+            match got {
+                Said::Claude(said) => (self.claude.said, self.claude.ready_for) = (said, Some(draft)),
+                Said::Codex(said) => (self.codex.said, self.codex.ready_for) = (said, Some(draft)),
             }
         }
-        self.settle_claude();
         cx.notify();
     }
 
-    fn claude_list(&self) -> Vec<ClaudeModel> {
-        match &self.claude_models {
-            Some(m) if !m.is_empty() => m.clone(),
-            _ => choice::stock_models(),
+    /// What was picked for `field`: a model, an effort, or one of the CLI's
+    /// modes (`perm`; `approval`, `reviewer`, `sandbox`).
+    pub fn picked_for(&self, field: &str) -> Option<&str> {
+        let (claude, codex) = (&self.claude.picked, &self.codex.picked);
+        let of_claude = self.provider() == Provider::Claude;
+        match field {
+            "model" => if of_claude { &claude.model } else { &codex.model }.as_deref(),
+            "effort" => Some(if of_claude { claude.effort.as_str() } else { codex.effort.as_str() }).filter(|e| !e.is_empty()),
+            "perm" => claude.perm.as_deref(),
+            "approval" => codex.approval.as_deref(),
+            "reviewer" => codex.reviewer.as_deref(),
+            _ => codex.sandbox.as_deref(),
         }
     }
 
-    fn listed_claude(&self) -> Option<ClaudeModel> {
-        self.claude_list().into_iter().find(|m| model_label_of(&m.slug) == self.claude.settings.model)
+    /// What the files say for `field`, where nothing is picked: None for what
+    /// they do not set, and until they have answered for this account and
+    /// folder. An effort is that of the model the chat runs on.
+    pub fn said_for(&self, field: &str) -> Option<Setting> {
+        if !self.settings_ready() {
+            return None;
+        }
+        let (claude, codex) = (&self.claude.said, &self.codex.said);
+        let model = self.picked_for("model");
+        match (self.provider(), field) {
+            (Provider::Claude, "model") => claude.model.clone(),
+            (Provider::Claude, "effort") => claude.effort_on(model).cloned(),
+            (Provider::Claude, _) => claude.permission_mode.clone(),
+            (Provider::Codex, "model") => codex.model.clone(),
+            (Provider::Codex, "effort") => codex.effort_on(model, self.codex_models.as_deref().unwrap_or_default()),
+            (Provider::Codex, "approval") => codex.approval.clone(),
+            (Provider::Codex, "reviewer") => codex.reviewer.clone(),
+            (Provider::Codex, _) => codex.sandbox.clone(),
+        }
     }
 
-    /// Claude Code keeps effort per model: a model picked here starts on the
-    /// level the settings files give it unless one was picked by hand, and no
-    /// chat runs at a level its model lacks.
-    fn settle_claude(&mut self) {
-        let listed = self.listed_claude();
-        let own = listed.as_ref().and_then(|m| self.by_model.get(&m.slug)).cloned();
-        let own_effort = own.as_ref().and_then(|o| effort_from_setting(&o.value));
-        let touched = self.claude.touched.contains("effort");
-        let next = next_effort(listed.as_ref(), &self.claude.settings.effort, own_effort.as_deref(), touched);
-        if let (Some(own), Some(level)) = (&own, &own_effort) {
-            let held = next_effort(listed.as_ref(), level, Some(level), false);
-            self.claude.resolved.effort = held.clone();
-            if held == *level {
-                let said = choice::claude_source(&own.source);
-                self.claude.origins.insert("effort", own.key.as_ref().map_or(said.clone(), |k| format!("{said}, {k}")));
-            } else {
-                self.claude.origins.insert("effort", choice::claude_source("model"));
-            }
-        }
-        self.claude.settings.effort = next;
+    /// What the chat would run with, as `field`'s control shows it. A value
+    /// a file gives under another key is no value of this one.
+    pub fn shown_for(&self, field: &str) -> Option<String> {
+        let of_this_key = |s: &Setting| field == "effort" || s.key.is_none();
+        self.picked_for(field).map(str::to_owned).or_else(|| self.said_for(field).filter(of_this_key).map(|s| s.value))
     }
 
     // ------------------------------------------------------------- choices
@@ -459,6 +421,10 @@ impl NewChat {
         self.refresh(cx);
     }
 
+    fn reconnect_folder(&self) -> Option<String> {
+        if self.folder_picked { Some(self.folder.clone()) } else { self.also.clone() }
+    }
+
     pub fn choose_account(&mut self, account: Account, cx: &mut Context<Self>) {
         self.account_picked = true;
         self.menu = None;
@@ -467,124 +433,33 @@ impl NewChat {
         self.refresh(cx);
     }
 
-    /// The model chosen already, picked again, changes nothing: it is not
-    /// the person's yet.
-    pub fn pick_claude_model(&mut self, label: &str, cx: &mut Context<Self>) {
+    /// `value` for this chat, in the CLI's own word; None goes back to what
+    /// the CLI's files say, and the chat is started with no flag for it.
+    pub fn pick(&mut self, field: &str, value: Option<&str>, cx: &mut Context<Self>) {
         self.menu = None;
-        if self.claude.settings.model == label {
-            cx.notify();
-            return;
-        }
-        self.claude.settings.model = label.to_owned();
-        self.claude.touched.insert("model");
-        self.settle_claude();
-        cx.notify();
-    }
-
-    pub fn pick_codex_model(&mut self, slug: Option<String>, cx: &mut Context<Self>) {
-        self.menu = None;
-        if self.codex.settings.model == slug {
-            cx.notify();
-            return;
-        }
-        self.codex.settings.model = slug.clone();
-        self.codex.touched.insert("model");
-        // The effort follows the model to its own default level, unless a
-        // settings file named one or it was picked by hand.
-        let from_file = self.codex.origins.get("effort").is_some_and(|s| s != &choice::codex_source("codex"));
-        if !from_file && !self.codex.touched.contains("effort") {
-            let own = self.codex_models.iter().flatten().find(|m| Some(&m.slug) == slug.as_ref()).and_then(|m| m.default_effort.clone());
-            if let Some(level) = own {
-                self.codex.settings.effort = level;
+        let own = value.map(str::to_owned);
+        let (claude, codex) = (&mut self.claude.picked, &mut self.codex.picked);
+        let of_claude = self.account.as_ref().is_none_or(|a| a.provider == Provider::Claude);
+        match field {
+            "model" => *if of_claude { &mut claude.model } else { &mut codex.model } = own,
+            "effort" => *if of_claude { &mut claude.effort } else { &mut codex.effort } = own.unwrap_or_default(),
+            "perm" => claude.perm = own,
+            "approval" => codex.approval = own,
+            "reviewer" => codex.reviewer = own,
+            "sandbox" if self.codex_sandbox_unavailable && value.is_some_and(|v| v != choice::FULL_ACCESS) => {}
+            "sandbox" => {
+                codex.network &= value == Some(choice::READ_ONLY);
+                codex.sandbox = own;
             }
+            _ => log::warn!("new chat: no setting {field}"),
         }
         cx.notify();
     }
 
-    pub fn pick_effort(&mut self, effort: &str, cx: &mut Context<Self>) {
-        match self.provider() {
-            Provider::Claude => {
-                self.claude.settings.effort = effort.to_owned();
-                self.claude.touched.insert("effort");
-                self.settle_claude();
-            }
-            Provider::Codex => {
-                self.codex.settings.effort = effort.to_owned();
-                self.codex.touched.insert("effort");
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn pick_perm(&mut self, perm: &str, cx: &mut Context<Self>) {
-        self.claude.settings.perm = perm.to_owned();
-        self.claude.touched.insert("perm");
-        cx.notify();
-    }
-
-    pub fn pick_approval(&mut self, approval: &str, cx: &mut Context<Self>) {
-        let d = &mut self.codex;
-        let was_auto = d.settings.approval == "auto-review";
-        d.settings.approval = approval.to_owned();
-        d.touched.insert("approval");
-        // `--approve-for-me` brings its own sandbox; leaving it gives back
-        // the one it took, so a change of approval alone changes no sandbox.
-        if approval == "auto-review" && !was_auto {
-            self.sandbox_before_auto = Some(d.touched.contains("sandbox").then(|| d.settings.sandbox.clone()));
-            d.settings.sandbox = AUTO_REVIEW_SANDBOX.to_owned();
-            d.touched.insert("sandbox");
-        } else if approval != "auto-review" && was_auto {
-            match self.sandbox_before_auto.take().flatten() {
-                Some(picked) => d.settings.sandbox = picked,
-                None => {
-                    d.settings.sandbox =
-                        if d.resolved.approval == "auto-review" { choice::CODEX_OWN.to_owned() } else { d.resolved.sandbox.clone() };
-                    d.touched.remove("sandbox");
-                }
-            }
-        }
-        cx.notify();
-    }
-
-    pub fn pick_sandbox(&mut self, sandbox: &str, cx: &mut Context<Self>) {
-        if self.codex.settings.approval != "auto-review" {
-            self.codex.settings.sandbox = sandbox.to_owned();
-            self.codex.touched.insert("sandbox");
-            cx.notify();
-        }
-    }
-
-    /// "back to …" under a control: the value the files gave, no longer the
-    /// person's. The modes go back together, as `auto-review` moves both.
-    pub fn revert(&mut self, field: &'static str, cx: &mut Context<Self>) {
-        match self.provider() {
-            Provider::Claude => {
-                let r = self.claude.resolved.clone();
-                let d = &mut self.claude;
-                match field {
-                    "model" => d.settings.model = r.model,
-                    "effort" => d.settings.effort = r.effort,
-                    _ => d.settings.perm = r.perm,
-                }
-                d.touched.remove(field);
-                self.settle_claude();
-            }
-            Provider::Codex => {
-                let r = self.codex.resolved.clone();
-                let d = &mut self.codex;
-                match field {
-                    "model" => d.settings.model = r.model,
-                    "effort" => d.settings.effort = r.effort,
-                    _ => {
-                        d.settings.approval = r.approval;
-                        d.settings.sandbox = r.sandbox;
-                        d.touched.remove("sandbox");
-                        self.sandbox_before_auto = None;
-                    }
-                }
-                d.touched.remove(field);
-            }
-        }
+    /// The network on or off in the `read-only` sandbox picked here.
+    pub fn pick_network(&mut self, on: bool, cx: &mut Context<Self>) {
+        let codex = &mut self.codex.picked;
+        codex.network = on && codex.sandbox.as_deref() == Some(choice::READ_ONLY);
         cx.notify();
     }
 
@@ -623,6 +498,10 @@ impl NewChat {
 
     pub fn tick_trust(&mut self, cx: &mut Context<Self>) {
         self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned(), self.origin.clone()));
+        if self.provider() == Provider::Codex {
+            self.codex.ready_for = None;
+            self.refresh_defaults(cx);
+        }
         cx.notify();
     }
 
@@ -640,11 +519,12 @@ impl NewChat {
             if !self.models.host.attachment_current() || self.creating {
                 return;
             }
-            *self = Self::new(self.models.clone(), self.layer.clone(), self.also.clone(), cx);
+            *self = Self::new(self.models.clone(), self.layer.clone(), self.reconnect_folder(), cx);
         }
         let target = self.origin.clone();
         if target.session_paths().is_guest() {
-            let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), &self.folder, window, cx));
+            let initial = if self.folder.is_empty() { SessionPaths::PROJECTS } else { &self.folder };
+            let browser = cx.new(|cx| crate::guest_folders::Browser::new(self.models.clone(), initial, window, cx));
             let sub = cx.subscribe(&browser, |v, _, picked: &crate::guest_folders::Picked, cx| {
                 v.browser = None;
                 if v.origin.ensure_current().is_ok() {
@@ -676,14 +556,21 @@ impl NewChat {
     pub fn picked(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = self.models.host.session_paths().expand(path);
         let saved = self.models.workspace.update(cx, |w, cx| w.remember_folder(&path, cx));
+        self.also = Some(saved.clone());
         self.choose_folder(&saved, cx);
     }
 
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         let gone = self.models.workspace.update(cx, |w, cx| w.forget_folder(path, cx));
-        if gone && self.models.host.session_paths().same(&self.folder, path) {
-            self.folder.clear();
-            self.refresh(cx);
+        if gone {
+            let paths = self.models.host.session_paths();
+            if self.also.as_deref().is_some_and(|also| paths.same(also, path)) {
+                self.also = None;
+            }
+            if paths.same(&self.folder, path) {
+                self.folder_picked = false;
+                self.choose_folder("", cx);
+            }
         }
         cx.notify();
     }
@@ -746,21 +633,17 @@ impl NewChat {
             && !self.trust_needed()
             && self.check().is_some_and(|c| c.refusal.is_none())
             && self.settings_ready()
+            && !(self.codex_sandbox_unavailable
+                && self.provider() == Provider::Codex
+                && choice::codex_sandbox_blocked(&self.codex.picked, self.codex.said.own_sandbox))
             && !self.creating
             && self.list_wait.is_none()
     }
 
     fn settings(&self) -> Settings {
         match self.provider() {
-            Provider::Claude => Settings::Claude(self.claude.settings.clone()),
-            Provider::Codex => Settings::Codex(self.codex.settings.clone()),
-        }
-    }
-
-    fn uses_default_mode(&self) -> bool {
-        match self.provider() {
-            Provider::Claude => !self.claude.touched.contains("perm"),
-            Provider::Codex => !self.codex.touched.contains("approval") && !self.codex.touched.contains("sandbox"),
+            Provider::Claude => Settings::Claude(self.claude.picked.clone()),
+            Provider::Codex => Settings::Codex(self.codex.picked.clone()),
         }
     }
 
@@ -789,7 +672,6 @@ impl NewChat {
         }
         let Some(account) = self.account.clone() else { return };
         let mut make = Make::new(&self.folder, account, self.settings());
-        make.default_mode = self.uses_default_mode();
         make.worktree = self.worktree_on();
         make.tools = self.tools;
         let host = self.origin.clone();
@@ -810,7 +692,8 @@ impl NewChat {
                     v.creating = false;
                     match made {
                         Ok(_) => {
-                            let _ = layer.update(cx, |l, cx| l.close(window, cx));
+                            let id = cx.entity_id();
+                            let _ = layer.update(cx, |l, cx| l.close_done(id, window, cx));
                         }
                         Err(e) => {
                             crate::diagnostics::report("dialog-action-failed", "create-chat", 1);
@@ -829,30 +712,35 @@ impl NewChat {
     }
 }
 
-/// The files' answer for an account in a folder, and the account's models.
-async fn resolve(host: &Attachment, account: &Account, folder: &str) -> Resolved {
-    let args = json!({ "accountPath": account.path, "folder": folder });
+/// The files' answer for an account in a folder.
+async fn resolve(host: &Attachment, account: &Account, folder: &str, trust: Option<&ProjectTrust>) -> Said {
+    let mut args = json!({ "accountPath": account.path, "folder": folder });
+    // No answer is not nothing set: the dialog says that it does not know.
+    let unread = |why: String| {
+        log::warn!("new chat: the settings of {} did not read: {why}", account.name);
+        Some("the account's settings".to_owned())
+    };
     match account.provider {
-        Provider::Claude => {
-            let dto = ask::<ClaudeDefaults>(host, cmd::CLAUDE_DEFAULTS, args).await.ok();
-            let (values, origins) = choice::claude_settings(dto.as_ref(), &[]);
-            let by_model = dto.map(|d| d.effort_by_model).unwrap_or_default();
-            Resolved { claude: Some((values, origins, by_model)), codex: None }
-        }
+        Provider::Claude => Said::Claude(
+            ask(host, cmd::CLAUDE_DEFAULTS, args).await.unwrap_or_else(|e| ClaudeDefaults { unread: unread(e), ..Default::default() }),
+        ),
         Provider::Codex => {
-            let dto = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, args).await.ok();
-            let (values, origins) = choice::codex_settings(dto.as_ref());
-            Resolved { claude: None, codex: Some((values, origins)) }
+            if let Some(trust) = trust {
+                args["trustFolder"] = json!(trust);
+            }
+            Said::Codex(
+                ask(host, cmd::CODEX_DEFAULTS, args).await.unwrap_or_else(|e| CodexDefaults { unread: unread(e), ..Default::default() }),
+            )
         }
     }
 }
 
 /// The account's models: asked of the CLI where its catalog does not say,
-/// which takes seconds, so the dialog is usable on the four aliases meanwhile.
+/// which takes seconds, so the dialog is usable without them meanwhile.
 async fn fetch_models(host: &Attachment, account: &Account) -> (Option<Vec<ClaudeModel>>, Option<Vec<CodexModel>>) {
     match account.provider {
         Provider::Claude => {
-            let m = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": true })).await;
+            let m = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path })).await;
             (Some(m.unwrap_or_default()), None)
         }
         Provider::Codex => {
@@ -875,18 +763,27 @@ impl Render for NewChat {
         let mut body = div().flex().flex_col().gap(u(8.)).p(u(8.)).children(self.targets(&p, tips, cx));
         let ready = self.stage == Stage::Ready && self.connected(cx);
         if ready {
-            body = body.child(ui::note(
-                &p,
-                match provider {
-                    Provider::Claude => "Opens on this account's Claude Code settings; anything changed here applies to this chat only",
-                    Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
-                },
-            ));
+            if self.browser.is_none() {
+                body = body.child(ui::note(
+                    &p,
+                    match provider {
+                        Provider::Codex if self.codex_sandbox_unavailable => {
+                            "Docker blocks Codex sandboxes here. Only danger-full-access can run."
+                        }
+                        Provider::Claude => {
+                            "Shows what Claude Code's settings say here. Luna passes only what you pick, for this chat alone"
+                        }
+                        Provider::Codex => "Shows what Codex's config.toml says here. Luna passes only what you pick, for this chat alone",
+                    },
+                ));
+            }
             body = body.child(self.folders(&p, ui::tips_on(window), cx)).child(self.account_row(&p, cx));
-            body = match provider {
-                Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
-                Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
-            };
+            if !self.folder.is_empty() {
+                body = match provider {
+                    Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
+                    Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
+                };
+            }
         } else {
             body = body.child(self.progress(&p, cx));
         }
@@ -895,8 +792,12 @@ impl Render for NewChat {
             .flex()
             .flex_none()
             .justify_end()
+            .items_center()
             .gap(u(6.))
             .p(u(8.))
+            .when(ready && self.folder.is_empty(), |d| {
+                d.child(div().flex_1().child(ui::note(&p, "Choose a folder")).selector(|| "newchat-choose-folder".into()))
+            })
             .child(ui::button("newchat-cancel", &p, "Cancel", !self.creating, close.clone()))
             .child(ui::primary(
                 "newchat-create",
@@ -919,23 +820,24 @@ impl Render for NewChat {
 
 impl NewChat {
     fn folders(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let offered = self.models.workspace.read(cx).offered_folders(self.also.as_deref());
+        let selected = (!self.folder.is_empty()).then_some(self.folder.as_str());
+        let mut offered = self.models.workspace.read(cx).offered_folders(selected, self.also.as_deref()).peekable();
         let paths = self.models.host.session_paths();
         let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
-        if offered.is_empty() {
+        if offered.peek().is_none() {
             list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
         }
-        for (i, path) in offered.into_iter().enumerate() {
-            let on = paths.same(&path, &self.folder);
-            let (parent, leaf) = tail2(paths, &path);
+        for (i, path) in offered.enumerate() {
+            let on = paths.same(path, &self.folder);
+            let (parent, leaf) = tail2(paths, path);
             let label = if paths.is_guest() {
-                paths.display(&path).into_owned()
+                paths.display(path).into_owned()
             } else if parent.is_empty() {
                 leaf
             } else {
                 format!("{parent} / {leaf}")
             };
-            let (pick, forget) = (path.clone(), path.clone());
+            let (pick, forget) = (path.to_owned(), path.to_owned());
             let id = format!("newchat-folder-{i}");
             let sel = id.clone();
             let x_id = format!("{id}-x");
@@ -946,9 +848,12 @@ impl NewChat {
                 ui::list::row(p, on)
                     .id(SharedString::from(id))
                     .selector(move || sel.clone())
-                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(&path).into_owned().into()])
+                    .tip(tips, p, vec![paths.full_display(path).into_owned().into()])
                     .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |v, cx| v.choose_folder(&pick, cx));
+                        let _ = this.update(cx, |v, cx| {
+                            v.folder_picked = true;
+                            v.choose_folder(&pick, cx);
+                        });
                     })
                     .child(div().flex_1().min_w_0().truncate().when(paths.is_guest(), |d| d.text_ellipsis_start()).child(label))
                     .child(
@@ -966,31 +871,20 @@ impl NewChat {
                     ),
             );
         }
+        let browse = div().flex().items_center().child(ui::button(
+            "newchat-browse",
+            p,
+            if self.browser.is_some() { "Close browser" } else { "Browse..." },
+            true,
+            self.act(cx, Self::pick_folder),
+        ));
         let mut section = div()
             .flex()
             .flex_col()
             .gap(u(4.))
             .child(div().font_weight(gpui::FontWeight::BOLD).child("Folder"))
             .child(ui::scroll("newchat-folders", p, list))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .child(ui::button(
-                        "newchat-browse",
-                        p,
-                        if self.browser.is_some() { "Close browser" } else { "Browse..." },
-                        true,
-                        self.act(cx, Self::pick_folder),
-                    ))
-                    .child(
-                        ui::target_path(p, paths, if self.folder.is_empty() { "no folder chosen" } else { &self.folder })
-                            .flex_1()
-                            .id("newchat-selected-folder")
-                            .tip(tips && paths.is_guest(), p, vec![paths.full_display(&self.folder).into_owned().into()]),
-                    ),
-            )
+            .child(browse)
             .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
         if let (Some(account), false, Some(false)) = (&self.account, self.folder.is_empty(), self.trusted())
             && (account.provider == Provider::Claude || self.trust_project().is_some())
@@ -1082,6 +976,13 @@ impl NewChat {
             })
             .collect();
         let account = self.dropdown(p, cx, "account", face, items, u(220.), true);
+        let row = div()
+            .flex()
+            .gap(u(16.))
+            .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Account")).child(account));
+        if self.folder.is_empty() {
+            return row;
+        }
         let mut isolation = div().flex().flex_col().gap(u(2.));
         if self.worktree_shown() {
             isolation = isolation.child(ui::check(
@@ -1107,14 +1008,8 @@ impl NewChat {
                 cx.notify();
             }),
         ));
-        let row = div()
-            .flex()
-            .gap(u(16.))
-            .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Account")).child(account))
+        let row = row
             .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Isolation")).child(isolation));
-        if self.folder.is_empty() {
-            return row;
-        }
         // Where the boxes stand against the folder's start, and the ways
         // back and forward.
         let kept = self.kept_here(cx);
@@ -1169,240 +1064,218 @@ impl NewChat {
         .render(p)
     }
 
-    fn origin(&self, p: &Palette, cx: &Context<Self>, field: &'static str) -> Option<Div> {
-        let (origins, changed) = match self.provider() {
-            Provider::Claude => {
-                let (s, r) = (&self.claude.settings, &self.claude.resolved);
-                (
-                    &self.claude.origins,
-                    match field {
-                        "model" => s.model != r.model,
-                        "effort" => s.effort != r.effort,
-                        _ => !self.uses_default_mode(),
-                    },
-                )
-            }
-            Provider::Codex => {
-                let (s, r) = (&self.codex.settings, &self.codex.resolved);
-                (
-                    &self.codex.origins,
-                    match field {
-                        "model" => s.model != r.model,
-                        "effort" => s.effort != r.effort,
-                        // One line under both modes.
-                        _ => !self.uses_default_mode(),
-                    },
-                )
-            }
-        };
-        if changed {
-            let back = format!("back to {}", self.describe_resolved(field));
+    /// The line under a control: that its value is this chat's alone, with the
+    /// way back, or where it comes from. `offered`: whether the control shows
+    /// the files' value itself.
+    fn origin(&self, p: &Palette, cx: &Context<Self>, field: &'static str, offered: bool) -> Div {
+        let said = self.said_for(field);
+        if self.picked_for(field).is_some() {
+            let back = format!("back to {}", said.map_or_else(|| self.unset().to_owned(), |s| s.value));
             let id = format!("newchat-back-{field}");
-            return Some(div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link(
+            return div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link(
                 &id,
                 p,
                 back,
-                self.act(cx, move |v, _, cx| v.revert(field, cx)),
-            )));
+                self.act(cx, move |v, _, cx| v.pick(field, None, cx)),
+            ));
         }
-        let said = match origins.get(field) {
-            Some(src) => format!("from {src}"),
-            None => "nothing in settings says: Luna's own default".to_owned(),
-        };
-        Some(ui::note(p, said).text_size(u(11.)))
-    }
-
-    /// What a field goes back to, as its control shows it.
-    fn describe_resolved(&self, field: &str) -> String {
-        match self.provider() {
-            Provider::Claude => {
-                let r = &self.claude.resolved;
-                match field {
-                    "model" => r.model.clone(),
-                    "effort" if r.effort.is_empty() => "no effort".to_owned(),
-                    "effort" => r.effort.clone(),
-                    _ if r.perm.is_empty() => choice::CLAUDE_OWN_LABEL.to_owned(),
-                    _ => r.perm.clone(),
-                }
-            }
-            Provider::Codex => {
-                let r = &self.codex.resolved;
-                match field {
-                    "model" => match &r.model {
-                        Some(slug) => {
-                            self.codex_models.iter().flatten().find(|m| &m.slug == slug).map_or(slug.clone(), |m| m.display_name.clone())
-                        }
-                        None => "Codex's default model".to_owned(),
-                    },
-                    "effort" => r.effort.clone(),
-                    _ => format!("{} / {}", codex_mode_label(&r.approval), codex_mode_label(&r.sandbox)),
-                }
-            }
-        }
-    }
-
-    /// A model drop-down's lines (choice.rs `claude_model_entries`,
-    /// `codex_model_entries`), each picking its value.
-    fn model_items(&self, cx: &Context<Self>, entries: &[ModelEntry], chosen: impl Fn(&str) -> bool) -> Vec<DropItem> {
         let provider = self.provider();
-        entries
-            .iter()
-            .map(|e| {
-                let value = e.value.clone();
-                DropItem {
-                    label: e.label.clone().into(),
-                    chosen: chosen(&e.value),
-                    enabled: true,
-                    group: e.group.map(SharedString::from),
-                    pick: self.act(cx, move |v, _, cx| match provider {
-                        Provider::Claude => v.pick_claude_model(&value, cx),
-                        Provider::Codex => v.pick_codex_model(Some(value.clone()), cx),
-                    }),
-                }
-            })
-            .collect()
+        let line = match said {
+            Some(s) => choice::said_line(provider, &s, offered),
+            None if !self.settings_ready() => "reading the settings...".to_owned(),
+            None if self.unread_file().is_some() => format!("{NOT_KNOWN}: {} goes by its files", provider_label(provider)),
+            None => format!("{NOT_SET}: {} picks", provider_label(provider)),
+        };
+        ui::note(p, line).text_size(u(11.))
     }
 
-    /// The model drop-down's lines for the account's CLI, the files' model
-    /// marked as the default once they have answered for this account and
-    /// folder: until then `resolved` may still be another account's.
+    /// The model drop-down's lines for the account's CLI.
     pub fn model_entries(&self) -> Vec<ModelEntry> {
-        let ready = self.settings_ready();
+        let (picked, said, unset) = (self.picked_for("model"), self.said_for("model"), self.unset());
         match self.provider() {
             Provider::Claude => {
-                let resolved = ready.then_some(self.claude.resolved.model.as_str());
-                choice::claude_model_entries(&self.claude_list(), &self.claude.settings.model, resolved)
+                choice::claude_model_entries(self.claude_models.as_deref().unwrap_or_default(), picked, said.as_ref(), unset)
             }
-            Provider::Codex => choice::codex_model_entries(
-                self.codex_models.as_deref().unwrap_or_default(),
-                self.codex.settings.model.as_deref(),
-                self.codex.resolved.model.as_deref().filter(|_| ready),
-            ),
+            Provider::Codex => choice::codex_model_entries(self.codex_models.as_deref().unwrap_or_default(), picked, said.as_ref(), unset),
         }
     }
 
     /// The hint each of the chosen model's levels carries, as the CLI's model
     /// list gives it: none for a model the list does not know.
     pub fn effort_hints(&self) -> HashMap<String, String> {
+        let Some(model) = self.shown_for("model") else { return HashMap::new() };
         match self.provider() {
-            Provider::Claude => self.listed_claude().map(|m| m.effort_hints).unwrap_or_default(),
-            Provider::Codex => {
-                let model = self.codex.settings.model.as_ref();
-                self.codex_models.iter().flatten().find(|m| Some(&m.slug) == model).map(|m| m.effort_hints.clone()).unwrap_or_default()
-            }
+            Provider::Claude => self.claude_models.iter().flatten().find(|m| m.is(&model)).map(|m| m.effort_hints.clone()),
+            Provider::Codex => self.codex_models.iter().flatten().find(|m| m.slug == model).map(|m| m.effort_hints.clone()),
         }
+        .unwrap_or_default()
     }
 
-    fn claude_fields(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let s = &self.claude.settings;
-        let listed = self.listed_claude();
+    /// The model drop-down, and under it why it has no models to pick.
+    fn model_field(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let entries = self.model_entries();
-        let face = entries.iter().find(|e| e.value == s.model).map_or_else(|| s.model.clone(), |e| e.label.clone());
-        let items = self.model_items(cx, &entries, |v| v == s.model);
-        let model = self.dropdown(p, cx, "model", face, items, u(260.), true);
-        let mut efforts = choice::efforts_for(listed.as_ref());
-        if !efforts.is_empty() && !s.effort.is_empty() && !efforts.contains(&s.effort) {
-            efforts.push(s.effort.clone());
-        }
-        let effort: AnyElement = if efforts.is_empty() {
-            ui::note(p, format!("{} takes no effort level.", listed.as_ref().map_or(s.model.as_str(), |m| m.display_name.as_str())))
-                .into_any_element()
-        } else {
-            self.efforts(p, tips, cx, &efforts, &s.effort)
+        let picked = self.picked_for("model");
+        let face = entries.iter().find(|e| e.value.as_deref() == picked).map(|e| e.label.clone()).unwrap_or_default();
+        let items = entries
+            .iter()
+            .map(|e| {
+                let value = e.value.clone();
+                DropItem {
+                    label: e.label.clone().into(),
+                    chosen: e.value.as_deref() == picked,
+                    enabled: true,
+                    group: e.group.map(SharedString::from),
+                    pick: self.act(cx, move |v, _, cx| v.pick("model", value.as_deref(), cx)),
+                }
+            })
+            .collect();
+        let (cli, listed) = match self.provider() {
+            Provider::Claude => ("Claude Code", self.claude_models.as_ref().map(Vec::is_empty)),
+            Provider::Codex => ("Codex", self.codex_models.as_ref().map(Vec::is_empty)),
         };
-        let mut perms = div().flex().flex_col().gap(u(3.));
-        for (perm, hint) in PERMS {
-            perms = perms.child(
+        let missing = match listed {
+            None => Some(format!("Asking {cli} for its models...")),
+            Some(true) => Some(format!("{cli} gave no model list.")),
+            Some(false) => None,
+        };
+        let control = div()
+            .flex()
+            .flex_col()
+            .gap(u(3.))
+            .child(self.dropdown(p, cx, "model", face, items, u(260.), true))
+            .children(missing.map(|why| ui::note(p, why)));
+        self.field("Model", control.into_any_element(), Some(self.origin(p, cx, "model", true)))
+    }
+
+    fn effort_field(&self, p: &Palette, tips: bool, cx: &Context<Self>, label: &'static str, mut levels: Vec<String>) -> Div {
+        let shown = self.shown_for("effort").unwrap_or_default();
+        // One picked on another model stays, on one that takes none too: it is
+        // what goes, and what can be put back.
+        if !shown.is_empty() && !levels.contains(&shown) {
+            levels.push(shown.clone());
+        }
+        if levels.is_empty() {
+            let model = self.shown_for("model").unwrap_or_default();
+            let name = self.claude_models.iter().flatten().find(|m| m.is(&model)).map_or(model.clone(), |m| m.display_name.clone());
+            return self.field(label, ui::note(p, format!("{name} takes no effort level.")).into_any_element(), None);
+        }
+        self.field(label, self.efforts(p, tips, cx, &levels, &shown), Some(self.origin(p, cx, "effort", true)))
+    }
+
+    /// A mode, under the CLI's own key: its values one to a line, each with
+    /// what it means. `enabled` leaves out what cannot run here.
+    fn mode_field(
+        &self,
+        p: &Palette,
+        cx: &Context<Self>,
+        field: &'static str,
+        key: &'static str,
+        values: Values,
+        enabled: impl Fn(&str) -> bool,
+    ) -> Div {
+        let shown = self.shown_for(field);
+        let mut rows = div().flex().flex_col().gap(u(3.));
+        for &(value, hint) in values {
+            rows = rows.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(u(8.))
                     .child(ui::radio(
-                        &format!("newchat-perm-{perm}"),
+                        &format!("newchat-{field}-{value}"),
                         p,
-                        perm,
-                        s.perm == perm,
-                        true,
-                        self.act(cx, move |v, _, cx| v.pick_perm(perm, cx)),
+                        value,
+                        shown.as_deref() == Some(value),
+                        enabled(value),
+                        self.act(cx, move |v, _, cx| v.pick(field, Some(value), cx)),
                     ))
                     .child(ui::note(p, hint)),
             );
         }
+        let offered = shown.is_some_and(|shown| values.iter().any(|(v, _)| *v == shown));
+        self.field(key, rows.into_any_element(), Some(self.origin(p, cx, field, offered)))
+    }
+
+    /// A settings file of the account's CLI that did not read.
+    fn unread_file(&self) -> Option<&String> {
+        match self.provider() {
+            Provider::Claude => self.claude.said.unread.as_ref(),
+            Provider::Codex => self.codex.said.unread.as_ref(),
+        }
+        .filter(|_| self.settings_ready())
+    }
+
+    /// What a setting that is on no file Luna read is called.
+    fn unset(&self) -> &'static str {
+        if self.unread_file().is_some() { NOT_KNOWN } else { NOT_SET }
+    }
+
+    /// That a file did not read, so that what it sets is not on the page.
+    fn unread(&self, p: &Palette) -> Option<gpui::Stateful<Div>> {
+        let cli = provider_label(self.provider());
+        let file = self.unread_file()?;
+        let file = self.models.host.session_paths().display_message(file).into_owned();
+        let why = format!("Luna cannot read {file}, so what it sets is not shown. {cli} goes by it for all you do not pick here.");
+        Some(ui::alert(p, Tone::Trouble, why).id("newchat-unread").selector(|| "newchat-unread".into()))
+    }
+
+    fn claude_fields(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
+        let efforts = choice::efforts_for(self.shown_for("model").as_deref(), self.claude_models.as_deref().unwrap_or_default());
         div()
             .flex()
             .flex_col()
             .gap(u(8.))
-            .child(self.field(p, cx, "Model", model.into_any_element(), "model"))
-            .child(self.field(p, cx, "Effort", effort, if efforts.is_empty() { "" } else { "effort" }))
-            .child(self.field(p, cx, "Permission mode", perms.into_any_element(), "perm"))
+            .children(self.unread(p))
+            .child(self.model_field(p, cx))
+            .child(self.effort_field(p, tips, cx, "Effort", efforts))
+            .child(self.mode_field(p, cx, "perm", "permissions.defaultMode", CLAUDE_MODES, |_| true))
     }
 
     fn codex_fields(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let s = &self.codex.settings;
-        let list = self.codex_models.clone().unwrap_or_default();
-        let listed = list.iter().find(|m| Some(&m.slug) == s.model.as_ref());
-        let entries = self.model_entries();
-        let items = self.model_items(cx, &entries, |v| Some(v) == s.model.as_deref());
-        let model: AnyElement = if items.is_empty() {
-            ui::note(
-                p,
-                if self.codex_models.is_none() {
-                    "Asking Codex for its models..."
-                } else {
-                    "Codex gave no model list: the chat runs on its default model."
-                },
-            )
-            .into_any_element()
-        } else {
-            let face = entries
-                .iter()
-                .find(|e| Some(e.value.as_str()) == s.model.as_deref())
-                .map_or_else(|| list[0].display_name.clone(), |e| e.label.clone());
-            self.dropdown(p, cx, "model", face, items, u(260.), true).into_any_element()
-        };
-        let mut efforts: Vec<String> = match listed {
+        let model = self.shown_for("model");
+        let listed = self.codex_models.iter().flatten().find(|m| Some(&m.slug) == model.as_ref());
+        let efforts: Vec<String> = match listed {
             Some(m) if !m.efforts.is_empty() => m.efforts.clone(),
             _ => CODEX_EFFORTS.iter().map(|e| (*e).to_owned()).collect(),
         };
-        if !efforts.contains(&s.effort) {
-            efforts.push(s.effort.clone());
-        }
-        let auto = s.approval == "auto-review";
-        let mut approvals = div().flex().flex_col().gap(u(3.));
-        for a in CODEX_APPROVALS {
-            approvals = approvals.child(ui::radio(
-                &format!("newchat-approval-{a}"),
+        let unavailable = self.codex_sandbox_unavailable;
+        let picked = &self.codex.picked;
+        let network = (picked.sandbox.as_deref() == Some(choice::READ_ONLY)).then(|| {
+            let on = picked.network;
+            let flip = self.act(cx, move |v, _, cx| v.pick_network(!on, cx));
+            div()
+                .flex()
+                .items_center()
+                .gap(u(8.))
+                .child(ui::check("newchat-network", p, "network.enabled", on, true, flip))
+                .child(ui::note(p, "commands reach the network"))
+        });
+        // What Codex's own files come to in an environment that cannot run
+        // its sandbox: it decides whether the chat can be made at all.
+        let own = (unavailable && picked.sandbox.is_none() && self.settings_ready()).then(|| {
+            ui::note(
                 p,
-                codex_mode_label(a),
-                s.approval == a,
-                true,
-                self.act(cx, move |v, _, cx| v.pick_approval(a, cx)),
-            ));
-        }
-        let mut sandboxes = div().flex().flex_col().gap(u(3.));
-        for sb in CODEX_SANDBOXES {
-            sandboxes = sandboxes.child(ui::radio(
-                &format!("newchat-sandbox-{sb}"),
-                p,
-                codex_mode_label(sb),
-                s.sandbox == sb,
-                !auto,
-                self.act(cx, move |v, _, cx| v.pick_sandbox(sb, cx)),
-            ));
-        }
-        let modes = div()
-            .flex()
-            .flex_col()
-            .gap(u(4.))
-            .child(div().flex().gap(u(24.)).child(approvals).child(sandboxes))
-            .child(ui::note(p, choice::codex_mode_hint(&s.approval, &s.sandbox)));
+                match self.codex.said.own_sandbox {
+                    CodexOwnSandbox::FullAccess => "Codex's config.toml gives full access here.",
+                    CodexOwnSandbox::Sandboxed => "Codex would run in its sandbox here, which Docker blocks.",
+                    CodexOwnSandbox::Unknown => "Luna cannot tell whether Codex would run in its sandbox here.",
+                },
+            )
+        });
         div()
             .flex()
             .flex_col()
             .gap(u(8.))
-            .child(self.field(p, cx, "Model", model, "model"))
-            .child(self.field(p, cx, "Reasoning effort", self.efforts(p, tips, cx, &efforts, &s.effort), "effort"))
-            .child(self.field(p, cx, "Approval & sandbox", modes.into_any_element(), "approval"))
+            .children(self.unread(p))
+            .child(self.model_field(p, cx))
+            .child(self.effort_field(p, tips, cx, "Reasoning effort", efforts))
+            .child(self.mode_field(p, cx, "approval", "approval_policy", CODEX_APPROVALS, |_| true))
+            .child(self.mode_field(p, cx, "reviewer", "approvals_reviewer", CODEX_REVIEWERS, |_| true))
+            .child(
+                self.mode_field(p, cx, "sandbox", "sandbox_mode", CODEX_SANDBOXES, |v| !unavailable || v == choice::FULL_ACCESS)
+                    .children(network)
+                    .children(own),
+            )
     }
 
     /// The levels side by side, each with its hint as a tooltip.
@@ -1416,7 +1289,7 @@ impl NewChat {
                 .map(|e| {
                     let level = e.clone();
                     let hint = hints.remove(e).map(SharedString::from);
-                    (SharedString::from(e.clone()), e == current, self.act(cx, move |v, _, cx| v.pick_effort(&level, cx)), hint)
+                    (SharedString::from(e.clone()), e == current, self.act(cx, move |v, _, cx| v.pick("effort", Some(&level), cx)), hint)
                 })
                 .collect(),
             true,
@@ -1425,14 +1298,8 @@ impl NewChat {
         .into_any_element()
     }
 
-    fn field(&self, p: &Palette, cx: &Context<Self>, label: &'static str, control: AnyElement, origin: &'static str) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(3.))
-            .child(div().font_weight(gpui::FontWeight::BOLD).child(label))
-            .child(control)
-            .children(if origin.is_empty() { None } else { self.origin(p, cx, origin) })
+    fn field(&self, label: &'static str, control: AnyElement, origin: Option<Div>) -> Div {
+        div().flex().flex_col().gap(u(3.)).child(div().font_weight(gpui::FontWeight::BOLD).child(label)).child(control).children(origin)
     }
 }
 

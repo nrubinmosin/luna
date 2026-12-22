@@ -26,8 +26,28 @@ pub struct Spec {
     /// `codex app-server`: `never`, which `codex exec` always ran with.
     #[serde(default = "approval_before")]
     pub approval: Option<String>,
-    /// Codex: auto-review, a reviewer model answering what it would ask.
-    pub auto_review: bool,
+    /// Codex: who answers what it asks, `user` or `auto_review`: as its parent
+    /// named, or `user` with Luna's default for a helper; None: its config's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(flatten)]
+    pub(crate) old_reviewer: OldReviewer,
+    /// Whether it may run unrestricted (agents/authority.rs): settled at its
+    /// spawn, asked again as each turn starts (`hold_to_parent`). A turn its
+    /// CLI says runs so without it is ended. None in a `helpers.json` from
+    /// before the rule: left as it was spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrestricted: Option<bool>,
+    /// The parent under which the operator let it run unrestricted: their yes
+    /// goes no further than that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_under: Option<String>,
+    /// What it was let run unrestricted as, put by while its turns run held
+    /// because Luna cannot tell yet whether it still may
+    /// (`authority::hold_to_parent`). Saved: the core that can tell may be
+    /// the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kept: Option<Box<KeptMode>>,
     pub tools: bool,
     /// Claude: without the edit tools. Codex's sandbox says it there.
     #[serde(default)]
@@ -57,6 +77,78 @@ pub struct Spec {
     /// started later issues its own.
     #[serde(skip)]
     pub token: Option<String>,
+}
+
+impl Spec {
+    pub(crate) fn check_environment_sandbox(&self, cwd: &str, resume: Option<&str>, history_pending: bool) -> Result<(), String> {
+        if self.provider != Provider::Codex {
+            return Ok(());
+        }
+        let sandbox = if self.own_mode && !crate::codex::launch::takes_profile(&self.mode, cfg!(windows)) {
+            crate::codex::defaults::OWN
+        } else {
+            &self.mode
+        };
+        use crate::codex::environment::{needs_preflight, own_sandbox, require};
+        require(sandbox, needs_preflight(), || {
+            let key = crate::codex::trust::override_key(&self.folder);
+            own_sandbox(&self.account_path, cwd, Some(&key), resume, history_pending)
+        })
+    }
+}
+
+/// How a `helpers.json` from before `Spec::reviewer` says it, carried over as
+/// it is read (`Spec::carry_reviewer`). `autoReview` is written on, always
+/// false: a core from then reads no helper without it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct OldReviewer {
+    /// Codex's `--approve-for-me`: the reviewer `auto_review` with the approval
+    /// `on-request`, in `workspace-write`.
+    auto_review: bool,
+    /// The reviewer `user`.
+    #[serde(skip_serializing)]
+    asks_person: bool,
+}
+
+impl OldReviewer {
+    fn carry(&mut self, mode: &mut String, own_mode: &mut bool, approval: &mut Option<String>, reviewer: &mut Option<String>) {
+        let old = std::mem::take(self);
+        if old.auto_review {
+            (*mode, *own_mode) = ("workspace-write".into(), false);
+            (*approval, *reviewer) = (Some("on-request".into()), Some("auto_review".into()));
+        } else if old.asks_person {
+            reviewer.get_or_insert_with(|| crate::codex::defaults::HELPER_REVIEWER.into());
+        }
+    }
+}
+
+impl Spec {
+    /// A helper of a core from before `reviewer`, with what it ran with in the
+    /// fields of now.
+    pub(super) fn carry_reviewer(&mut self) {
+        self.old_reviewer.carry(&mut self.mode, &mut self.own_mode, &mut self.approval, &mut self.reviewer);
+        if let Some(kept) = &mut self.kept {
+            kept.old_reviewer.carry(&mut kept.mode, &mut kept.own_mode, &mut kept.approval, &mut kept.reviewer);
+            crate::codex::defaults::carry_mode_settings(&mut kept.settings);
+        }
+    }
+}
+
+/// A helper's mode as it was spawned with (`Spec::kept`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptMode {
+    pub(super) mode: String,
+    pub(super) own_mode: bool,
+    pub(super) approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reviewer: Option<String>,
+    #[serde(flatten)]
+    pub(super) old_reviewer: OldReviewer,
+    pub(super) operator_under: Option<String>,
+    /// The registry's words for it (`Known::settings`).
+    pub(super) settings: Value,
 }
 
 fn approval_before() -> Option<String> {
@@ -170,6 +262,10 @@ pub(super) struct Observed {
     /// The typed approval policy Codex reported for this helper's thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) codex_approval: Option<Value>,
+    /// Whether its CLI last said that it runs unrestricted (events.rs
+    /// `runs_in`); None before it said anything Luna could read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ran_unrestricted: Option<bool>,
     /// When its last turn ended: the last it did, for a core started since.
     pub(super) turn_ended_ms: u64,
     /// When it last printed anything.
@@ -378,6 +474,11 @@ pub(super) struct Run {
     /// Which claim this is, of all this core has made: a batch reserved on it
     /// (`Reservation`) tells the claim it holds from one made after it.
     pub(super) claim: u64,
+    /// Whether this process may allow on its own word what a helper of its
+    /// asks: false until its CLI has said it runs unrestricted (events.rs
+    /// `runs_in`), and for good once the process is gone. None where nothing
+    /// may give it that.
+    pub(super) standing: Option<crate::agents::Standing>,
 }
 
 /// A tool call of a Claude Code turn's main thread under way (`Run::open_tools`).
@@ -448,6 +549,7 @@ impl Run {
             listening_since: None,
             watched: Vec::new(),
             claim,
+            standing: None,
         }
     }
 }
@@ -545,6 +647,9 @@ pub(super) struct Held {
     pub(super) ask: Ask,
     /// The tool input as the CLI sent it, returned with the answer.
     pub(super) input: Value,
+    /// What a yes covers (ask.rs `covered`), where `input` is not that: a
+    /// Codex server's request, by its method's arguments. Null: `input` is.
+    pub(super) covers: Value,
     /// The call's id, by which its stream-json message says who made it.
     pub(super) tool_use_id: Option<String>,
     pub(super) answer: Option<Value>,

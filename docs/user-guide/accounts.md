@@ -182,8 +182,8 @@ pass: Claude Code's copy-on-select (below).
   `-c tui.terminal_title=["thread-id"]` so Luna can pick up the thread ID.
   When the local listener and curl 8.3 or later are available, Luna passes `-c hooks.<event>`
   for its status hooks and `-c hooks.state` to trust those hooks for that run.
-- **Codex on Windows:** chats and helpers in `read-only`, `read-only-net`,
-  `workspace-write`, or Codex's own mode get `-c windows.sandbox="unelevated"`
+- **Codex on Windows:** chats and helpers in `read-only` or
+  `workspace-write`, or with no sandbox picked, get `-c windows.sandbox="unelevated"`
   when their account config leaves `windows.sandbox` unset.
 - **Helpers:** Codex's app-server gets the update-check override as well.
   Claude Code helpers have no fullscreen UI. Luna strips any inherited
@@ -214,12 +214,84 @@ cannot be read, **Copy draft** recovers the draft text and saving requires
 a readable disk revision. Renaming or deleting that account or changing
 the accounts folder clears the draft.
 A child account shows a warning that the next
-settings sync can overwrite its edits. Codex sync leaves an invalid child
+settings sync can overwrite its edits, also while it is still the same as its
+parent. Codex sync leaves an invalid child
 config in place. Claude Code sync can replace an invalid child config.
 Close any Luna session using the account before saving. For a linked
 settings file, edit the file where the link points. The built-in editor
 requires a local accounts volume on Windows and macOS. On Linux it
 refuses known network and virtual filesystem types.
+
+## See and change an account's hooks
+
+**Hooks** on an account's card lists the hooks the account itself has: each
+with its event, matcher, command and timeout, under the CLI's own names.
+Characters you could not see otherwise, such as a zero-width space, are shown
+by their code. Claude Code keeps them in `settings.json`. Codex reads both `config.toml` and
+the `hooks.json` beside it, so the list says which file each hook is in.
+Hooks of a project or a plugin, and those Luna gives a session for its
+status, are not in these files and are not listed.
+
+**Add hook...** and **Edit...** open a form for a command hook. **Remove...**
+asks first. Each writes that one hook and leaves the rest of the file as it
+is: the order of keys, comments, line endings and anything Luna does not know.
+A comment goes only with the hook that it is in. Where a change to
+`config.toml` cannot keep another one, Luna makes no change and points you to
+**Edit settings**.
+
+- A matcher belongs to a group of hooks. Changing it for one hook of several
+  moves that hook to a group of its own. Changing the event also moves the
+  hook, to the end of that event's list.
+- Other types of hook, and commands of more than one line, are listed with
+  their fields and can be removed. Change them in **Edit settings**, or for
+  `hooks.json` in another editor.
+- A Codex hook on Windows runs its `commandWindows` where it has one. On
+  Windows the list and the form then have that field, under that name, and
+  show `command` as one more field that is kept. Elsewhere it is the other way
+  round.
+- A new Codex hook goes to `hooks.json` when only that file has hooks, and
+  otherwise to `config.toml`.
+
+**Script missing** marks a command that names a script by its full path when
+no file is there. Luna looks only at a path it can read from the command
+without a shell, on the computer or in the environment the account is in. It
+gives no verdict on anything else: a variable, a relative path, a path with
+an escape or a doubled quote in it, a network share, or a drive that does not
+answer within a second. On Windows it also gives none on a mapped network
+drive, a removable drive or a path behind a link. No mark therefore does not
+mean that the script exists. Luna never runs the command.
+
+Codex runs a hook only after you approve it there, with `/hooks`. The list
+says **Needs review in Codex** for one that is new or was changed since, and
+**Turned off in Codex** for one you turned off. Where Luna cannot work out
+Codex's answer it says nothing. Luna does not approve hooks here.
+
+Codex keeps what you approved or turned off by a hook's place in the file, not
+by the hook. Take one out, and the next one of that event takes its place and
+what was kept for it. If that changes anything, Luna asks before it saves and
+names every hook with what happens to it. Those that will be turned off, or are
+no longer turned off, come first, and then those that need your review again.
+The same goes for a change of event or matcher that moves a hook, and for a new
+hook that lands on a place still turned off. A new or changed hook that Codex
+still trusts at its place runs at once, without a review, and Luna says that
+too.
+
+Codex does not run hooks of the types `prompt` and `agent`. The list says so
+below each.
+
+A line above the hooks says when the CLI runs none of them:
+
+- Codex loads no hook at all from a file that has something in it that Codex
+  does not know, such as another type of hook, or a key like `$schema` at the
+  top of `hooks.json`. The line names it.
+- `disableAllHooks` is on in Claude Code's `settings.json`, or `hooks` is off
+  under `[features]` in Codex's `config.toml`.
+
+As with Edit settings, close any Luna session using the account first. If the
+file changes on disk while the form is open, Luna reads it again and keeps
+what you typed. A child account in Shared settings always shows the warning
+that the next sync can overwrite a change, or bring back a hook you removed.
+Sync does not copy `hooks.json`.
 
 ## Shared settings
 

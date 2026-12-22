@@ -10,7 +10,7 @@
 //! State" (`VRR_APP_OVERRIDE`, 0x10A879CF) to Force Off (1).
 //!
 //! So the window, as it starts on Windows with an NVIDIA driver, makes a
-//! profile of Luna's own, once, and never touches one it did not make: a
+//! profile of Luna's own, once: a
 //! profile the driver resolves the exe to by its bare name (NVIDIA ships one
 //! named "Luna" for any `luna.exe`, a game's) applies to every exe of that
 //! name, so a change there would reach them all. Luna's profile has a name
@@ -31,20 +31,23 @@
 //! profile of Luna's. Where the profile that holds the name is the one the
 //! driver applies to the exe, the window asks the person whether to set
 //! Force Off in that profile instead (`Outcome::Ask`), saying it reaches
-//! every exe of that name; else the refusal is said (`refused_entry`).
+//! every application in the profile; else the refusal is said (`refused_entry`).
 //!
 //! On a yes (`turn_off`) that one setting is set in that profile, and only
 //! where the exe still resolves to it by its bare name and the setting is
-//! not Force Off already: no entry, no other setting, no profile made or
+//! still allows G-SYNC: no entry, no other setting, no profile made or
 //! removed. What it was before, the profile's own value or the driver's
 //! (a predefined value, or none and the global profile's), goes in
 //! `<data>/nvidia-setting.json` (`SetRecord`), written ahead of the save
 //! and confirmed after it, under the same lock and the same rules as the
 //! record of Luna's profile. Luna then never sets it there again, so a
-//! later choice in the NVIDIA Control Panel stands. The undo puts it back
-//! only while it still has Luna's value: the driver's default restored
-//! (`NvAPI_DRS_RestoreProfileDefaultSetting`) or the person's earlier
-//! value set again; a value changed since is left as it is.
+//! later choice in the NVIDIA Control Panel stands. Uninstall logs this
+//! record and leaves the shared profile alone. NVAPI cannot identify the
+//! original profile and write across sessions.
+//!
+//! Settings reads the effective application or global setting. A click
+//! may reapply Force Off to a verified profile of Luna's even after the
+//! person changed it. The original profile record still covers that write.
 //!
 //! What Luna made is in `<data>/nvidia-profile.json` (`Record`), written
 //! ahead of every save and confirmed after it, under a lock
@@ -54,9 +57,10 @@
 //! to learn whether it went through; one that finds no record, where the
 //! database has Luna's entry for the exe (the record's rename undone by a
 //! power cut), takes that profile back. With the record confirmed for the
-//! running exe nothing is written again, so a later choice in the NVIDIA
-//! Control Panel stands; an exe that moved (a portable copy) gets its new
-//! path added to the same profile. The uninstaller's `luna --nvidia-undo`
+//! running exe startup leaves the setting as it is. Settings can reapply
+//! Force Off with explicit consent; an exe that moved (a portable copy) gets its new
+//! path added to the same profile when the effective setting for the new
+//! path still allows G-SYNC. The uninstaller's `luna --nvidia-undo`
 //! (not an update's) removes Luna's marked entries from that profile and
 //! from the one the exe resolves to, the profile whole where it holds only
 //! what Luna put there, and says so where it cannot tell it removed all of
@@ -79,6 +83,7 @@
 //! those of NVIDIA's MIT-licensed headers (github.com/NVIDIA/nvapi:
 //! nvapi.h, nvapi_interface.h, nvapi_lite_common.h, NvApiDriverSettings.h).
 
+use luna_window::desktop::{GsyncProfileApps, GsyncStatus};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -89,6 +94,14 @@ pub use nvapi::Fault;
 pub const VRR_APP_OVERRIDE: u32 = 0x10A8_79CF;
 /// Its "Force Off" (`VRR_APP_OVERRIDE_FORCE_OFF`).
 pub const FORCE_OFF: u32 = 1;
+const DISALLOW: u32 = 2;
+const ULMB: u32 = 3;
+const FIXED_REFRESH: u32 = 4;
+const MAX_SHOWN_APPS: u32 = 3;
+
+fn disables_gsync(value: Option<u32>) -> bool {
+    matches!(value, Some(FORCE_OFF | DISALLOW | ULMB | FIXED_REFRESH))
+}
 /// The start of the name of the profile Luna makes; a space and eight hex
 /// digits, random, follow, so neither NVIDIA's profiles, a person's nor
 /// another copy of Luna's share it. `rm-`, as every name Luna leaves on a
@@ -254,7 +267,8 @@ impl Record {
 
 /// What Luna set, on the person's yes, in the profile that holds the exe's
 /// name (`<data>/nvidia-setting.json`): `VRR_APP_OVERRIDE` at Force Off
-/// there, and what it was before, for the undo.
+/// there, and what it was before. The record prevents a second write and
+/// does not authorize an uninstall write.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetRecord {
@@ -525,8 +539,12 @@ pub trait Drs {
     /// The profile the driver applies to the exe at `app`, a full path;
     /// None when no profile has it.
     fn resolve(&self, app: &str) -> Result<Option<Resolved>, Fault>;
+    /// The inherited setting when no application profile supplies it.
+    fn global_value(&self) -> Result<Option<u32>, Fault>;
     fn find_profile(&self, name: &str) -> Result<Option<Self::Profile>, Fault>;
     fn held(&self, profile: Self::Profile) -> Result<Held, Fault>;
+    /// A bounded summary for consent text. The full inventory is for undo.
+    fn profile_apps(&self, profile: Self::Profile) -> Result<GsyncProfileApps, Fault>;
     fn create_profile(&self, name: &str) -> Result<Self::Profile, Fault>;
     fn add_app(&self, profile: Self::Profile, entry: &Entry) -> Result<(), Fault>;
     /// The entry `entry` is, whole (`NvAPI_DRS_DeleteApplicationEx`), so no
@@ -538,9 +556,6 @@ pub trait Drs {
     fn set_off(&self, profile: Self::Profile) -> Result<(), Fault> {
         self.set(profile, FORCE_OFF)
     }
-    /// `VRR_APP_OVERRIDE` back to what the driver gives the profile: its
-    /// predefined value, or none (`NvAPI_DRS_RestoreProfileDefaultSetting`).
-    fn restore_default(&self, profile: Self::Profile) -> Result<(), Fault>;
     fn delete_setting(&self, profile: Self::Profile) -> Result<(), Fault>;
     fn delete_profile(&self, profile: Self::Profile) -> Result<(), Fault>;
     /// The session's changes, into the driver's database.
@@ -552,8 +567,7 @@ pub trait Drs {
 pub enum Outcome {
     /// No NVIDIA driver (or no NVIDIA GPU driving a display): nothing to do.
     NoNvidia,
-    /// Force Off already for the exe, in this profile, of no one's making
-    /// that Luna knows; nothing written.
+    /// G-SYNC already disabled for the exe. Nothing written.
     Off(String),
     /// The exe has an entry of its full path in this profile, not Luna's: a
     /// person's choice, left as it is.
@@ -571,9 +585,9 @@ pub enum Outcome {
     /// applies to the exe, holds the exe's name `exe` (NVIDIA's "Luna" holds
     /// `luna.exe`): the person is asked whether to set Force Off there
     /// (`turn_off`). Nothing written.
-    Ask { profile: String, exe: String },
-    /// Set off in this profile, not Luna's, on the person's yes
-    /// (`SetRecord`), now or earlier; not set again.
+    Ask { profile: String, exe: String, apps: GsyncProfileApps },
+    /// Set off in this shared profile on the person's yes (`SetRecord`),
+    /// now or earlier.
     SetIn(String),
     /// Not off, and the test build, which only reads, left it.
     ReadOnly,
@@ -581,6 +595,103 @@ pub enum Outcome {
     Elevated(String),
     /// Not off, and why.
     NotOff(String),
+}
+
+/// The current value comes from the driver. Records only decide which
+/// changes Luna can make.
+fn status_in<D: Drs>(drs: &D, store: &dyn Store, app: &str, read_only: Option<&str>, test: bool) -> Result<GsyncStatus, String> {
+    let found = drs.resolve(app).map_err(nvapi::why)?;
+    if disables_gsync(effective_value(drs, found.as_ref()).map_err(nvapi::why)?) {
+        return Ok(GsyncStatus::Off);
+    }
+    let unavailable = |reason: &str| Ok(GsyncStatus::Unavailable { reason: format!("G-SYNC is not off for Luna. {reason}") });
+    if let Some(reason) = read_only {
+        return unavailable(reason);
+    }
+    let Some(found) = found else { return unavailable("Luna has no application profile it can change.") };
+    let record = match store.load() {
+        Ok(record) if record.as_ref().is_none_or(|r| refusal(r, test).is_none() && r.pending.is_none()) => record,
+        _ => return unavailable("Luna could not verify its saved NVIDIA profile."),
+    };
+    if let Some(record) = record.filter(|record| owns_app(record, app, &found)) {
+        return if own_profile(drs, &record)?.is_some() {
+            Ok(GsyncStatus::Available { profile: found.profile, shared: None })
+        } else {
+            unavailable("Luna's profile has other applications or could not be verified.")
+        };
+    }
+    if !same_app(&found.entry.app, exe_name(app)) {
+        return unavailable("Luna cannot change the application profile in use.");
+    }
+    match store.load_set() {
+        Ok(None) => {
+            let apps = shared_apps(drs, &found.profile);
+            Ok(GsyncStatus::Available { profile: found.profile, shared: Some(apps) })
+        }
+        Ok(Some(record)) if set_refusal(&record, test).is_none() && !record.pending => unavailable(
+            "Luna already changed a shared profile. In NVIDIA Control Panel, open Manage 3D settings → Program Settings and set Monitor Technology to Fixed Refresh for Luna's exe."
+        ),
+        _ => unavailable("Luna could not verify its saved NVIDIA setting."),
+    }
+}
+
+fn effective_value(drs: &impl Drs, found: Option<&Resolved>) -> Result<Option<u32>, Fault> {
+    match found.and_then(|found| found.value) {
+        Some(value) => Ok(Some(value)),
+        None => drs.global_value(),
+    }
+}
+
+fn already_off(drs: &impl Drs, found: Option<&Resolved>) -> Option<Outcome> {
+    disables_gsync(effective_value(drs, found).unwrap_or_default())
+        .then(|| Outcome::Off(found.map_or_else(|| "Global settings".into(), |found| found.profile.clone())))
+}
+
+fn shared_apps<D: Drs>(drs: &D, name: &str) -> GsyncProfileApps {
+    drs.find_profile(name).ok().flatten().and_then(|profile| drs.profile_apps(profile).ok()).unwrap_or_default()
+}
+
+fn summarize_apps(count: u32, apps: Vec<Entry>) -> GsyncProfileApps {
+    let count_summary = GsyncProfileApps::Count(count);
+    if apps.is_empty() || apps.len() != count as usize {
+        return count_summary;
+    }
+    let names: Vec<_> = apps.into_iter().map(|entry| entry.app).collect();
+    if names.iter().any(String::is_empty) || names.iter().map(String::len).sum::<usize>() > 72 {
+        count_summary
+    } else {
+        GsyncProfileApps::Names(names)
+    }
+}
+
+fn owns_app(record: &Record, app: &str, found: &Resolved) -> bool {
+    record.created
+        && record.profile == found.profile
+        && !found.predefined
+        && found.entry.is_lunas(app, &record.marker)
+        && record.apps.iter().any(|a| same_app(a, app))
+}
+
+fn own_profile<D: Drs>(drs: &D, record: &Record) -> Result<Option<D::Profile>, String> {
+    Ok(held(drs, &record.profile)?
+        .filter(|(_, held)| record.owns(held) && held.complete && held.apps.iter().all(|e| e.marker() == Some(record.marker.as_str())))
+        .map(|(handle, _)| handle))
+}
+
+/// Reapply Force Off to the existing profile. Its original creation record
+/// already covers this setting for the undo.
+fn turn_off_own_in<D: Drs>(drs: &D, store: &dyn Store, app: &str, profile: &str, test: bool) -> Result<Outcome, String> {
+    let changed = "Luna could not verify that its own NVIDIA profile still applies.";
+    let record = store.load()?.filter(|r| r.profile == profile && refusal(r, test).is_none() && r.pending.is_none()).ok_or(changed)?;
+    let found = drs.resolve(app).map_err(nvapi::why)?.filter(|found| owns_app(&record, app, found)).ok_or(changed)?;
+    if disables_gsync(effective_value(drs, Some(&found)).unwrap_or_default()) {
+        return Ok(Outcome::Off(found.profile));
+    }
+    let handle = own_profile(drs, &record)?.ok_or("Luna's profile has other applications or could not be verified.")?;
+    drs.set_off(handle).map_err(nvapi::why)?;
+    applies(drs, app, profile, &record.marker, true)?;
+    drs.save().map_err(nvapi::why)?;
+    Ok(Outcome::Off(found.profile))
 }
 
 /// The window's one-line hint for `Outcome::NotOff`, `exe` the running
@@ -596,7 +707,11 @@ pub fn hint(why: &str, exe: Option<&str>) -> String {
 /// Whether this build may write the driver's profiles: a release, or the
 /// test build with `LUNA_TEST_NVIDIA=write` (a live test's).
 pub fn may_write() -> bool {
-    !crate::paths::is_test() || std::env::var("LUNA_TEST_NVIDIA").is_ok_and(|v| v == "write")
+    write_allowed(crate::paths::is_test(), std::env::var("LUNA_TEST_NVIDIA").ok().as_deref())
+}
+
+fn write_allowed(test: bool, opt_in: Option<&str>) -> bool {
+    !test || opt_in == Some("write")
 }
 
 /// `ensure`'s work over `drs` and `store`, the lock held: `app` the running
@@ -711,10 +826,11 @@ fn recover<D: Drs>(drs: &D, store: &dyn Store, mut record: Record) -> Result<Opt
 /// of Luna's own that has it, the record of which was lost, is taken back.
 fn make<D: Drs>(drs: &D, store: &dyn Store, app: &str, write: bool, test: bool, fresh: &(String, String)) -> Result<Outcome, String> {
     let found = drs.resolve(app).map_err(nvapi::why)?;
-    match &found {
-        Some(found) if same_app(&found.entry.app, app) => return take_back(drs, store, found.clone(), test),
-        Some(found) if found.value == Some(FORCE_OFF) => return Ok(Outcome::Off(found.profile.clone())),
-        _ => {}
+    if let Some(found) = found.as_ref().filter(|found| same_app(&found.entry.app, app)) {
+        return take_back(drs, store, found.clone(), test);
+    }
+    if let Some(off) = already_off(drs, found.as_ref()) {
+        return Ok(off);
     }
     if !write {
         return Ok(Outcome::ReadOnly);
@@ -722,7 +838,7 @@ fn make<D: Drs>(drs: &D, store: &dyn Store, app: &str, write: bool, test: bool, 
     let (name, marker) = fresh;
     let profile = drs.create_profile(name).map_err(nvapi::why)?;
     if let Err(fault) = drs.add_app(profile, &Entry::lunas(app, marker)) {
-        return refused(fault, app, found.as_ref());
+        return refused(drs, fault, app, found.as_ref());
     }
     drs.set_off(profile).map_err(nvapi::why)?;
     applies(drs, app, name, marker, true)?;
@@ -776,11 +892,14 @@ fn add<D: Drs>(drs: &D, store: &dyn Store, mut record: Record, app: &str, write:
         confirm(store, &record);
         return Ok(Outcome::Kept(record.profile));
     }
+    if let Some(off) = already_off(drs, found.as_ref()) {
+        return Ok(off);
+    }
     if !write {
         return Ok(Outcome::ReadOnly);
     }
     if let Err(fault) = drs.add_app(profile, &Entry::lunas(app, &record.marker)) {
-        return refused(fault, app, found.as_ref());
+        return refused(drs, fault, app, found.as_ref());
     }
     applies(drs, app, &record.profile, &record.marker, false)?;
     record.pending = Some(app.to_owned());
@@ -799,9 +918,11 @@ fn add<D: Drs>(drs: &D, store: &dyn Store, mut record: Record, app: &str, write:
 /// asked (`Outcome::Ask`) where the profile that holds the exe's name is the
 /// one the exe resolves to (`found`), by that name; else why
 /// (`refused_entry`).
-fn refused(fault: Fault, app: &str, found: Option<&Resolved>) -> Result<Outcome, String> {
+fn refused(drs: &impl Drs, fault: Fault, app: &str, found: Option<&Resolved>) -> Result<Outcome, String> {
     match found.filter(|found| fault.status == nvapi::EXECUTABLE_ALREADY_IN_USE && same_app(&found.entry.app, exe_name(app))) {
-        Some(found) => Ok(Outcome::Ask { profile: found.profile.clone(), exe: found.entry.app.clone() }),
+        Some(found) => {
+            Ok(Outcome::Ask { profile: found.profile.clone(), exe: found.entry.app.clone(), apps: shared_apps(drs, &found.profile) })
+        }
         None => Err(refused_entry(fault, app, found)),
     }
 }
@@ -853,7 +974,7 @@ fn confirm(store: &dyn Store, record: &Record) {
 /// the profile `profile`, on the person's yes to `Outcome::Ask`. Only where
 /// the exe at `app` still resolves to that profile by its bare name (the
 /// window's word is not taken for which profile), and only that setting,
-/// only where it is not Force Off already; what it was is recorded ahead of
+/// only where G-SYNC is not disabled already; what it was is recorded ahead of
 /// the save, and the session asked again before it.
 pub fn turn_off_in<D: Drs>(drs: &D, store: &dyn Store, app: &str, profile: &str, test: bool) -> Result<Outcome, String> {
     if let Some(record) = set_record(drs, store, test)? {
@@ -866,13 +987,13 @@ pub fn turn_off_in<D: Drs>(drs: &D, store: &dyn Store, app: &str, profile: &str,
     let Some(found) = found.filter(|found| found.profile == profile && same_app(&found.entry.app, exe_name(app))) else {
         return Err(format!("the NVIDIA driver no longer applies the profile \"{profile}\" to this exe by its name; nothing changed"));
     };
-    if found.value == Some(FORCE_OFF) {
+    if disables_gsync(effective_value(drs, Some(&found)).unwrap_or_default()) {
         return Ok(Outcome::Off(found.profile));
     }
     let (handle, held) = held(drs, profile)?.ok_or_else(|| format!("the profile \"{profile}\" is gone; nothing changed"))?;
     drs.set_off(handle).map_err(nvapi::why)?;
     match drs.resolve(app).map_err(nvapi::why)? {
-        Some(now) if now.profile == profile && now.value == Some(FORCE_OFF) => {}
+        Some(now) if now.profile == profile && same_app(&now.entry.app, exe_name(app)) && now.value == Some(FORCE_OFF) => {}
         _ => return Err(format!("the NVIDIA driver would not apply Force Off from the profile \"{profile}\" to this exe; nothing saved")),
     }
     let mut record = SetRecord { profile: profile.to_owned(), previous: held.own_value, test, pending: true };
@@ -922,8 +1043,6 @@ pub enum Undone {
     Nothing,
     /// Removed, and nothing of Luna's found left: the plan for each profile.
     Done(Vec<UndoPlan>),
-    /// The setting Luna set in this profile on the person's yes put back.
-    Restored(String),
     /// Removed what it could, but something of Luna's may be left, and why.
     LeftBehind(String),
     /// The record is not acted on, and why.
@@ -1031,67 +1150,17 @@ pub fn undo_in<D: Drs>(drs: &D, store: &dyn Store, app: Option<&str>, test: bool
     done
 }
 
-/// `undo`'s work on the setting Luna set on the person's yes
-/// (`SetRecord`), in the same session: put back only while the profile
-/// still has Luna's value, Force Off as its own; the driver's default
-/// restored where that was what applied (in a profile of a person's, which
-/// has no predefined value, the profile's own value removed), else the
-/// person's earlier value set again. Nothing else in the profile is touched. The record goes once
-/// nothing of Luna's is left there; kept where it is refused or fails.
-pub fn undo_set_in<D: Drs>(drs: &D, store: &dyn Store, test: bool) -> Undone {
-    let record = match store.load_set() {
-        Ok(Some(record)) => record,
-        Ok(None) => return Undone::Nothing,
-        Err(why) => return Undone::Refused(why),
-    };
+/// Shared profile records are history. The name, contents, and setting
+/// value can all be identical after a replacement or a later write.
+fn shared_setting_notice(store: &dyn Store, test: bool) -> Result<Option<String>, String> {
+    let Some(record) = store.load_set()? else { return Ok(None) };
     if let Some(why) = set_refusal(&record, test) {
-        return Undone::Refused(why);
+        return Err(why);
     }
-    let run = || -> Result<Undone, Fault> {
-        let Some(profile) = drs.find_profile(&record.profile)? else { return Ok(Undone::Nothing) };
-        // Changed since (or a pending save that did not go through): the
-        // person's, or the driver's, as it is.
-        let held = drs.held(profile)?;
-        if held.own_value != Some(FORCE_OFF) {
-            return Ok(Undone::Nothing);
-        }
-        match record.previous {
-            None if held.predefined => drs.restore_default(profile)?,
-            None => drs.delete_setting(profile)?,
-            Some(value) => drs.set(profile, value)?,
-        }
-        drs.save()?;
-        if drs.held(profile)?.own_value == Some(FORCE_OFF) {
-            return Ok(Undone::LeftBehind(format!("G-SYNC is still off in the profile \"{}\"", record.profile)));
-        }
-        Ok(Undone::Restored(record.profile.clone()))
-    };
-    match run() {
-        Ok(Undone::LeftBehind(why)) => Undone::LeftBehind(why),
-        Ok(done) => {
-            if let Err(why) = store.clear_set() {
-                crate::log::warn("app", &format!("luna --nvidia-undo: {why}; the setting is undone"));
-            }
-            done
-        }
-        Err(fault) => Undone::Failed(fault),
-    }
-}
-
-/// The one of two undos' ends the uninstaller says: a failure first, then
-/// something left, then a refusal.
-fn worse(a: Undone, b: Undone) -> Undone {
-    let rank = |u: &Undone| match u {
-        Undone::Failed(_) => 3,
-        Undone::LeftBehind(_) => 2,
-        Undone::Refused(_) => 1,
-        Undone::Nothing | Undone::Done(_) | Undone::Restored(_) => 0,
-    };
-    if rank(&b) > rank(&a) {
-        b
-    } else {
-        a
-    }
+    Ok(Some(format!(
+        "left the shared NVIDIA profile \"{}\" untouched because NVAPI cannot verify which write set its current value",
+        record.profile
+    )))
 }
 
 /// The setting at Force Off for the running exe (module docs). `write`
@@ -1119,7 +1188,7 @@ pub fn ensure(data: &Path, write: bool) -> Outcome {
         Err(why) => return Outcome::NotOff(why),
     };
     let outcome = (|| {
-        let Some(api) = nvapi::Api::load() else { return Outcome::NoNvidia };
+        let Some(api) = nvapi::Api::load().ok().flatten() else { return Outcome::NoNvidia };
         let session = match api.session() {
             Ok(s) => s,
             Err(fault) if nvapi::no_nvidia(fault.status) => return Outcome::NoNvidia,
@@ -1127,7 +1196,9 @@ pub fn ensure(data: &Path, write: bool) -> Outcome {
         };
         let test = crate::paths::is_test();
         let outcome = ensure_in(&session, &store, &app, write, test, &new_profile(test));
-        crate::log::info("window", &format!("NVIDIA profiles for {app}: {}", session.trail.text()));
+        if !matches!(outcome, Outcome::Kept(_)) {
+            crate::log::info("window", &format!("NVIDIA profiles for {app}: {}", session.trail.text()));
+        }
         outcome
     })();
     // With no record (nothing made, or nothing to make), no lock file stays.
@@ -1140,11 +1211,55 @@ pub fn ensure(_data: &Path, _write: bool) -> Outcome {
     Outcome::NoNvidia
 }
 
-/// The person's yes to `Outcome::Ask`: Force Off set in the profile
+/// Read without changing any record or NVIDIA profile. A read-only window
+/// needs no record access, so it can also report the status when elevated.
+#[cfg(windows)]
+pub fn status(data: &Path) -> GsyncStatus {
+    let read_only = if !may_write() {
+        Some("The test build only reads NVIDIA profiles.")
+    } else {
+        crate::elevation::refusal().map(|_| "Luna is running as administrator.")
+    };
+    let store = FileStore::in_data(data);
+    let lock = read_only.is_none().then(|| store.lock(None));
+    let read_only = read_only.or_else(|| match &lock {
+        Some(Err(why)) => {
+            crate::log::warn("window", &format!("could not lock NVIDIA records: {why}"));
+            Some("Luna could not lock its NVIDIA records.")
+        }
+        _ => None,
+    });
+    let read = || {
+        let Some(api) = nvapi::Api::load()? else { return Ok(GsyncStatus::NoNvidia) };
+        let session = match api.session() {
+            Ok(session) => session,
+            Err(fault) if nvapi::no_nvidia(fault.status) => return Ok(GsyncStatus::NoNvidia),
+            Err(fault) => return Err(nvapi::why(fault)),
+        };
+        let exe = std::env::current_exe().map_err(|e| format!("the exe's path did not read: {e}"))?;
+        let app = app_path(&exe).ok_or("the exe's path is no Unicode or longer than NVAPI takes")?;
+        status_in(&session, &store, &app, read_only, crate::paths::is_test())
+    };
+    let status = read().unwrap_or_else(|why| {
+        crate::log::warn("window", &format!("could not read G-SYNC status: {why}"));
+        GsyncStatus::Unreadable
+    });
+    if let Some(Ok(lock)) = lock {
+        store.release(lock, false);
+    }
+    status
+}
+
+#[cfg(not(windows))]
+pub fn status(_data: &Path) -> GsyncStatus {
+    GsyncStatus::NoNvidia
+}
+
+/// The person's yes: Force Off set in the profile
 /// `profile` (`turn_off_in`), under the lock, as `ensure` writes. Refused in
 /// the test build that only reads, and as administrator.
 #[cfg(windows)]
-pub fn turn_off(data: &Path, profile: &str) -> Result<Outcome, String> {
+pub fn turn_off(data: &Path, profile: &str, own: bool) -> Result<Outcome, String> {
     if !may_write() {
         return Err("the test build leaves NVIDIA's profiles as they are".into());
     }
@@ -1156,9 +1271,13 @@ pub fn turn_off(data: &Path, profile: &str) -> Result<Outcome, String> {
     let store = FileStore::in_data(data);
     let lock = store.lock(None)?;
     let done = (|| {
-        let api = nvapi::Api::load().ok_or("no NVIDIA driver")?;
+        let api = nvapi::Api::load().ok().flatten().ok_or("no NVIDIA driver")?;
         let session = api.session().map_err(nvapi::why)?;
-        let done = turn_off_in(&session, &store, &app, profile, crate::paths::is_test());
+        let done = if own {
+            turn_off_own_in(&session, &store, &app, profile, crate::paths::is_test())
+        } else {
+            turn_off_in(&session, &store, &app, profile, crate::paths::is_test())
+        };
         crate::log::info("window", &format!("NVIDIA profiles for {app}, G-SYNC off in \"{profile}\": {}", session.trail.text()));
         done
     })();
@@ -1167,7 +1286,7 @@ pub fn turn_off(data: &Path, profile: &str) -> Result<Outcome, String> {
 }
 
 #[cfg(not(windows))]
-pub fn turn_off(_data: &Path, _profile: &str) -> Result<Outcome, String> {
+pub fn turn_off(_data: &Path, _profile: &str, _own: bool) -> Result<Outcome, String> {
     Err("NVIDIA's profiles are Windows'".into())
 }
 
@@ -1181,8 +1300,7 @@ pub const UNDO_LEFT: i32 = 4;
 pub const UNDO_FAILED: i32 = 1;
 
 /// `luna --nvidia-undo`, for the uninstaller once the window and the core
-/// are gone: removes what Luna made and puts back what it set, and the
-/// records. Where it cannot, or
+/// are gone: removes Luna's own profile entries. Where it cannot, or
 /// cannot tell it removed all of it, one line on stdout, which the
 /// uninstaller shows, and an exit code of the above.
 pub fn undo_from_args() -> bool {
@@ -1191,7 +1309,7 @@ pub fn undo_from_args() -> bool {
     }
     let stays = "NVIDIA Control Panel, Manage 3D settings, Program Settings undoes it.";
     let (code, line) = match undo(&crate::paths::data_dir()) {
-        Undone::Nothing | Undone::Done(_) | Undone::Restored(_) => (0, None),
+        Undone::Nothing | Undone::Done(_) => (0, None),
         Undone::Refused(why) => (UNDO_REFUSED, Some(format!("Luna's NVIDIA settings were left as they are: {why}."))),
         Undone::LeftBehind(why) => (UNDO_LEFT, Some(format!("Luna's G-SYNC change may be left in NVIDIA's settings: {why}. {stays}"))),
         Undone::Failed(fault) => (
@@ -1208,9 +1326,8 @@ pub fn undo_from_args() -> bool {
     true
 }
 
-/// The undo, under the lock: the record read first, and the driver's
-/// database loaded only after it, so the database read is never older than
-/// the record (a window's start saves both under the same lock). With no
+/// The undo holds the same lock as startup from before it reads the
+/// records and loads the database until it saves the changes. With no
 /// record it still looks for Luna's profile by the exe's own path. Not as
 /// administrator: the uninstaller runs as the person (`RequestExecutionLevel
 /// user`), and an elevated run may find another data folder than the
@@ -1227,24 +1344,17 @@ fn undo(data: &Path) -> Undone {
         Err(why) => return Undone::Refused(why),
     };
     let undone = (|| {
-        // Each undo refuses on its own record; with neither readable,
-        // NVAPI is not loaded at all.
-        if let (Err(why), Err(_)) = (store.load(), store.load_set()) {
-            return Undone::Refused(why);
+        let test = crate::paths::is_test();
+        match shared_setting_notice(&store, test) {
+            Ok(Some(line)) => crate::log::info("app", &format!("luna --nvidia-undo: {line}")),
+            Ok(None) => {}
+            Err(why) => crate::log::warn("app", &format!("luna --nvidia-undo: left shared NVIDIA profiles untouched: {why}")),
         }
         let app = std::env::current_exe().ok().and_then(|exe| app_path(&exe));
-        let Some(api) = nvapi::Api::load() else { return Undone::Nothing };
-        let test = crate::paths::is_test();
+        let Some(api) = nvapi::Api::load().ok().flatten() else { return Undone::Nothing };
         let undone = match api.session() {
             Ok(session) => {
-                // A profile undo that failed part way leaves the session with
-                // what it did: not saved by the setting's undo, which waits
-                // for another try, its record kept.
-                let profile = undo_in(&session, &store, app.as_deref(), test);
-                let undone = match profile {
-                    Undone::Failed(_) => profile,
-                    profile => worse(profile, undo_set_in(&session, &store, test)),
-                };
+                let undone = undo_in(&session, &store, app.as_deref(), test);
                 crate::log::info("app", &format!("luna --nvidia-undo: {}", session.trail.text()));
                 undone
             }
@@ -1253,9 +1363,8 @@ fn undo(data: &Path) -> Undone {
         };
         undone
     })();
-    // Once all of it is gone, the lock file goes too: nothing is left for
-    // it to guard.
-    store.release(lock, !matches!(undone, Undone::Nothing | Undone::Done(_) | Undone::Restored(_)));
+    // Keep the lock file if a record or unfinished profile cleanup remains.
+    store.release(lock, !matches!(undone, Undone::Nothing | Undone::Done(_)));
     undone
 }
 
@@ -1474,16 +1583,18 @@ mod nvapi {
     #[cfg(windows)]
     mod calls {
         use super::*;
+        use luna_window::desktop::GsyncProfileApps;
         use std::ffi::c_void;
         use windows::core::{s, w};
         use windows::Win32::Foundation::{FreeLibrary, HMODULE};
         use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 
         type Handle = *mut c_void;
-        type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
+        pub(in crate::desktop::gsync) type QueryInterface = unsafe extern "C" fn(u32) -> *mut c_void;
         type NoArgs = unsafe extern "C" fn() -> Status;
         type CreateSession = unsafe extern "C" fn(*mut Handle) -> Status;
         type OnSession = unsafe extern "C" fn(Handle) -> Status;
+        type GetGlobalProfile = unsafe extern "C" fn(Handle, *mut Handle) -> Status;
         type FindApplicationByName = unsafe extern "C" fn(Handle, *const u16, *mut Handle, *mut Application) -> Status;
         type FindProfileByName = unsafe extern "C" fn(Handle, *const u16, *mut Handle) -> Status;
         type CreateProfile = unsafe extern "C" fn(Handle, *mut Profile, *mut Handle) -> Status;
@@ -1512,9 +1623,9 @@ mod nvapi {
             delete_profile: OnProfile,
             create_application: CreateApplication,
             get_setting: GetSetting,
+            get_current_global_profile: Option<GetGlobalProfile>,
             set_setting: SetSetting,
             delete_profile_setting: OnSetting,
-            restore_profile_default_setting: OnSetting,
             get_profile_info: GetProfileInfo,
             enum_applications: EnumApplications,
             delete_application_ex: DeleteApplicationEx,
@@ -1522,31 +1633,52 @@ mod nvapi {
 
         impl Api {
             /// The driver's library, from System32 only (no other folder's
-            /// DLL of that name), initialized; None where there is none or it
-            /// lacks a call Luna makes.
-            pub fn load() -> Option<Api> {
+            /// DLL of that name), initialized. None where it is missing.
+            pub fn load() -> Result<Option<Api>, String> {
                 // SAFETY: a library loaded by its name from System32; the
                 // export is NVAPI's documented entry point, and every id is
                 // cast to the signature nvapi.h gives that function.
                 unsafe {
-                    let module = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+                    let module = match LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) {
+                        Ok(module) => module,
+                        Err(err) if err.code() == windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_MOD_NOT_FOUND.0) => {
+                            return Ok(None);
+                        }
+                        Err(err) => return Err(format!("the NVIDIA driver library could not be loaded: {err}")),
+                    };
                     let Some(query) = GetProcAddress(module, s!("nvapi_QueryInterface")) else {
                         let _ = FreeLibrary(module);
-                        return None;
+                        return Err("the NVIDIA driver library has no NVAPI entry point".into());
                     };
                     let query = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterface>(query);
+                    let (mut api, initialize) = match Self::bindings(module, query) {
+                        Ok(bindings) => bindings,
+                        Err(why) => {
+                            let _ = FreeLibrary(module);
+                            return Err(why);
+                        }
+                    };
+                    api.init = initialize();
+                    Ok(Some(api))
+                }
+            }
+
+            // SAFETY: query must return the NVAPI function matching each ID,
+            // or null. The caller owns module until the table is complete.
+            unsafe fn bindings(module: HMODULE, query: QueryInterface) -> Result<(Self, NoArgs), String> {
+                unsafe {
                     macro_rules! get {
                         ($t:ty, $id:expr) => {{
-                            let f = query($id);
+                            let id: u32 = $id;
+                            let f = query(id);
                             if f.is_null() {
-                                let _ = FreeLibrary(module);
-                                return None;
+                                return Err(format!("the NVIDIA driver library has no NVAPI function {id:#010x}"));
                             }
                             std::mem::transmute::<*mut c_void, $t>(f)
                         }};
                     }
                     let initialize = get!(NoArgs, 0x0150_E828);
-                    let mut api = Api {
+                    let api = Api {
                         module,
                         init: NVIDIA_DEVICE_NOT_FOUND,
                         unload: get!(NoArgs, 0xD22B_DD7E),
@@ -1560,16 +1692,27 @@ mod nvapi {
                         delete_profile: get!(OnProfile, 0x1709_3206),
                         create_application: get!(CreateApplication, 0x4347_A9DE),
                         get_setting: get!(GetSetting, 0x73BF_8338),
+                        get_current_global_profile: {
+                            let f = query(0x617B_FF9F);
+                            (!f.is_null()).then(|| std::mem::transmute::<*mut c_void, GetGlobalProfile>(f))
+                        },
                         set_setting: get!(SetSetting, 0x577D_D202),
                         delete_profile_setting: get!(OnSetting, 0xE4A2_6362),
-                        restore_profile_default_setting: get!(OnSetting, 0x53F0_381E),
                         get_profile_info: get!(GetProfileInfo, 0x61CD_6FD6),
                         enum_applications: get!(EnumApplications, 0x7FA2_173A),
                         delete_application_ex: get!(DeleteApplicationEx, 0xC5EA_85A1),
                     };
-                    api.init = initialize();
-                    Some(api)
+                    Ok((api, initialize))
                 }
+            }
+
+            #[cfg(test)]
+            pub(in crate::desktop::gsync) fn test_optional_binding(query: QueryInterface) -> Result<bool, String> {
+                // SAFETY: these queries supply a simulated presence table.
+                // Neither the returned function pointers nor the module are used.
+                let (api, _) = unsafe { Self::bindings(HMODULE::default(), query)? };
+                let api = std::mem::ManuallyDrop::new(api);
+                Ok(api.get_current_global_profile.is_some())
             }
 
             /// A session with the driver's settings loaded.
@@ -1694,6 +1837,16 @@ mod nvapi {
         impl Drs for Session<'_> {
             type Profile = Handle;
 
+            fn global_value(&self) -> Result<Option<u32>, Fault> {
+                let call = "NvAPI_DRS_GetCurrentGlobalProfile";
+                let get = self.api.get_current_global_profile.ok_or_else(|| Fault::at(call, -3))?;
+                let mut profile = std::ptr::null_mut();
+                // SAFETY: NVAPI writes the current global profile handle in this session.
+                let status = unsafe { get(self.handle, &mut profile) };
+                self.trail.check(call, status)?;
+                self.setting(profile).map(|(value, _)| value)
+            }
+
             /// Asked by the full path, as nvapi.h recommends: the answer is
             /// then the profile the driver applies to the exe at that path.
             fn resolve(&self, app: &str) -> Result<Option<Resolved>, Fault> {
@@ -1727,6 +1880,14 @@ mod nvapi {
                     }
                     status => self.trail.check("NvAPI_DRS_FindProfileByName", status).map(|()| Some(profile)),
                 }
+            }
+
+            fn profile_apps(&self, profile: Handle) -> Result<GsyncProfileApps, Fault> {
+                let count = self.info(profile)?.num_apps;
+                if count > super::super::MAX_SHOWN_APPS {
+                    return Ok(GsyncProfileApps::Count(count));
+                }
+                Ok(super::super::summarize_apps(count, self.apps(profile, count).unwrap_or_default()))
             }
 
             fn held(&self, profile: Handle) -> Result<Held, Fault> {
@@ -1792,13 +1953,6 @@ mod nvapi {
                 setting.current[0] = value;
                 // SAFETY: a profile handle of this session.
                 self.trail.check("NvAPI_DRS_SetSetting", unsafe { (self.api.set_setting)(self.handle, profile, &mut *setting) })
-            }
-
-            fn restore_default(&self, profile: Handle) -> Result<(), Fault> {
-                // SAFETY: a profile handle of this session.
-                self.trail.check("NvAPI_DRS_RestoreProfileDefaultSetting", unsafe {
-                    (self.api.restore_profile_default_setting)(self.handle, profile, VRR_APP_OVERRIDE)
-                })
             }
 
             fn delete_setting(&self, profile: Handle) -> Result<(), Fault> {
@@ -1895,6 +2049,7 @@ mod tests {
         session: RefCell<Vec<Option<P>>>,
         /// What the global profile sets for `VRR_APP_OVERRIDE`.
         global: Option<u32>,
+        global_unavailable: bool,
         /// A driver that would not resolve an exe by its full path.
         misses_paths: bool,
         /// A driver that would apply this profile to any exe.
@@ -1913,6 +2068,7 @@ mod tests {
                 saved: RefCell::new(db.clone()),
                 session: RefCell::new(db),
                 global: None,
+                global_unavailable: false,
                 misses_paths: false,
                 prefers: None,
                 cut_short: false,
@@ -1929,6 +2085,7 @@ mod tests {
                 saved: RefCell::new(db.clone()),
                 session: RefCell::new(db),
                 global: self.global,
+                global_unavailable: self.global_unavailable,
                 misses_paths: self.misses_paths,
                 prefers: self.prefers,
                 cut_short: self.cut_short,
@@ -1972,6 +2129,13 @@ mod tests {
     impl Drs for Fake {
         type Profile = usize;
 
+        fn global_value(&self) -> Result<Option<u32>, Fault> {
+            if self.global_unavailable {
+                return Err(Fault::at("NvAPI_DRS_GetCurrentGlobalProfile", -3));
+            }
+            Ok(self.global)
+        }
+
         fn resolve(&self, app: &str) -> Result<Option<Resolved>, Fault> {
             let db = self.session.borrow();
             let full = db.iter().flatten().find_map(|p| p.apps.iter().find(|e| same_app(&e.app, app)).map(|e| (p, e)));
@@ -1997,6 +2161,15 @@ mod tests {
 
         fn find_profile(&self, name: &str) -> Result<Option<usize>, Fault> {
             Ok(self.session.borrow().iter().position(|p| p.as_ref().is_some_and(|p| p.name == name)))
+        }
+
+        fn profile_apps(&self, i: usize) -> Result<GsyncProfileApps, Fault> {
+            let held = self.held(i)?;
+            if !held.complete {
+                return Ok(GsyncProfileApps::Unknown);
+            }
+            let count = held.apps.len() as u32;
+            Ok(if count > MAX_SHOWN_APPS { GsyncProfileApps::Count(count) } else { summarize_apps(count, held.apps) })
         }
 
         fn held(&self, i: usize) -> Result<Held, Fault> {
@@ -2045,22 +2218,6 @@ mod tests {
                 p.settings.retain(|(id, _)| *id != VRR_APP_OVERRIDE);
                 p.settings.push((VRR_APP_OVERRIDE, value));
             })
-        }
-
-        /// As driver 621.24 does for a setting the profile has no
-        /// predefined value of: the profile's own goes, and with none there
-        /// the call is refused.
-        fn restore_default(&self, i: usize) -> Result<(), Fault> {
-            let mut had = false;
-            self.with(i, |p| {
-                had = p.settings.iter().any(|(id, _)| *id == VRR_APP_OVERRIDE);
-                p.settings.retain(|(id, _)| *id != VRR_APP_OVERRIDE);
-            })?;
-            if had {
-                Ok(())
-            } else {
-                Err(Fault::at("NvAPI_DRS_RestoreProfileDefaultSetting", nvapi::SETTING_NOT_FOUND))
-            }
         }
 
         fn delete_setting(&self, i: usize) -> Result<(), Fault> {
@@ -2162,6 +2319,121 @@ mod tests {
         ensure_in(drs, store, app, true, false, &fresh())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn gsync_loader_accepts_a_missing_global_function_and_requires_the_legacy_calls() {
+        use std::ffi::c_void;
+        unsafe extern "C" fn unused() {}
+        unsafe extern "C" fn no_global(id: u32) -> *mut c_void {
+            if id == 0x617B_FF9F {
+                std::ptr::null_mut()
+            } else {
+                unused as *mut c_void
+            }
+        }
+        unsafe extern "C" fn no_save(id: u32) -> *mut c_void {
+            if id == 0xFCBC_7E14 {
+                std::ptr::null_mut()
+            } else {
+                unused as *mut c_void
+            }
+        }
+        assert!(!nvapi::Api::test_optional_binding(no_global).unwrap());
+        assert!(nvapi::Api::test_optional_binding(no_save).is_err());
+    }
+
+    #[test]
+    fn gsync_optional_global_read_does_not_block_a_shared_offer_or_write() {
+        let journal = Journal::default();
+        let mut drs = Fake::new(vec![nvidias()], &journal);
+        drs.global_unavailable = true;
+        let store = Mem::new(None, &journal);
+        assert!(status_in(&drs, &store, A, None, false).is_err());
+        assert_eq!(ensure(&drs, &store, A), ask());
+        assert_eq!(turn_off_in(&drs, &store, A, "Luna", false).unwrap(), Outcome::SetIn("Luna".into()));
+        assert_eq!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Off);
+        assert!(shared_setting_notice(&store, false).unwrap().is_some());
+    }
+
+    #[test]
+    fn gsync_leaves_every_vrr_override_that_disables_gsync() {
+        let journal = Journal::default();
+        for value in [FORCE_OFF, DISALLOW, ULMB, FIXED_REFRESH] {
+            let drs = Fake::new(vec![nvidias_at(value)], &journal);
+            let store = Mem::new(None, &journal);
+            assert_eq!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Off);
+            assert_eq!(ensure(&drs, &store, A), Outcome::Off("Luna".into()));
+            assert_eq!(turn_off_in(&drs, &store, A, "Luna", false).unwrap(), Outcome::Off("Luna".into()));
+            assert_eq!(drs.saves.get(), 0);
+
+            let drs = Fake::new(vec![lunas(&[A], &[(VRR_APP_OVERRIDE, value)])], &journal);
+            let store = Mem::new(Some(confirmed(&[A])), &journal);
+            assert_eq!(turn_off_own_in(&drs, &store, A, NAME, false).unwrap(), Outcome::Off(NAME.into()));
+            assert_eq!(drs.saves.get(), 0);
+        }
+    }
+
+    #[test]
+    fn gsync_write_opt_in_is_only_needed_for_the_test_build() {
+        assert!(write_allowed(false, None));
+        assert!(!write_allowed(true, None));
+        assert!(!write_allowed(true, Some("read")));
+        assert!(write_allowed(true, Some("write")));
+    }
+
+    #[test]
+    fn gsync_status_reads_the_value_after_kept_and_own_button_can_reapply_it() {
+        let journal = Journal::default();
+        let drs = Fake::new(vec![], &journal);
+        let store = Mem::new(None, &journal);
+        assert_eq!(ensure(&drs, &store, A), Outcome::Made(NAME.into()));
+        assert_eq!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Off);
+        drs.edit(NAME, |p| p.settings = vec![(VRR_APP_OVERRIDE, 0)]);
+        assert_eq!(ensure(&drs, &store, A), Outcome::Kept(NAME.into()));
+        assert_eq!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Available { profile: NAME.into(), shared: None });
+        assert!(matches!(status_in(&drs, &store, A, Some("Read only."), false).unwrap(), GsyncStatus::Unavailable { .. }));
+        assert!(turn_off_own_in(&drs, &store, A, "Other", false).is_err());
+        drs.edit(NAME, |p| p.apps.push(theirs("other.exe")));
+        assert!(matches!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Unavailable { .. }));
+        assert!(turn_off_own_in(&drs, &store, A, NAME, false).is_err());
+        assert_eq!(drs.saves.get(), 1);
+        drs.edit(NAME, |p| {
+            p.apps.pop();
+        });
+        assert_eq!(turn_off_own_in(&drs, &store, A, NAME, false).unwrap(), Outcome::Off(NAME.into()));
+        assert_eq!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Off);
+        assert!(store.load_set().unwrap().is_none());
+        assert!(matches!(undo_in(&drs, &store, Some(A), false), Undone::Done(_)));
+        assert!(drs.saved(NAME).is_none());
+    }
+
+    #[test]
+    fn gsync_status_distinguishes_inherited_off_shared_and_foreign_profiles() {
+        let journal = Journal::default();
+        let mut drs = Fake::new(vec![p("Shared", true, &[theirs(exe_name(A))], &[])], &journal);
+        let store = Mem::new(None, &journal);
+        drs.global = Some(FORCE_OFF);
+        assert_eq!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Off);
+        assert_eq!(status_in(&drs, &store, "X:/other.exe", None, false).unwrap(), GsyncStatus::Off);
+        drs.global = None;
+        assert_eq!(
+            status_in(&drs, &store, A, None, false).unwrap(),
+            GsyncStatus::Available { profile: "Shared".into(), shared: Some(GsyncProfileApps::Names(vec![exe_name(A).into()])) }
+        );
+        assert_eq!(drs.saves.get(), 0);
+        turn_off_in(&drs, &store, A, "Shared", false).unwrap();
+        drs.edit("Shared", |p| p.settings.clear());
+        assert_eq!(ensure(&drs, &store, A), Outcome::SetIn("Shared".into()));
+        let GsyncStatus::Unavailable { reason } = status_in(&drs, &store, A, None, false).unwrap() else {
+            panic!("a previously changed shared profile must give manual steps");
+        };
+        assert!(reason.contains("Program Settings") && reason.contains("Fixed Refresh"), "{reason}");
+        drs.edit("Shared", |p| p.apps = vec![theirs(A)]);
+        assert!(matches!(status_in(&drs, &store, A, None, false).unwrap(), GsyncStatus::Unavailable { .. }));
+        assert!(turn_off_own_in(&drs, &store, A, "Shared", false).is_err());
+        assert_eq!(drs.saves.get(), 1);
+    }
+
     #[test]
     fn lunas_own_profile_is_made_and_others_left_as_they_are() {
         let journal = Journal::default();
@@ -2215,7 +2487,7 @@ mod tests {
     }
 
     fn ask() -> Outcome {
-        Outcome::Ask { profile: "Luna".into(), exe: "luna.exe".into() }
+        Outcome::Ask { profile: "Luna".into(), exe: "luna.exe".into(), apps: GsyncProfileApps::Names(vec!["luna.exe".into()]) }
     }
 
     /// NVIDIA's "Luna" with `VRR_APP_OVERRIDE` of its own at `value`.
@@ -2229,8 +2501,7 @@ mod tests {
 
     /// On the person's yes, the one setting in the profile that holds the
     /// exe's name, recorded ahead of the save with what it was; never set or
-    /// asked again, so a later choice stands; and the undo restores the
-    /// driver's default, leaving NVIDIA's profile as it shipped.
+    /// asked again, so a later choice stands.
     #[test]
     fn a_yes_sets_only_that_setting_in_the_profile_that_holds_the_name() {
         let journal = Journal::default();
@@ -2250,41 +2521,48 @@ mod tests {
         next.edit("Luna", |p| p.settings = vec![(VRR_APP_OVERRIDE, 0)]);
         assert_eq!(ensure(&next, &store, A), Outcome::SetIn("Luna".into()));
         assert_eq!(next.saves.get(), 0);
-        // The undo leaves the person's value, and the record goes.
-        assert_eq!(undo_set_in(&next, &store, false), Undone::Nothing);
-        assert_eq!((next.saved("Luna"), store.get_set()), (Some(nvidias_at(0)), None));
-
-        // Left as Luna set it: the driver's default restored, NVIDIA's
-        // profile whole as it was.
-        let drs = Fake::new(vec![game(), nvidias()], &journal);
-        let store = Mem::new(None, &journal);
-        turn_off_in(&drs, &store, A, "Luna", false).unwrap();
-        assert_eq!(undo_set_in(&drs.reopen(), &store, false), Undone::Restored("Luna".into()));
-        assert_eq!(store.get_set(), None);
-        let drs = Fake::new(vec![game(), nvidias_at(FORCE_OFF)], &journal);
-        let store = Mem::new(None, &journal);
-        *store.set.borrow_mut() = Some(set_record(None, false));
-        assert_eq!(undo_set_in(&drs, &store, false), Undone::Restored("Luna".into()));
-        assert_eq!(drs.profiles(), [game(), nvidias()]);
+        assert_eq!((next.saved("Luna"), store.get_set()), (Some(nvidias_at(0)), Some(set_record(None, false))));
     }
 
-    /// A value of the person's own there before Luna's: set again by the
-    /// undo, not the driver's default.
     #[test]
-    fn the_undo_puts_back_a_value_the_person_had_set() {
+    fn gsync_uninstall_leaves_same_name_shared_profile_and_record() {
         let journal = Journal::default();
-        let drs = Fake::new(vec![nvidias_at(0)], &journal);
-        let store = Mem::new(None, &journal);
-        assert_eq!(ensure(&drs.reopen(), &store, A), ask());
-        turn_off_in(&drs, &store, A, "Luna", false).unwrap();
-        assert_eq!(store.get_set(), Some(set_record(Some(0), false)));
-        assert_eq!(undo_set_in(&drs, &store, false), Undone::Restored("Luna".into()));
-        assert_eq!(drs.profiles(), [nvidias_at(0)]);
-        // Removed by a clean install of the driver: nothing to do.
-        let drs = Fake::new(vec![game()], &journal);
-        *store.set.borrow_mut() = Some(set_record(None, false));
-        assert_eq!(undo_set_in(&drs, &store, false), Undone::Nothing);
-        assert_eq!((drs.saves.get(), store.get_set()), (0, None));
+        for pending in [false, true] {
+            let shared = p("Luna", false, &[theirs("luna.exe"), theirs("other.exe")], &[(VRR_APP_OVERRIDE, FORCE_OFF)]);
+            let drs = Fake::new(vec![shared.clone(), lunas(&[B], &[(VRR_APP_OVERRIDE, FORCE_OFF)])], &journal);
+            let store = Mem::new(Some(confirmed(&[B])), &journal);
+            let record = set_record(Some(0), pending);
+            *store.set.borrow_mut() = Some(record.clone());
+            assert!(matches!(undo_in(&drs, &store, Some(B), false), Undone::Done(_)));
+            let notice = shared_setting_notice(&store, false).unwrap().unwrap();
+            assert!(notice.contains(r#"left the shared NVIDIA profile "Luna" untouched"#), "{notice}");
+            assert_eq!(drs.profiles(), [shared]);
+            assert_eq!(drs.saves.get(), 1);
+            assert_eq!(store.get_set(), Some(record));
+        }
+    }
+
+    #[test]
+    fn gsync_moved_exe_with_gsync_disabled_keeps_the_profile_that_applies() {
+        let journal = Journal::default();
+        for value in [FORCE_OFF, DISALLOW, ULMB, FIXED_REFRESH] {
+            let original = lunas(&[A], &[(VRR_APP_OVERRIDE, FORCE_OFF)]);
+            let mut drs = Fake::new(vec![original.clone()], &journal);
+            drs.global = Some(value);
+            let record = confirmed(&[A]);
+            let store = Mem::new(Some(record.clone()), &journal);
+            assert_eq!(ensure(&drs, &store, B), Outcome::Off("Global settings".into()));
+            assert_eq!(drs.profiles(), std::slice::from_ref(&original));
+            assert_eq!(drs.saves.get(), 0);
+            assert_eq!(store.get(), Some(record.clone()));
+
+            let shared = nvidias_at(value);
+            let drs = Fake::new(vec![original.clone(), shared.clone()], &journal);
+            assert_eq!(ensure(&drs, &store, B), Outcome::Off("Luna".into()));
+            assert_eq!(drs.profiles(), [original, shared]);
+            assert_eq!(drs.saves.get(), 0);
+            assert_eq!(store.get(), Some(record));
+        }
     }
 
     /// The window's word is not taken for which profile: only the one the
@@ -2336,9 +2614,6 @@ mod tests {
         *store.set.borrow_mut() = Some(set_record(None, true));
         assert_eq!(ensure(&unsaved, &store, A), ask());
         assert_eq!(store.get_set(), None);
-        // The undo of a pending one that went through puts it back.
-        *store.set.borrow_mut() = Some(set_record(None, true));
-        assert_eq!(undo_set_in(&saved, &store, false), Undone::Restored("Luna".into()));
         // The test build's in a release, a release's in the test build, or
         // one that says the setting was off before.
         for (record, test) in [
@@ -2352,35 +2627,9 @@ mod tests {
             *store.set.borrow_mut() = Some(record.clone());
             assert!(matches!(ensure_in(&drs, &store, A, true, test, &fresh()), Outcome::NotOff(_)), "{record:?}");
             assert!(turn_off_in(&drs, &store, A, "Luna", test).is_err(), "{record:?}");
-            assert!(matches!(undo_set_in(&drs, &store, test), Undone::Refused(_)), "{record:?}");
+            assert!(shared_setting_notice(&store, test).is_err(), "{record:?}");
             assert_eq!((drs.profiles(), store.get_set()), (vec![nvidias_at(FORCE_OFF)], Some(record)));
         }
-    }
-
-    /// A value NVIDIA's profile ships for the setting: the driver's default
-    /// that the undo brings back (`NvAPI_DRS_RestoreProfileDefaultSetting`);
-    /// a profile of a person's holding the name has none, and Luna's value
-    /// is removed from it.
-    #[test]
-    fn the_undo_brings_back_nvidias_value_or_none() {
-        let journal = Journal::default();
-        let shipped = P { defaults: vec![(VRR_APP_OVERRIDE, 2)], ..nvidias() };
-        let drs = Fake::new(vec![shipped.clone()], &journal);
-        let store = Mem::new(None, &journal);
-        assert_eq!(ensure(&drs.reopen(), &store, A), ask());
-        assert_eq!(turn_off_in(&drs, &store, A, "Luna", false), Ok(Outcome::SetIn("Luna".into())));
-        assert_eq!(store.get_set(), Some(set_record(None, false)), "NVIDIA's value is no value of the person's");
-        assert_eq!(drs.resolve(A).unwrap().unwrap().value, Some(FORCE_OFF));
-        assert_eq!(undo_set_in(&drs, &store, false), Undone::Restored("Luna".into()));
-        assert_eq!(drs.profiles(), [shipped]);
-        assert_eq!(drs.resolve(A).unwrap().unwrap().value, Some(2));
-        // A person's own profile with the bare name.
-        let mine = p("Mine", false, &[theirs("luna.exe")], &[]);
-        let drs = Fake::new(vec![mine.clone()], &journal);
-        assert_eq!(ensure(&drs.reopen(), &store, A), Outcome::Ask { profile: "Mine".into(), exe: "luna.exe".into() });
-        turn_off_in(&drs, &store, A, "Mine", false).unwrap();
-        assert_eq!(undo_set_in(&drs, &store, false), Undone::Restored("Mine".into()));
-        assert_eq!(drs.profiles(), [mine]);
     }
 
     /// The record of a profile that is gone is let go of, so a later yes is
@@ -2405,11 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn the_uninstaller_says_the_worse_of_the_two_undos() {
-        let failed = Undone::Failed(Fault::at("NvAPI_DRS_SaveSettings", -1));
-        assert_eq!(worse(Undone::Done(vec![]), failed.clone()), failed);
-        assert_eq!(worse(Undone::LeftBehind("x".into()), Undone::Refused("y".into())), Undone::LeftBehind("x".into()));
-        assert_eq!(worse(Undone::Nothing, Undone::Restored("Luna".into())), Undone::Nothing);
+    fn gsync_shared_setting_record_keeps_its_legacy_format() {
         let text = serde_json::to_string(&set_record(Some(0), false)).unwrap();
         assert_eq!(text, r#"{"profile":"Luna","previous":0,"test":false,"pending":false}"#);
         assert!(serde_json::from_str::<SetRecord>(r#"{"profile":"Luna","previous":null,"test":false}"#).is_err());
@@ -3080,7 +3325,7 @@ mod tests {
     #[ignore]
     fn probe_the_drivers_profile_for_an_exe() {
         let exe = std::env::var("LUNA_GSYNC_PROBE").expect("LUNA_GSYNC_PROBE names an exe");
-        let api = nvapi::Api::load().expect("nvapi64.dll in System32");
+        let api = nvapi::Api::load().unwrap().expect("nvapi64.dll in System32");
         let session = api.session().expect("a session on the driver's profiles");
         let found = session.resolve(&app_path(Path::new(&exe)).expect("a path NVAPI takes")).expect("the lookup answers");
         println!("{exe}: {found:?}");

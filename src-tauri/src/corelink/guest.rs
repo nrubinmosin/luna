@@ -7,15 +7,16 @@ use super::{answer_to, passes, submit, Conn, LinkState, LINK_WAIT};
 use crate::corecmd::Lane;
 use crate::environments::{
     coordinator::Operation,
-    driver::{Driver, RelayError},
+    driver::{Driver, OutageRecovery, RelayError, ENGINE_UNAVAILABLE},
     EnvironmentId,
 };
 use crate::ipc::{self, Event, GuestIdentity, Req};
-use luna_window::identity::{Binding, Target};
+use luna_window::identity::{Binding, Target, GUEST_NOT_CONNECTED};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const HELLO_WAIT: Duration = Duration::from_secs(22);
@@ -23,9 +24,64 @@ const MAX_EVENT: usize = 512 * 1024;
 const MAX_OUTPUT: usize = luna_window::guest_wire::PTY_PIECE_MAX;
 const RETRY_MIN: Duration = Duration::from_secs(2);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+const ATTACH_GRACE: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct AttachWarnings(HashMap<String, (Instant, bool)>);
+
+// Changing the attachment ticket does not prove a guest connected.
+static ATTACH_WARNINGS: LazyLock<Mutex<HashMap<EnvironmentId, AttachWarnings>>> = LazyLock::new(Default::default);
+
+impl AttachWarnings {
+    fn warn(&mut self, reason: &str, retry: bool, now: Instant) -> bool {
+        let (first, warned) = self.0.entry(reason.to_owned()).or_insert((now, false));
+        if *warned || (retry && now.saturating_duration_since(*first) < ATTACH_GRACE) {
+            return false;
+        }
+        *warned = true;
+        true
+    }
+}
+
+#[test]
+fn guest_attach_warns_once_per_reason_until_a_connection() {
+    let mut warnings = AttachWarnings::default();
+    let now = Instant::now();
+    assert!(!warnings.warn("the relay hello timed out", true, now));
+    assert!(warnings.warn("the relay hello timed out", true, now + ATTACH_GRACE));
+    assert!(!warnings.warn("the relay hello timed out", true, now + ATTACH_GRACE * 2));
+    assert!(warnings.warn("environment replaced", false, now));
+    assert!(warnings.warn("core mismatch", false, now));
+    assert!(!warnings.warn("environment replaced", false, now));
+    warnings.0.clear();
+    assert!(warnings.warn("environment replaced", false, now));
+}
 
 fn backoff(previous: Duration) -> Duration {
     (previous * 2).clamp(RETRY_MIN, RETRY_MAX)
+}
+
+fn outage_line(cause: &str) -> String {
+    format!("guest relay ended ({cause}); Docker Desktop's Linux engine endpoint was also absent")
+}
+
+fn retried_attach_reason(error: &AttachError) -> Option<&str> {
+    match error {
+        AttachError::StoppedAfterOutage(fault) => fault.as_deref(),
+        // The core's fleet monitor owns outage warnings for all guests.
+        AttachError::Unavailable(why) if why.starts_with(ENGINE_UNAVAILABLE) => None,
+        AttachError::Unavailable(why) => Some(why.split_once("): ").map_or(why.as_str(), |(summary, _)| summary)),
+        AttachError::Hello { reason, .. } => Some(reason),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_guest_relay_outage_keeps_the_transport_cause() {
+    assert_eq!(outage_line("broken-pipe"), "guest relay ended (broken-pipe); Docker Desktop's Linux engine endpoint was also absent");
+    assert_eq!(retried_attach_reason(&AttachError::Unavailable(format!("{ENGINE_UNAVAILABLE} pipe closed"))), None);
+    assert_eq!(retried_attach_reason(&AttachError::StoppedAfterOutage(None)), None);
+    assert_eq!(retried_attach_reason(&AttachError::StoppedAfterOutage(Some("out of memory".into()))), Some("out of memory"));
 }
 
 struct Slot {
@@ -41,7 +97,7 @@ impl Slot {
     /// Hold the slot through enqueue. A sender cannot follow a reconnect
     /// between the host's check and handing over the frame.
     fn connection(&self, origin: &Binding) -> Result<&Arc<Conn>, String> {
-        let conn = self.conn.as_ref().filter(|c| !c.ended()).ok_or("the environment core is not connected")?;
+        let conn = self.conn.as_ref().filter(|c| !c.ended()).ok_or(GUEST_NOT_CONNECTED)?;
         if !self.active
             || origin.coordinator.as_ref() != Some(&self.coordinator)
             || Some(self.state.revision) != origin.revision
@@ -141,6 +197,7 @@ impl GuestLink {
             self.cancel();
         }
         if let Some(conn) = conn {
+            conn.stopping.store(true, std::sync::atomic::Ordering::Release);
             conn.close();
         }
         if let Some(relay) = relay {
@@ -153,6 +210,7 @@ impl GuestLink {
             let mut delay = Duration::ZERO;
             let mut previously_connected = false;
             let mut prepared = !self.lock().preparing;
+            let mut check_after_outage = false;
             loop {
                 if !delay.is_zero() {
                     let (slot, _) = self.changed.wait_timeout_while(self.lock(), delay, |s| s.active).unwrap_or_else(|e| e.into_inner());
@@ -165,17 +223,35 @@ impl GuestLink {
                     }
                 }
                 let attached = if prepared {
-                    self.attach()
+                    self.attach(&mut check_after_outage)
                 } else {
                     self.prepare().and_then(|()| {
                         prepared = true;
-                        self.attach()
+                        self.attach(&mut check_after_outage)
                     })
                 };
                 let (relay, mut reader, writer, welcome) = match attached {
                     Ok(attached) => attached,
                     Err(error) => {
-                        let retry = prepared && matches!(error, AttachError::Unavailable(_));
+                        let retry = prepared
+                            && matches!(
+                                error,
+                                AttachError::Unavailable(_) | AttachError::Hello { .. } | AttachError::StoppedAfterOutage(_)
+                            );
+                        let grace = retry && !matches!(error, AttachError::StoppedAfterOutage(_));
+                        let reason = match &error {
+                            AttachError::Changed => Some("the registered environment or container was replaced or removed"),
+                            AttachError::Mismatch(core)
+                                if core.version != env!("CARGO_PKG_VERSION") || core.fingerprint != env!("LUNA_CORE_FP") =>
+                            {
+                                Some("the guest core is on a different build")
+                            }
+                            AttachError::Mismatch(core) if core.refused.is_some() => Some("the guest core refused the attachment"),
+                            AttachError::Mismatch(_) => Some("the guest core's identity does not match the recorded environment"),
+                            _ => retried_attach_reason(&error),
+                        };
+                        let reason =
+                            reason.map(|why| why.chars().take(240).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>());
                         let state = match error {
                             AttachError::Changed => LinkState {
                                 state: "down",
@@ -189,8 +265,21 @@ impl GuestLink {
                                 ..Default::default()
                             },
                             AttachError::Unavailable(why) => LinkState { state: "down", error: Some(why), ..Default::default() },
+                            AttachError::Hello { message, .. } => LinkState { state: "down", error: Some(message), ..Default::default() },
+                            AttachError::StoppedAfterOutage(_) => {
+                                LinkState { state: "down", error: Some("the Docker environment is stopped".into()), ..Default::default() }
+                            }
                         };
-                        if !self.publish(state, None, &*deliver) || !retry {
+                        if !self.publish(state, None, &*deliver) {
+                            return;
+                        }
+                        if let Some(reason) = reason.filter(|why| {
+                            let mut warnings = ATTACH_WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
+                            warnings.entry(self.id.clone()).or_default().warn(why, grace, Instant::now())
+                        }) {
+                            crate::log::warn("core", &format!("guest attachment for {}: {reason}", self.id.as_str()));
+                        }
+                        if !retry {
                             return;
                         }
                         delay = backoff(delay);
@@ -205,6 +294,8 @@ impl GuestLink {
                 if !self.publish(LinkState { state: "up", core: Some(welcome), ..Default::default() }, Some(&conn), &*deliver) {
                     return;
                 }
+                ATTACH_WARNINGS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+                check_after_outage = false;
                 if std::mem::replace(&mut previously_connected, true) {
                     crate::diagnostics::record("link-reattached", "environment", conn.serial);
                 }
@@ -224,14 +315,30 @@ impl GuestLink {
                     });
                 }
                 let connected = Instant::now();
-                self.read_events(&mut reader, &conn, generation, &inbox, &*deliver);
+                let cause = self.read_events(&mut reader, &conn, generation, &inbox, &*deliver);
                 conn.close();
                 drop(relay);
-                if !self.publish(
+                let retry = self.publish(
                     LinkState { state: "down", error: Some("The Docker relay ended. Reconnecting…".into()), ..Default::default() },
                     None,
                     &*deliver,
-                ) {
+                );
+                if let Some(cause) = cause {
+                    if super::expected_link_end(cause, conn.stopping.load(std::sync::atomic::Ordering::Acquire), super::window_ending()) {
+                        return;
+                    }
+                    if super::transport_closed(cause) {
+                        check_after_outage = crate::environments::wait_for_desktop_engine_stop();
+                        if check_after_outage {
+                            crate::log::info("core", &outage_line(cause));
+                        } else {
+                            conn.log_end(cause);
+                        }
+                    } else {
+                        conn.log_end(cause);
+                    }
+                }
+                if !retry {
                     return;
                 }
                 delay = if connected.elapsed() >= RETRY_MAX { RETRY_MIN } else { backoff(delay) };
@@ -239,13 +346,20 @@ impl GuestLink {
         });
     }
 
-    fn read_events(&self, reader: &mut impl Read, conn: &Conn, generation: u64, inbox: &luna_window::Mailbox, deliver: &Deliver) {
+    fn read_events(
+        &self,
+        reader: &mut impl Read,
+        conn: &Conn,
+        generation: u64,
+        inbox: &luna_window::Mailbox,
+        deliver: &Deliver,
+    ) -> Option<&'static str> {
         // Detach and writer failure can clear the live binding before EOF.
         let origin = self.binding(generation);
-        let Some(revision) = origin.revision else { return };
+        let revision = origin.revision?;
         let cause = read(reader, conn, &self.id, revision, deliver);
-        conn.log_end(cause);
         inbox.retire(&origin);
+        Some(cause)
     }
 
     fn cancel(&self) {
@@ -279,7 +393,10 @@ impl GuestLink {
         Ok(())
     }
 
-    fn attach(&self) -> Result<(Relay, std::process::ChildStdout, std::process::ChildStdin, ipc::Welcome), AttachError> {
+    fn attach(
+        &self,
+        check_after_outage: &mut bool,
+    ) -> Result<(Relay, std::process::ChildStdout, std::process::ChildStdin, ipc::Welcome), AttachError> {
         #[cfg(all(luna_test, windows))]
         let fault = test_fault();
         #[cfg(all(luna_test, windows))]
@@ -291,6 +408,26 @@ impl GuestLink {
             return Err(AttachError::Unavailable("the environment was detached".into()));
         }
         let driver = Driver::new().map_err(AttachError::Unavailable)?;
+        if *check_after_outage {
+            let relay = driver.relay_command(&self.id, &self.attachment.container);
+            match relay.inspect_after_outage() {
+                Ok(OutageRecovery::Running(fault)) => {
+                    *check_after_outage = false;
+                    if let Some(fault) = fault {
+                        crate::log::warn(
+                            "core",
+                            &format!("guest attachment for {} after Docker Desktop became available: {fault}", self.id.as_str()),
+                        );
+                    }
+                }
+                Ok(OutageRecovery::Stopped(fault)) => return Err(AttachError::StoppedAfterOutage(fault)),
+                Err(RelayError::Changed) => return Err(AttachError::Changed),
+                Err(error) if matches!(&error, RelayError::Unavailable(why) if why.starts_with(ENGINE_UNAVAILABLE)) => {
+                    return Err(error.into())
+                }
+                Err(_) => {}
+            }
+        }
         #[cfg(all(luna_test, windows))]
         let wait = if matches!(fault.as_str(), "slow" | "eof") { Duration::from_secs(2) } else { HELLO_WAIT };
         #[cfg(not(all(luna_test, windows)))]
@@ -314,10 +451,7 @@ impl GuestLink {
         };
         #[cfg(not(all(luna_test, windows)))]
         let started = driver.relay_command(&self.id, &self.attachment.container).start(launch);
-        let (mut owner, reader, writer) = started.map_err(|error| match error {
-            RelayError::Changed => AttachError::Changed,
-            RelayError::Unavailable(why) => AttachError::Unavailable(why),
-        })?;
+        let (mut owner, reader, writer) = started?;
         let (reader, writer, welcome) = owner.hello(reader, writer, GuestIdentity::expected(self.id.clone().into()), wait)?;
         Ok((owner, reader, writer, welcome))
     }
@@ -389,8 +523,10 @@ fn test_fault() -> String {
 
 fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revision: u64, deliver: &Deliver) -> &'static str {
     loop {
-        let (kind, bytes) = match ipc::read_frame(reader) {
-            Ok(frame) => frame,
+        let (kind, bytes) = match ipc::read_next_frame(reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return conn.diagnostic_end.get().copied().unwrap_or("eof"),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return "truncated-frame",
             Err(error) => return crate::diagnostics::io_kind(error.kind()),
         };
         match kind {

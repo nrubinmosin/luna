@@ -6,6 +6,7 @@ pub mod cli;
 pub mod compact;
 pub mod config;
 pub mod defaults;
+pub(crate) mod environment;
 pub mod hooks;
 pub mod launch;
 pub mod limits;

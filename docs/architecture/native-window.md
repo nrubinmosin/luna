@@ -235,8 +235,11 @@ clipboard format is being read, the pane's ordinary paste queue still
 preserves input order. During the file transfer, keystrokes travel on Send
 and output follows the normal PTY path. While publication is pending,
 later input waits behind the attachment paste in the pane's queue.
-The pane compares each returned path with the expected guest folder
-and sanitized name. It sends the paste on the same connection as typing
+The pane compares each returned path with the expected guest folder and
+sanitized name. New cores publish batches under `/home/agent/pasted` with a
+short folder name derived from the transfer ticket. Attachment requests use
+the matching core version and fingerprint required by the guest handshake.
+The pane sends the paste on the same connection as typing
 and stamps it with the original PTY generation.
 An active transfer survives focus changes while its chat stays on the board.
 Cancel drops its window state immediately and sends cleanup on the original
@@ -260,8 +263,9 @@ state as corelink serializes it to the window's DTO (`dto.rs`), the output
 routing and the theme's writer.
 
 What the native window keeps between runs is in `<data>/window.json`
-(the theme, title bar effect, notification sound, and new chat's boxes), written by the
-host; the core's `settings.json` is not the window's. It is the one place
+(the theme, editor command, notification sound, G-SYNC notice preference,
+and new chat's boxes), written by the host. The core has its own
+`settings.json`. It is the one place
 these are kept: Settings shows and writes them, and the notifications and
 the new-chat dialog read them (`Workspace::prefs`). One thread writes the
 theme and one the preferences (native.rs `Writer`): each choice replaces one
@@ -285,35 +289,6 @@ Quitting waits for the
 chat list's writer first (2 s at most), then for the theme's, the place's,
 the preferences' and the draft's together (2 s at most for all four).
 
-### Frosted title bar
-
-The window paints one opaque scene. On Windows 11 22H2 and later, opting in
-asks the vendored Windows backend for a Desktop Acrylic system backdrop.
-Two DirectComposition visuals share the opaque swap chain, clipped at the
-title bar's physical bottom edge as laid out by GPUI. The title visual has
-75% opacity. The body keeps alpha ignored, including when a Present hook
-changes the backbuffer. One scene and one present drive both visuals.
-
-The window keeps its custom controls and leaves the DWM frame unextended.
-The host sends the title bar's physical height only when it changes. The
-renderer commits both clip edges before presenting when the glass shrinks
-or turns off, and after presenting when the glass grows or turns on.
-A later scene primitive that covers the title band forces the opaque
-visual for that frame, so menus, tooltips, and dialog scrims stay opaque.
-A failed clip commit retries with the opaque visual.
-If the active clip is unknown, the renderer restores the opaque visual
-before it presents again.
-
-The window listens for changes to transparency effects, contrast, power,
-and remote session state while the setting is on. It caches the local
-session check until a WTS notification or device reset. Turning the setting
-off restores the system backdrop default. The renderer restores the
-opaque visual if the policy or composition setup denies glass. Device
-recovery rebuilds the visuals from the requested state. macOS keeps its opaque
-root. GPUI's blur there is window-wide and would require adapting the root's
-backing paint and handling Reduce Transparency to expose only the title bar.
-Linux keeps its opaque root across compositors.
-
 ## Desktop services
 
 The window reaches the desktop through its host too: `Host` has `Desktop`
@@ -328,6 +303,7 @@ and the fake host over `FakeDesktop`:
 | `read_clipboard()` | `Pending<Clip>`: `Empty`, `Text`, `Files(paths)`, `Image` (an image is only noticed; the CLI reads it at its own paste key) |
 | `read_attachment_clipboard()` | `Pending<Clip>`: text, file paths or PNG bytes for an environment terminal's paste |
 | `write_clipboard_text(text)` | `Pending<()>` |
+| `write_clipboard_text_if(text, allowed)` | `Pending<bool>`: publish only while the request is current |
 | `pick(Pick { kind: Folder or File, title, start, filters }, parent)` | `LocalPending<Option<PathBuf>>`, modal to `parent` (a gpui `Window`) |
 | `placement(displays, min)` / `keep_placement(p)` | where the window opens / keeps it (`Placement { bounds, maximized }`, logical pixels) |
 
@@ -803,7 +779,7 @@ oldError }`):
 **Codex's full bypass of 0.20.0.** 0.20.0's dialog had no word for Codex's
 own approval and sandbox and saved every new Codex chat as `never` +
 `danger-full-access`. Once, as the list is loaded, the Codex chats saved
-with that pair move to `codex` for both (`WindowState::move_codex_bypass`),
+with that pair move to neither set (`WindowState::move_codex_bypass`),
 each logged by id and name, and the list is written with
 `codexBypassMoved: true`, so a pair chosen again later stays. 0.20.0
 rewrites the list with the fields it knows and drops that one, so the host
@@ -813,6 +789,19 @@ written once a list saying it is saved, and adds `codexBypassMoved` to the
 keeps no date or version that tells 0.20.0's from a 0.19 import's or a
 choice made on purpose, so every such chat moves; a list a build of this
 one begins or imports from 0.19 starts marked and has none moved.
+
+**Settings in the CLIs' words.** A chat's `model`, `effort`, `perm`,
+`approval`, `reviewer`, `sandbox` and `network` are what was picked for it, in
+the words its CLI takes, and absent where nothing was. A list without
+`cliSettings: true` was written while Luna had labels and values of its own:
+each chat is carried over as it is read (`carry_settings`), so that it starts
+as it did and never with more. `Plan only` is `plan`, `Opus` is `opus`,
+`auto-review` is the three Codex settings it stood for, `read-only-net` is
+`read-only` with the network, and a mode left to the CLI is none picked. What
+says nothing becomes `default`, or `on-request` with `read-only`. The 0.19
+import goes through the same function. An older Luna that opens a carried list
+does not know the CLI's words and starts those chats in `default`, or in
+`on-request` with `read-only`.
 
 **Import.** With no list, or one whose import failed and was left empty
 (`import_retryable`: `imported.ok` false and no chats), `window_state`
@@ -826,14 +815,14 @@ host reads it from these profiles alone (`import::sources`, `read_old`):
   Where this store is there at all, it is the one: with a list, with none,
   or with one that does not read. A portable exe in a folder it cannot
   write to has `LOCALAPPDATA\rm-luna` for its data dir (paths.rs `data_dir`)
-  and so reads the installed Luna's store: it shares that data dir, and
-  everything else in it, with the installed Luna on purpose.
+  and shares that data dir with any release install that also uses it.
 - Only where it is surely not there (the profile, or a folder on the way
   down, not found), `LOCALAPPDATA\rm.luna` (Tauri's `app_local_data_dir`,
   0.6.31), then, only for an installed Luna (`import::installed`: the exe's
-  folder is the one the installer puts it in for this user,
-  `HKCU\Software\rm.luna`'s or else `LOCALAPPDATA\rm-luna`, with
-  `uninstall.exe` beside it), `LOCALAPPDATA\ai.sprouter.luna` (up to
+  folder matches the registration in `HKCU\Software\rm.luna` and contains
+  `uninstall.exe`. Without a registration, either default folder,
+  `LOCALAPPDATA\Luna` or `LOCALAPPDATA\rm-luna`, qualifies if it contains
+  both `rm-luna.exe` and `uninstall.exe`), `LOCALAPPDATA\ai.sprouter.luna` (up to
   0.6.30): the first that holds a `luna.chats`, else the first that is
   there. These hold a list only for a Luna last started on 0.6.31 or
   before: the WebView window of 0.6.32 to 0.19 moved the store at
@@ -1085,7 +1074,7 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target, and each connected sidebar group shows its highest usage reading at or above 90%, even when folded. |
+| Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target. |
 | Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
@@ -1200,7 +1189,7 @@ look for a later resume. Its settings are what the core's agent registry says
 the session was started with, its Luna tools included (`OrphanModes`; a
 start records the tools only once what gives them is there, Claude Code's
 MCP config written or the hub's address known, pty/start.rs `delivered`);
-with no word from it, the stock model and effort and the most guarded modes
+with no word from it, the stock model, no effort and the most guarded modes
 (Ask; on-request, read-only). They matter only if its CLI starts again. A
 session gone, a core replaced or an answer that fails lists nothing, and a
 notice says why. The chat is saved with that start (`Chat::adopt`), so a
@@ -1452,12 +1441,14 @@ unavailable file gets a Reload prompt while the viewer keeps its snapshot.
 Reload repeats the path admission on the explicit click. The Open
 folder button checks the named file's parent with the held directory walk
 before passing that parent pathname to the desktop file manager.
-When a command is saved in General's Editor field, the header shows Open
-in editor even when the file cannot be previewed. The binary-file body
+The header shows Open in editor even when the file cannot be previewed.
+On Windows a blank General editor command uses System32's Notepad for
+files on This PC. On macOS and Linux the action requires a saved command. The binary-file body
 offers the same action next to Open folder, with Copy path as an extra
 action beyond the mockup. A click sends only the path to the host. The host
 reads the saved command and repeats the held walk through the regular file
-before handing its pathname to the editor as the final argument. Startup
+before handing its pathname to the editor as the final argument (the
+command is read by `editor.rs`, as for a chat's Ctrl+G). Startup
 errors appear inline. See B2 in the [threat model](../security/threat-model.md).
 
 The viewer uses the kit scrim without backdrop blur and a leading ellipsis
@@ -1561,6 +1552,24 @@ already runs reattaches to it. The pane goes through
   the core does not count it as a person typing (pty/control.rs
   `write_session`, which takes it so only for one terminal answer whole).
   The cursor position query never reaches the pane: the core answers it.
+  Light or dark is told by the convention of
+  [mode 2031](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/),
+  which alacritty does not know, so the parser finds it in the output itself
+  (`ThemeScan`). `CSI ? 996 n` is answered with `CSI ? 997 ; 1 n` (dark) or
+  `; 2 n` (light), in its place among the other answers; inside a
+  synchronized update (2026) at once, ahead of the others, which wait there
+  until it is drawn. A program that
+  turned mode 2031 on is sent the same, unasked, when the window's theme
+  turns from one to the other, by the system or the theme button
+  (`TermPane::follow_theme`). A change made while no pane was attached is
+  not known to anyone, so a pane that attaches sends one report once the
+  modes are in. The core keeps the mode for that (`pty/screen.rs`
+  `KEPT_MODES`); with an older core the backlog's own word on it counts, if
+  it still holds one. With the mode off nothing is sent: it would be typed
+  into whatever reads the keys, such as an editor the CLI has opened. A
+  change made then is not reported later. A new start, and output the pane
+  had to drop (it may have turned the mode off), count as off until the
+  program asks again, whatever is still queued from before (`ThemeMode`).
 - `Ended`: `pty://exit` with its own spawn's number (one heard before the
   start answered is kept for it), said in the pane as `[session exited]`.
   `pty://input-refused` is said in the pane as the page says it. The models
@@ -1671,6 +1680,43 @@ never touches the clipboard of the person at the machine; an image or
 nothing there reads as the text `[test clipboard: image key]`, since the
 real key would have the CLI read the person's clipboard.
 
+For an environment chat, the live output sink also recognizes a direct
+OSC 52 clipboard write (`term/osc_copy.rs`). A successfully reported left
+drag across cells or multiple-click release opens one 250 ms grant in
+the focused pane of the active window. Luna infers selection from the
+mouse reports because the CLI sends no selection state. A fresh Claude
+Code Ctrl+C or Codex Ctrl+O can open another grant only after such a
+release and before other local input. Focus or attachment loss clears
+that evidence. Native Shift selection uses the direct grid copy path.
+
+The scanner follows the live stream across chunks, including OSC framing
+before the gesture. Backlogs, held output and chunks straddling the
+attach point advance framing with clipboard writes disabled. An escape
+left open there must end before a new gesture can grant a write. A
+clipboard request spends the grant even when its
+payload is invalid. The scanner discards a malformed OSC through its
+terminator and never treats embedded bytes as a fresh clipboard request.
+The clipboard limit is 133,336 encoded bytes and 100,000 decoded UTF-8
+bytes. The terminal parser retains its general 64 KiB OSC cap. The
+clipboard path normalizes CRLF to LF, removes one trailing LF and rejects
+other controls except tab and LF, along with bidi controls and the
+specified invisible format and separator characters. Clipboard queries
+receive no answer. Alacritty's OSC 52 handling remains disabled.
+
+The worker obtains a fresh UI focus observation and checks the attachment
+before opening the clipboard. After opening it on Windows, or obtaining the pasteboard on
+macOS, a nonblocking guard checks revocation and expiry
+immediately before clearing the old contents. Windows also checks the OS
+foreground window. The UI observation must be younger than 25 ms at the
+final check. A focus change between that observation and publication can
+still race, as can OS scheduling after the last check. The worker never
+waits for the UI with the Windows clipboard open.
+
+Any guest process able to write the pane's PTY can substitute its own
+text during the grant. The existing status strip shows the copied
+character and line counts and up to 48 characters of the sanitized
+first line. [Threat model R17](../security/threat-model.md#8-accepted-risks)
+
 **Drawing** (`element.rs`): background quads merged per run of equal color;
 box drawing and block elements (U+2500-259F) as geometry, from each
 character's arms (`boxdraw.rs`), so lines meet and blocks tile at any scale;
@@ -1716,6 +1762,20 @@ their code.
 
 ## Panels
 
+Settings submits environment operations through the native host. The
+window's This PC core model keeps each operation's result and tracks work
+from the coordinator while the Settings view is closed. Work on one
+environment does not hold another environment's workspace. The current
+create occupies one slot until provisioning finishes. A new window reads
+the coordinator's active phases and latest outcomes before enabling Create.
+A command reply and a work snapshot carry the same operation serial. The
+window reports it once and acknowledges it to the core. A window that
+reopens reports completions the core has yet to see acknowledged.
+Core and native commands use the captured attachment serial for Cancel.
+A canceled download settles without an error notice.
+See [Docker environments](docker-environments.md) for registry and recovery
+behavior.
+
 Library and shared Settings use the This PC model even when a guest pane
 has focus. Accounts opens on the focused target. Paste from captures
 the source and destination links independently. The trusted-folders
@@ -1744,8 +1804,8 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | Module | Shows | Commands |
 | --- | --- | --- |
 | `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
-| `settings/` | General (scale, frost, sound, G-SYNC prompts), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | target selector, account cards grouped by provider, usage, sign-in and per-account settings editor. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, and the ADR-0038 editor commands |
+| `settings/` | General (editor, scale, sound, G-SYNC status), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
+| `accounts/` | target selector, account cards grouped by provider, usage, sign-in, per-account settings editor and the list of an account's hooks (`hooks.rs`). This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands, `account_hooks`, `account_hook_effects` and `change_account_hook` |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
 Session Properties opens for the exact ID picked in the pane or chat row
@@ -1809,7 +1869,8 @@ each path argument through boundary.rs's `AbsPath`, `AccountPath` or
 
 Library placement uses the backend's selectors directly. Account files
 accept positive selectors and resolve conflicts at the chosen scope through
-`library_set_instructions`. If settings were edited by hand and several
+`library_choose_instructions`, which names that scope alone;
+`library_set_instructions` sets the reach of instructions for some roles. If settings were edited by hand and several
 choices tie, the backend chooses None first, then the first file by name.
 The panel reports the tie and lets the user choose a single file or None.
 The backend collapses redundant positive skill
@@ -2046,7 +2107,9 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 `sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
 claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
 terminal), `edit-account <n>` (the nth account's settings editor),
-`config check|format|save|reload|overwrite|yes`, and `yes` for the
+`config check|format|save|reload|overwrite|yes`, `hooks open <n>` (the nth
+account's hooks), `hooks add|edit <n>|remove <n>|event <name>|matcher
+<text>|command <text>|timeout <text>|save|reload|yes`, and `yes` for the
 library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
 with no global input. No line answers a question of Settings': Luna's update takes a
@@ -2073,7 +2136,7 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Switching targets replaces the entire dialog entity. Old subscriptions,
   pickers, drafts, trust answers and consent cannot populate the new one,
   even on a round trip to the same target. A rebuild on the same target
-  keeps the folder supplied by its **+** button.
+  keeps the folder supplied by its **+** button or selected in its list or browser.
   Settings, the sidebar and New chat observe one `EnvironmentStart` in
   the target workspace. A stale click rechecks registration, link state
   and write access without calling back into the initiating view.
@@ -2086,29 +2149,33 @@ it closes, the keyboard goes back to the terminal it belongs in.
   The remaining controls cover the folder (the ones a person launched in, a
   picker for others, remembered once browsed to, Forget for one holding no
   chats), account (which says the CLI), Luna's tools, a worktree box, trust,
-  then the CLI's own settings: model, effort and permission mode for Claude
-  Code, model, reasoning effort, approval and sandbox for Codex. It opens on
-  the folder and account of the last chat made (an account renamed since is
+  then the CLI's own settings: model, effort and `permissions.defaultMode` for
+  Claude Code, model, reasoning effort, `approval_policy`,
+  `approvals_reviewer` and `sandbox_mode` for Codex. The opening
+  folder, the last creation folder for this target, or the sole listed folder
+  is the selected first row. The same choice runs when the catalog arrives
+  late. With no selection, Create is disabled and folder checks wait. In an
+  environment Browse starts at the selected folder or at `~/projects` when
+  the selection is empty. The browser can select that root.
+  The account of the last chat made is preferred (an account renamed since is
   followed there too, `WindowState::rename_account`), with the boxes as the
   folder's own start says, else as Settings' new-chat defaults
   (`Workspace::start_in`); flipped, they offer "back to …" and "keep for this
   folder" (`Workspace::keep_start`, which drops a start that is Settings'
   anyway). An account the status bar knows to be signed out is marked so in
-  the picker (`Vitals::signed_out`). Model, effort and modes open on what the
-  CLI's own files say for the account in that folder, asked of the core
-  (`claude_defaults`, `codex_defaults`, `claude_models`, `codex_models`) and
-  resolved by `choice.rs`. effort follows the model (Claude Code keeps it per
-  model; a model that takes none runs with none, a level the model lacks moves
-  to its own default), a value changed here is for this chat only and stays
-  through another account or folder, and a line under each says which file it
-  came from, or offers "back to" it once changed. Configured permission modes
-  are left to the CLI, with Codex's displayed as `codex`. With no configured
-  mode, the dialog opens on Claude Auto or Codex Auto-review. If Codex's
-  config is unreadable or unsupported, the dialog shows the closed pair as
-  "Luna's safe choice". A chat created without a mode pick saves the
-  permission flags and source returned by its first successful start
-  (`Chat::resolved_permission`). That write is critical and the next
-  start reuses the saved choice. The worktree box shows only where a worktree can be
+  the picker (`Vitals::signed_out`). What is picked for a chat and what the
+  CLI's own files say for the account in that folder are kept apart
+  (`Draft::picked`, `Draft::said`). The controls show the pick, else the
+  files' value, asked of the core (`claude_defaults`, `codex_defaults`,
+  `claude_models`, `codex_models`), else none; the line under each names the
+  file or says "not set" ("not known" where a file did not read), or offers
+  "back to" what it was once something is picked. A value with no control, such as Codex's `granular`, is said in
+  that line as the file spells it. A pick stays through another account or
+  folder. Only the picks go into the chat, and so to the CLI
+  ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). The effort
+  shown follows the model: a full id's as the core gives it, none for an alias.
+  A file the core could not read, or no answer at all, is named in the dialog
+  and does not keep Create shut. The worktree box shows only where a worktree can be
   made: the dialog asks `chat_folder_check` as the start would ask it, whose
   answer is the folder's refusal and whether it is in git (`inGit`); outside
   git there is no box. It is a flag the CLI is given; Luna makes no worktree.
@@ -2126,10 +2193,11 @@ it closes, the keyboard goes back to the terminal it belongs in.
   and account remembered. A refusal or a failed write is said in the dialog
   and nothing is made. Cut from the page's dialog: the wait guard, Codex's
   hooks box and the auto-handoff (ADR-0030); the start asks for none of them.
-- **Quick chat** (create.rs `quick_chat`, Ctrl+Shift+N): today's one-step
-  creation. The folder and account of the chat on screen (the peek, the
-  active pane, the active chat), else the last chat's, else the first folder
-  a person launched in; the files' settings; the folder's start, its
+- **Quick chat** (create.rs `quick_chat`, Ctrl+Shift+N): takes the folder and
+  account of the chat on screen together. With no chat on screen or when
+  the core reports that its folder is unavailable, it uses New chat's
+  selection on the focused target. It uses the files'
+  settings and the folder's start, its
   worktree box only where the folder check says it is in git (the dialog's
   box is shown only there too, and a hidden one carries no value into a chat).
   With the focused target offline, it opens New chat on that target
@@ -2162,6 +2230,32 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Workspace::admit`).
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
+- **Helper approval** (`approval.rs`): a core's request to the person about a
+  helper ([Agents](agents.md#authority)), of This PC's core or a guest's
+  (`event::HELPER_APPROVAL`), one sent again known by its id. The request comes
+  first: how far a yes goes (`Reach`, on the button too), the tool or the mode,
+  the folder, and each detail in a sunken box. Who asks, for which helper and
+  from where stand below. Every line has its label in a column of its own.
+  Line breaks, control characters, characters that show as nothing and long
+  runs of spaces are spelled out, and a detail's further lines open with `| `.
+  Names a session can choose (`name`) lose their runs of blanks and are cut at
+  60 characters, one line on a ground of their own, the id beside them. Allow
+  opens only once the dialog has been up for `ARM` (500 ms) and the end of the
+  request has been in view (`View::end`, noted as it is laid out); until then
+  it says there is more below. It answers yes and stays up until the core has
+  taken it. **Deny**, Esc and closing answer no; Enter does nothing.
+  Requests wait in `DialogLayer::approvals`. One comes up over the helpers
+  popover and the crash notice (`Dialog::gives_way`), also as one of them opens
+  while it waits, and `DialogLayer::under` keeps that as it was until the
+  answer. Over any other dialog `waiting_banner` says
+  that one waits and counts its time down; its **Show it** puts the request
+  over the dialog the same way, but not over a Docker question, which has a
+  time limit of its own. A dialog that takes a request's place puts it back at
+  the head of the queue with the time it has left. The
+  answer goes only to the attachment the request came on. The dialog goes when
+  the core takes the request back, its time runs out or that link is replaced.
+  Each new request sends a desktop notification with a fixed text, a guest's
+  at most once in 30 s an environment.
 - **Helpers popover** (`helpers.rs`): `DialogLayer::open_helpers(chat, opener)` opens it,
   for the status bar's working helper pill (all of them, through
   `Seams::helpers`) and a pane's helpers chip (that chat's, through
@@ -2552,8 +2646,9 @@ creating through the one path (the flag the CLI is given, the folder
 remembered, no trust written unasked and written before the chat when
 ticked, Claude Code with a worktree held for it, a refusal keeping Create
 shut, no worktree box where none can be made), effort following the model, a
-changed value surviving another folder while the boxes start afresh, a Codex
-account and auto-review's sandbox; the quick chat made at once, handing
+pick surviving another folder while the boxes start afresh, each Codex
+setting picked and passed by itself, nothing passed that was not picked;
+the quick chat made at once, handing
 over to the dialog for trust or a failure; delete asking first, keeping the
 helpers unless told, each box its own yes; the popover's list, watch, stop,
 delete and open as chat (and a row that could not be made); and the crash
@@ -2578,8 +2673,8 @@ fullscreen sessions, viewport cuts across wide characters, a change in
 pane dimensions during replay and restored modes, output missed after the
 backlog, a reattach past its bound, failed, or answered late, a core replaced
 between two states and the core's start-over, the exit and refused input,
-the wait for the core, focus reports, color queries and the reply lane,
-output past the bound, a synchronized update left open or too long, and an
+the wait for the core, focus reports, color queries, theme reports and the
+reply lane, output past the bound, a synchronized update left open or too long, and an
 idle pane drawing nothing. A test waits
 for the parse before it lets the window's thread run, and tells gpui's test
 scheduler to expect the parser's thread (`allow_parking`). The encoders, box
@@ -2639,5 +2734,5 @@ work:
   folders in the native window on macOS and Linux awaits platform testing.
 - Library uses the desktop host's platform folder picker and file opener.
   Its native placement and preview controls are shared across platforms.
-- Settings shows the NVIDIA G-SYNC prompt preference on Windows. The
-  Frosted title bar switch depends on the desktop host's capability check.
+- Settings shows NVIDIA G-SYNC status where the Windows host detects the
+  driver. It reads the effective setting off the window thread.

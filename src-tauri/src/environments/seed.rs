@@ -1,6 +1,9 @@
 //! The same allowlisted settings document travels in a launch envelope
 //! and in bounded live transfers. No settings values go in argv or errors.
-use super::EnvironmentId;
+use super::{
+    facts::Facts,
+    store::{Entry, Extra},
+};
 use crate::{
     ipc,
     settings::{self, CopyOnSelect, LibrarySettings, Settings},
@@ -12,6 +15,8 @@ use std::sync::Mutex;
 pub(crate) const FRAME: u8 = 9;
 pub(crate) const MAX: usize = 512 << 10;
 pub(super) const VERSION: u16 = 4;
+const PREVIOUS_ENVIRONMENT_VERSION: u16 = 5;
+pub(super) const ENVIRONMENT_CORE: &str = "environment_seed_core";
 const PART: u8 = 12;
 const SLICE: usize = 64 * 1024;
 use crate::library::exchange;
@@ -75,6 +80,11 @@ impl Shared {
         // The guest already resolves its own accounts and Library under
         // its private volume. There is no host project mount to map.
         let library = s.library;
+        // What runs only on This PC keeps its reach here: an environment gets
+        // neither the item (exchange.rs `Manifest::for_environments`) nor any
+        // reach, so one too old to know `runsOn` lays none out. It is told
+        // which those are all the same, for its own folder rules and copy.
+        let shared = library.at(settings::RunPlace::Environments);
         let skipped = Skipped {
             accounts_root: s.accounts_root.is_some(),
             trusted_roots: s.codex_trusted_roots.len(),
@@ -88,10 +98,11 @@ impl Shared {
                 delegate_auto_compact_tokens: s.delegate_auto_compact_tokens,
                 copy_on_select: s.copy_on_select,
                 library: LibrarySettings {
-                    instructions: library.instructions,
-                    no_instructions: library.no_instructions,
-                    skills: library.skills,
-                    audience: library.audience,
+                    instructions: shared.instructions,
+                    no_instructions: shared.no_instructions,
+                    skills: shared.skills,
+                    audience: shared.audience,
+                    runs_on: library.runs_on,
                     ..LibrarySettings::default()
                 },
             },
@@ -109,6 +120,7 @@ impl Shared {
         local.library.no_instructions = self.library.no_instructions;
         local.library.skills = self.library.skills;
         local.library.audience = self.library.audience;
+        local.library.runs_on = self.library.runs_on;
         local.keep_awake = false;
     }
 }
@@ -207,19 +219,27 @@ pub(crate) struct Envelope {
     environment: String,
     snapshot: Snapshot,
     library: Option<exchange::Manifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    facts: Option<Facts>,
 }
 
 impl Envelope {
-    pub(super) fn frame(id: &EnvironmentId) -> Result<(String, Vec<u8>), Failure> {
+    pub(super) fn frame(entry: &Entry, root: &std::path::Path) -> Result<(String, Vec<u8>), Failure> {
+        let current = environment_seed(entry);
+        let id = &entry.record.id;
+        let facts = current.then(|| {
+            let folders = super::store::Store::host_read_folders(root, id);
+            Facts::new(id.clone(), entry.record.name.clone(), folders)
+        });
         let (mut snapshot, _) = Snapshot::current()?;
         let epoch = crate::power::epoch();
         snapshot.drain_epoch = (epoch & 1 == 1).then_some(epoch);
         // A paused inventory carries no revision. Never publish an empty
         // replacement in its place or deny unrelated sessions a start.
-        let library = exchange::snapshot().inspect_err(|why| crate::log::warn("library", why)).ok();
+        let library = exchange::snapshot(current).inspect_err(|why| crate::log::warn("library", why)).ok();
         snapshot.desired.library = library.as_ref().map(exchange::Manifest::revision);
         let start_id = crate::secret::random_hex(16);
-        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot, library };
+        let seed = Self { start_id: start_id.clone(), environment: id.as_str().into(), snapshot, library, facts };
         Ok((start_id, seed.encode()?))
     }
 
@@ -236,6 +256,28 @@ impl Envelope {
         }
         Ok(frames)
     }
+}
+
+pub(super) fn supported(version: u16) -> bool {
+    matches!(version, VERSION | PREVIOUS_ENVIRONMENT_VERSION)
+}
+
+pub(super) fn environment_seed(entry: &Entry) -> bool {
+    entry.seed_version == PREVIOUS_ENVIRONMENT_VERSION
+        || entry.seed_version == VERSION
+            && entry.extra.get(ENVIRONMENT_CORE).and_then(serde_json::Value::as_str) == Some(entry.core_hash.as_str())
+}
+
+pub(super) fn environment_capability(core_hash: &str) -> Extra {
+    // Older hosts preserve extra registry fields. Tying the capability to
+    // the executable prevents an older host's Refresh from carrying it to
+    // a core that only accepts the original v4 envelope.
+    Extra::from([(ENVIRONMENT_CORE.into(), core_hash.into())])
+}
+
+pub(super) fn record_environment_seed(entry: &mut Entry) {
+    entry.seed_version = VERSION;
+    entry.extra.extend(environment_capability(&entry.core_hash));
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -336,7 +378,11 @@ impl Envelope {
         if self.snapshot.desired.library != self.library.as_ref().map(exchange::Manifest::revision) {
             return Err(Failure::Library);
         }
-        if !super::hex(id, 32) || self.start_id != id || self.environment != environment {
+        if !super::hex(id, 32)
+            || self.start_id != id
+            || self.environment != environment
+            || self.facts.as_ref().is_some_and(|facts| !facts.valid(environment))
+        {
             return Err(Failure::Invalid);
         }
         Ok(())
@@ -458,11 +504,15 @@ mod launch {
             if winner {
                 seed.snapshot.validate()?;
                 *retired = Some(crate::background::retire_guest());
-                exchange::seed(seed.library).map_err(|why| {
+                exchange::seed(seed.library, seed.facts.is_some()).map_err(|why| {
                     crate::log::warn("library", &why.to_string());
                     Failure::Library
                 })?;
                 let revision = apply(&seed.snapshot, 0)?;
+                if let Some(facts) = seed.facts {
+                    // A cache write failure does not hold up the verified launch.
+                    super::super::facts::receive(facts, &guest.environment_id, 0, &ipc::core_dir());
+                }
                 if seed.snapshot.drain_epoch.is_some() {
                     crate::power::seed_drain();
                 }
@@ -511,11 +561,44 @@ mod tests {
     use crate::secret::{open_private, write_private_synced};
 
     #[test]
+    fn a_rolled_back_host_can_start_with_v4_and_cannot_transfer_seed_capability_to_another_core() {
+        #[derive(Serialize, Deserialize)]
+        struct LegacyReceipt {
+            seed_version: u16,
+            core_hash: String,
+            #[serde(flatten)]
+            extra: Extra,
+        }
+
+        let mut entry = super::super::driver::test_creation_entry("work");
+        assert!(!environment_seed(&entry));
+        record_environment_seed(&mut entry);
+        assert!(environment_seed(&entry));
+        let mut legacy: LegacyReceipt = serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
+        assert_eq!(legacy.seed_version, 4, "the older driver accepts only v4");
+        let read = |legacy: &LegacyReceipt| serde_json::from_value::<Entry>(serde_json::to_value(legacy).unwrap()).unwrap();
+        assert!(environment_seed(&read(&legacy)), "the older host preserves the capability");
+        legacy.core_hash = "a".repeat(64);
+        assert!(!environment_seed(&read(&legacy)), "a rollback Refresh installs a different core");
+
+        entry.extra.remove(ENVIRONMENT_CORE);
+        entry.seed_version = PREVIOUS_ENVIRONMENT_VERSION;
+        assert!(supported(entry.seed_version) && environment_seed(&entry));
+        record_environment_seed(&mut entry);
+        assert_eq!(entry.seed_version, 4);
+    }
+
+    #[test]
     fn only_a_complete_matching_envelope_can_be_applied() {
         let (snapshot, _) = Snapshot::from_settings(Settings::default(), &mut None).unwrap();
         let id = "b".repeat(32);
-        let mut envelope =
-            Envelope { environment: "a".repeat(32), start_id: id.clone(), snapshot, library: Some(exchange::Manifest::empty()) };
+        let mut envelope = Envelope {
+            environment: "a".repeat(32),
+            start_id: id.clone(),
+            snapshot,
+            library: Some(exchange::Manifest::empty()),
+            facts: None,
+        };
         assert_eq!(envelope.check(&id, &envelope.environment), Err(Failure::Library));
         envelope.snapshot.desired.library = envelope.library.as_ref().map(exchange::Manifest::revision);
         assert_eq!(envelope.check(&id, &envelope.environment), Ok(()));
@@ -558,6 +641,46 @@ mod tests {
         assert!(guest.settings_sync_on_start);
         assert_eq!(guest.settings_parents.codex.as_deref(), Some("guest-parent"));
         assert!(guest.settings_parents.claude.is_none());
+    }
+
+    /// An environment is told where every entry runs, for its own folder
+    /// rules, and given no reach of one that runs only on This PC: a core
+    /// that does not know `runsOn` has nothing to lay out.
+    #[test]
+    fn an_environment_gets_the_places_and_no_reach_of_what_runs_only_on_this_pc() {
+        use crate::settings::{LibraryFolder, RunPlace, RunPlaces, RunsOn};
+        let all = || vec!["all".to_owned()];
+        let mut host = Settings::default();
+        host.library.instructions = [("pc".to_owned(), all()), ("bench".to_owned(), all())].into();
+        host.library.skills = [("deploy".to_owned(), all()), ("notes".to_owned(), all())].into();
+        host.library.runs_on = RunPlaces {
+            instructions: [("pc".to_owned(), RunsOn::ThisPc), ("bench".to_owned(), RunsOn::Environments)].into(),
+            skills: [("deploy".to_owned(), RunsOn::ThisPc)].into(),
+        };
+        let places = host.library.runs_on.clone();
+        let mut seq = None;
+        let (doc, _) = Snapshot::from_settings(host.clone(), &mut seq).unwrap();
+        let old: serde_json::Value = serde_json::from_str(&doc.payload).unwrap();
+        assert_eq!(old["library"]["instructions"], serde_json::json!({"bench":["all"]}));
+        assert_eq!(old["library"]["skills"], serde_json::json!({"notes":["all"]}));
+        let mut guest = Settings::default();
+        let skills = [("deploy".to_owned(), all())].into();
+        guest.library.folders = vec![LibraryFolder { path: "/home/agent/projects/a".into(), skills, ..Default::default() }];
+        doc.validate().unwrap().merge(&mut guest);
+        assert_eq!(guest.library.runs_on, places);
+        assert!(guest.library.folders[0].skills.contains_key("deploy"), "its own rule is kept");
+        assert!(guest.library.at(RunPlace::Environments).folders[0].skills.is_empty(), "and does nothing while the skill runs elsewhere");
+        // Nor of what one for environments only takes from one for both: such
+        // a core would pick between the two by name.
+        host.library.instructions.insert("a-shared".to_owned(), vec!["all".to_owned(), "codex".to_owned()]);
+        let (split, _) = Snapshot::from_settings(host.clone(), &mut seq).unwrap();
+        let old: serde_json::Value = serde_json::from_str(&split.payload).unwrap();
+        assert_eq!(old["library"]["instructions"], serde_json::json!({"a-shared":["codex"],"bench":["all"]}));
+        host.library.runs_on = RunPlaces::default();
+        let (both, _) = Snapshot::from_settings(host, &mut seq).unwrap();
+        assert_ne!(both.revision(), doc.revision());
+        both.validate().unwrap().merge(&mut guest);
+        assert!(guest.library.runs_on.is_empty() && guest.library.skills.contains_key("deploy"));
     }
 
     #[test]

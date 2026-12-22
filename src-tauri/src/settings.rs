@@ -91,9 +91,117 @@ pub struct LibrarySettings {
     /// not every session's (library/audience.rs).
     #[serde(skip_serializing_if = "Audiences::is_empty")]
     pub audience: Audiences,
+    /// Where an instructions file or a skill runs, where that is not both on
+    /// This PC and in environments (library/runs_on.rs).
+    #[serde(skip_serializing_if = "RunPlaces::is_empty")]
+    pub runs_on: RunPlaces,
     /// Old folder choices to report when a settings save removes them.
     #[serde(skip_serializing)]
     pub(crate) removed_folder_instructions: Vec<String>,
+}
+
+impl LibrarySettings {
+    /// The settings a core at `place` lays out and starts sessions by: what
+    /// runs only elsewhere is in no reach and in no folder's rules, so that
+    /// nothing read after this, the winner of an account's instructions
+    /// included, can bring it back.
+    ///
+    /// Of the files laid into accounts, one that runs only at `place` takes
+    /// each selector of its reach from those that run in both, and from no
+    /// instructions: they keep it for the other place. An environment is sent
+    /// the settings so (environments/seed.rs), which settles it for a core
+    /// that does not know `runs_on` too.
+    pub fn at(&self, place: RunPlace) -> LibrarySettings {
+        let mut here = self.clone();
+        here.instructions.retain(|name, _| self.runs_on.instructions_on(name).takes(place));
+        here.audience.instructions.retain(|name, _| self.runs_on.instructions_on(name).takes(place));
+        here.skills.retain(|name, _| self.runs_on.skill_on(name).takes(place));
+        here.audience.skills.retain(|name, _| self.runs_on.skill_on(name).takes(place));
+        for folder in &mut here.folders {
+            folder.skills.retain(|name, _| self.runs_on.skill_on(name).takes(place));
+        }
+        // A reach with an exclusion needs repair and gives or takes nothing.
+        let competes = |name: &str, reach: &Reach| {
+            self.audience.instructions.get(name).is_none_or(|a| a.is_every()) && !reach.iter().any(|r| r.starts_with('!'))
+        };
+        let both = |name: &str| self.runs_on.instructions_on(name) == RunsOn::Both;
+        let own = here.instructions.iter().filter(|(name, reach)| !both(name) && competes(name, reach));
+        let taken: std::collections::BTreeSet<String> = own.flat_map(|(_, reach)| reach.iter().cloned()).collect();
+        if !here.no_instructions.iter().any(|r| r.starts_with('!')) {
+            here.no_instructions.retain(|r| !taken.contains(r));
+        }
+        here.instructions.retain(|name, reach| {
+            if both(name) && competes(name, reach) {
+                reach.retain(|r| !taken.contains(r));
+            }
+            !reach.is_empty()
+        });
+        here
+    }
+}
+
+/// A place Luna runs sessions in: This PC, or any Docker environment, there
+/// now or added later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunPlace {
+    ThisPc,
+    Environments,
+}
+
+impl RunPlace {
+    pub const ALL: [RunPlace; 2] = [RunPlace::ThisPc, RunPlace::Environments];
+}
+
+/// Where a library entry runs. Both is never written: an entry the settings
+/// do not name runs in both, as every one did before there was a choice. A
+/// word this Luna does not know makes the settings unreadable, as an unknown
+/// audience does: a guess could give a session what it is not to have.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RunsOn {
+    #[default]
+    Both,
+    ThisPc,
+    Environments,
+}
+
+impl RunsOn {
+    pub fn takes(self, place: RunPlace) -> bool {
+        match self {
+            RunsOn::Both => true,
+            RunsOn::ThisPc => place == RunPlace::ThisPc,
+            RunsOn::Environments => place == RunPlace::Environments,
+        }
+    }
+
+    /// Whether some place runs both this entry and the other.
+    pub fn meets(self, other: RunsOn) -> bool {
+        RunPlace::ALL.into_iter().any(|p| self.takes(p) && other.takes(p))
+    }
+}
+
+/// The library's entries that run in one place only, by kind and name.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RunPlaces {
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub instructions: std::collections::BTreeMap<String, RunsOn>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub skills: std::collections::BTreeMap<String, RunsOn>,
+}
+
+impl RunPlaces {
+    pub fn is_empty(&self) -> bool {
+        self.instructions.is_empty() && self.skills.is_empty()
+    }
+
+    pub fn instructions_on(&self, name: &str) -> RunsOn {
+        self.instructions.get(name).copied().unwrap_or_default()
+    }
+
+    pub fn skill_on(&self, name: &str) -> RunsOn {
+        self.skills.get(name).copied().unwrap_or_default()
+    }
 }
 
 /// The three kinds of session Luna starts, by who gave it its task: the
@@ -296,6 +404,7 @@ struct LibrarySettingsFile {
     folders: Vec<LibraryFolderFile>,
     folders_only: Vec<String>,
     audience: AudiencesFile,
+    runs_on: RunPlaces,
 }
 
 #[derive(Deserialize, Default)]
@@ -384,6 +493,10 @@ impl TryFrom<LibrarySettingsFile> for LibrarySettings {
             m.into_iter().map(|(n, a)| Audience::try_from(a).map(|a| (n, a))).filter(|r| !matches!(r, Ok((_, a)) if a.is_every())).collect()
         };
         let audience = Audiences { instructions: read(by_role)?, skills: read(skills_by_role)? };
+        let mut runs_on = f.runs_on;
+        for places in [&mut runs_on.instructions, &mut runs_on.skills] {
+            places.retain(|_, on| *on != RunsOn::Both);
+        }
         Ok(LibrarySettings {
             source: f.source,
             instructions: match f.instructions {
@@ -397,6 +510,7 @@ impl TryFrom<LibrarySettingsFile> for LibrarySettings {
             skills,
             folders,
             audience,
+            runs_on,
             removed_folder_instructions,
         })
     }
@@ -408,7 +522,7 @@ pub struct LibraryFolder {
     pub path: String,
     /// The accounts whose sessions here get a skill, by its name, in place
     /// of what it is meant for and of what a folder this one lies in says
-    /// (library/folders.rs `deciding`); empty, no account's. A skill not named here
+    /// (library/folders.rs `gets_in`); empty, no account's. A skill not named here
     /// goes by those.
     pub skills: std::collections::BTreeMap<String, Reach>,
     /// The name its skills wait under (library/folders.rs `folder_slugs`), given once
@@ -579,6 +693,17 @@ pub(crate) fn apply_guest_snapshot(
     change: impl FnOnce(&mut Settings),
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    apply_guest_snapshot_noticing(path, change, write, legacy_notices(), write_legacy_notice)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn apply_guest_snapshot_noticing(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut Settings),
+    write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    notices: &LegacyNotices,
+    log: impl FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let lock = crate::secret::open_private(&path.with_extension("json.lock"))?;
     lock.try_lock().map_err(|error| match error {
@@ -591,6 +716,9 @@ pub(crate) fn apply_guest_snapshot(
         // existing settings document, including an empty list, owns its value.
         None => Settings { codex_trusted_roots: vec![crate::environments::PROJECTS.into()], ..Settings::default() },
     };
+    // The guest refresh also serializes settings without the old field.
+    // Refuse to replace that file if its choices cannot be logged first.
+    notice_legacy_choices(&local, notices, log)?;
     change(&mut local);
     let bytes = serde_json::to_vec_pretty(&local)?;
     let invalid = || Error::other("settings verification failed");
@@ -624,8 +752,12 @@ pub(crate) fn update_checked(f: impl FnOnce(&mut Settings) -> Result<(), String>
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let lock = crate::secret::open_private(&path.with_extension("json.lock")).map_err(|e| format!("settings lock: {e}"))?;
-    lock.lock().map_err(|e| format!("settings lock: {e}"))?;
+    let _lock = {
+        let _time = crate::diagnostics::time("file-lock", "settings");
+        let lock = crate::secret::open_private(&path.with_extension("json.lock")).map_err(|e| format!("settings lock: {e}"))?;
+        lock.lock().map_err(|e| format!("settings lock: {e}"))?;
+        lock
+    };
 
     let mut s = read(&path)?;
     f(&mut s)?;
@@ -642,10 +774,12 @@ fn save(
     seen: &LegacyNotices,
     log: impl FnMut(&str) -> std::io::Result<()>,
 ) -> Result<(), String> {
-    let _time = crate::diagnostics::time("file-save", "settings");
     notice_legacy_choices(settings, seen, log).map_err(|e| format!("Could not log the old library folder instructions: {e}"))?;
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    crate::secret::write_private_synced(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    {
+        let _time = crate::diagnostics::time("file-save", "settings");
+        crate::secret::write_private_synced(path, raw.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
     settings.library.removed_folder_instructions.clear();
     Ok(())
 }
@@ -779,6 +913,20 @@ mod tests {
         assert_eq!(delegate_auto_compact_tokens(1), Some(100_000));
         assert_eq!(delegate_auto_compact_tokens(449_999), Some(400_000));
         assert_eq!(delegate_auto_compact_tokens(u32::MAX), Some(1_000_000));
+    }
+
+    #[test]
+    fn a_place_is_kept_by_kind_and_name_and_both_is_not_written() {
+        let read = |json: &str| serde_json::from_str::<LibrarySettings>(json);
+        assert!(read(r#"{"skills":{"a":["all"]}}"#).unwrap().runs_on.is_empty(), "a file of before runs everything in both");
+        let lib = read(r#"{"runsOn":{"instructions":{"a":"thisPc","b":"both"},"skills":{"a":"environments"}}}"#).unwrap();
+        assert_eq!((lib.runs_on.instructions_on("a"), lib.runs_on.skill_on("a")), (RunsOn::ThisPc, RunsOn::Environments));
+        assert_eq!(
+            serde_json::to_value(&lib).unwrap()["runsOn"],
+            serde_json::json!({"instructions":{"a":"thisPc"},"skills":{"a":"environments"}})
+        );
+        assert!(serde_json::to_value(LibrarySettings::default()).unwrap().get("runsOn").is_none());
+        assert!(read(r#"{"runsOn":{"skills":{"a":"moon"}}}"#).is_err(), "an unknown place is not guessed at");
     }
 
     #[test]
@@ -939,7 +1087,8 @@ mod tests {
         std::fs::write(&path, r#"{"library":{"instructions":{"work":["codex/home","!claude"],"backup":["codex/home","!codex"]}}}"#)
             .unwrap();
         let mut settings = read(&path).unwrap();
-        crate::library::set_instruction_reach(&mut settings.library, Some("work"), vec!["codex/home".into()]).unwrap();
+        let choice = r#"{"name": "work", "scope": "codex/home", "chosen": true}"#;
+        crate::library::choose_instructions(&mut settings.library, &serde_json::from_str(choice).unwrap()).unwrap();
         save(&path, &mut settings, &LegacyNotices::default(), |_| Ok(())).unwrap();
         let saved = read(&path).unwrap();
         assert_eq!(saved.library.instructions["work"], ["codex/home"]);
@@ -990,6 +1139,39 @@ mod tests {
         assert_eq!(back.library.skills, s.library.skills);
         assert_eq!(back.library.folders[0].skills, s.library.folders[0].skills);
         assert_eq!(back.library.folders[0].slug, "app");
+    }
+
+    #[test]
+    fn guest_refresh_logs_legacy_folder_instructions_before_replacing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"library":{"folders":[{"path":"/work","instructions":{"codex/main":"old","claude/work":null}}]}}"#;
+        crate::secret::write_private(&path, raw).unwrap();
+        let seen = LegacyNotices::default();
+        assert!(apply_guest_snapshot_noticing(
+            &path,
+            |_| {},
+            |_, _| panic!("would lose choices"),
+            &seen,
+            |_| Err(std::io::Error::other("log full"))
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let mut logged = Vec::new();
+        apply_guest_snapshot_noticing(
+            &path,
+            |_| {},
+            crate::secret::write_private,
+            &seen,
+            |line| {
+                logged.push(line.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(logged.len(), 2);
+        assert!(logged.iter().any(|line| line.contains("codex/main")) && logged.iter().any(|line| line.contains("claude/work")));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("codex/main"));
     }
 
     #[test]

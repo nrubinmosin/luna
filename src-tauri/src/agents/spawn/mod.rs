@@ -4,17 +4,20 @@
 
 pub(crate) mod account;
 pub(super) mod background;
+pub(crate) use background::model_id;
 pub(super) mod folder;
 mod role;
 pub(super) mod settle;
 
 use crate::agents::admission::{plain_text, refuse_luna};
+use crate::agents::authority::{self, Need};
+use crate::agents::operator::{self, Detail, Named, Question, Verdict};
 use crate::agents::registry::{depth_of, reg, stands, top_chat, Registry, TOKEN_GONE};
 use crate::agents::said::{first_words, TASK_CHARS};
 use crate::agents::spawn::account::{allowed_account_dirs, list_provider, pick_from_list, signed_in, AccountChoice};
 #[cfg(test)]
-pub(crate) use crate::agents::spawn::background::background_spec_for_test;
-use crate::agents::spawn::background::spawn_background;
+pub(crate) use crate::agents::spawn::background::{background_spec_for_test, background_spec_on_for_test};
+use crate::agents::spawn::background::{spawn_background, Settled};
 use crate::agents::spawn::folder::caller_worktree;
 use crate::agents::spawn::role::settle_role;
 use crate::provider::Provider;
@@ -27,7 +30,7 @@ use std::time::Instant;
 /// (`Settings::max_helpers`), and the range they may set it in: each place is
 /// a turn running, its CLI process and its tokens. A value past the range, in
 /// a file written by hand, is held to it where it is read.
-pub(crate) const HELPERS_DEFAULT: u32 = 16;
+pub(crate) const HELPERS_DEFAULT: u32 = 32;
 pub(crate) const HELPERS_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 
 /// The most sessions one line may have at work under its top chat, as the
@@ -53,8 +56,15 @@ pub struct SpawnParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
+    /// Codex's `approval_policy`, `approvals_reviewer` and `sandbox_mode`.
     pub approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
     pub sandbox: Option<String>,
+    /// Codex's `network.enabled` of a permission profile, on in its read-only
+    /// sandbox, which `sandbox_mode` cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_enabled: Option<bool>,
     pub folder: Option<String>,
     pub prompt: String,
     pub name: Option<String>,
@@ -391,14 +401,126 @@ pub struct Spawned {
     pub(super) skipped_project_hooks: Vec<crate::codex::project_hooks::SkippedHook>,
 }
 
-/// Starts a helper in the background on what was asked; returns once its first
-/// turn is under way.
-pub fn spawn(caller: &str, params: SpawnParams) -> Result<Spawned, String> {
-    spawn_with(caller, params, None)
+/// Why a spawn stopped where it did.
+pub(super) enum Stopped {
+    Refused(String),
+    /// It is the operator's to let through (agents/authority.rs).
+    Operator(Box<Asked>),
 }
 
-/// `spawn`. `replaces`: the record of the spawn this asks for again.
-pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option<u64>) -> Result<Spawned, String> {
+impl From<String> for Stopped {
+    fn from(why: String) -> Stopped {
+        Stopped::Refused(why)
+    }
+}
+
+impl From<&str> for Stopped {
+    fn from(why: &str) -> Stopped {
+        Stopped::Refused(why.into())
+    }
+}
+
+/// A spawn as the operator is asked about it: their yes is to this, whole, and
+/// to nothing the spawn has become since.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Asked {
+    need: Need,
+    provider: Provider,
+    account: String,
+    account_path: String,
+    /// Where it runs.
+    folder: String,
+}
+
+/// Starts a helper in the background on what was asked; returns once its first
+/// turn is under way.
+#[cfg(any(test, luna_test))]
+pub fn spawn(caller: &str, params: SpawnParams) -> Result<Spawned, String> {
+    spawn_asking(caller, params, &|| false)
+}
+
+/// `luna_session_spawn`: one that needs the operator's yes waits for it
+/// here. `canceled`: whether its call has been given up on.
+pub fn spawn_asking(caller: &str, params: SpawnParams, canceled: &dyn Fn() -> bool) -> Result<Spawned, String> {
+    let work = |granted: Option<&Asked>| {
+        // Not across the wait: a power-off waits for what is let in here.
+        crate::power::admitted(|| Ok(spawn_with(caller, params.clone(), None, granted))).unwrap_or_else(|why| Err(why.into()))
+    };
+    through_operator(caller, &params, canceled, work)
+}
+
+/// What the operator lets a helper have by letting it start, beside its mode:
+/// how far it reaches, and what it is told to do.
+fn covers(params: &SpawnParams) -> Vec<Detail> {
+    let yes = |on: Option<bool>, what: &str| if on == Some(true) { what.to_string() } else { "no".to_string() };
+    let mut out = vec![
+        Detail::new("tools", yes(params.tools, "yes: it may start and answer helpers of its own through Luna")),
+        Detail::new("connectors", yes(params.connectors, "yes: its account's own MCP servers and connectors")),
+        Detail::new("agent", params.agent.clone().filter(|a| !a.trim().is_empty()).unwrap_or_else(|| "none named".into())),
+    ];
+    if params.read_only == Some(true) {
+        out.push(Detail::new("readOnly", "yes: without the edit tools"));
+    }
+    if params.resume_on_restart == Some(true) {
+        out.push(Detail::new("resumeOnRestart", "yes: it goes on by itself after Luna restarts"));
+    }
+    if let Some(constraints) = params.constraints.as_deref().filter(|c| !c.trim().is_empty()) {
+        out.push(Detail::new("constraints", constraints));
+    }
+    out.push(Detail::new("prompt", params.prompt.clone()));
+    out
+}
+
+/// Runs `work`, and where it stops for the operator, again with their yes. The
+/// second run settles everything afresh, so a folder, an account or a config
+/// that changed meanwhile is seen, and one the yes was not for is refused.
+pub(super) fn through_operator(
+    caller: &str,
+    params: &SpawnParams,
+    canceled: &dyn Fn() -> bool,
+    work: impl Fn(Option<&Asked>) -> Result<Spawned, Stopped>,
+) -> Result<Spawned, String> {
+    let asked = match work(None) {
+        Ok(made) => return Ok(made),
+        Err(Stopped::Refused(why)) => return Err(why),
+        Err(Stopped::Operator(asked)) => asked,
+    };
+    let Asked { need, provider, account, folder, .. } = &*asked;
+    let question = Question {
+        kind: "spawn",
+        session: Named::of(caller),
+        session_mode: format!("{} ({})", need.parent.words, need.parent.from),
+        helper: None,
+        provider: provider.as_str(),
+        asks: need.child.words.clone(),
+        details: covers(params),
+        reach: operator::Reach::Helper,
+        from: need.child.from.clone(),
+        account: Some(account.clone()),
+        folder: Some(folder.clone()),
+    };
+    let still = || !canceled() && stands(&reg().lock().unwrap_or_else(|e| e.into_inner()), caller);
+    match operator::ask(question, &still) {
+        Verdict::Allowed => {}
+        verdict => return Err(authority::refusal(need, *provider, &verdict.why())),
+    }
+    match work(Some(&asked)) {
+        Ok(made) => Ok(made),
+        Err(Stopped::Refused(why)) => Err(why),
+        Err(Stopped::Operator(now)) => {
+            Err(authority::refusal(&now.need, now.provider, "what they allowed is no longer what this spawn comes to"))
+        }
+    }
+}
+
+/// `spawn`, up to the operator's yes where it needs one that `granted` is not.
+/// `replaces`: the record of the spawn this asks for again.
+pub(super) fn spawn_with(
+    caller: &str,
+    mut params: SpawnParams,
+    replaces: Option<u64>,
+    granted: Option<&Asked>,
+) -> Result<Spawned, Stopped> {
     if params.prompt.trim().is_empty() {
         return Err("prompt is required".into());
     }
@@ -424,7 +546,7 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
         }
         if let Err(e) = room {
             refused_a_place(&mut r, caller);
-            return Err(e);
+            return Err(e.into());
         }
         if params.tools.unwrap_or(false) && depth_of(&r, caller) >= MAX_TOOL_DEPTH {
             return Err("a session this deep cannot spawn sessions with tools of their own".into());
@@ -472,7 +594,7 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
         },
         Some("claude") => Provider::Claude,
         Some("codex") => Provider::Codex,
-        Some(other) => return Err(format!("unknown provider {other}; use claude or codex")),
+        Some(other) => return Err(format!("unknown provider {other}; use claude or codex").into()),
     };
     let provider = match &list {
         Some(names) => list_provider(names, &allowed, params.provider.is_some().then_some(provider), me.provider)?,
@@ -511,7 +633,8 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
                 format!("no {} account named {name:?} is available to agents; luna_account_list shows the ones that are", provider.as_str())
             }
             None => format!("no {} account is available to agents", provider.as_str()),
-        });
+        }
+        .into());
     };
     crate::account_blocks::check(provider, &account.path)?;
     params.account = Some(AccountAsk::One(account.name.clone()));
@@ -519,13 +642,22 @@ pub(super) fn spawn_with(caller: &str, mut params: SpawnParams, replaces: Option
     // A folder the helper's CLI could not start in (pty/folder.rs), said to
     // the caller now rather than as a first turn that fails.
     if let Some(why) = crate::pty::folder_refusal(&run_in, false) {
-        return Err(why);
+        return Err(why.into());
+    }
+    let (unrestricted, need) = authority::of_spawn(caller, &params, provider, &account.path, &run_in)?;
+    let by_operator = need.is_some();
+    if let Some(need) = need {
+        let asked = Asked { need, provider, account: account.name.clone(), account_path: account.path.clone(), folder: run_in };
+        if granted != Some(&asked) {
+            return Err(Stopped::Operator(Box::new(asked)));
+        }
     }
 
     let account_choice = picked.map(|(_, choice)| choice);
     let taken = SpawnUnderWay::begin(caller, &params, &account.path, in_worktree.as_deref(), replaces)?;
-    spawn_background(caller, params, account.path, in_worktree, taken.0, constraints, crate::background::start_on)
-        .map(|s| Spawned { account_choice, ..s })
+    let settled = Settled { in_worktree, request: taken.0, constraints, unrestricted, by_operator };
+    let made = spawn_background(caller, params, account.path, settled, crate::background::start_on)?;
+    Ok(Spawned { account_choice, ..made })
 }
 
 /// The helper a spawn came to, as soon as it is registered and before its CLI is
@@ -539,7 +671,7 @@ pub(super) fn spawn_is(request: u64, id: &str) -> Result<(), String> {
         let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = r.spawns.get_mut(&request).filter(|s| !s.settled) else {
             r.known.remove(id);
-            r.tokens.retain(|_, chat| chat != id);
+            crate::agents::registry::revoke(&mut r, id);
             return Err("Luna's core has since given up on this spawn".into());
         };
         s.helper = Some(id.to_string());
@@ -669,7 +801,7 @@ mod tests {
         let read: crate::settings::Settings = serde_json::from_str(r#"{"maxHelpers": 0}"#).unwrap();
         assert_eq!(read.max_helpers.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()), 1, "never none");
         let read: crate::settings::Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(read.max_helpers, 16, "a file that never set it");
+        assert_eq!(read.max_helpers, 32, "a file that never set it");
         assert_eq!(HELPERS_RANGE, 1..=64);
         // A file written before the settings for helpers' modes went still reads.
         let read: crate::settings::Settings =
@@ -683,6 +815,94 @@ mod tests {
         assert_eq!(held(r#"{"maxHelpers": 40}"#), 40);
         assert_eq!(held(r#"{"maxHelpers": 64}"#), 64);
         assert_eq!(held(r#"{"maxHelpers": 500}"#), 64);
+    }
+
+    /// A spawn that stops for the operator goes on with their yes alone, and
+    /// only as what the yes was to.
+    #[test]
+    fn a_spawn_the_operator_must_let_goes_on_with_their_yes_alone() {
+        use crate::agents::authority::Mode;
+        use crate::agents::operator::{open_for_test, operator_says, OPERATOR_WAIT, WAIT_FOR_TEST};
+        use std::cell::Cell;
+        let caller = "ts-held";
+        register(caller, Provider::Codex, "C:\\p", "C:\\acc", None, true, serde_json::json!({ "approval": "on-request" }));
+        let mode = |words: &str, from: &str| Mode { words: words.into(), from: from.into() };
+        let asked = |account: &str| {
+            let need = Need {
+                child: mode("permissionMode bypassPermissions", "/acc/settings.json"),
+                parent: mode("approval_policy on-request, sandbox_mode workspace-write", "named when the chat was started"),
+            };
+            let (account, account_path) = (account.to_string(), "/acc".to_string());
+            Asked { need, provider: Provider::Claude, account, account_path, folder: "/p".into() }
+        };
+        let params = SpawnParams {
+            prompt: "fix the build".into(),
+            connectors: Some(true),
+            tools: Some(true),
+            agent: Some("checker".into()),
+            ..Default::default()
+        };
+        let runs = Cell::new(0);
+        // The spawn comes to `accounts` in turn, and starts where the yes fits.
+        let go = |accounts: [&str; 2], canceled: bool| {
+            runs.set(0);
+            let work = |granted: Option<&Asked>| {
+                let now = asked(accounts[runs.get()]);
+                runs.set(runs.get() + 1);
+                if granted == Some(&now) {
+                    return Err(Stopped::Refused("started".into()));
+                }
+                Err(Stopped::Operator(Box::new(now)))
+            };
+            through_operator(caller, &params, &|| canceled, work).err().unwrap()
+        };
+
+        let said = operator_says(caller, true);
+        assert_eq!(go(["one", "one"], false), "started");
+        let shown = said.join().unwrap();
+        assert_eq!((&shown["kind"], &shown["session"]["id"]), (&serde_json::json!("spawn"), &serde_json::json!(caller)));
+        for (key, value) in [
+            ("asks", "permissionMode bypassPermissions"),
+            ("from", "/acc/settings.json"),
+            ("account", "one"),
+            ("folder", "/p"),
+            ("provider", "claude"),
+        ] {
+            assert_eq!(shown[key], value, "{shown}");
+        }
+        let covered = |name: &str| {
+            let all = shown["details"].as_array().unwrap();
+            all.iter().find(|d| d["name"] == name).unwrap_or_else(|| panic!("no {name}: {shown}"))["value"].as_str().unwrap().to_string()
+        };
+        assert_eq!((covered("prompt").as_str(), covered("agent").as_str()), ("fix the build", "checker"));
+        assert!(covered("connectors").starts_with("yes") && covered("tools").starts_with("yes"), "{shown}");
+
+        let said = operator_says(caller, false);
+        let why = go(["one", "one"], false);
+        said.join().unwrap();
+        assert_eq!(runs.get(), 1, "a no starts nothing");
+        for part in [
+            "the operator denied it",
+            "permissionMode bypassPermissions (/acc/settings.json)",
+            "approval_policy on-request, sandbox_mode workspace-write (named when the chat was started)",
+            "Name a mode in the spawn, permissionMode auto",
+        ] {
+            assert!(why.contains(part), "{why}");
+        }
+
+        WAIT_FOR_TEST.set(std::time::Duration::from_millis(30));
+        assert!(go(["one", "one"], false).contains("did not answer within"));
+        WAIT_FOR_TEST.set(OPERATOR_WAIT);
+        assert_eq!(runs.get(), 1, "no answer starts nothing");
+
+        // What it comes to has changed by the time they answer.
+        let said = operator_says(caller, true);
+        assert!(go(["one", "two"], false).contains("no longer what this spawn comes to"));
+        said.join().unwrap();
+
+        assert!(go(["one", "one"], true).contains("withdrawn"), "its call was given up on");
+        assert!(open_for_test(caller).is_empty());
+        forget(caller);
     }
 
     /// A spawn takes a place on its caller's line as it is taken on, counted

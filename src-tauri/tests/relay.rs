@@ -109,6 +109,10 @@ impl Guest {
     }
 
     fn connection(&self, gated: bool) -> Relay {
+        self.connection_with_seed(gated, seed())
+    }
+
+    fn connection_with_seed(&self, gated: bool, mut envelope: Value) -> Relay {
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let id = format!("{:032x}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let mut cmd = self.command(&self.dir.join("luna"));
@@ -124,7 +128,6 @@ impl Guest {
         }
         let mut relay = Relay::new(cmd);
         if self.volume.is_some() {
-            let mut envelope = seed();
             envelope["startId"] = json!(id);
             relay.frame(9, envelope);
         }
@@ -476,6 +479,7 @@ fn native_launcher_ignores_inherited_guest_markers() {
         .arg("--test-start-native-core")
         .env("LUNA_ENVIRONMENT_VOLUME", "/not-a-guest-volume")
         .env("LUNA_DOCKER_ENVIRONMENT", "not-a-guest-id")
+        .env("LUNA_DOCKER_ENVIRONMENT_ID", "0123456789abcdef0123456789abcdef")
         .status()
         .unwrap();
     assert!(status.success(), "{status}");
@@ -509,7 +513,14 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     let guest = Guest::at(base, true);
     let (account, project) = guest.stand_in();
     let fixture = account.join("luna-test-command.json");
-    fs::write(&fixture, json!({"program":"/bin/sh","args":["-c", "stty -echo; echo paste-fixture-ready; exec cat"]}).to_string()).unwrap();
+    let shell = r#"
+        [ "${LUNA_DOCKER_ENVIRONMENT+x}${LUNA_ENVIRONMENT_VOLUME+x}${LUNA_DOCKER_PROXY+x}" = "" ] || exit 1
+        printf 'environment=%s\n' "$LUNA_DOCKER_ENVIRONMENT_ID"
+        stty -echo
+        echo paste-fixture-ready
+        exec cat
+    "#;
+    fs::write(&fixture, json!({"program":"/bin/sh","args":["-c",shell]}).to_string()).unwrap();
 
     let mut other = guest.connection(false);
     other.hello();
@@ -551,6 +562,7 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
         }
         output.contains("paste-fixture-ready").then_some(generation).flatten()
     });
+    assert!(output.contains("environment=0123456789abcdef0123456789abcdef"), "{output}");
     let files = json!([
         {"name":"same.txt","size":MAX_FILE}, {"name":"same.txt","size":MAX_FILE},
         {"name":"3.txt","size":MAX_FILE}, {"name":"4.txt","size":MAX_BATCH - 3 * MAX_FILE}
@@ -726,16 +738,30 @@ fn guest_attachment_transfer_keeps_pty_input_and_output_moving() {
     assert!(!pasted.contains("wrong generation"));
 
     sequence += 1;
-    ui.send(sequence, COMMAND, begin(generation, json!([{"name":"never-pasted","size":0}])));
+    let mut request = begin(generation, json!([{"name":"never-pasted","size":0}]));
+    request["op"] = json!("begin_short");
+    let public = guest.volume.as_ref().unwrap().join("pasted");
+    std::os::unix::fs::symlink(&project, &public).unwrap();
+    ui.send(sequence, COMMAND, request.clone());
+    assert!(ui.error(sequence).contains("pasted folder must be a private directory"));
+    assert!(!guest.dir.join("attachment-records").exists());
+    fs::remove_file(public).unwrap();
+    sequence += 1;
+    ui.send(sequence, COMMAND, request);
     let abandoned = ui.response(sequence)["ticket"].as_str().unwrap().to_owned();
     sequence += 1;
     ui.send(sequence, COMMAND, json!({"op":"publish","ticket":abandoned}));
-    assert_eq!(ui.response(sequence)["paths"].as_array().unwrap().len(), 1);
-    assert!(chat_dir.join(&abandoned).exists());
+    let published = ui.response(sequence);
+    let path = published["paths"][0].as_str().unwrap();
+    let local = guest.volume.as_ref().unwrap().join(path.strip_prefix("/home/agent/").unwrap());
+    assert!(path.starts_with("/home/agent/pasted/") && local.is_file(), "{path}");
+    let record = guest.dir.join("attachment-records").join(chat).join(format!("short-{abandoned}"));
+    assert!(record.exists());
     sequence += 1;
     ui.send(sequence, COMMAND, json!({"op":"cancel","ticket":abandoned}));
     assert!(ui.response(sequence).is_null());
-    assert!(!chat_dir.join(&abandoned).exists());
+    assert!(!record.exists());
+    assert!(!local.exists());
 
     let added = installed.join("added-by-agent");
     fs::write(&added, b"an edited attachment batch").unwrap();
@@ -811,7 +837,30 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
         assert!(!log.contains("starting luna core") && !log.contains("verified guest settings"));
         assert_eq!(fs::read_to_string(&settings).unwrap(), persisted.to_string());
     }
-    let mut relay = guest.connection(false);
+    // The first chat can launch as soon as discovery appears. Its facts and
+    // override must already be seeded, before any control link has connected.
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+    let mut envelope = seed();
+    let facts = |folder: &str| {
+        json!({
+            "id": envelope["environment"], "name": "cold-start", "host_read": {"folders": [folder], "omitted": 0}
+        })
+    };
+    let core = guest.dir.join("core");
+    fs::create_dir_all(&core).unwrap();
+    guest.own(&core, 0o700);
+    let cache = core.join("environment-facts.json");
+    fs::write(&cache, facts("E:/stale").to_string()).unwrap();
+    guest.own(&cache, 0o600);
+    envelope["facts"] = facts("E:/fresh");
+    let key = "system/environment";
+    let content = json!({"": STANDARD.encode("Seeded environment override.")});
+    let hash = |value: &Value| format!("{:x}", Sha256::digest(serde_json::to_vec(value).unwrap()));
+    envelope["library"]["hashes"][key] = json!(hash(&content));
+    envelope["library"]["items"][key] = content;
+    envelope["snapshot"]["desired"]["library"] = json!(hash(&json!([envelope["library"]["source"], envelope["library"]["hashes"], []])));
+    let mut relay = guest.connection_with_seed(false, envelope);
     relay.hello();
     assert!(relay.response(1)["refused"].is_null());
     let log = fs::read_to_string(guest.dir.join("luna.log")).unwrap();
@@ -874,6 +923,7 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
     relay.response(26);
     let role = fs::read_to_string(guest.dir.join("hooks/guest-library/CLAUDE.md")).unwrap();
     assert!(role.contains("Edited guest marker") && !role.contains("Outside marker"), "{role}");
+    assert!(role.contains("Seeded environment override.") && role.contains("E:/fresh") && !role.contains("E:/stale"), "{role}");
     assert_eq!(fs::read_to_string(foreign.join("notes.md")).unwrap(), "Outside marker");
     assert_eq!(fs::read_to_string(instructions.join("notes.md")).unwrap(), "Edited guest marker");
     assert_eq!(

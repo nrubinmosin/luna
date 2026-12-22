@@ -6,7 +6,7 @@
 //! Luna creates no worktree, the CLI makes its own from the flag the chat
 //! keeps.
 
-use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_stock, model_label_of};
+use super::choice::{ClaudeSettings, CodexDefaults, CodexSettings, Settings, codex_sandbox_blocked};
 use super::cmd;
 use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Attachment;
@@ -15,7 +15,7 @@ use crate::panels::ask;
 use crate::state::{Chat, Folder, NameSource, Placed, Status};
 use crate::status::dto::Orphan;
 use crate::term::paste::Provider;
-use crate::workspace::{Account, Workspace, claude_worktree_folder, is_worktree, new_id, perm_label};
+use crate::workspace::{Account, Workspace, claude_worktree_folder, is_worktree, new_id};
 use gpui::{App, AsyncApp, Context};
 use serde::Deserialize;
 use serde_json::json;
@@ -28,6 +28,7 @@ use serde_json::json;
 pub struct FolderCheck {
     pub refusal: Option<String>,
     pub in_git: bool,
+    pub unavailable: bool,
 }
 
 /// The provider as the host's commands name it.
@@ -65,7 +66,6 @@ pub struct Make {
     pub folder: String,
     pub account: Account,
     pub settings: Settings,
-    pub default_mode: bool,
     pub worktree: bool,
     /// Luna's MCP tools attached.
     pub tools: bool,
@@ -93,7 +93,6 @@ impl Make {
             folder: folder.to_owned(),
             account,
             settings,
-            default_mode: false,
             worktree: false,
             tools: false,
             trust: false,
@@ -153,28 +152,28 @@ fn build(make: &Make, ws: &Workspace, cx: &App) -> Chat {
         effort: String::new(),
         perm: None,
         approval: None,
+        reviewer: None,
         sandbox: None,
-        default_mode: make.default_mode,
-        resolved_permission: None,
+        network: false,
         read_only: make.read_only,
         agent: make.agent.clone(),
         model_seen: None,
         adopt: None,
     };
-    match &make.settings {
-        Settings::Claude(ClaudeSettings { model, effort, perm }) => {
-            chat.model = Some(model.clone());
-            chat.effort = effort.clone();
-            chat.perm = Some(perm.clone());
-        }
-        Settings::Codex(CodexSettings { model, effort, approval, sandbox }) => {
-            chat.model = model.clone();
-            chat.effort = effort.clone();
-            chat.approval = Some(approval.clone());
-            chat.sandbox = Some(sandbox.clone());
+    settle(&mut chat, make.settings.clone());
+    chat
+}
+
+/// Gives `chat` its settings.
+fn settle(chat: &mut Chat, settings: Settings) {
+    match settings {
+        Settings::Claude(ClaudeSettings { model, effort, perm }) => (chat.model, chat.effort, chat.perm) = (model, effort, perm),
+        Settings::Codex(CodexSettings { model, effort, approval, reviewer, sandbox, network }) => {
+            (chat.model, chat.effort) = (model, effort);
+            (chat.approval, chat.reviewer) = (approval, reviewer);
+            (chat.sandbox, chat.network) = (sandbox, network);
         }
     }
-    chat
 }
 
 /// Makes the chat: the checks first, then listed and, for a person's own,
@@ -235,9 +234,9 @@ impl Workspace {
     /// by that id. The settings matter only if its CLI starts again (resuming
     /// the CLI's session where the scan found one): what the core's registry
     /// says it was started with, its Luna tools included; where it says
-    /// nothing, the stock model and effort and the most guarded modes (Ask;
-    /// on-request, read-only), never the stock's Bypass or full access, which
-    /// would hand a session that may have run guarded more than it had. On
+    /// nothing, no model or effort and the most guarded modes (`default`;
+    /// `on-request`, `read-only`), as a session left to its CLI's settings
+    /// may have run more guarded than they are now. On
     /// the account Luna lists at the path it runs on, into the folder a
     /// Claude Code worktree was made in, else the one it runs in, and onto
     /// the board on screen. A Codex worktree's folder, under the account's
@@ -273,29 +272,30 @@ impl Workspace {
             effort: String::new(),
             perm: None,
             approval: None,
+            reviewer: None,
             sandbox: None,
-            default_mode: false,
-            resolved_permission: None,
+            network: false,
             read_only: known.read_only,
             agent: known.agent.clone(),
             model_seen: None,
             adopt: o.start.clone(),
         };
-        match provider {
+        let effort = known.effort.unwrap_or_default();
+        let guarded = |mode: &str| modes.is_none().then(|| mode.to_owned());
+        let settings = match provider {
             Provider::Claude => {
-                let ClaudeSettings { model, effort, .. } = claude_stock();
-                chat.model = Some(known.model.as_deref().map_or(model, model_label_of));
-                chat.effort = known.effort.clone().unwrap_or(effort);
-                chat.perm = Some(known.permission_mode.as_deref().and_then(perm_label).unwrap_or("Ask").to_owned());
+                Settings::Claude(ClaudeSettings { model: known.model, effort, perm: known.permission_mode.or_else(|| guarded("default")) })
             }
-            Provider::Codex => {
-                let CodexSettings { model, effort, .. } = codex_stock();
-                chat.model = if modes.is_some() { known.model.clone() } else { model };
-                chat.effort = known.effort.clone().unwrap_or(effort);
-                chat.approval = Some(known.approval.clone().unwrap_or_else(|| "on-request".into()));
-                chat.sandbox = Some(known.sandbox.clone().unwrap_or_else(|| "read-only".into()));
-            }
-        }
+            Provider::Codex => Settings::Codex(CodexSettings {
+                model: known.model,
+                effort,
+                approval: known.approval.or_else(|| guarded("on-request")),
+                reviewer: known.approvals_reviewer,
+                sandbox: known.sandbox.or_else(|| guarded("read-only")),
+                network: known.network_enabled,
+            }),
+        };
+        settle(&mut chat, settings);
         self.add_chat(&folder, chat, !codex_worktree, cx)
     }
 
@@ -339,17 +339,26 @@ impl Workspace {
         saved
     }
 
-    /// Takes a folder out of the dialog's list; one that still holds chats
-    /// stays (delete those first). True when it went.
+    /// Forgets a folder and its folder history if it holds no chats.
     pub fn forget_folder(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
         if self.frozen() {
             return false;
         }
-        let Some(at) = self.state.folders.iter().position(|f| self.state.session_paths.same(&f.path, path) && f.chats.is_empty()) else {
-            return false;
-        };
-        self.state.folders.remove(at);
-        self.changed(cx);
+        let paths = self.state.session_paths;
+        let at = self.state.folders.iter().position(|f| paths.same(&f.path, path));
+        if let Some(at) = at {
+            if !self.state.folders[at].chats.is_empty() {
+                return false;
+            }
+            self.state.folders.remove(at);
+        }
+        let was_last = self.state.new_chat.last_folder.as_deref().is_some_and(|last| paths.same(last, path));
+        if was_last {
+            self.state.new_chat.last_folder = None;
+        }
+        if at.is_some() || was_last {
+            self.changed(cx);
+        }
         true
     }
 
@@ -392,8 +401,8 @@ impl Workspace {
         }
     }
 
-    /// The chat on screen, if any: the one a new chat should take after.
-    pub fn working_on(&self, cx: &App) -> Option<&Chat> {
+    /// The chat on screen, whose folder and account quick chat takes.
+    fn working_on(&self, cx: &App) -> Option<&Chat> {
         let focused = self.boards(cx).home_chat().filter(|p| self.place(p.id(), cx) == **p);
         let id = focused.map(|p| p.id()).or(self.state.active.as_deref())?;
         self.state.find(id)
@@ -411,90 +420,134 @@ impl Workspace {
         self.accounts()?.iter().find(|a| a.provider == provider && a.name == name).cloned()
     }
 
-    /// The folders the dialog offers: those a person launched in, and
-    /// `also`, where it was opened.
-    pub fn offered_folders(&self, also: Option<&str>) -> Vec<String> {
-        self.state
-            .folders
-            .iter()
-            .filter(|f| f.picked || also.is_some_and(|a| self.state.session_paths.same(a, &f.path)))
-            .map(|f| f.path.clone())
-            .collect()
+    /// The folders a person launched in or browsed to, plus explicit paths
+    /// that might not yet be in the catalog.
+    pub fn offered_folders<'a>(&'a self, selected: Option<&'a str>, also: Option<&'a str>) -> impl Iterator<Item = &'a str> {
+        let paths = self.state.session_paths;
+        let also = also.filter(|also| selected.is_none_or(|path| !paths.same(path, also)));
+        selected.into_iter().chain(also).chain(self.state.folders.iter().filter_map(move |f| {
+            let path = paths.expand(&f.path);
+            (f.picked && !path.is_empty() && [selected, also].into_iter().flatten().all(|offered| !paths.same(offered, &path)))
+                .then_some(f.path.as_str())
+        }))
+    }
+
+    pub fn new_chat_folder(&self, explicit: Option<&str>) -> Option<String> {
+        let path = explicit.filter(|p| !p.is_empty()).or_else(|| self.state.new_chat.last_folder.as_deref().filter(|p| !p.is_empty()));
+        if let Some(path) = path {
+            return Some(self.state.session_paths.expand(path).into_owned());
+        }
+        let mut offered = self.offered_folders(None, None);
+        let only = offered.next()?;
+        offered.next().is_none().then(|| self.state.session_paths.expand(only).into_owned())
     }
 }
 
-/// Quick chat (Ctrl+Shift+N): everything is already decided, the folder and
-/// account of the chat on screen and the rest from the settings files that
-/// would govern it anyway. Falls back to the dialog when there is nothing to
-/// go on, when the folder is not trusted in the account (whether to trust it
-/// is the person's to say, and the dialog is where it is asked), or when
-/// creating fails and the reason wants showing.
+struct QuickStart {
+    folder: String,
+    account: Option<Account>,
+    worktree: bool,
+    tools: bool,
+}
+
+enum QuickError {
+    FolderUnavailable(String),
+    Refused(String),
+}
+
+/// Quick chat (Ctrl+Shift+N) takes the folder and account of the chat on
+/// screen together. With no usable folder there it uses the dialog's defaults.
+/// The dialog handles missing choices, trust and other refusals.
 pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
     let Some(models) = crate::focused_models(cx) else { return };
     if !models.host.attachment_current()
         || models.core.read(cx).link().state != crate::dto::LinkState::Up
         || models.workspace.read(cx).environment_start.pending()
+        || models.workspace.read(cx).creation_wait(cx).is_some()
     {
         return super::new_chat_for(models, None, window, cx);
     }
     let handle = window.window_handle();
     let ws = models.workspace.read(cx);
-    let near = ws.working_on(cx).cloned();
-    let (folder, account) = {
-        let s = &ws.state;
-        let near_folder = near.as_ref().and_then(|c| s.folder_of(&c.id)).map(|f| f.path.clone());
-        let folder = near_folder
-            .or_else(|| s.new_chat.last_folder.clone())
-            .or_else(|| s.folders.iter().find(|f| f.picked && !f.chats.is_empty()).map(|f| f.path.clone()))
-            .or_else(|| s.folders.iter().find(|f| f.picked).map(|f| f.path.clone()))
-            .unwrap_or_default();
-        let account = near
-            .as_ref()
-            .and_then(|c| ws.account_named(c.provider, &c.account))
-            .or_else(|| s.new_chat.last_account.as_ref().and_then(|a| ws.account_named(a.provider, &a.name)))
-            .or_else(|| ws.accounts().and_then(|a| a.first().cloned()));
-        (folder, account)
+    let paths = models.host.session_paths();
+    let start = |folder: String, account| {
+        let (worktree, tools) = ws.start_in(&folder);
+        QuickStart { folder, account, worktree, tools }
     };
-    let (worktree, tools) = ws.start_in(&folder);
-    let Some(account) = account.filter(|_| !folder.is_empty()) else {
-        super::new_chat_for(models, (!folder.is_empty()).then_some(folder), window, cx);
-        return;
+    let screen = ws.working_on(cx).and_then(|chat| {
+        let folder = &ws.state.folder_of(&chat.id)?.path;
+        (!folder.is_empty()).then(|| start(paths.expand(folder).into_owned(), ws.account_named(chat.provider, &chat.account)))
+    });
+    let mut fallback = ws.new_chat_folder(None).map(|folder| start(folder, ws.new_chat_account(ws.state.new_chat.last_account.as_ref())));
+    let from_screen = screen.is_some();
+    let Some(mut start) = screen.or_else(|| fallback.take()) else {
+        return super::new_chat_for(models, None, window, cx);
     };
     let host = Attachment::capture(&models.host);
     cx.spawn(async move |cx| {
-        let made = quick(&models, &host, &folder, account, worktree, tools, cx).await;
-        if let Err(why) = made
+        let mut made = quick(&models, &host, &start, cx).await;
+        let mut use_start = true;
+        if from_screen && matches!(made, Err(QuickError::FolderUnavailable(_))) {
+            if let Some(other) = fallback.filter(|other| !paths.same(&other.folder, &start.folder)) {
+                start = other;
+                made = quick(&models, &host, &start, cx).await;
+            } else {
+                use_start = false;
+            }
+        }
+        if let Err(QuickError::FolderUnavailable(why) | QuickError::Refused(why)) = made
             && host.ensure_current().is_ok()
         {
             log::info!("quick chat: the dialog takes it from here: {why}");
-            let _ = handle.update(cx, |_, window, cx| super::new_chat_for(models, Some(folder), window, cx));
+            let QuickStart { folder, account, worktree, tools } = start;
+            let account = account.filter(|_| why == crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE);
+            let _ = handle.update(cx, |_, window, cx| {
+                let dialog = super::new_chat_draft(models, use_start.then_some(folder), window, cx);
+                if let (Some(dialog), Some(account)) = (dialog, account) {
+                    dialog.update(cx, |v, cx| {
+                        if v.account.as_ref() != Some(&account) {
+                            v.choose_account(account, cx);
+                        }
+                        v.worktree = worktree;
+                        v.tools = tools;
+                        cx.notify();
+                    });
+                }
+            });
         }
     })
     .detach();
 }
 
-async fn quick(
-    models: &Models,
-    host: &Attachment,
-    folder: &str,
-    account: Account,
-    worktree: bool,
-    tools: bool,
-    cx: &mut AsyncApp,
-) -> Result<String, String> {
+async fn quick(models: &Models, host: &Attachment, start: &QuickStart, cx: &mut AsyncApp) -> Result<String, QuickError> {
+    let folder = &start.folder;
+    let check = ask::<FolderCheck>(host, cmd::CHAT_FOLDER_CHECK, json!({ "folder": folder, "worktree": false }))
+        .await
+        .map_err(QuickError::Refused)?;
+    if let Some(why) = check.refusal {
+        return Err(if check.unavailable { QuickError::FolderUnavailable(why) } else { QuickError::Refused(why) });
+    }
+    let account = start.account.clone().ok_or_else(|| QuickError::Refused("the account is not listed".into()))?;
     if !folder_trusted(host, account.provider, &account.path, folder).await.unwrap_or(false) {
-        return Err("the folder is not trusted in the account".into());
+        return Err(QuickError::Refused("the folder is not trusted in the account".into()));
     }
     // The saved start says worktree for every folder, but the dialog shows
     // that box only in git; a chat made without the dialog asks the same
-    // question, and a folder outside git gets no worktree flag. A check that
-    // fails is left to `create`, which asks again and refuses.
-    let in_git =
-        ask::<FolderCheck>(host, cmd::CHAT_FOLDER_CHECK, json!({ "folder": folder, "worktree": false })).await.is_ok_and(|c| c.in_git);
-    let settings = super::new_chat::defaults_of(host, &account, folder).await;
+    // question, and a folder outside git gets no worktree flag.
+    if account.provider == Provider::Codex && cx.update(|cx| codex_sandbox_unavailable(models, cx)) {
+        let own = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, json!({ "accountPath": account.path, "folder": folder })).await;
+        if codex_sandbox_blocked(&CodexSettings::default(), own.map(|d| d.own_sandbox).unwrap_or_default()) {
+            return Err(QuickError::Refused(crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE.into()));
+        }
+    }
+    let settings = Settings::none(account.provider);
     let mut make = Make::new(folder, account, settings);
-    make.default_mode = true;
-    make.worktree = worktree && in_git;
-    make.tools = tools;
-    create(models, host, make, cx).await
+    make.worktree = start.worktree && check.in_git;
+    make.tools = start.tools;
+    create(models, host, make, cx).await.map_err(QuickError::Refused)
+}
+
+pub(super) fn codex_sandbox_unavailable(models: &Models, cx: &App) -> bool {
+    models.host.session_paths().is_guest()
+        && models.core.read(cx).link().core.as_ref().is_some_and(|core| core.codex_sandbox_available == Some(false))
 }

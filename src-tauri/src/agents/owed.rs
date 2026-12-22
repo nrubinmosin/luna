@@ -1542,7 +1542,7 @@ mod tests {
         assert_eq!(owed().map(|o| o.rev), Some(new.rev));
         settle_told(&mut reg().lock().unwrap(), key.clone(), Settled::Pending(9, 9, None, None, false), &old);
         assert_eq!(owed().map(|o| (o.rev, o.baseline)), Some((new.rev, 3)));
-        settle_told(&mut reg().lock().unwrap(), key.clone(), Settled::Waiting, &old);
+        settle_told(&mut reg().lock().unwrap(), key.clone(), Settled::Waiting(None), &old);
         assert!(!owed().unwrap().told_waiting);
         // The one it told of it settles, and a debt a wait took stays gone.
         settle_told(&mut reg().lock().unwrap(), key.clone(), Settled::Answered, &new);

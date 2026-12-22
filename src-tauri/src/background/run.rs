@@ -39,6 +39,8 @@ pub(crate) fn start_on(
         calls: VecDeque::new(),
         error: None,
         cut_short: false,
+        interruption_warned: false,
+        resume_waits: false,
         undelivered: Vec::new(),
         tied: false,
         resumable: false,
@@ -383,20 +385,44 @@ fn take_frame(
             (heard.landed, heard)
         }
     };
+    // Under the lock that read it, so that the pid is still this turn's.
+    let refused = match frame.ok().filter(|_| provider == Provider::Claude).and_then(mode_said) {
+        Some((mode, opening)) => {
+            let unrestricted = mode == crate::claude::defaults::UNRESTRICTED_MODE;
+            r.entries.get_mut(id).and_then(|e| runs_in(e, unrestricted, opening, "permissionMode bypassPermissions"))
+        }
+        None => heard.refused,
+    };
+    if let Some(Refused(pid)) = refused {
+        let _pin = pid.map(crate::procs::pin);
+        drop(r);
+        crate::log::warn("background", &format!("{}: its CLI ran a turn unrestricted; ending it", crate::agents::label(id)));
+        // Luna's doing, not its CLI version's.
+        crate::cli::session_stopped(id);
+        crate::pty::kill_tree(pid);
+        reg().1.notify_all();
+        changed();
+        return (true, heard.config_validated);
+    }
     let Some(e) = r.entries.get(id) else { return (false, false) };
     let named = unnamed && e.session.is_some();
     let moved = drained_since(e, drained);
     // An ask of its CLI's, held for the turn this reader's process runs,
     // under this lock (ask.rs `take_ask`); and what it held that its stdin's
     // closing has made unanswerable lets go.
+    let mut asked = heard.asks.clone();
     if let (Provider::Claude, Ok(v)) = (provider, frame) {
         if let Some((request_id, request)) = permission_request(v) {
-            take_ask(&mut r, id, &request_id, &request);
+            asked.extend(take_ask(&mut r, id, &request_id, &request));
         }
         if let Some(e) = r.entries.get_mut(id) {
             drop_dead_asks(e);
         }
     }
+    // A question is anybody's above to answer; a permission may be nobody's.
+    let permissions: Vec<String> = r.entries.get(id).map_or_else(Vec::new, |e| {
+        e.held.iter().filter(|h| h.ask.kind == "permission" && asked.contains(&h.serial)).filter_map(|h| h.ask.id.clone()).collect()
+    });
     let asks_moved = r.entries.get(id).is_some_and(|e| e.held.len() != held);
     drop(r);
     if let Some((health, account)) = health {
@@ -418,6 +444,9 @@ fn take_frame(
     if asks_moved {
         reg().1.notify_all();
         changed();
+    }
+    for ask_id in permissions {
+        crate::agents::escalate::watch(id, ask_id);
     }
     // Held for its caller's answer, which goes back to the server.
     for serial in &heard.asks {
@@ -738,8 +767,12 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // it, and goes off if it is stopped or the gate closes meanwhile; a
     // download that fails, or is still under way past `FIRST_INSTALL_WAIT`,
     // is said to whoever asked.
-    let (provider, account_path, role) =
-        lock().entries.get(id).map(|e| (e.spec.provider, e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
+    let (spec, resume, interrupted) = {
+        let r = lock();
+        let e = r.entries.get(id).ok_or("no such helper")?;
+        (e.spec.clone(), e.session.clone(), e.sandbox_history_interrupted())
+    };
+    let (provider, account_path, role) = (spec.provider, spec.account_path.clone(), role_of(&spec));
     #[cfg(luna_test)]
     let fake = crate::fake_cli::prefix(provider, &account_path)?.is_some();
     #[cfg(not(luna_test))]
@@ -768,6 +801,16 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     let texts = crate::library::role_texts(role);
     let compact_tokens = crate::settings::delegate_auto_compact_tokens(crate::settings::get().delegate_auto_compact_tokens);
     use crate::environments::guard::{Launch, Mode, URL_ENV};
+    // Whether it still may run as it was let to, and what this process is
+    // known by, both off the lock as well: the registry's goes first.
+    crate::agents::authority::hold_to_parent(id);
+    let spec = lock().entries.get(id).ok_or("no such helper")?.spec.clone();
+    let standing = crate::agents::turn_starts(id).map(|(token, standing)| {
+        if let Some(e) = lock().entries.get_mut(id) {
+            e.spec.token = token;
+        }
+        standing
+    });
     let guard = Launch::for_session(id, if provider == Provider::Claude { Mode::ClaudeHelper } else { Mode::CodexHelper })?;
     let (mut args, mut dir, mut envs, provider, on_stdin, line, account, mut open, effort, mut applied, folder, project_hook_grants) = {
         let r = lock();
@@ -821,6 +864,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 }
             }
         }
+        spec.check_environment_sandbox(&dir, resume.as_deref(), interrupted)?;
         args.extend(crate::codex::hooks::args_with_guard(
             None,
             cfg!(windows),
@@ -917,11 +961,16 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 }
                 let pid = child.id();
                 let code = child.wait().ok().and_then(|s| s.code());
+                let mut standing = None;
                 let finished_run =
                     lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)).is_some_and(|run| {
                         run.exited = true;
+                        standing = run.standing.clone();
                         !run.stopped
                     });
+                if let Some(standing) = standing {
+                    crate::agents::turn_exited(&id, &standing);
+                }
                 crate::cli::session_exited(&id);
                 reader.await_last_words(&read_out, DRAINED_AFTER, DRAIN_AT_MOST);
                 err_reader.await_last_words(&err_out, DRAINED_AFTER, DRAIN_AT_MOST);
@@ -945,6 +994,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                         said: stderr.text(None),
                         failure: lock().entries.get(&id).and_then(|e| e.error.clone()),
                         account_diagnostics: received.map(|(_, at)| stderr.text(Some(at))),
+                        namespace_bootstrap: false,
                     }
                 });
                 turn_over(&id, code);
@@ -1048,7 +1098,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                     rpc.properties_scrub = properties_scrub;
                     rpc
                 });
-                e.run = Some(Run { feed: Some(feed), rpc, line: claude.then_some(line), ..Run::claimed(pid, started_ms) });
+                e.run = Some(Run { feed: Some(feed), rpc, line: claude.then_some(line), standing, ..Run::claimed(pid, started_ms) });
                 e.properties = Some(properties);
                 e.mcp_servers = None;
                 e.effective_mode = None;
@@ -1063,6 +1113,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 e.observed.begin_turn();
                 e.error = None;
                 e.cut_short = false;
+                e.interruption_warned = false;
                 note_opening(e, prompt, &opening_line);
                 note(e, &format!("› {}", one_line(prompt)));
                 None

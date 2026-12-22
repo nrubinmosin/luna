@@ -13,11 +13,11 @@
 //! expect a thread of the pane's own: `allow_parking`).
 
 use super::paste::{Provider, Quoting, quote};
-use super::{Phase, SessionSpec, TermPane};
+use super::{CodexDefaults, Phase, SessionSpec, TermPane, choice, retry_approval};
 use crate::demo::{self, FakeHost};
 use crate::desktop::Clip;
 use crate::dto::{CoreState, LinkState, ThemePref};
-use crate::host::{Mailbox, cmd, event, mailbox};
+use crate::host::{Host, Mailbox, cmd, event, mailbox};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
@@ -70,6 +70,9 @@ fn open_on(cx: &mut TestAppContext, host: Arc<FakeHost>, provider: Provider, fir
     host.answer(cmd::CORE_STATE, link(first, 1));
     host.answer(spec(provider).start, attached);
     let mut state = demo::term_state();
+    if host.session_paths().is_guest() {
+        state.folders[0].path = "/home/agent/projects/parser".into();
+    }
     let chat = &mut state.folders[0].chats[0];
     chat.id = "s1".into();
     chat.provider = provider;
@@ -90,9 +93,207 @@ fn open(cx: &mut TestAppContext) -> Pane<'_> {
     open_with(cx, Provider::Claude, LinkState::Up, demo::attached("", 1))
 }
 
+mod osc_copy {
+    use super::*;
+
+    const OFFER: &[u8] = b"\x1b]52;c;c2VsZWN0aW9u\x07";
+
+    fn guest(cx: &mut TestAppContext, provider: Provider) -> Pane<'_> {
+        let host = FakeHost::new();
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.reconnect(1);
+        let mut p = open_on(cx, host, provider, LinkState::Up, demo::attached("", 1));
+        p.cx.update(|window, _| window.activate_window());
+        p.settle();
+        p
+    }
+
+    fn select_for_cli(p: &mut Pane<'_>) {
+        p.output(b"\x1b[?1002h\x1b[?1006h");
+        let (from, to) = (p.at(0.0, 0.0), p.at(4.0, 0.0));
+        let none = Modifiers::none();
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, none);
+    }
+
+    #[gpui::test]
+    fn osc_copy_requires_a_local_copy_gesture_and_cannot_answer_a_query(cx: &mut TestAppContext) {
+        use crate::host::Host as _;
+
+        let mut p = guest(cx, Provider::Claude);
+        p.output(OFFER);
+        p.host.send(cmd::WRITE_SESSION, json!({"id": "s1", "generation": 1, "data": "\x03"})).unwrap();
+        p.output(OFFER);
+        assert_eq!(p.take(), "\x03");
+        assert!(p.clipboard_text().is_none(), "input routed by the core does not grant clipboard access");
+        p.cx.simulate_input("type");
+        p.clipboard(Clip::Text("paste".into()));
+        p.cx.simulate_keystrokes("ctrl-v enter");
+        p.output(OFFER);
+        assert_eq!(p.take(), "typepaste\r");
+        assert!(p.clipboard_text().is_none());
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.output(OFFER);
+        assert_eq!(p.take(), "\x03");
+        assert!(p.clipboard_text().is_none(), "an interrupt cannot open a grant");
+        select_for_cli(&mut p);
+        p.take();
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.output(b"\x1b]52;c;?\x07");
+        assert_eq!(p.take(), "\x03");
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        select_for_cli(&mut p);
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.output(OFFER);
+        assert_eq!(p.clipboard_text().as_deref(), Some("selection"));
+        assert_eq!(
+            p.view.read_with(p.cx, |view, _| view.copy_hint.as_ref().map(|(text, _)| text.clone())).as_deref(),
+            Some("Copied 9 characters, 1 line · selection")
+        );
+        p.output(OFFER);
+        assert_eq!(p.host.desktop.written.lock().unwrap().len(), 1);
+    }
+
+    #[gpui::test]
+    fn osc_copy_only_the_first_offer_in_the_codex_gesture_window_can_win(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Codex);
+        p.cx.simulate_keystrokes("ctrl-o");
+        assert_eq!(p.take(), "\x0f");
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        select_for_cli(&mut p);
+        p.cx.simulate_input("type");
+        p.cx.simulate_keystrokes("ctrl-o");
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "intervening input invalidates the remembered selection");
+        select_for_cli(&mut p);
+        p.cx.simulate_keystrokes("ctrl-o");
+        // PTY bytes have no producer identity. A tool can win the single
+        // write while a genuine gesture is outstanding.
+        p.output(b"tool output\x1b]52;c;Zm9yZ2Vk\x1b\\");
+        p.output(OFFER);
+        assert_eq!(*p.host.desktop.written.lock().unwrap(), ["forged"]);
+    }
+
+    #[gpui::test]
+    fn osc_copy_arms_on_a_cli_drag_release_and_preserves_shift_copy(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Claude);
+        p.output(b"\x1b[?1002h\x1b[?1006hhello world");
+        let (from, to) = (p.at(-0.3, 0.0), p.at(4.3, 0.0));
+        let none = Modifiers::none();
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_up(from, MouseButton::Left, none);
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, none);
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "press and release alone are not a reported drag");
+        p.cx.simulate_mouse_down(from, MouseButton::Left, none);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, none);
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        p.cx.simulate_mouse_up(to, MouseButton::Left, none);
+        p.output(OFFER);
+        assert_eq!(p.clipboard_text().as_deref(), Some("selection"));
+        let shift = Modifiers::shift();
+        p.cx.simulate_mouse_down(from, MouseButton::Left, shift);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, shift);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, shift);
+        p.output(OFFER);
+        assert_eq!(p.host.desktop.written.lock().unwrap().len(), 1);
+        p.cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(p.clipboard_text().as_deref(), Some("hello"));
+    }
+
+    #[gpui::test]
+    fn osc_copy_double_click_requires_cli_mouse_reporting(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Claude);
+        p.output(b"hello world");
+        let position = p.at(2.0, 0.0);
+        for reporting in [false, true] {
+            if reporting {
+                p.output(b"\x1b[?1002h\x1b[?1006h");
+            }
+            p.cx.simulate_event(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Modifiers::none(),
+                click_count: 2,
+                first_mouse: false,
+            });
+            p.cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::none());
+            p.output(OFFER);
+            assert_eq!(p.clipboard_text().as_deref(), reporting.then_some("selection"));
+        }
+    }
+
+    #[gpui::test]
+    fn osc_copy_is_revoked_on_focus_loss_before_receipt_or_publication(cx: &mut TestAppContext) {
+        let mut p = guest(cx, Provider::Claude);
+        select_for_cli(&mut p);
+        p.cx.deactivate_window();
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+        p.cx.update(|window, _| window.activate_window());
+        p.settle();
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "activation alone grants nothing");
+
+        select_for_cli(&mut p);
+        let host = p.host.clone();
+        p.cx.update(|window, cx| {
+            host.output("s1", OFFER);
+            window.blur(cx);
+        });
+        p.settle();
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none());
+
+        let view = p.view.clone();
+        p.cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+        p.settle();
+        // The pane can approve the launch and lose focus before the
+        // clipboard worker asks for publication.
+        let now = std::time::Instant::now();
+        let mut input = super::super::osc_copy::CopyInput::default();
+        input.arm(now);
+        let (permit, text) = input.receive(OFFER, now).unwrap();
+        p.cx.update(|window, cx| {
+            view.update(cx, |pane, cx| {
+                assert!(pane.can_osc_copy(window, cx));
+                pane.copy_from_guest(permit, text, window, cx);
+            });
+            window.blur(cx);
+        });
+        p.settle();
+        assert!(p.clipboard_text().is_none());
+    }
+
+    #[gpui::test]
+    fn osc_copy_ignores_this_pc_and_guest_backlogs(cx: &mut TestAppContext) {
+        {
+            let mut p = open(cx);
+            p.cx.update(|window, _| window.activate_window());
+            select_for_cli(&mut p);
+            p.cx.simulate_keystrokes("ctrl-c");
+            p.output(OFFER);
+            assert!(p.clipboard_text().is_none());
+        }
+        let mut p = guest(cx, Provider::Claude);
+        select_for_cli(&mut p);
+        p.reattach(demo::attached_at(std::str::from_utf8(OFFER).unwrap(), 1, OFFER.len() as u64, ""));
+        assert!(p.clipboard_text().is_none());
+        p.output(OFFER);
+        assert!(p.clipboard_text().is_none(), "reattach revoked the old grant");
+    }
+}
+
 mod attachments {
     use super::*;
-    use crate::guest_attachment::{CHUNK, COMMAND, Item, paths};
+    use crate::guest_attachment::{CHUNK, COMMAND, Item, UNUSABLE_PASTED, short_ids, short_paths};
 
     fn guest(cx: &mut TestAppContext) -> Pane<'_> {
         let host = FakeHost::new();
@@ -123,7 +324,10 @@ mod attachments {
         }
 
         fn ticket(&self) -> String {
-            self.host.calls_of(COMMAND).into_iter().rev().find(|call| call["op"] == "begin").unwrap()["ticket"].as_str().unwrap().into()
+            self.host.calls_of(COMMAND).into_iter().rev().find(|call| call["op"] == "begin_short").unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .into()
         }
 
         fn begin_reply(&mut self) {
@@ -131,17 +335,30 @@ mod attachments {
         }
 
         fn photo_paths(&self, size: u64) -> Value {
-            json!({"paths": paths("s1", &self.ticket(), &[Item { name: "image.png".into(), size }])})
+            let ticket = self.ticket();
+            let folder = short_ids(&ticket).next().unwrap();
+            json!({"paths": short_paths(folder, &[Item { name: "image.png".into(), size }])})
         }
 
         fn upload_one_byte(&mut self) {
             self.paste_picture(1);
-            assert_eq!(self.attachment_ops(), ["begin"]);
+            assert_eq!(self.attachment_ops(), ["begin_short"]);
             self.begin_reply();
-            assert_eq!(self.attachment_ops(), ["begin", "chunk"]);
+            assert_eq!(self.attachment_ops(), ["begin_short", "chunk"]);
             self.attachment_reply(Value::Null);
-            assert_eq!(self.attachment_ops(), ["begin", "chunk", "publish"]);
+            assert_eq!(self.attachment_ops(), ["begin_short", "chunk", "publish"]);
         }
+    }
+
+    #[gpui::test]
+    fn guest_attachment_shows_an_unusable_pasted_folder_before_sending_bytes(cx: &mut TestAppContext) {
+        let mut p = guest(cx);
+        p.paste_picture(1);
+        assert!(p.host.resolve(COMMAND, Err(UNUSABLE_PASTED.into())));
+        p.cx.run_until_parked();
+        assert_eq!(p.attachment_ops(), ["begin_short", "cancel"]);
+        assert_eq!(p.attachment_notice().as_deref(), Some(UNUSABLE_PASTED));
+        assert!(p.take().is_empty());
     }
 
     #[gpui::test]
@@ -160,7 +377,7 @@ mod attachments {
         assert!(p.attachment_notice().unwrap().contains("already in progress"));
         p.view.update(p.cx, |pane, cx| pane.paste_paths(&[PathBuf::from("a drop")], cx));
         assert!(p.attachment_notice().unwrap().contains("already in progress"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "chunk"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "chunk"]);
         p.clipboard(Clip::Text("typing stays live".into()));
         p.cx.simulate_keystrokes("ctrl-v");
         p.cx.run_until_parked();
@@ -187,10 +404,10 @@ mod attachments {
         p.cx.simulate_click(cancel, Modifiers::none());
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
         p.attachment_reply(p.photo_paths(1));
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
         p.attachment_reply(Value::Null);
     }
 
@@ -202,7 +419,7 @@ mod attachments {
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "cancel"]);
         assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());
     }
 
@@ -212,11 +429,11 @@ mod attachments {
 
         let mut p = guest(cx);
         p.paste_picture(1);
-        assert_eq!(p.attachment_ops(), ["begin"]);
+        assert_eq!(p.attachment_ops(), ["begin_short"]);
         assert_eq!(p.host.calls_of(COMMAND)[0]["remaining_ms"].as_u64(), Some(BEGIN_WAIT.as_millis() as u64));
         p.cx.executor().advance_clock(BEGIN_WAIT);
         p.cx.run_until_parked();
-        assert_eq!(p.attachment_ops(), ["begin", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "cancel"]);
         assert_eq!(p.host.calls_of(COMMAND)[1]["ticket"], p.ticket());
         assert!(p.take().is_empty());
     }
@@ -230,7 +447,7 @@ mod attachments {
         assert!(p.attachment_notice().is_none());
         p.attachment_reply(p.photo_paths(1));
         p.attachment_reply(Value::Null); // Cancel
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
 
         p.paste_picture(1);
         p.begin_reply();
@@ -238,7 +455,7 @@ mod attachments {
         p.cx.run_until_parked();
         assert!(p.attachment_notice().is_none());
         p.attachment_reply(Value::Null); // Chunk
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel", "begin", "chunk", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel", "begin_short", "chunk", "cancel"]);
         p.view.update(p.cx, |pane, cx| pane.set_shown(true, cx));
         assert_eq!(p.attachment_notice().as_deref(), Some("Attachment canceled because the chat left the board."));
         assert!(
@@ -262,7 +479,7 @@ mod attachments {
         p.core(LinkState::Up);
         p.attachment_reply(p.photo_paths(1));
         assert!(p.attachment_notice().is_none());
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish"]);
     }
 
     #[gpui::test]
@@ -293,7 +510,7 @@ mod attachments {
         p.cx.run_until_parked();
         p.host.desktop.reads.lock().unwrap().take();
         p.paste_picture(1);
-        assert_eq!(p.attachment_ops(), ["begin"]);
+        assert_eq!(p.attachment_ops(), ["begin_short"]);
     }
 
     #[gpui::test]
@@ -302,14 +519,15 @@ mod attachments {
         p.upload_one_byte();
         p.host.defer(cmd::ENSURE_CLAUDE_SESSION);
         p.view.update(p.cx, |pane, cx| pane.start(cx));
-        p.attachment_reply(p.photo_paths(1));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+        let published = p.photo_paths(1);
+        p.attachment_reply(published.clone());
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish"]);
         assert!(p.attachment_notice().is_some());
         assert!(p.host.resolve(cmd::ENSURE_CLAUDE_SESSION, Ok(demo::attached("", 1))));
         p.cx.run_until_parked();
         p.cx.executor().advance_clock(std::time::Duration::from_secs(1));
         p.cx.run_until_parked();
-        assert!(p.take().contains("1-image.png"));
+        assert!(p.take().contains(published["paths"][0].as_str().unwrap()));
         assert!(p.attachment_notice().is_none());
     }
 
@@ -331,7 +549,7 @@ mod attachments {
         assert!(p.take().is_empty());
         p.attachment_reply(p.photo_paths(1));
         assert!(p.take().ends_with("queuedx"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish"]);
         drop(elsewhere);
     }
 
@@ -341,7 +559,7 @@ mod attachments {
         p.upload_one_byte();
         p.attachment_reply(json!({"paths":[format!("/home/agent/.luna/attachments/other/{}/1-image.png", p.ticket())]}));
         assert!(p.attachment_notice().unwrap().contains("could not receive"));
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "publish", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "publish", "cancel"]);
         assert!(p.take().is_empty());
     }
 
@@ -359,7 +577,7 @@ mod attachments {
         p.begin_reply();
         assert_eq!(p.host.calls_of(COMMAND)[1]["data"], "Zmlyc3Q=");
         p.attachment_reply(Value::Null);
-        assert_eq!(p.attachment_ops(), ["begin", "chunk", "cancel"]);
+        assert_eq!(p.attachment_ops(), ["begin_short", "chunk", "cancel"]);
         assert!(p.attachment_notice().unwrap().contains("changed while Luna was reading"));
     }
 }
@@ -588,8 +806,8 @@ impl Pane<'_> {
 #[gpui::test]
 fn keys_with_modifiers_and_cursor_modes(cx: &mut TestAppContext) {
     let mut p = open(cx);
-    p.cx.simulate_keystrokes("up enter tab shift-tab backspace escape f5 ctrl-left alt-b ctrl-z");
-    assert_eq!(p.take(), "\x1b[A\r\t\x1b[Z\x7f\x1b\x1b[15~\x1b[1;5D\x1bb\x1a");
+    p.cx.simulate_keystrokes("up enter tab shift-tab backspace escape f5 ctrl-left alt-b");
+    assert_eq!(p.take(), "\x1b[A\r\t\x1b[Z\x7f\x1b\x1b[15~\x1b[1;5D\x1bb");
     // Alt+Left as the page sends it: a word left.
     p.cx.simulate_keystrokes("alt-left");
     assert_eq!(p.take(), if cfg!(target_os = "macos") { "\x1bb" } else { "\x1b[1;5D" });
@@ -605,6 +823,36 @@ fn keys_with_modifiers_and_cursor_modes(cx: &mut TestAppContext) {
     // Printable keys go through the input handler as text.
     p.cx.simulate_keystrokes("a shift-b 1");
     assert_eq!(p.take(), "aB1");
+}
+
+fn guest_undo(cx: &mut TestAppContext, provider: Provider) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    let p = open_on(cx, host, provider, LinkState::Up, demo::attached("", 1));
+    p.cx.simulate_keystrokes("ctrl-z ctrl-shift-z ctrl-alt-z");
+    let writes = p.host.sends_of(cmd::WRITE_SESSION);
+    assert_eq!(writes, vec![json!({"id": "s1", "data": "", "undo": true}); 2]);
+}
+
+#[gpui::test]
+fn ctrl_z_requests_claude_undo_in_a_linux_guest(cx: &mut TestAppContext) {
+    guest_undo(cx, Provider::Claude);
+}
+
+#[gpui::test]
+fn ctrl_z_requests_codex_undo_in_a_linux_guest(cx: &mut TestAppContext) {
+    guest_undo(cx, Provider::Codex);
+}
+
+#[gpui::test]
+fn ctrl_z_on_this_pc_follows_its_terminal_system(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.cx.simulate_keystrokes("ctrl-z ctrl-shift-z");
+    assert_eq!(p.take(), if cfg!(windows) { "\x1a\x1a" } else { "" });
+    let writes = p.host.sends_of(cmd::WRITE_SESSION);
+    assert_eq!(writes.len(), 2);
+    assert!(writes.iter().all(|w| w["undo"].as_bool().unwrap_or(false) == cfg!(unix)));
 }
 
 #[gpui::test]
@@ -1443,7 +1691,7 @@ fn an_exit_heard_before_the_start_answered_ends_it_after_its_backlog(cx: &mut Te
     let mut p = open_with(cx, Provider::Codex, LinkState::Starting, demo::attached("bye\r\n", 2));
     p.view.update(p.cx, |v, cx| {
         v.start(cx);
-        v.on_exit(2, Some(0), cx);
+        v.on_exit(2, Some(0), false, cx);
     });
     p.cx.run_until_parked();
     p.settle();
@@ -1545,6 +1793,102 @@ fn a_refusal_with_the_cli_there_fails_as_any_other(cx: &mut TestAppContext) {
     p.settle();
     assert_eq!(p.phase(), Phase::Ended);
     assert!(p.screen().iter().any(|l| l.starts_with("[failed to start session: not started")), "{:?}", p.screen());
+}
+
+#[gpui::test]
+fn a_guest_codex_sandbox_refusal_leaves_the_chat_available_for_an_explicit_retry(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(cmd::LIST_ACCOUNTS, json!([{ "provider": "codex", "name": "work", "path": "/home/agent/.luna/accounts/openai/work" }]));
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Starting, demo::attached("", 2));
+    p.host.fail(cmd::ENSURE_CODEX_SESSION, Some(crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
+    p.core(LinkState::Up);
+    assert_eq!(p.phase(), Phase::Ended);
+    let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
+    assert_eq!(starts.len(), 1);
+    assert_eq!((&starts[0]["approval"], &starts[0]["sandbox"]), (&json!(""), &json!("")), "nothing was picked");
+    let with = p.view.read_with(p.cx, |v, _| v.retry_with.clone());
+    assert_eq!(with.as_deref(), Some("the approval_policy saved with its conversation"));
+    assert!(starts[0]["resume"].is_string());
+    p.host.fail(cmd::ENSURE_CODEX_SESSION, None);
+    p.view.update(p.cx, |v, cx| v.retry_full_access(cx));
+    p.cx.run_until_parked();
+    let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["sandbox"], "danger-full-access");
+    assert_eq!(starts[1]["approval"], "", "only the sandbox was asked for");
+    assert_eq!(starts[1]["resume"], starts[0]["resume"]);
+    assert_eq!(starts[1]["accountPath"], starts[0]["accountPath"]);
+    assert_eq!(p.phase(), Phase::Live(2));
+}
+
+/// The button passes the sandbox alone, so what goes with it is said first.
+#[test]
+fn the_full_access_retry_names_the_approval_that_goes_with_it() {
+    let set = |value: &str, source: &str| Some(choice::Setting { value: value.into(), source: source.into(), key: None });
+    let files = |approval| Some(Some(CodexDefaults { approval, ..Default::default() }));
+    let new = json!({ "approval": "", "resume": null });
+    for (args, said, want) in [
+        (&new, None, None),
+        (&new, files(set("never", "account")), Some("approval_policy never, from the account's config.toml")),
+        (&new, files(set("never", "project")), Some("approval_policy never, from the project's .codex/config.toml")),
+        (&new, files(None), Some("Codex's own approval_policy, as none is set")),
+        (&new, Some(None), Some("an approval_policy Luna does not know")),
+        (
+            &new,
+            Some(Some(CodexDefaults { unread: Some("/a/config.toml".into()), approval: set("never", "account"), ..Default::default() })),
+            Some("an approval_policy Luna does not know: it cannot read /a/config.toml"),
+        ),
+        (&json!({ "approval": "on-request", "resume": "x" }), None, Some("approval_policy on-request, picked for this chat")),
+        (&json!({ "approval": "", "resume": "x" }), None, Some("the approval_policy saved with its conversation")),
+    ] {
+        assert_eq!(retry_approval(args, said).as_deref(), want, "{args}");
+    }
+}
+
+/// A new chat's comes from the files, asked with the trust it starts with.
+#[gpui::test]
+fn a_refused_new_codex_chat_asks_which_approval_goes_with_full_access(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(cmd::LIST_ACCOUNTS, json!([{ "provider": "codex", "name": "work", "path": "/home/agent/.luna/accounts/openai/work" }]));
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Starting, demo::attached("", 2));
+    p.core(LinkState::Up);
+    p.view.update(p.cx, |v, _| v.spec.args["resume"] = Value::Null);
+    p.host.defer(crate::dialogs::cmd::CODEX_DEFAULTS);
+    p.view.update(p.cx, |v, cx| v.on_exit(2, Some(1), true, cx));
+    p.cx.run_until_parked();
+    assert_eq!(p.view.read_with(p.cx, |v, _| v.retry_with.clone()), None);
+    let asked = p.host.calls_of(crate::dialogs::cmd::CODEX_DEFAULTS);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["accountPath"], "/home/agent/.luna/accounts/openai/work");
+    assert!(p.host.resolve(crate::dialogs::cmd::CODEX_DEFAULTS, Ok(json!({ "approval": { "value": "never", "source": "account" } }))));
+    p.cx.run_until_parked();
+    let with = p.view.read_with(p.cx, |v, _| v.retry_with.clone());
+    assert_eq!(with.as_deref(), Some("approval_policy never, from the account's config.toml"));
+}
+
+#[gpui::test]
+fn a_guest_codex_namespace_bootstrap_exit_offers_the_same_retry(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(cmd::LIST_ACCOUNTS, json!([{ "provider": "codex", "name": "work", "path": "/home/agent/.luna/accounts/openai/work" }]));
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Starting, demo::attached("", 2));
+    p.core(LinkState::Up);
+    assert_eq!(p.phase(), Phase::Live(2));
+    p.view.update(p.cx, |view, cx| view.on_exit(1, Some(1), true, cx));
+    assert_eq!(p.phase(), Phase::Live(2));
+    p.view.update(p.cx, |view, cx| view.on_exit(2, Some(1), true, cx));
+    assert_eq!(p.phase(), Phase::Ended);
+    p.view.update(p.cx, |view, cx| view.retry_full_access(cx));
+    p.cx.run_until_parked();
+    let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["sandbox"], "danger-full-access");
+    assert_eq!(starts[1]["resume"], starts[0]["resume"]);
 }
 
 #[gpui::test]
@@ -1674,6 +2018,176 @@ fn color_queries_are_answered_from_the_theme(cx: &mut TestAppContext) {
     p.output(b"\x1b]11;?\x07");
     let reply = p.take();
     assert!(reply.contains("rgb:fbfb/f1f1/c7c7"), "the light ground: {reply:?}");
+}
+
+const DARK: &str = "\x1b[?997;1n";
+const LIGHT: &str = "\x1b[?997;2n";
+
+/// The theme's reports since the last take: each a write of its own on the
+/// reply lane, with nothing else among them.
+fn theme_reports(p: &mut Pane) -> Vec<String> {
+    let sent = p.take_all();
+    assert!(sent.iter().all(|w| w["reply"] == true && w["data"].as_str().unwrap().starts_with("\x1b[?997;")), "{sent:?}");
+    sent.iter().map(|w| w["data"].as_str().unwrap().to_owned()).collect()
+}
+
+/// `f` on the window's theme, as the theme button and the system move it.
+fn theme(p: &mut Pane, f: impl FnOnce(&mut crate::models::Shell, &mut gpui::Context<crate::models::Shell>)) {
+    let shell = p.view.read_with(p.cx, |v, _| v.models.shell.clone());
+    shell.update(p.cx, f);
+    p.cx.run_until_parked();
+}
+
+fn cycle(p: &mut Pane) {
+    theme(p, |s, cx| {
+        s.cycle(cx);
+    });
+}
+
+/// A program that asked (mode 2031) hears of each change of light and dark
+/// once, whoever made it, and of nothing else; one that did not ask, or
+/// asked no more, hears nothing.
+fn follows_the_theme(cx: &mut TestAppContext, provider: Provider) {
+    let mut p = open_with(cx, provider, LinkState::Up, demo::attached("", 1));
+    cycle(&mut p); // Light to dark.
+    assert!(theme_reports(&mut p).is_empty(), "never asked");
+    p.output(b"\x1b[?2031h");
+    assert!(theme_reports(&mut p).is_empty(), "nothing changed since: it asks for the colors itself");
+    cycle(&mut p); // To the system's, which is light.
+    assert_eq!(theme_reports(&mut p), [LIGHT]);
+    theme(&mut p, |s, cx| s.set_system_dark(true, cx));
+    assert_eq!(theme_reports(&mut p), [DARK]);
+    theme(&mut p, |s, cx| {
+        s.set_system_dark(true, cx);
+        s.set_active(false, cx);
+        s.set_active(true, cx);
+        cx.notify();
+    });
+    assert!(theme_reports(&mut p).is_empty(), "the same theme");
+    theme(&mut p, |s, cx| s.set_system_dark(false, cx));
+    assert_eq!(theme_reports(&mut p), [LIGHT]);
+    cycle(&mut p); // From the system's light to light.
+    assert!(theme_reports(&mut p).is_empty(), "another choice, the same colors");
+    // Off, as while an editor has the terminal, and by a full reset.
+    for off in ["\x1b[?2031l", "\x1b[?2031h\x1bc"] {
+        p.output(off.as_bytes());
+        cycle(&mut p);
+        theme(&mut p, |s, cx| s.set_system_dark(true, cx));
+        theme(&mut p, |s, cx| s.set_system_dark(false, cx));
+        assert!(theme_reports(&mut p).is_empty(), "{off:?}");
+    }
+}
+
+#[gpui::test]
+fn a_claude_chat_hears_of_each_theme_change_once_if_it_asked(cx: &mut TestAppContext) {
+    follows_the_theme(cx, Provider::Claude);
+}
+
+/// Codex 0.179.0 does not ask in Luna (docs/cli-compatibility.md); one that
+/// does is told the same way.
+#[gpui::test]
+fn a_codex_chat_hears_of_each_theme_change_once_if_it_asked(cx: &mut TestAppContext) {
+    follows_the_theme(cx, Provider::Codex);
+}
+
+/// A theme changed while no pane was attached is told as one attaches, by the
+/// modes the core kept; a session whose mode is off is told nothing.
+#[gpui::test]
+fn a_theme_changed_while_detached_is_told_once_at_the_attach(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Claude, LinkState::Up, demo::attached_at("OLD", 1, 3, "\x1b[?2031h"));
+    p.settle();
+    assert_eq!(theme_reports(&mut p), [LIGHT], "attached: what it was told before is not known");
+    p.core(LinkState::Starting);
+    cycle(&mut p);
+    cycle(&mut p);
+    theme(&mut p, |s, cx| s.set_system_dark(true, cx));
+    assert!(theme_reports(&mut p).is_empty(), "nobody to tell");
+    p.core(LinkState::Up);
+    p.settle();
+    assert_eq!(theme_reports(&mut p), [DARK]);
+    p.reattach(demo::attached_at("\x1b[?2031h", 1, 8, "\x1b[?2031l"));
+    cycle(&mut p);
+    assert_eq!(p.phase(), Phase::Live(1));
+    assert!(theme_reports(&mut p).is_empty(), "off as of the backlog's end");
+}
+
+/// A core too old to keep the mode: the backlog's own word on it, if it still
+/// has one.
+#[gpui::test]
+fn an_older_core_leaves_the_theme_mode_to_the_backlog(cx: &mut TestAppContext) {
+    for (backlog, told) in [("\x1b[?2031hOLD", vec![LIGHT]), ("OLD", vec![]), ("\x1b[?2031hOLD\x1b[?2031l", vec![])] {
+        let mut p = open_with(cx, Provider::Claude, LinkState::Starting, demo::attached(backlog, 7));
+        p.host.answer(cmd::SESSION_MODES, json!("\x1b[?2004h"));
+        p.core(LinkState::Up);
+        p.settle();
+        assert_eq!(p.phase(), Phase::Live(7));
+        assert_eq!(theme_reports(&mut p), told, "{backlog:?}");
+    }
+}
+
+/// The query (`CSI ? 996 n`) is answered with or without the mode, in its place
+/// among the other answers; a replayed one is not, and one that crosses the
+/// backlog's end is, once.
+#[gpui::test]
+fn the_theme_query_is_answered_live_and_never_from_a_backlog(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?996n\x1b[c\x1b[?9");
+    p.output(b"96n");
+    let replies = p.take_all();
+    assert!(replies.iter().all(|r| r["reply"] == true), "{replies:?}");
+    assert_eq!(replies.iter().map(|r| r["data"].as_str().unwrap()).collect::<Vec<_>>(), [LIGHT, "\x1b[?6c", LIGHT]);
+    cycle(&mut p);
+    p.output(b"\x1b[?996n");
+    assert_eq!(theme_reports(&mut p), [DARK]);
+
+    let backlog = "\x1b[?996nOLD\x1b[?99";
+    p.reattach(demo::attached_at(backlog, 1, backlog.len() as u64, ""));
+    assert!(theme_reports(&mut p).is_empty(), "answered when it was new");
+    assert!(p.host.output_at("s1", b"6n", Some(backlog.len() as u64)));
+    p.settle();
+    assert_eq!(theme_reports(&mut p), [DARK]);
+}
+
+/// The next program in the same pane has asked for nothing yet.
+#[gpui::test]
+fn a_program_started_after_an_exit_hears_nothing_the_one_before_asked_for(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?2031h");
+    p.tell(event::PTY_EXIT, json!({ "id": "s1", "code": 0, "generation": 1 }));
+    assert_eq!(p.phase(), Phase::Ended);
+    p.reattach(demo::attached("", 2));
+    assert_eq!(p.phase(), Phase::Live(2));
+    cycle(&mut p);
+    assert!(theme_reports(&mut p).is_empty());
+    p.output(b"\x1b[?2031h");
+    cycle(&mut p);
+    assert_eq!(theme_reports(&mut p), [LIGHT]);
+}
+
+/// Inside a synchronized update the theme's query and mode are taken as they
+/// are read; the other queries wait until it is drawn.
+#[gpui::test]
+fn the_theme_query_and_mode_count_inside_a_synchronized_update(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?2026h\x1b[c\x1b[?996n\x1b[?2031h\x1b[?2026l");
+    let replies: Vec<Value> = p.take_all().into_iter().map(|w| w["data"].clone()).collect();
+    assert_eq!(replies, [LIGHT, "\x1b[?6c"]);
+    cycle(&mut p);
+    assert_eq!(theme_reports(&mut p), [DARK]);
+}
+
+/// A report the host refused goes with the window's next change of any kind.
+#[gpui::test]
+fn a_refused_theme_report_goes_again(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?2031h");
+    p.host.refuse(cmd::WRITE_SESSION, 1);
+    cycle(&mut p);
+    assert!(theme_reports(&mut p).is_empty());
+    theme(&mut p, |s, cx| s.set_active(false, cx));
+    assert_eq!(theme_reports(&mut p), [DARK]);
+    theme(&mut p, |s, cx| s.set_active(true, cx));
+    assert!(theme_reports(&mut p).is_empty());
 }
 
 /// Replies to the program's queries go as replies, which the core does not

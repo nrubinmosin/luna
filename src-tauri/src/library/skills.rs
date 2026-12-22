@@ -17,6 +17,8 @@ pub struct SkillInfo {
     pub accounts: Reach,
     /// Whose sessions it is for (audience.rs).
     pub audience: Audience,
+    /// Where it runs (runs_on.rs).
+    pub runs_on: RunsOn,
 }
 
 /// A name both CLIs take for a skill, and the only kind Luna makes a folder
@@ -186,7 +188,10 @@ pub(super) fn read_skills_in(dirs: &Dirs, root: &Dir, required: bool) -> Result<
             Ok(f) => (description(&String::from_utf8_lossy(&f[SKILL_FILE])), None),
             Err(e) => (String::new(), Some(e.clone())),
         };
-        out.insert(name.clone(), (SkillInfo { name, description, problem, accounts: Vec::new(), audience: Audience::EVERY }, files));
+        out.insert(
+            name.clone(),
+            (SkillInfo { name, description, problem, accounts: Vec::new(), audience: Audience::EVERY, runs_on: RunsOn::Both }, files),
+        );
     }
     Ok(out)
 }
@@ -247,6 +252,8 @@ pub struct InstructionsInfo {
     pub accounts: Reach,
     /// Whose sessions it is for (audience.rs).
     pub audience: Audience,
+    /// Where it runs (runs_on.rs).
+    pub runs_on: RunsOn,
     /// For some roles only: given to each of their sessions as Luna starts
     /// it, never laid into an account, so its accounts do not compete with
     /// other instructions for one (audience.rs `laid_into_accounts`).
@@ -364,6 +371,7 @@ pub(super) fn instructions_info(name: &str, text: &Result<Option<Vec<u8>>, Strin
             }
         }),
         audience: instructions_audience(lib, name),
+        runs_on: lib.runs_on.instructions_on(name),
         per_session: !laid_into_accounts(lib, name),
     }
 }
