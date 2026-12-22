@@ -1248,6 +1248,38 @@ mod tests {
         QUITTING.store(false, Ordering::Release);
     }
 
+    #[test]
+    fn guest_library_folder_commands_use_only_the_bound_relay() {
+        let binding = Binding { revision: Some(5), ..Default::default() };
+        let expected = binding.clone();
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 1,
+            binding: Arc::new(|| Binding { revision: Some(5), ..Default::default() }),
+            request: Arc::new(move |origin, command, _, _| {
+                assert_eq!(origin, &expected);
+                Ok(json!(command))
+            }),
+            send: Arc::new(|_, _, _| panic!("folder placement uses the call lane")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        for cmd in [
+            "library_folder_overview",
+            "library_move_folder_rules",
+            "library_set_folder",
+            "library_set_folder_skill",
+            "library_widen_folder",
+        ] {
+            assert_eq!(
+                guest.call(&binding, cmd, json!({"path":"/home/agent/projects/site"}), |_, _| panic!("folder placement reached desktop")),
+                Ok(json!(cmd)),
+            );
+        }
+        for cmd in ["library_set_accounts", "library_set_instructions", "library_set_audience", "library_sync", "library_set_source"] {
+            assert!(target::guard(cmd).is_err(), "{cmd}");
+        }
+    }
+
     /// Every command the window calls has an answer here, every one it
     /// sends a taker, and none of the window's own shadows one of the core's.
     #[test]

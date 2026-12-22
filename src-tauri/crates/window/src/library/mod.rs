@@ -25,11 +25,55 @@ pub use view::{LibraryPanel, Sel};
 
 use crate::host::Attachment;
 use crate::panels::{Provider, ask, cmd};
-use gpui::{Context, Task};
+use gpui::{App, Context, Task};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+pub(crate) struct FolderRuleTarget {
+    name: String,
+    attachment: Option<Attachment>,
+}
+
+fn folder_rule_targets(cx: &App) -> Vec<FolderRuleTarget> {
+    cx.try_global::<crate::Targets>()
+        .into_iter()
+        .flat_map(|t| t.0.iter())
+        .filter_map(|(name, models)| {
+            let binding = models.host.binding();
+            if !matches!(&binding.target, crate::identity::Target::Docker(_)) {
+                return None;
+            }
+            let attachment = (models.core.read(cx).link().state == crate::dto::LinkState::Up).then(|| Attachment::capture(&models.host));
+            Some(FolderRuleTarget { name: name.clone(), attachment })
+        })
+        .collect()
+}
+
+async fn move_guest_folder_rules(targets: Vec<FolderRuleTarget>, from: &str, to: &str) -> Option<String> {
+    let args = json!({"provider": null, "from": from, "to": to});
+    let results = futures::future::join_all(targets.into_iter().map(|target| {
+        let args = args.clone();
+        async move {
+            let result = match target.attachment {
+                Some(attachment) => ask::<()>(&attachment, cmd::LIBRARY_MOVE_FOLDER_RULES, args).await,
+                None => Err("environment is not attached".into()),
+            };
+            result.err().map(|why| format!("{} ({})", crate::kit::text::visible(&target.name), crate::kit::text::visible(&why)))
+        }
+    }))
+    .await;
+    let stale: Vec<_> = results.into_iter().flatten().collect();
+    (!stale.is_empty())
+        .then(|| format!("Renamed here. Folder rules were not confirmed in {}. They may still use the old name.", stale.join(", ")))
+}
+
+pub(crate) fn guest_account_rule_notice(cx: &App) -> Option<String> {
+    let names: Vec<_> = folder_rule_targets(cx).into_iter().map(|target| crate::kit::text::visible(&target.name)).collect();
+    (!names.is_empty())
+        .then(|| format!("Account renamed on This PC. Review folder rules that use the old account name in {}.", names.join(", ")))
+}
 
 /// Every account, in a reach.
 pub const ALL: &str = "all";
@@ -60,6 +104,7 @@ pub struct Overview {
     /// Every account, to pick a reach from.
     pub accounts: Vec<AccountRef>,
     pub folders: Vec<Folder>,
+    pub selected_folder: Option<String>,
     /// Codex accounts whose AGENTS.override.md hides the AGENTS.md Luna writes.
     pub overridden: Vec<String>,
     pub system: Vec<SystemText>,
@@ -173,8 +218,24 @@ pub struct Folder {
     /// anything of.
     pub skills: BTreeMap<String, Vec<String>>,
     pub found: bool,
+    /// Missing on older cores, which supplied only `found`.
+    pub checked: Option<bool>,
+    pub ignored: bool,
+    pub parents_checked: Option<bool>,
     /// Outer folders, nearest first, with the backend comparing their paths.
     pub parents: Vec<String>,
+    pub repositories: Vec<String>,
+    pub more_repositories: usize,
+    pub scope_parent: Option<String>,
+    pub scope_conflicts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Widened {
+    pub(crate) selected_path: String,
+    pub(crate) overview: Option<Overview>,
+    pub(crate) layout_error: Option<String>,
 }
 
 /// One of Luna's system texts as it is served now (`SystemSkillState`).
@@ -583,6 +644,7 @@ pub struct Library {
     pub overview: Option<Overview>,
     /// Why the last command failed.
     pub error: Option<String>,
+    folder_load_error: Option<String>,
     /// Commands still out.
     pub pending: usize,
     pub sync: SyncState,
@@ -592,7 +654,7 @@ pub struct Library {
 
 impl Library {
     pub(crate) fn new(host: Attachment) -> Library {
-        Library { host, overview: None, error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 }
+        Library { host, overview: None, error: None, folder_load_error: None, pending: 0, sync: SyncState::Idle, asked: 0, shown: 0 }
     }
 
     pub(crate) fn load(&mut self, cx: &mut Context<Self>) {
@@ -614,6 +676,19 @@ impl Library {
             }
         })
         .detach();
+    }
+
+    fn load_folders(&mut self, cx: &mut Context<Self>) -> Task<bool> {
+        self.folder_load_error = None;
+        let task = self.run_answer::<Overview>(cmd::LIBRARY_FOLDER_OVERVIEW, json!({}), |o| Some(o.clone()), cx);
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |l, cx| {
+                l.folder_load_error = result.as_ref().err().cloned();
+                cx.notify();
+            });
+            result.is_ok()
+        })
     }
 
     pub fn busy(&self) -> bool {
@@ -659,7 +734,8 @@ impl Library {
                         l.error = None;
                     }
                     Ok(_) => {}
-                    Err(e) => l.error = Some(e.clone()),
+                    Err(e) if mine > l.shown => l.error = Some(e.clone()),
+                    Err(_) => {}
                 }
                 cx.notify();
                 got
@@ -714,12 +790,13 @@ impl Library {
     /// that failed partway is said in `error` too.
     pub fn rename_skill(&mut self, from: &str, to: &str, cx: &mut Context<Self>) -> Task<Option<Outcome>> {
         let task = self.run_answer::<Renamed>(cmd::LIBRARY_RENAME_SKILL, json!({ "from": from, "to": to }), |r| r.overview.clone(), cx);
+        let guests = folder_rule_targets(cx);
         let (from, to) = (from.to_owned(), to.to_owned());
         cx.spawn(async move |this, cx| {
             let r = task.await.ok()?;
             let why = r.why.clone().unwrap_or_default();
             let said = match r.outcome {
-                Outcome::Committed => None,
+                Outcome::Committed => move_guest_folder_rules(guests, &from, &to).await,
                 Outcome::RolledBack => Some(format!("{from} was not renamed: {why}. Everything is as it was.")),
                 Outcome::RollbackFailed => Some(format!("{from} was renamed {to} only partly, and could not be put back: {why}")),
             };
@@ -800,6 +877,15 @@ impl Library {
     /// A folder listed, saying nothing yet; or taken off with all it says.
     pub fn set_folder(&mut self, path: &str, listed: bool, cx: &mut Context<Self>) -> Task<bool> {
         self.run(cmd::LIBRARY_SET_FOLDER, json!({ "path": path, "listed": listed }), cx)
+    }
+
+    pub fn add_folder(&mut self, path: String, cx: &mut Context<Self>) -> Task<Option<String>> {
+        let task = self.run_answer::<Overview>(cmd::LIBRARY_SET_FOLDER, json!({"path":path,"listed":true}), |o| Some(o.clone()), cx);
+        cx.spawn(async move |_, _| task.await.ok().map(|o| o.selected_folder.unwrap_or(path)))
+    }
+
+    fn widen_folder(&mut self, path: &str, cx: &mut Context<Self>) -> Task<Result<Widened, String>> {
+        self.run_answer::<Widened>(cmd::LIBRARY_WIDEN_FOLDER, json!({ "path": path }), |w| w.overview.clone(), cx)
     }
 
     /// The accounts whose sessions in a folder get a skill; None: the folder

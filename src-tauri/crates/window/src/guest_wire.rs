@@ -83,6 +83,27 @@ pub fn has_reply_shape(name: &str) -> bool {
     reply_shape(name, &Value::Null).is_some()
 }
 
+fn library_folders_valid(o: &crate::library::Overview) -> bool {
+    use crate::guest_folders::absolute;
+    o.selected_folder.as_ref().is_none_or(|path| o.folders.iter().any(|f| &f.path == path))
+        && o.folders.iter().all(|f| {
+            absolute(&f.path)
+            && f.parents.iter().all(|p| absolute(p) && p != &f.path)
+            && f.scope_parent
+                .as_deref()
+                .is_none_or(|p| absolute(p) && f.path.trim_end_matches('/').rsplit_once('/').is_some_and(|(parent, _)| p == parent))
+            && f.repositories.len() <= 2
+            // A Linux filename can have 255 bytes before lossy UTF-8 conversion.
+            && f.repositories.iter().all(|name| !name.is_empty() && name.len() <= 255 * 3 && !name.contains('/'))
+            && f.more_repositories <= 256
+        })
+}
+
+fn library_folder_overview(value: &Value) -> bool {
+    ["folders", "skills", "accounts"].into_iter().all(|field| value.get(field).is_some_and(Value::is_array))
+        && crate::library::Overview::deserialize(value).is_ok_and(|o| library_folders_valid(&o))
+}
+
 pub fn valid_paste_reply(action: &str, value: &Value) -> bool {
     use crate::settings_paste::*;
     if action == "select" {
@@ -140,6 +161,12 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "list_accounts" => typed::<Vec<workspace::Account>>(value),
         "folder_children" => typed::<crate::guest_folders::Page>(value),
         "project_folder_create" => value.is_null(),
+        "library_folder_overview" | "library_set_folder" | "library_set_folder_skill" => library_folder_overview(value),
+        "library_move_folder_rules" => value.is_null(),
+        "library_widen_folder" => crate::library::Widened::deserialize(value).is_ok_and(|w| {
+            crate::guest_folders::absolute(&w.selected_path)
+                && value.get("overview").is_some_and(|o| if o.is_null() { w.layout_error.is_some() } else { library_folder_overview(o) })
+        }),
         "cli_status" => typed::<Option<settings::CliStatus>>(value),
         "cli_versions" => typed::<Option<settings::CliVersions>>(value),
         "orphan_sessions" => typed::<Vec<crate::status::dto::Orphan>>(value),
@@ -306,15 +333,43 @@ mod tests {
         for command in [
             "set_agent_account",
             "library_overview",
+            "library_folder_overview",
+            "library_move_folder_rules",
             "library_read",
             "library_sync",
             "library_set_accounts",
             "library_set_audience",
+            "library_set_folder",
             "library_set_folder_skill",
+            "library_widen_folder",
             "library_set_instructions",
         ] {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
             assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
         }
+    }
+
+    #[test]
+    fn guest_library_folder_replies_require_a_placement_shape_and_guest_paths() {
+        let valid = panels::demo::guest_folder_scope_overview();
+        assert!(valid_reply("library_folder_overview", &valid));
+        assert!(valid_reply("library_set_folder", &valid));
+        assert!(valid_reply("library_set_folder_skill", &valid));
+        let mut lossy_name = valid.clone();
+        lossy_name["folders"][0]["repositories"] = serde_json::json!(["\u{FFFD}".repeat(255)]);
+        assert!(valid_reply("library_folder_overview", &lossy_name));
+        assert!(!valid_reply("library_overview", &valid));
+        let mut bad = valid.clone();
+        bad["folders"][0]["path"] = serde_json::json!(r"C:\work\repo");
+        assert!(!valid_reply("library_folder_overview", &bad));
+        bad = valid.clone();
+        bad["folders"][0]["scopeParent"] = serde_json::json!("/home/agent");
+        assert!(!valid_reply("library_folder_overview", &bad));
+        assert!(!valid_reply(
+            "library_widen_folder",
+            &serde_json::json!({
+                "selectedPath": "/home/agent/../elsewhere", "overview": valid
+            })
+        ));
     }
 }

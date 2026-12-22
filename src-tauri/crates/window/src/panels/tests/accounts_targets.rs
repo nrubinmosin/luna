@@ -5,7 +5,7 @@ use crate::{
     models::Models,
 };
 
-fn add(f: &mut Fixture<'_>, name: &str, hex: char, state: &str) -> (Models, Arc<FakeHost>) {
+pub(super) fn add(f: &mut Fixture<'_>, name: &str, hex: char, state: &str) -> (Models, Arc<FakeHost>) {
     let host = FakeHost::new();
     demo::answer_all(&host);
     let id = EnvironmentId::try_from(hex.to_string().repeat(32)).unwrap();
@@ -36,6 +36,31 @@ fn rename_work(f: &mut Fixture<'_>, panel: &Entity<AccountsPanel>) {
     f.cx.run_until_parked();
     panel.update_in(f.cx, |v, w, cx| v.rename_to("office", w, cx));
     f.cx.run_until_parked();
+}
+
+#[gpui::test]
+fn this_pc_account_rename_names_guests_without_changing_their_rules(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let (_, work) = add(&mut f, "project", 'b', "up");
+    let (_, lab) = add(&mut f, "lab", 'c', "up");
+    let (_, stopped) = add(&mut f, "stopped", 'd', "stopped");
+    f.accounts();
+    let pc = choose(&mut f, "This PC");
+    rename_work(&mut f, &pc);
+    assert_eq!(f.calls(cmd::RENAME_ACCOUNT).len(), 1);
+    for guest in [work, lab, stopped] {
+        assert!(guest.calls_of(cmd::LIBRARY_MOVE_FOLDER_RULES).is_empty());
+    }
+    assert!(f.calls(cmd::LIBRARY_MOVE_FOLDER_RULES).is_empty());
+    assert!(f.cx.update(|_, cx| {
+        crate::target_models(&Target::ThisPc, cx)
+            .unwrap()
+            .workspace
+            .read(cx)
+            .notices()
+            .iter()
+            .any(|n| n.key == "selectors" && ["project", "lab", "stopped"].iter().all(|name| n.text.contains(name)))
+    }));
 }
 
 #[gpui::test]

@@ -5,15 +5,12 @@ to any repository, laid out into the accounts and folders each is meant for.
 User-facing behavior: [user guide](../user-guide/library.md).
 
 The window opens the Library on This PC from every board. Each core
-owns its own Library source, ledger and copies. An
-environment starts with Luna's built-in system texts and its own editable
-`/home/agent/library`. It does not import the desktop's Library, accounts,
-credentials or sync settings. A guest has the same editing and layout
-commands but cannot choose a different source folder or ask the desktop to
-open a path. Overview, editing, sync, and session launch use the same
-effective source, ignoring any saved override on a guest. Account and
-Library drafts are private window files scoped to
-the target, separate from the source files edited on each core.
+owns its Library ledger and copies. An environment gets an editable
+`/home/agent/library` working copy and shared reaches and audiences from
+This PC, as specified by [ADR-0040](../adr/0040-one-window-for-all-targets.md).
+Overview, editing, sync, and session launch use the same effective source,
+ignoring any saved source override on a guest. Account and Library drafts
+are private window files scoped to the target, separate from the source files.
 
 ## Responsibility
 
@@ -38,6 +35,7 @@ the target, separate from the source files edited on each core.
 | `library/skills.rs` | the library's own files, read and checked fit to copy |
 | `library/files.rs` | copies on disk, backups |
 | `library/folders.rs` | what waits for a named folder's sessions; `session_args` |
+| `library/folder_scope.rs` | the listed folders as a pass or a start compares them (`ScopeIndex`), bounded repository discovery and widening eligibility |
 | `library/session_plugin.rs` | a Claude Code session's folder skills as a plugin of its own under `<data>/session-skills/<session>/`: made at a start, passed as `--plugin-dir`, taken away with the session |
 | `library/pass.rs` | one pass over every copy |
 | `library/overview.rs` | what the window is shown |
@@ -252,8 +250,80 @@ A folder the user names gets nothing written into it: a copy there would reach
 no worktree (a worktree has what git tracks) and is one `git add` from
 the team's repository. Instead, at every start, `session_args`
 (`pty/start.rs`, `background/command.rs`) maps the session's folder (through
-`checkout::root_of`: `<worktree>/src` is `<project>/src`) onto the named folders
-it lies in.
+the verified Git worktree registration: `<worktree>/src` is `<project>/src`) onto the named folders
+it lies in, even if the checkout is elsewhere. A repository inside the
+worktree (a submodule, a clone) maps with the worktree around it
+(`checkout::project_work_folder`). The closest real directory
+that sets a skill decides, and an exclusion wins when two aliases of one
+directory both set it. Windows compares directory identity.
+
+**Where** groups targets in the host window. Each connected guest is asked
+for `library_folder_overview` through its UI attachment, and the window keeps
+that answer with that attachment. It reads again when the panel opens and
+before it seeds a folder's first explicit skill rule from inherited reach.
+A disconnected target loses its active selection. A core without the command
+shows a Refresh hint in its group. A transient read failure offers a retry
+with the reason while still attached.
+Guest folder mutations use `library_set_folder`, `library_set_folder_skill`,
+and `library_widen_folder` on that same attachment. They change only the
+guest's own `library.folders`, which shared settings delivery preserves.
+Guest placements must resolve inside `~/projects` both when saved and when
+matched for a session. Placement marks a rule whose path now escapes as ignored.
+**Everywhere**, file editing, and shared reaches and audiences use This PC.
+A guest account's rename moves its own folder selectors in its account
+transaction. A This PC account rename leaves guest account rules alone and
+names environments whose selectors may need review. After a successful
+skill rename, the window calls `library_move_folder_rules` on each attached
+guest for local skill names and names guests that did not confirm.
+Folder rules affect skills alone. Guest refresh and native saves log removed
+legacy instruction choices before they can replace the settings document.
+
+Placement gets repository hints from the core that owns the overview.
+`folder_scope` checks up to 256 direct entries and looks for a plain `.git`
+file or directory. It skips links and junctions and returns up to two
+sorted names and the count of other repositories it found. The window
+reply waits up to 75 ms for discovery after the pass lock is released.
+At most six overview workers per core share the budget, so a stalled first
+folder can leave others time to finish. The reply omits unconfirmed hints
+and distinguishes missing folders from unchecked ones. Older cores can
+omit those fields. An unchecked outer folder stays in the chain, and the
+window waits for checked parent scopes before seeding inherited reach.
+
+Layout and launch look each folder up once (`ScopeIndex`) and wait 500 ms
+for all of them, so a listed folder on a share that is gone costs each
+no more than that. A start waits up to two seconds for the session's own
+folder, which every rule depends on. A folder that has not answered by
+then, or that cannot be read, is compared by its spelling: its exclusions
+hold and it gives nothing (`ScopeIndex::gives`). The same goes for every
+folder while the session's own, or a guest's `~/projects`, is unchecked.
+An alias or a linked worktree is not recognized by spelling, so a rule
+that reaches the session only through one is missed in that case. The log
+names an unchecked folder once until it answers again, and the session's
+Properties say so beside a skill kept out this way. A pass reports a copy
+for an unchecked folder as failed and keeps the copy that is there.
+Each lookup has a thread of its own, and a path whose lookup has hung
+for longer than the usual wait gets no further ones until it returns, so
+hung folders take no worker from the others. Nothing about a scan is saved.
+
+`library_widen_folder` checks for an eligible parent with another direct
+repository before taking the pass lock. A drive or share root, a home
+folder, and locations overlapping Luna's data or account folders are
+ineligible. Luna prepares the moved skills at the parent before it changes
+the listing. One settings write moves skill reaches to the parent where
+their names are free. Shared names stay at both levels, with the inner
+reach taking precedence for that repository. A newly listed parent gets
+its own unused slug. A remaining child keeps its slug. A failure to prepare
+that folder's replacement, including its manifest, leaves the child's
+listing and launch behavior in place. Retry the widen after correcting it.
+A parent that does not answer in time is reported as one that could not be
+checked, apart from one that is not there.
+An unrelated folder's failed copy cannot retain a removed copy. Codex is
+given a folder plugin only where it has a permitted skill, with excluded
+copies hidden by path. If those hides cannot fit, that plugin stays off.
+Manifest cleanup removes only bytes matching the ledger. A changed tracked
+manifest is backed up and kept. Untracked manifests and old path-only notes
+cannot authorize a deletion. A settings write failure leaves the old
+listing in place, and a subsequent layout failure is returned as `layoutError`.
 
 - **Claude Code:** a plugin of the session's own, made at every start and every
   helper turn (`library/session_plugin.rs`, `give_plugins`): under
@@ -311,7 +381,7 @@ it lies in.
   `-c plugins.<slug>@rm-luna.enabled=true`; listed as `<slug>:<name>`. The slug is
   `[a-z0-9-]`, no dots: Codex splits a `-c` key at each.
 - A folder's own reach per skill (`LibraryFolder::skills`) decides for its
-  sessions; the deepest folder with one decides (`deciding`, `gets_in`). A copy
+  sessions; the deepest folder with one decides (`gets_in`). A copy
   goes to an account its reach takes in that does not have the skill as a whole
   nor a copy from an outer folder (`folder_copy_for`); a Claude Code plugin
   holds the same skills, less those not for the session's role
@@ -696,6 +766,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | Files added inside a skill's folder of Luna's | not part of the copy: never compared, backed up or removed |
 | Settings unreadable | no pass (`get_checked`) |
 | The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | changes and layout passes are refused with `Nothing laid out: no lock on ...`. A session or a helper's turn starts without its pass and Luna logs it. The overview still reads |
+| A listed folder, or the session's own, does not answer at a start | its rules go by the path's spelling: exclusions hold, nothing is given; logged once until it answers |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |
 

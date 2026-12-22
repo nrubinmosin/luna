@@ -71,6 +71,35 @@ pub fn accounts() -> Value {
     ])
 }
 
+pub const PROJECT_GROUP: &str = r"E:\Projects\Sprouter\Asuri";
+pub const PROJECT_REPO: &str = r"E:\Projects\Sprouter\Asuri\asuri-app";
+
+pub fn folder_scope_overview() -> Value {
+    let mut o = overview();
+    o["folders"] = json!([
+        { "path": PROJECT_REPO, "found": true, "parents": [PROJECT_GROUP], "scopeParent": PROJECT_GROUP,
+          "skills": { "review": ["codex"], "release": [] } },
+        { "path": PROJECT_GROUP, "found": true, "skills": { "review": ["all"] },
+          "repositories": ["asuri-app", "asuri-landing"], "moreRepositories": 2 },
+    ]);
+    o
+}
+
+pub const GUEST_PROJECT: &str = "/home/agent/projects/Asuri";
+pub const GUEST_REPO: &str = "/home/agent/projects/Asuri/asuri-app";
+
+pub fn guest_folder_scope_overview() -> Value {
+    let mut o = folder_scope_overview();
+    o["root"] = json!("/home/agent/library");
+    o["accounts"] = json!([{ "provider": "claude", "name": "guest-work" }]);
+    o["instructionsFor"] = json!({ "claude/guest-work": "main" });
+    o["folders"][0]["path"] = json!(GUEST_REPO);
+    o["folders"][0]["parents"] = json!([GUEST_PROJECT]);
+    o["folders"][0]["scopeParent"] = json!(GUEST_PROJECT);
+    o["folders"][1]["path"] = json!(GUEST_PROJECT);
+    o
+}
+
 /// Every command of the panels' answered as a person's Luna might.
 pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::ENVIRONMENT_WORK, json!([]));
@@ -285,6 +314,9 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-skill", vec!["panel library", "select skill review"]),
         ("library-instructions", vec!["panel library", "select instructions terse"]),
         ("library-where", vec!["panel library", "menu lib-where"]),
+        ("library-environment-where", vec!["panel library", "menu lib-where"]),
+        ("library-environment-folder", vec!["panel library", "library-guest-place work /home/agent/projects/Asuri/asuri-app"]),
+        ("library-environment-browser", vec!["panel library", "library-guest-place work"]),
         ("library-except", vec!["panel library", "library-except"]),
         ("library-preview-account", vec!["panel library", "menu lib-preview-account"]),
         ("library-preview-role", vec!["panel library", "menu lib-preview-role"]),
@@ -299,6 +331,8 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         ("library-split", vec!["panel library", "select skill review", "library-split"]),
         ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
+        ("library-folder-project", vec!["panel library", r"select folder E:\Projects\Sprouter\Asuri"]),
+        ("library-folder-widen", vec!["panel library", r"select folder E:\Projects\Sprouter\Asuri\asuri-app"]),
         ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
         ("library-incoming", vec!["panel library", "library-incoming"]),
         ("library-overview", vec!["panel library", "library-overview"]),

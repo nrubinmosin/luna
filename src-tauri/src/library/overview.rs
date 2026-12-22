@@ -11,15 +11,10 @@ pub struct FolderInfo {
     /// The accounts whose sessions here get a skill, by the skills it says
     /// anything of.
     pub skills: BTreeMap<String, Reach>,
-    pub found: bool,
+    #[serde(flatten)]
+    pub(super) scope: folder_scope::FolderScope,
     /// Outer folders, nearest first, in the same path identity used for layout.
     pub parents: Vec<String>,
-}
-
-fn outer_folders<'a>(lib: &'a LibrarySettings, f: &'a LibraryFolder) -> impl Iterator<Item = &'a LibraryFolder> {
-    let path = Path::new(&f.path);
-    let id = ident(path);
-    lib.folders.iter().filter(move |g| ident(Path::new(&g.path)) != id && within(path, Path::new(&g.path)))
 }
 
 /// The accounts whose sessions in a folder would get a skill were it to say
@@ -27,10 +22,15 @@ fn outer_folders<'a>(lib: &'a LibrarySettings, f: &'a LibraryFolder) -> impl Ite
 /// it lies in that says something.
 #[cfg(test)]
 pub(super) fn inherited(lib: &LibrarySettings, accounts: &[AccountInfo], f: &LibraryFolder, name: &str) -> Vec<String> {
-    let outer: Vec<_> = outer_folders(lib, f).collect();
+    let scopes = folder_scope::ScopeIndex::new(&lib.folders, None, None);
+    let outer: Vec<_> = lib
+        .folders
+        .iter()
+        .filter(|g| scopes.get(f).zip(scopes.get(g)).is_some_and(|(path, other)| !other.same(path) && other.contains(path)))
+        .collect();
     accounts
         .iter()
-        .filter(|a| gets_in(lib, outer.iter().copied(), name, a))
+        .filter(|a| gets_in(&scopes, lib, outer.iter().copied(), name, a))
         .map(|a| format!("{}/{}", a.provider.as_str(), a.name))
         .collect()
 }
@@ -70,6 +70,8 @@ pub struct Overview {
     /// Every account, to pick a reach from.
     pub accounts: Vec<AccountInfo>,
     pub folders: Vec<FolderInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_folder: Option<String>,
     pub places: Vec<Place>,
     pub pending_removals: bool,
     pub found_instructions: Vec<FoundFile>,
@@ -87,6 +89,12 @@ pub struct Overview {
     pub written: Vec<String>,
     pub removed: Vec<String>,
     pub not_removed: Vec<String>,
+}
+
+impl Overview {
+    pub(crate) fn discover_folders(&mut self) {
+        folder_scope::discover(&mut self.folders);
+    }
 }
 
 /// Whether a link `codex_manifests` keeps clear of, or a copy a pass would not
@@ -175,6 +183,27 @@ fn overview_for(
     act: bool,
     confirmation: Option<Confirmation<'_>>,
 ) -> Result<Overview, String> {
+    overview_with_stage(dirs, lib, accounts, act, confirmation, None)
+}
+
+pub(super) fn prepare_widen(
+    dirs: &Dirs,
+    lib: LibrarySettings,
+    accounts: Vec<AccountInfo>,
+    parent: &str,
+    moved: &BTreeSet<String>,
+) -> Result<Overview, String> {
+    overview_with_stage(dirs, lib, accounts, true, None, Some((parent, moved)))
+}
+
+fn overview_with_stage(
+    dirs: &Dirs,
+    lib: LibrarySettings,
+    accounts: Vec<AccountInfo>,
+    act: bool,
+    confirmation: Option<Confirmation<'_>>,
+    stage: Option<(&str, &BTreeSet<String>)>,
+) -> Result<Overview, String> {
     let (first_run, mut ledger, mut source_problem) = match Ledger::for_layout(dirs, act) {
         Ok((bytes, ledger)) => (dirs.is_default && bytes.is_none(), ledger, None),
         Err(e) => (false, Ledger::default(), Some(e)),
@@ -240,16 +269,25 @@ fn overview_for(
         }
         source_problem = source_problem.or(inventory_problem);
     }
-    let units = if found { units(dirs, &lib, &accounts, &skills, &instructions) } else { Vec::new() };
+    let mut units = if found { units(dirs, &lib, &accounts, &skills, &instructions) } else { Vec::new() };
     let ready = root_id.as_deref().filter(|_| source_problem.is_none());
     let removal_confirmation = ready.and_then(|id| {
         replacement_pending
             .or_else(|| confirm_removal(dirs, id, &lib, &accounts, &units, &ledger).filter(|pending| Some(pending.token.as_str()) != token))
     });
     let lay_out = act && ready.is_some() && removal_confirmation.is_none();
-    let p = pass(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, lay_out);
-    if lay_out {
-        codex_manifests(&lib, &accounts, &mut ledger);
+    if let Some((parent, moved)) = stage {
+        units.retain(|u| {
+            matches!(&u.target, Target::Folder { path, .. } if path == parent) && u.skill.as_ref().is_some_and(|s| moved.contains(s))
+        });
+    }
+    let mut p = if stage.is_some() && lay_out {
+        pass_with_cleanup(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, CopyPass::Prepare)
+    } else {
+        pass(dirs, &accounts, &lib.folders, &units, &instructions, &mut ledger, lay_out)
+    };
+    if lay_out && stage.is_none() {
+        p.not_removed.extend(codex_manifests(dirs, &lib, &accounts, &mut ledger));
         prune_folder_dirs(dirs);
     }
     // Choosing a source binds the directory we opened, even when its
@@ -299,9 +337,15 @@ fn overview_for(
         .folders
         .iter()
         .map(|f| {
-            let mut parents: Vec<_> = outer_folders(&lib, f).map(|p| p.path.clone()).collect();
-            parents.sort_by_cached_key(|p| std::cmp::Reverse(ident(Path::new(p)).len()));
-            FolderInfo { found: Path::new(&f.path).is_dir(), path: f.path.clone(), skills: f.skills.clone(), parents }
+            let path = Path::new(&f.path);
+            let mut parents: Vec<_> = lib
+                .folders
+                .iter()
+                .filter(|p| ident(path) != ident(Path::new(&p.path)) && within(path, Path::new(&p.path)))
+                .map(|p| p.path.clone())
+                .collect();
+            parents.sort_by_cached_key(|p| std::cmp::Reverse(Path::new(p).components().count()));
+            FolderInfo { scope: folder_scope::FolderScope::default(), path: f.path.clone(), skills: f.skills.clone(), parents }
         })
         .collect();
     let overridden = accounts
@@ -349,6 +393,7 @@ fn overview_for(
         no_instructions: account_instruction_reach(&lib.no_instructions).unwrap_or_default().to_vec(),
         accounts,
         folders,
+        selected_folder: None,
         places: p.places,
         pending_removals: p.pending_removals,
         written: p.written,
@@ -453,9 +498,23 @@ fn confirm_removal(
 /// A settings change, then a pass to lay it out: under the lock from the
 /// start, so that a change made is one laid out, or with no lock not made.
 pub(super) fn change(f: impl FnOnce(&mut LibrarySettings)) -> Result<Overview, String> {
+    change_with(|s| {
+        f(&mut s.library);
+        Ok(())
+    })?
+    .1
+}
+
+pub(super) fn change_with<T>(
+    f: impl FnOnce(&mut crate::settings::Settings) -> Result<T, String>,
+) -> Result<(T, Result<Overview, String>), String> {
     let _guard = lock()?;
-    crate::settings::update(|s| f(&mut s.library))?;
-    overview_locked(true)
+    let mut changed = None;
+    crate::settings::update_checked(|s| {
+        changed = Some(f(s)?);
+        Ok(())
+    })?;
+    Ok((changed.expect("a saved change"), overview_locked(true)))
 }
 
 #[cfg(test)]
@@ -467,6 +526,49 @@ mod tests {
     fn run(f: &Fixture, lib: &LibrarySettings, act: bool) -> Overview {
         fs::create_dir_all(&f.dirs.data).unwrap();
         overview_for(&f.dirs, lib.clone(), f.accounts.clone(), act, None).unwrap()
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn widen_folder_reports_failure_and_retries_before_removing_the_old_copy() {
+        let f = Fixture::new("widen-manifest-blocked");
+        f.skill("review", "Review it.");
+        let parent = f.base.join("project");
+        let app = parent.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let lib = LibrarySettings {
+            folders: vec![LibraryFolder { path: app.to_string_lossy().into_owned(), slug: "app".into(), skills: skills(&["review"]) }],
+            ..Default::default()
+        };
+        run(&f, &lib, true);
+        let old = codex_plugin_dir(&f.accounts[1], "app");
+        let new = codex_plugin_dir(&f.accounts[1], "project");
+        let foreign = f.base.join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        link_dir(&new.join(".codex-plugin"), &foreign);
+        let mut proposed = lib.clone();
+        proposed.folders[0].path = parent.to_string_lossy().into_owned();
+        proposed.folders[0].slug = "project".into();
+        let moved = BTreeSet::from(["review".into()]);
+        let stage = || prepare_widen(&f.dirs, proposed.clone(), f.accounts.clone(), &parent.to_string_lossy(), &moved).unwrap();
+        let launch = |lib| folder_args(&f.dirs, lib, &f.accounts[1], &app.to_string_lossy(), Role::Chat).args;
+        for _ in 0..2 {
+            let report = stage();
+            assert!(widen_layout_error(&report, &parent.to_string_lossy()).is_some_and(|e| e.contains("link")));
+            assert!(old.join("skills/review/SKILL.md").is_file());
+            assert!(old.join(".codex-plugin/plugin.json").is_file());
+            assert!(!foreign.join("plugin.json").exists());
+            assert_eq!(launch(&lib), ["-c", "plugins.app@rm-luna.enabled=true"]);
+        }
+        unlink_dir(&new.join(".codex-plugin"));
+        assert!(widen_layout_error(&stage(), &parent.to_string_lossy()).is_none());
+        assert_eq!(launch(&lib), ["-c", "plugins.app@rm-luna.enabled=true"]);
+        let report = run(&f, &proposed, true);
+        assert!(widen_layout_error(&report, &parent.to_string_lossy()).is_none());
+        assert!(new.join(".codex-plugin/plugin.json").is_file());
+        assert!(!old.exists());
+        assert_eq!(launch(&proposed), ["-c", "plugins.project@rm-luna.enabled=true"]);
     }
 
     #[test]
@@ -764,9 +866,17 @@ mod tests {
         assert!(!args(1).args.is_empty());
         replace_source(&f, "original");
         f.instructions(FIRST_INSTRUCTIONS, "Replacement instructions.");
-        for i in [0, 1] {
-            assert_eq!(args(i), SessionSkills::default());
-        }
+        assert_eq!(args(0), SessionSkills::default());
+        let stale_copy = codex_plugin_dir(&f.accounts[1], "project").join("skills/review").join(SKILL_FILE);
+        let hide =
+            format!("skills.config=[{{path={},enabled=false}}]", toml_edit::Value::from(stale_copy.to_string_lossy().replace('\\', "/")));
+        assert_eq!(
+            args(1),
+            SessionSkills {
+                args: vec!["-c".into(), "plugins.project@rm-luna.enabled=false".into(), "-c".into(), hide],
+                ..Default::default()
+            }
+        );
     }
 
     #[test]

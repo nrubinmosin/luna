@@ -67,6 +67,7 @@ mod audience;
 mod commands;
 pub(crate) mod exchange;
 mod files;
+mod folder_scope;
 mod folders;
 mod overview;
 mod pass;
@@ -343,6 +344,9 @@ struct Ledger {
     /// take out again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     manifests: BTreeSet<String>,
+    /// What Luna wrote. Older path-only notes do not authorize removal.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    manifest_hashes: BTreeMap<String, Hashes>,
     /// 0.19's `kept`, as it read: moved into `disowned` at the load, and
     /// named in the log once the ledger is saved without it. (0.19's
     /// `worded`, the line it wrote into each copy for a copy taken back into
@@ -377,6 +381,7 @@ impl Ledger {
             map.extend(values);
         }
         rekey(&mut self.written, &new);
+        rekey(&mut self.manifest_hashes, &new);
         for set in [&mut self.disowned, &mut self.manifests] {
             let moving: Vec<(String, String)> = set.iter().filter_map(|k| Some((k.clone(), new(k)?))).collect();
             for (old, new) in moving {
@@ -393,6 +398,7 @@ impl Ledger {
         self.written.retain(|k, _| !within(Path::new(k), dir));
         self.disowned.retain(|k| !within(Path::new(k), dir));
         self.manifests.retain(|k| !within(Path::new(k), dir));
+        self.manifest_hashes.retain(|k, _| !within(Path::new(k), dir));
         before != count(self)
     }
 }

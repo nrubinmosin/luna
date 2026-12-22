@@ -1,10 +1,13 @@
 use super::super::placement::{AccountFile, account_files, change_reach, file_from, folder_ticks, positive_accounts, reach_at, reach_from};
+use super::super::placement::{folder_order, folder_overrides, folder_summary_text};
 use super::super::{Folder, Place, PlaceTarget};
+use super::places::Place as PlacementPlace;
 use super::*;
 use crate::kit::{DropItem, Dropdown};
 
 struct Placement<'a> {
     overview: &'a Overview,
+    place: PlacementPlace,
     folder: Option<&'a Folder>,
     busy: bool,
     compact: bool,
@@ -106,21 +109,23 @@ fn tie(scope: &Scope, files: &[AccountFile]) -> String {
 }
 
 fn setting_folder<'a>(o: &'a Overview, folder: Option<&'a Folder>, name: &str) -> Option<&'a Folder> {
-    let f = folder?;
+    let f = folder.filter(|f| !f.ignored)?;
     std::iter::once(f)
         .chain(f.parents.iter().filter_map(|path| o.folders.iter().find(|f| f.path == *path)))
-        .find(|f| f.skills.contains_key(name))
+        .find(|f| !f.ignored && f.skills.contains_key(name))
 }
 
 impl LibraryPanel {
     pub(super) fn placement(&self, o: &Overview, busy: bool, compact: bool, p: &Palette, cx: &Context<Self>) -> Div {
-        let folder = self.folder.as_ref().and_then(|path| o.folders.iter().find(|f| f.path == *path));
-        let page = Placement { overview: o, folder, busy, compact, palette: p, cx };
+        let place = self.placement_place();
+        let folder = self.placement_folder(o, &place);
+        let page = Placement { overview: o, place, folder, busy, compact, palette: p, cx };
         let body = div()
             .flex()
             .flex_col()
             .gap(u(8.))
             .p(u(4.))
+            .when_some(folder, |d, f| d.child(self.folder_scope(f, &page)))
             .child(
                 div()
                     .flex()
@@ -142,8 +147,8 @@ impl LibraryPanel {
                         },
                     )),
             )
-            .when(folder.is_none(), |d| d.child(self.account_files_card(&page)))
-            .when(folder.is_none(), |d| {
+            .when(folder.is_none() && !page.place.guest(), |d| d.child(self.account_files_card(&page)))
+            .when(folder.is_none() && !page.place.guest(), |d| {
                 d.child(self.placement_card("Additional instructions · for some roles only", false, additions(o), &page))
             })
             .child(self.placement_card("Skills", true, skills(o), &page));
@@ -155,16 +160,27 @@ impl LibraryPanel {
             .gap(u(8.))
             .child(ui::note(p, "A session gets what its account gets, adjusted for its project folder, plus what is meant for its role."))
             .child(self.where_bar(&page))
+            .when_some(page.place.guest().then(|| page.place.library.read(cx).error.as_deref()).flatten(), |d, error| {
+                d.child(ui::note(p, ui::text::visible(error)))
+            })
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .gap(u(8.))
-                    .child(self.scope_list(o, p, cx))
+                    .child(self.scope_list(&page))
                     .child(ui::scroll("lib-placement", p, div().flex_1().min_w_0().h_full().child(body)).tracked(&self.placement_scroll)),
             )
             .child(self.preview(&page))
+    }
+
+    fn placement_folder<'a>(&self, o: &'a Overview, place: &PlacementPlace) -> Option<&'a Folder> {
+        if self.placement_guest.is_some() && !place.guest() {
+            return None;
+        }
+        let path = self.folder.as_ref()?;
+        o.folders.iter().find(|f| &f.path == path)
     }
 
     fn picker(
@@ -174,13 +190,13 @@ impl LibraryPanel {
         items: Vec<DropItem>,
         width: f32,
         page: &Placement<'_>,
-        item_tips: &[Option<SharedString>],
+        rows: &[(Option<SharedString>, usize)],
     ) -> Stateful<Div> {
         let key = id.to_owned();
         let caption = items
             .iter()
             .position(|item| item.chosen)
-            .and_then(|i| item_tips.get(i).cloned().flatten())
+            .and_then(|i| rows.get(i).and_then(|(tip, _)| tip.clone()))
             .unwrap_or_else(|| face.clone().into());
         Dropdown {
             id: key.clone(),
@@ -192,7 +208,7 @@ impl LibraryPanel {
             on_toggle: self.act(page.cx, move |v, _, cx| v.toggle_menu(&key, cx)),
             on_close: self.act(page.cx, |v, _, cx| v.close_menu(cx)),
         }
-        .render_tipped(page.palette, self.tips, item_tips)
+        .render_tipped(page.palette, self.tips, rows)
         .focusable()
         .tab_stop(true)
         .focus(|style| style.bg(page.palette.raise))
@@ -200,46 +216,219 @@ impl LibraryPanel {
     }
 
     fn where_picker(&self, id: &str, page: &Placement<'_>) -> Stateful<Div> {
-        let paths = self.scope_host.session_paths();
-        let mut items: Vec<_> = std::iter::once(None)
-            .chain(page.overview.folders.iter().map(Some))
-            .map(|folder| {
-                let path = folder.map(|f| f.path.clone());
+        let cx = page.cx;
+        let mut entries = vec![(
+            DropItem {
+                label: "Everywhere".into(),
+                chosen: page.folder.is_none(),
+                enabled: true,
+                group: None,
+                pick: self.act(cx, |v, _, cx| v.select_native_folder(None, cx)),
+            },
+            (None, 0),
+        )];
+        let mut guests: Vec<_> = cx
+            .try_global::<crate::Targets>()
+            .into_iter()
+            .flat_map(|t| t.0.iter())
+            .filter(|(_, m)| matches!(m.host.binding().target, crate::identity::Target::Docker(_)))
+            .collect();
+        guests.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let native_group = (!guests.is_empty()).then(|| SharedString::from("This PC"));
+        let native = self.native_place();
+        entries.extend(self.place_items(&native, native_group, page));
+        for (name, models) in guests {
+            use crate::dto::LinkState;
+            let group = Some(name.clone().into());
+            let state = models.core.read(cx).link().state;
+            let place = self.guest_place(&models.host.binding().target);
+            if let Some(place) = place.filter(|p| {
+                state == LinkState::Up && p.library.read(cx).overview.is_some() && p.library.read(cx).folder_load_error.is_none()
+            }) {
+                entries.extend(self.place_items(place, group, page));
+                continue;
+            }
+            let error = place.and_then(|p| p.library.read(cx).folder_load_error.as_deref());
+            let old = error.is_some_and(|e| e == "the core has no command library_folder_overview");
+            let retry = place.filter(|p| state == LinkState::Up && error.is_some() && !old && !p.library.read(cx).busy()).cloned();
+            let reason = match state {
+                LinkState::Starting => "Connecting…".into(),
+                LinkState::Stopped => "Stopped".into(),
+                LinkState::Mismatch => "Refresh for folder placement".into(),
+                LinkState::Up if place.is_some_and(|p| p.library.read(cx).busy()) => "Reading folders…".into(),
+                LinkState::Up if old => "Refresh for folder placement".into(),
+                LinkState::Up if error.is_some() => format!("Retry · {}", ui::text::visible(error.unwrap_or_default())),
+                _ => "Unavailable".into(),
+            };
+            entries.push((
                 DropItem {
-                    label: path.as_deref().map_or_else(|| "Everywhere".into(), |path| paths.display(path).into_owned()).into(),
-                    chosen: page.folder.map(|f| &f.path) == path.as_ref(),
-                    enabled: true,
-                    group: None,
-                    pick: self.act(page.cx, move |v, _, cx| {
-                        v.folder.clone_from(&path);
-                        v.close_menu(cx);
+                    label: reason.clone().into(),
+                    chosen: false,
+                    enabled: retry.is_some(),
+                    group,
+                    pick: self.act(cx, move |v, _, cx| {
+                        if let Some(place) = &retry
+                            && v.guest_place(place.scope.target()).is_some_and(|p| p.scope.same(&place.scope))
+                        {
+                            place.library.update(cx, |l, cx| l.load_folders(cx).detach());
+                        }
                     }),
-                }
+                },
+                (Some(reason.into()), 0),
+            ));
+        }
+        let paths = page.place.scope.session_paths();
+        let face = page.folder.map_or_else(|| "Everywhere".into(), |f| paths.display(&f.path).into_owned());
+        let (items, rows): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        self.picker(id, face, items, 190., page, &rows)
+    }
+
+    fn place_items(
+        &self,
+        place: &PlacementPlace,
+        group: Option<SharedString>,
+        page: &Placement<'_>,
+    ) -> Vec<(DropItem, (Option<SharedString>, usize))> {
+        let cx = page.cx;
+        let paths = place.scope.session_paths();
+        let library = place.library.read(cx);
+        let mut items: Vec<_> = library
+            .overview
+            .iter()
+            .flat_map(|o| folder_order(&o.folders))
+            .map(|f| {
+                let path = f.path.clone();
+                let display = paths.display(&f.path);
+                let label = f
+                    .parents
+                    .first()
+                    .and_then(|parent| display.strip_prefix(&*paths.display(parent)).map(|s| s.trim_start_matches(|c| paths.separator(c))))
+                    .unwrap_or(&display);
+                let chosen = page.place.scope.same(&place.scope) && page.folder.is_some_and(|picked| picked.path == path);
+                let place = place.clone();
+                (
+                    DropItem {
+                        label: label.to_owned().into(),
+                        chosen,
+                        enabled: true,
+                        group: group.clone(),
+                        pick: self.act(cx, move |v, _, cx| v.select_placement(place.clone(), Some(path.clone()), cx)),
+                    },
+                    (Some(paths.full_display(&f.path).into_owned().into()), f.parents.len()),
+                )
             })
             .collect();
-        items.push(DropItem {
-            label: "Add folder…".into(),
-            chosen: false,
-            enabled: !page.busy,
-            group: None,
-            pick: self.act(page.cx, |v, w, cx| {
-                v.close_menu(cx);
-                v.add_folder(w, cx);
-            }),
-        });
-        let face = page.folder.map_or_else(|| "Everywhere".into(), |f| paths.display(&f.path).into_owned());
-        let item_tips = if paths.is_guest() {
-            std::iter::once(None)
-                .chain(page.overview.folders.iter().map(|f| Some(paths.full_display(&f.path).into_owned().into())))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.picker(id, face, items, 190., page, &item_tips)
+        let place = place.clone();
+        items.push((
+            DropItem {
+                label: "Add folder…".into(),
+                chosen: false,
+                enabled: !library.busy(),
+                group,
+                pick: self.act(cx, move |v, w, cx| {
+                    v.close_menu(cx);
+                    if place.guest() {
+                        v.browse_guest_folder(place.clone(), w, cx);
+                    } else if v.on_scope(&place.scope) {
+                        v.add_folder(w, cx);
+                    }
+                }),
+            },
+            (None, 0),
+        ));
+        items
+    }
+
+    fn folder_scope(&self, folder: &Folder, page: &Placement<'_>) -> Div {
+        let p = page.palette;
+        if folder.ignored {
+            return ui::note(p, "Folder rules are ignored because the path no longer resolves inside ~/projects.");
+        }
+        let summary = folder_summary_text(folder);
+        let summary = if page.place.guest() { ui::text::visible(&summary) } else { summary };
+        let paths = page.place.scope.session_paths();
+        let overrides = folder_overrides(folder, &page.overview.folders);
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap(u(6.))
+            .child(ui::note(p, summary))
+            .child(ui::note(
+                p,
+                if overrides.is_empty() {
+                    "An inner folder's own skill setting takes priority.".into()
+                } else {
+                    let names =
+                        overrides.iter().map(|path| paths.full_display(paths.leaf(path)).into_owned()).collect::<Vec<_>>().join(", ");
+                    format!("Inner folders decide for the skills they set: {names}")
+                },
+            ))
+            .when(!folder_can_seed(folder), |d| {
+                d.child(ui::note(p, "Set for this folder is available after its parent scopes are checked."))
+            });
+        let Some(parent) = &folder.scope_parent else { return section };
+        let conflicts: std::collections::BTreeSet<_> = page
+            .overview
+            .folders
+            .iter()
+            .find(|f| paths.same(&f.path, parent))
+            .into_iter()
+            .flat_map(|f| folder.skills.keys().filter(|name| f.skills.contains_key(*name)).map(String::as_str))
+            .chain(folder.scope_conflicts.iter().map(String::as_str))
+            .collect();
+        let path = folder.path.clone();
+        let place = page.place.clone();
+        let label = format!("Use for all of {}", paths.full_display(paths.leaf(parent)));
+        section
+            .when(conflicts.len() < folder.skills.len() || folder.skills.is_empty(), |d| {
+                d.child(
+                    div().flex().child(
+                        ui::Button::new("lib-folder-widen", div().max_w(u(220.)).truncate().child(label.clone()))
+                            .enabled(!page.busy)
+                            .on_click_rc(self.act(page.cx, move |v, _, cx| v.widen_folder(place.clone(), &path, cx)))
+                            .render(p)
+                            .tip(self.tips, p, vec![label.into()])
+                            .when(!page.busy, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
+                    ),
+                )
+            })
+            .when(!conflicts.is_empty(), |d| {
+                let conflicts = conflicts.into_iter().collect::<Vec<_>>().join(", ");
+                let conflicts = if page.place.guest() { ui::text::visible(&conflicts) } else { conflicts };
+                d.child(ui::note(p, format!("These conflicting settings stay here: {conflicts}")))
+            })
+    }
+
+    fn widen_folder(&mut self, place: PlacementPlace, path: &str, cx: &mut Context<Self>) {
+        if !self.on_placement(&place) {
+            return;
+        }
+        let task = place.library.update(cx, |l, cx| l.widen_folder(path, cx));
+        let path = path.to_owned();
+        cx.spawn(async move |this, cx| {
+            let Ok(reply) = task.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if !v.on_placement(&place) {
+                    return;
+                }
+                if let Some(error) = reply.layout_error {
+                    place.library.update(cx, |l, cx| {
+                        l.error = Some(format!("Folder layout failed: {error}"));
+                        cx.notify();
+                    });
+                }
+                if v.folder.as_ref() == Some(&path) {
+                    v.folder = Some(reply.selected_path);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn where_bar(&self, page: &Placement<'_>) -> Div {
         let (p, cx) = (page.palette, page.cx);
+        let name = page.place.guest().then(|| crate::target_name(page.place.scope.target(), cx)).flatten();
         div()
             .flex()
             .flex_none()
@@ -248,24 +437,33 @@ impl LibraryPanel {
             .gap(u(6.))
             .child(div().text_color(p.text_dim).child("Where"))
             .child(self.where_picker("lib-where", page))
+            .children(
+                name.map(|name| self.short_text("lib-placement-target", name.to_owned(), Some(p.text_dim), p).flex_none().max_w(u(130.))),
+            )
             .when_some(page.folder, |d, f| {
                 let path = f.path.clone();
-                d.when(!f.found, |d| d.child(ui::badge(p, Some(p.attention), "Folder missing"))).child(
+                let place = page.place.clone();
+                d.when(!f.found, |d| {
+                    d.child(ui::badge(p, Some(p.attention), if f.checked == Some(false) { "Folder unchecked" } else { "Folder missing" }))
+                })
+                .child(
                     ui::button(
                         "lib-folder-remove",
                         p,
                         "Remove folder",
                         !page.busy,
                         self.act(cx, move |v, _, cx| {
-                            let scope = v.scope_host.clone();
-                            let task = v.library.update(cx, |l, cx| l.set_folder(&path, false, cx));
+                            if !v.on_placement(&place) {
+                                return;
+                            }
+                            let task = place.library.update(cx, |l, cx| l.set_folder(&path, false, cx));
+                            let place = place.clone();
                             let path = path.clone();
                             cx.spawn(async move |this, cx| {
                                 if task.await {
                                     let _ = this.update(cx, |v, cx| {
-                                        if v.on_scope(&scope) && v.folder.as_ref() == Some(&path) {
-                                            v.folder = None;
-                                            cx.notify();
+                                        if v.on_placement(&place) && v.folder.as_ref() == Some(&path) {
+                                            v.select_native_folder(None, cx);
                                         }
                                     });
                                 }
@@ -280,8 +478,8 @@ impl LibraryPanel {
             .child(ui::button("lib-overview", p, "Overview", true, self.act(cx, |v, _, cx| v.show_map(cx))))
     }
 
-    fn scope_list(&self, o: &Overview, p: &Palette, cx: &Context<Self>) -> Div {
-        let folder = self.folder.as_ref().and_then(|path| o.folders.iter().find(|f| f.path == *path));
+    fn scope_list(&self, page: &Placement<'_>) -> Div {
+        let (o, p, cx, folder) = (page.overview, page.palette, page.cx, page.folder);
         let list = div()
             .flex()
             .flex_col()
@@ -418,21 +616,27 @@ impl LibraryPanel {
                     .items_center()
                     .gap(u(5.))
                     .child(self.short_text(format!("lib-title-{kind}"), label.to_owned(), None, p).font_weight(FontWeight::BOLD))
-                    .child(
-                        ui::button(
-                            &format!("lib-place-new-{kind}"),
-                            p,
-                            format!("New {kind}…"),
-                            can_create,
-                            self.act(page.cx, move |v, w, cx| v.start_creation(skill, true, w, cx)),
+                    .when(!page.place.guest(), |d| {
+                        d.child(
+                            ui::button(
+                                &format!("lib-place-new-{kind}"),
+                                p,
+                                format!("New {kind}…"),
+                                can_create,
+                                self.act(page.cx, move |v, w, cx| v.start_creation(skill, true, w, cx)),
+                            )
+                            .when(can_create, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
                         )
-                        .when(can_create, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
-                    ),
+                    }),
             )
             .child(ui::note(
                 p,
                 if skill {
-                    "Skills follow the account and project folder. Role chips open the file's session roles."
+                    if page.place.guest() {
+                        "Skills follow the environment's accounts and project folder."
+                    } else {
+                        "Skills follow the account and project folder. Role chips open the file's session roles."
+                    }
                 } else {
                     "Luna adds these files when it starts a session of one of their roles."
                 },
@@ -451,7 +655,7 @@ impl LibraryPanel {
         let entry = placed.entry;
         let key = entry_id(&entry);
         let name = entry.name();
-        let own_folder_reach = page.folder.and_then(|folder| folder.skills.get(name));
+        let own_folder_reach = page.folder.filter(|f| !f.ignored).and_then(|folder| folder.skills.get(name));
         let decides = setting_folder(o, page.folder, name);
         let reach = decides.map_or(placed.reach, |folder| folder.skills[name].as_slice());
         let ticks = decides.map(|_| folder_ticks(reach, o));
@@ -459,11 +663,11 @@ impl LibraryPanel {
         let own = reach_at(reach, &self.scope);
         let from = reach_from(reach, &self.scope);
         let inherited_tick = from.as_ref().is_some_and(|(source, on)| *on && source != &self.scope);
-        let enabled = !page.busy && (page.folder.is_none() || (own_folder_reach.is_some() && !inherited_tick));
+        let enabled = !page.busy && if page.folder.is_none() { !page.place.guest() } else { own_folder_reach.is_some() && !inherited_tick };
         let path = page.folder.map(|f| f.path.clone());
         let summary = match (page.folder, decides, &from) {
             (Some(current), Some(source), _) if current.path != source.path => {
-                let paths = self.scope_host.session_paths();
+                let paths = page.place.scope.session_paths();
                 let label = if paths.is_guest() { paths.display(&source.path) } else { paths.leaf(&source.path).into() };
                 format!("As {label} says · {}", folder_summary(reach, &self.scope, o))
             }
@@ -479,7 +683,7 @@ impl LibraryPanel {
         let next = if on && self.scope == Scope::All { None } else { Some(!on) };
         let scope = self.scope.clone();
         let next_reach = change_reach(reach, &scope, if path.is_some() { (!on).then_some(true) } else { next });
-        let toggle = self.reach_action(&entry, path.clone(), Some(next_reach), cx);
+        let toggle = self.reach_action(&entry, path.clone(), Some(next_reach), page);
         let file = select_entry(&entry);
         let roles = Role::ALL.into_iter().filter(|role| placed.audience.has(*role)).map(Role::label).collect::<Vec<_>>().join(", ");
         let file_label = if placed.audience.every() { div().child("File") } else { ui::badge(p, Some(p.info), roles.clone()) };
@@ -506,12 +710,13 @@ impl LibraryPanel {
                     .max_w(relative(0.32))
                     .font_weight(FontWeight::BOLD),
             )
-            .child(link);
+            .when(!page.place.guest(), |d| d.child(link))
+            .when(page.place.guest() && !placed.audience.every(), |d| d.child(ui::badge(p, Some(p.info), roles)));
         if path.is_none() {
             line = line.child(self.short_text(format!("lib-reach-summary-{key}"), summary.clone(), Some(p.text_dim), p));
         }
         if path.is_none() && own.is_some() && enabled && (self.scope != Scope::All || !on) {
-            let action = self.reach_action(&entry, path.clone(), Some(change_reach(reach, &scope, None)), cx);
+            let action = self.reach_action(&entry, path.clone(), Some(change_reach(reach, &scope, None)), page);
             line = line.child(
                 ui::Button::new(format!("lib-inherit-{key}"), "Use inherited")
                     .small()
@@ -533,7 +738,7 @@ impl LibraryPanel {
                         chosen: excluded,
                         enabled: true,
                         group: None,
-                        pick: self.reach_action(&entry, path.clone(), Some(change_reach(reach, &s, (!excluded).then_some(false))), cx),
+                        pick: self.reach_action(&entry, path.clone(), Some(change_reach(reach, &s, (!excluded).then_some(false))), page),
                     }
                 })
                 .collect();
@@ -542,21 +747,27 @@ impl LibraryPanel {
         let mut row = div().flex().flex_col().gap(u(2.)).child(line);
         if let Some(folder) = page.folder {
             let setting = own_folder_reach.is_some();
+            let editable = !page.busy && !folder.ignored && (setting || folder_can_seed(folder));
             let label = if setting { "Use inherited reach".to_owned() } else { "Set for this folder".to_owned() };
-            let source = from.filter(|(scope, on)| *on && (!setting || scope != &self.scope)).map(|(scope, _)| {
-                let path = decides.map(|f| f.path.clone());
-                ui::Button::new(format!("lib-folder-inherited-{key}"), "Show source")
-                    .small()
-                    .flat()
-                    .on_click_rc(self.act(cx, move |v, _, cx| {
-                        v.folder.clone_from(&path);
-                        v.pick_scope(scope.clone(), cx);
-                    }))
-                    .render(p)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus(|style| style.bg(p.raise))
-            });
+            let source = from
+                .filter(|(scope, on)| *on && (!setting || scope != &self.scope) && (!page.place.guest() || decides.is_some()))
+                .map(|(scope, _)| {
+                    let path = decides.map(|f| f.path.clone());
+                    let place = page.place.clone();
+                    ui::Button::new(format!("lib-folder-inherited-{key}"), "Show source")
+                        .small()
+                        .flat()
+                        .on_click_rc(self.act(cx, move |v, _, cx| {
+                            if v.on_placement(&place) {
+                                v.select_placement(place.clone(), path.clone(), cx);
+                                v.pick_scope(scope.clone(), cx);
+                            }
+                        }))
+                        .render(p)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(|style| style.bg(p.raise))
+                });
             row = row.child(
                 div()
                     .flex()
@@ -569,10 +780,17 @@ impl LibraryPanel {
                             &format!("lib-folder-set-{key}"),
                             p,
                             label,
-                            !page.busy,
-                            self.reach_action(&entry, Some(folder.path.clone()), (!setting).then(|| positive_accounts(reach, o)), cx),
+                            editable,
+                            if !setting && page.place.guest() {
+                                let place = page.place.clone();
+                                let path = folder.path.clone();
+                                let skill = name.to_owned();
+                                self.act(cx, move |v, _, cx| v.seed_guest_reach(place.clone(), path.clone(), skill.clone(), cx))
+                            } else {
+                                self.reach_action(&entry, Some(folder.path.clone()), (!setting).then(|| positive_accounts(reach, o)), page)
+                            },
                         )
-                        .when(!page.busy, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
+                        .when(editable, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
                     ),
             );
         }
@@ -581,22 +799,77 @@ impl LibraryPanel {
         })
     }
 
-    fn reach_action(&self, entry: &Entry, folder: Option<String>, reach: Option<Vec<String>>, cx: &Context<Self>) -> OnClick {
+    fn reach_action(&self, entry: &Entry, folder: Option<String>, reach: Option<Vec<String>>, page: &Placement<'_>) -> OnClick {
         let entry = entry.clone();
-        self.act(cx, move |v, _, cx| {
+        let place = page.place.clone();
+        self.act(page.cx, move |v, _, cx| {
+            if !v.on_placement(&place) {
+                return;
+            }
             v.close_menu(cx);
-            v.library.update(cx, |l, cx| {
+            place.library.update(cx, |l, cx| {
                 if l.busy() {
                     return;
                 }
                 if let Some(path) = &folder {
                     l.set_folder_skill(path, entry.name(), reach.clone(), cx).detach();
-                } else {
+                } else if !place.guest() {
                     l.set_reach(&entry, reach.clone().unwrap_or_default(), cx).detach();
                 }
             });
         })
     }
+
+    fn seed_guest_reach(&mut self, place: PlacementPlace, path: String, skill: String, cx: &mut Context<Self>) {
+        if !self.on_placement(&place) || place.library.read(cx).busy() {
+            return;
+        }
+        let read = place.library.update(cx, |l, cx| l.load_folders(cx));
+        cx.spawn(async move |this, cx| {
+            if read.await {
+                let _ = this.update(cx, |v, cx| {
+                    if !v.on_placement(&place) || v.folder.as_ref() != Some(&path) {
+                        return;
+                    }
+                    place.library.update(cx, |l, cx| {
+                        if let Some(reach) = l.overview.as_ref().and_then(|o| guest_seed(o, &path, &skill)) {
+                            l.set_folder_skill(&path, &skill, Some(reach), cx).detach();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+fn folder_can_seed(folder: &Folder) -> bool {
+    !folder.ignored && folder.checked != Some(false) && folder.parents_checked != Some(false)
+}
+
+fn guest_seed(o: &Overview, path: &str, skill: &str) -> Option<Vec<String>> {
+    let folder = o.folders.iter().find(|f| f.path == path)?;
+    if !folder_can_seed(folder) || folder.skills.contains_key(skill) {
+        return None;
+    }
+    let entry = o.skills.iter().find(|s| s.name == skill)?;
+    let reach = setting_folder(o, Some(folder), skill).map_or(entry.accounts.as_slice(), |f| &f.skills[skill]);
+    Some(positive_accounts(reach, o))
+}
+
+#[cfg(test)]
+#[test]
+fn an_unchecked_or_ignored_folder_cannot_seed_inherited_reach() {
+    let mut json = crate::panels::demo::guest_folder_scope_overview();
+    let folder = crate::panels::demo::GUEST_REPO;
+    json["folders"][0]["skills"] = serde_json::json!({});
+    let seed = |json| guest_seed(&serde_json::from_value(json).unwrap(), folder, "review");
+    assert!(seed(json.clone()).is_some());
+    json["folders"][0]["parentsChecked"] = serde_json::json!(false);
+    assert!(seed(json.clone()).is_none());
+    json["folders"][0]["parentsChecked"] = serde_json::json!(true);
+    json["folders"][0]["ignored"] = serde_json::json!(true);
+    assert!(seed(json).is_none());
 }
 
 fn scope_summary(o: &Overview, folder: Option<&Folder>, scope: &Scope) -> String {
@@ -755,6 +1028,10 @@ impl LibraryPanel {
             let key = account.key();
             let note = if o.source_problem.is_some() || o.removal_confirmation.is_some() {
                 Some("Layout is paused. Existing copies may differ from this preview.")
+            } else if page.folder.is_some_and(|f| f.ignored) {
+                Some("This folder's rules are ignored. The preview shows shared placement.")
+            } else if page.folder.is_some_and(|f| f.checked == Some(false) || f.parents_checked == Some(false)) {
+                Some("The folder could not be checked. This preview shows its saved placements.")
             } else if page.folder.is_some_and(|f| !f.found) {
                 Some("The selected folder is missing. This preview shows its saved placements.")
             } else {
@@ -839,7 +1116,7 @@ impl LibraryPanel {
         };
         let (verdict, origin) = verdict(placed.audience, self.preview_role, scope, reach, folder.is_some(), problem.as_deref());
         let source = if let Some(folder) = folder {
-            let paths = self.scope_host.session_paths();
+            let paths = page.place.scope.session_paths();
             let label = if paths.is_guest() { paths.display(&folder.path) } else { paths.leaf(&folder.path).into() };
             if page.folder.is_some_and(|current| current.path != folder.path) {
                 format!("outer folder {label}")
@@ -861,6 +1138,9 @@ impl LibraryPanel {
         };
         let id = entry_id(&placed.entry);
         if verdict == Verdict::OtherRole {
+            if page.place.guest() {
+                return self.preview_line(&id, placed.entry.name().to_owned(), message, None, page);
+            }
             let file = select_entry(&placed.entry);
             return self.preview_line(&id, placed.entry.name().to_owned(), message, None, page).child(
                 ui::Button::new(format!("lib-preview-source-{id}"), "File")
@@ -879,20 +1159,22 @@ impl LibraryPanel {
 
     fn preview_line(&self, id: &str, name: String, message: String, target: Option<(Scope, Option<String>)>, page: &Placement<'_>) -> Div {
         let p = page.palette;
+        let place = page.place.clone();
         div()
             .flex()
             .items_center()
             .gap(u(7.))
             .child(self.short_text(format!("lib-preview-name-{id}"), name, None, p).flex_none().w(relative(0.27)))
             .child(self.short_text(format!("lib-preview-result-{id}"), message, Some(p.text_dim), p))
-            .children(target.map(|(scope, folder)| {
+            .children(target.filter(|(_, folder)| !page.place.guest() || folder.is_some()).map(|(scope, folder)| {
                 ui::Button::new(format!("lib-preview-source-{id}"), "Show scope")
                     .small()
                     .flat()
                     .on_click_rc(self.act(page.cx, move |v, _, cx| {
-                        v.folder.clone_from(&folder);
-                        v.scope = scope.clone();
-                        v.close_menu(cx);
+                        if v.on_placement(&place) {
+                            v.select_placement(place.clone(), folder.clone(), cx);
+                            v.pick_scope(scope.clone(), cx);
+                        }
                     }))
                     .render(p)
                     .focusable()
@@ -906,7 +1188,9 @@ impl LibraryPanel {
             v.show_overview = false;
             cx.notify();
         });
-        let folder = self.folder.as_ref().and_then(|path| o.folders.iter().find(|f| f.path == *path));
+        let place = self.placement_place();
+        let folder = self.placement_folder(o, &place);
+        let paths = place.scope.session_paths();
         let scopes = Scope::all(o);
         let columns: Vec<_> = (folder.is_none().then_some(MapColumn::Instructions))
             .into_iter()
@@ -922,9 +1206,18 @@ impl LibraryPanel {
             .child(
                 self.short_text_tipped(
                     "lib-map-where",
-                    folder.map_or_else(|| "Everywhere".to_owned(), |f| self.scope_host.session_paths().display(&f.path).into_owned()),
-                    folder
-                        .map_or_else(|| "Everywhere".into(), |f| self.scope_host.session_paths().full_display(&f.path).into_owned().into()),
+                    folder.map_or_else(
+                        || "Everywhere".to_owned(),
+                        |f| {
+                            let label = paths.display(&f.path);
+                            if place.guest() {
+                                crate::target_text(place.scope.target(), label.into_owned(), cx)
+                            } else {
+                                label.into_owned()
+                            }
+                        },
+                    ),
+                    folder.map_or_else(|| "Everywhere".into(), |f| paths.full_display(&f.path).into_owned().into()),
                     Some(p.text_dim),
                     p,
                 )

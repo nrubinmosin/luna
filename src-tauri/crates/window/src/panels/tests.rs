@@ -3,6 +3,7 @@
 //! shows what the host answers.
 
 mod accounts_targets;
+mod library_environment;
 
 use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
@@ -257,6 +258,26 @@ fn library_remove_folder_activates_from_the_keyboard(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("tab");
     press_enter(&mut f);
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "E:\\Projects\\luna", "listed": false })]);
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn library_widen_folder_picks_the_parent_from_the_core_reply(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        let mut o = demo::folder_scope_overview();
+        host.answer(cmd::LIBRARY_OVERVIEW, o.clone());
+        o["folders"].as_array_mut().unwrap().remove(0);
+        host.answer(cmd::LIBRARY_WIDEN_FOLDER, json!({ "selectedPath": demo::PROJECT_GROUP, "overview": o }));
+    });
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    f.library();
+    press(&mut f, "lib-where");
+    press(&mut f, "lib-where-2");
+    press(&mut f, "lib-folder-widen");
+    assert_eq!(f.calls(cmd::LIBRARY_WIDEN_FOLDER), vec![json!({ "path": demo::PROJECT_REPO })]);
+    assert!(f.cx.debug_bounds("lib-folder-widen").is_none());
+    press(&mut f, "lib-folder-remove");
+    assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": demo::PROJECT_GROUP, "listed": false })]);
 }
 
 #[gpui::test]
@@ -682,11 +703,14 @@ fn a_folder_is_added_through_the_picker_and_says_its_own(cx: &mut TestAppContext
     let mut f = open(cx);
     let lib = f.library();
     *f.host.desktop.picked.lock().unwrap() = Some("D:\\work\\repo".into());
+    let mut reply = demo::overview();
+    reply["selectedFolder"] = json!("E:\\Projects\\luna");
+    f.host.answer(cmd::LIBRARY_SET_FOLDER, reply);
     lib.update_in(f.cx, |v, window, cx| v.add_folder(window, cx));
     f.cx.run_until_parked();
     assert_eq!(f.host.desktop.picks.lock().unwrap().len(), 1);
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "D:\\work\\repo", "listed": true })]);
-    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Folder("D:\\work\\repo".into())));
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Folder("E:\\Projects\\luna".into())));
     // Canceled: nothing.
     *f.host.desktop.picked.lock().unwrap() = None;
     lib.update_in(f.cx, |v, window, cx| v.add_folder(window, cx));

@@ -446,7 +446,7 @@ pub(crate) fn registered_repo_of_linked(worktree: &str) -> Option<String> {
 /// takes its display name from the registered main repository.
 pub(crate) fn pane_repository(folder: &Path) -> Option<(PathBuf, bool)> {
     let (root, dir) = pane_checkout(folder)?;
-    if let Some((repo, _)) = pane_linked_repo(&root, &dir, None) {
+    if let Some((repo, _)) = pane_linked_repo(&root, &dir, None, false) {
         return Some((repo, true));
     }
     Some((root, false))
@@ -458,26 +458,30 @@ pub(crate) fn pane_repository(folder: &Path) -> Option<(PathBuf, bool)> {
 pub(crate) fn verified_pane_worktree(saved: &Path, reported: &Path) -> Option<(PathBuf, PathBuf)> {
     let reported = pane_path(reported)?;
     let (saved_root, saved_dir) = pane_checkout(saved)?;
-    let (project, repo) = pane_linked_repo(&saved_root, &saved_dir, None).unwrap_or((saved_root, saved_dir));
+    let (project, repo) = pane_linked_repo(&saved_root, &saved_dir, None, false).unwrap_or((saved_root, saved_dir));
     let (checkout, worktree) = pane_checkout(&reported)?;
-    pane_linked_repo(&checkout, &worktree, Some(&repo))?;
+    pane_linked_repo(&checkout, &worktree, Some(&repo), false)?;
     Some((reported, project))
 }
 
 fn pane_checkout(folder: &Path) -> Option<(PathBuf, crate::held::Dir)> {
+    pane_checkouts(folder)?.next()
+}
+
+/// The Git checkouts a folder lies in, the nearest first.
+fn pane_checkouts(folder: &Path) -> Option<impl Iterator<Item = (PathBuf, crate::held::Dir)>> {
     let folder = pane_path(folder)?;
     let dirs = pane_dirs(&folder)?;
-    folder
-        .ancestors()
-        .zip(dirs.into_iter().rev())
-        .find(|(_, dir)| dir.viewer_child(".git").is_ok() || dir.viewer_file(".git").is_ok_and(|f| f.is_some()))
-        .map(|(path, dir)| (path.to_owned(), dir))
+    let paths: Vec<_> = folder.ancestors().map(Path::to_owned).collect();
+    let checkout = |dir: &crate::held::Dir| dir.viewer_child(".git").is_ok() || dir.viewer_file(".git").is_ok_and(|f| f.is_some());
+    Some(paths.into_iter().zip(dirs.into_iter().rev()).filter(move |(_, dir)| checkout(dir)))
 }
 
 fn pane_linked_repo(
     worktree: &Path,
     checkout: &crate::held::Dir,
     expected: Option<&crate::held::Dir>,
+    resolve_aliases: bool,
 ) -> Option<(PathBuf, crate::held::Dir)> {
     let read = |dir: &crate::held::Dir, name| String::from_utf8(bounded_bytes(dir.viewer_file(name).ok()??, 64 * 1024).ok()?).ok();
     let resolve = |base, path: &Path| {
@@ -487,7 +491,14 @@ fn pane_linked_repo(
             registration_path(base, path)
         }
     };
-    let pointer = resolve(worktree, &gitdir_from_marker(&read(checkout, ".git")?)?)?;
+    let checked = |p: PathBuf| {
+        if resolve_aliases {
+            placement_path(&std::fs::canonicalize(p).ok()?)
+        } else {
+            Some(p)
+        }
+    };
+    let pointer = checked(resolve(worktree, &gitdir_from_marker(&read(checkout, ".git")?)?)?)?;
     let main_git = worktree_common_dir(&pointer)?;
     let project = main_git.parent()?;
     let repo = pane_dirs(project)?.pop()?;
@@ -497,13 +508,13 @@ fn pane_linked_repo(
     }
     let main = repo.viewer_child(".git").ok()?;
     let admin = main.viewer_child("worktrees").ok()?.viewer_child(pointer.file_name()?.to_str()?).ok()?;
-    let common = resolve(&pointer, Path::new(read(&admin, "commondir")?.trim()))?;
+    let common = checked(resolve(&pointer, Path::new(read(&admin, "commondir")?.trim()))?)?;
     if common.file_name()? != ".git" || !pane_dirs(&common)?.pop()?.same_directory(&main) {
         return None;
     }
     let back = resolve(&pointer, Path::new(read(&admin, "gitdir")?.trim()))?;
     // The backlink refers to the marker already read from this checkout.
-    if back.file_name()? != ".git" || !pane_dirs(back.parent()?)?.pop()?.same_directory(checkout) {
+    if back.file_name()? != ".git" || !pane_dirs(&checked(back.parent()?.to_owned())?)?.pop()?.same_directory(checkout) {
         return None;
     }
     Some((project.to_owned(), repo))
@@ -1013,25 +1024,29 @@ pub fn root_of(path: &str) -> Option<(String, String)> {
     root_of_with_roots(path, &RootAliases::default())
 }
 
-pub(crate) fn root_of_in_settings<'a>(path: &str, projects: impl Iterator<Item = &'a str>) -> Option<(String, String)> {
-    root_of(path).or_else(|| {
-        let claude_shape = path.replace('/', "\\").to_ascii_lowercase().contains("\\.claude\\worktrees\\");
-        if !claude_shape && !Path::new(path).ancestors().any(|dir| codex_shaped(&dir.to_string_lossy())) {
-            return None;
-        }
-        let roots = aliases_in_settings(projects);
-        if roots.0.is_empty() {
-            return None;
-        }
-        root_of_with_roots(path, &roots)
-    })
+/// Where a folder of a linked worktree lies in the worktree's project; any
+/// other folder as it is. A repository inside the worktree (a submodule, a
+/// clone) is no worktree itself, so the checkouts around it are tried too.
+pub(crate) fn project_work_folder(path: &Path) -> PathBuf {
+    let linked = || {
+        let path = placement_path(path)?;
+        let existing = path.ancestors().find(|p| p.is_dir())?;
+        pane_checkouts(existing)?.find_map(|(root, checkout)| {
+            let (project, _) = pane_linked_repo(&root, &checkout, None, true)?;
+            Some(project.join(path.strip_prefix(&root).ok()?))
+        })
+    };
+    linked().unwrap_or_else(|| path.to_owned())
 }
 
-/// Compare a session's project path against a library folder from Settings.
-/// Only the chosen root can authorize links.
-pub(crate) fn within_settings_root(projected: &Path, chosen: &Path) -> bool {
-    let Ok(chosen) = resolve_chosen_path(chosen, false, |_| true) else { return false };
-    within_plain_root(projected, &chosen)
+fn placement_path(path: &Path) -> Option<PathBuf> {
+    // Canonicalization on Windows supplies a verbatim spelling. Only a
+    // verified drive prefix may return to the ordinary local path form.
+    #[cfg(windows)]
+    if matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_))) {
+        return pane_path(Path::new(path.to_str()?.strip_prefix(r"\\?\")?));
+    }
+    pane_path(path)
 }
 
 pub(crate) fn within_plain_root(path: &Path, root: &Path) -> bool {
@@ -1144,6 +1159,30 @@ mod tests {
         let gitdir = gitdir_from_marker(&std::fs::read_to_string(Path::new(&worktree).join(".git")).unwrap()).unwrap();
         std::fs::write(gitdir.join("gitdir"), "unrelated/.git\n").unwrap();
         assert!(properties(&worktree).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_repository_inside_a_worktree_lies_in_the_worktrees_project() {
+        let Some((root, repo, worktree)) = codex_layout("nested-repo") else { return };
+        let (repo, worktree) = (Path::new(&repo), Path::new(&worktree));
+        for at in [repo, worktree] {
+            std::fs::create_dir_all(at.join("clone/src")).unwrap();
+            std::fs::create_dir_all(at.join("sub/src")).unwrap();
+        }
+        assert!(fixture_git(worktree.join("clone").to_str().unwrap()).args(["init", "-q"]).output().unwrap().status.success());
+        let admin = gitdir_from_marker(&std::fs::read_to_string(worktree.join(".git")).unwrap()).unwrap();
+        let module = admin.join("modules/sub");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(worktree.join("sub/.git"), format!("gitdir: {}\n", module.display())).unwrap();
+        for inside in ["", "clone", "clone/src", "sub", "sub/src"] {
+            let projected = project_work_folder(&worktree.join(inside));
+            assert_eq!(place(&projected.to_string_lossy()), place(&repo.join(inside).to_string_lossy()), "{inside}");
+        }
+        // One that no worktree holds stays where it is.
+        let clone = repo.join("clone/src");
+        assert!(fixture_git(repo.join("clone").to_str().unwrap()).args(["init", "-q"]).output().unwrap().status.success());
+        assert_eq!(project_work_folder(&clone), clone);
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -42,12 +42,15 @@ pub mod cmd {
     pub const LIBRARY_INBOX: &str = "library_inbox";
     pub const LIBRARY_REVIEW: &str = "library_review";
     pub const LIBRARY_OVERVIEW: &str = "library_overview";
+    pub const LIBRARY_FOLDER_OVERVIEW: &str = "library_folder_overview";
+    pub const LIBRARY_MOVE_FOLDER_RULES: &str = "library_move_folder_rules";
     pub const LIBRARY_SYNC: &str = "library_sync";
     pub const LIBRARY_SET_SOURCE: &str = "library_set_source";
     pub const LIBRARY_SET_INSTRUCTIONS: &str = "library_set_instructions";
     pub const LIBRARY_SET_ACCOUNTS: &str = "library_set_accounts";
     pub const LIBRARY_SET_AUDIENCE: &str = "library_set_audience";
     pub const LIBRARY_SET_FOLDER: &str = "library_set_folder";
+    pub const LIBRARY_WIDEN_FOLDER: &str = "library_widen_folder";
     pub const LIBRARY_SET_FOLDER_SKILL: &str = "library_set_folder_skill";
     pub const LIBRARY_READ: &str = "library_read";
     /// `{ entry, text, root, rootId, revision, force }`: `Written`, a save bound to
@@ -164,12 +167,15 @@ pub mod cmd {
         LIBRARY_INBOX,
         LIBRARY_REVIEW,
         LIBRARY_OVERVIEW,
+        LIBRARY_FOLDER_OVERVIEW,
+        LIBRARY_MOVE_FOLDER_RULES,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
         LIBRARY_SET_INSTRUCTIONS,
         LIBRARY_SET_ACCOUNTS,
         LIBRARY_SET_AUDIENCE,
         LIBRARY_SET_FOLDER,
+        LIBRARY_WIDEN_FOLDER,
         LIBRARY_SET_FOLDER_SKILL,
         LIBRARY_READ,
         LIBRARY_WRITE_CHECKED,
@@ -817,6 +823,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("library-incoming", Some(Open::Library(v))) => {
             v.update(cx, |v, cx| v.show_incoming(cx));
             true
+        }
+        ("library-guest-place", Some(Open::Library(v))) => {
+            let (name, path) = rest.split_once(' ').map_or((rest, None), |(name, path)| (name, Some(path)));
+            v.update(cx, |v, cx| v.drive_guest_place(name, path, window, cx))
         }
         ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
         ("library-overview" | "library-problems", Some(Open::Library(v))) => {

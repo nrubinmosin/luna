@@ -302,10 +302,10 @@ pub(crate) fn rename_account(
             rename_in(&root, &from, &to, &id)
         },
         |library| {
-            // A guest rename changes local account identity only. Shared
-            // selectors keep referring to the same name on every target.
+            // Guest folder rules follow the local account in the same
+            // transaction. The shared selectors still belong to This PC.
             if crate::core_volume::root().is_some() {
-                return Ok(());
+                return crate::settings::update(|s| crate::library::rename_folder_account(&mut s.library, &old_key, &new_key));
             }
             crate::settings::update_checked(|s| {
                 crate::library::apply_selector_choice(s, &old_key, &new_key, selectors.as_ref(), library)?;

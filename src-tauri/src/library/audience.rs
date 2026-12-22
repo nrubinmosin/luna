@@ -801,7 +801,7 @@ mod tests {
         ]);
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let elsewhere = f.base.join("elsewhere").to_string_lossy().into_owned();
         (lib, repo.to_string_lossy().into_owned(), elsewhere)
     }
@@ -868,7 +868,7 @@ mod tests {
         let solo = at(codex_plugin_dir(a, "repo").join("skills"), "solo");
         let mut hidden = vec![own("report"), solo];
         hidden.sort();
-        assert_eq!(helper.args[..2], ["-c", "plugins.repo@rm-luna.enabled=true"]);
+        assert_eq!(helper.args[..2], ["-c", "plugins.repo@rm-luna.enabled=false"]);
         assert_eq!(helper.args[2..], off(&hidden));
         assert_eq!(helper.hidden, hidden);
     }

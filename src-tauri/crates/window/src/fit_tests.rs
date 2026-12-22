@@ -159,6 +159,9 @@ const OPENS: &[Opens] = &[
     popup("library-skill", "lib-save", "library"),
     popup("library-instructions", "lib-save", "library"),
     popup("library-where", "lib-where-0", "lib-where-list"),
+    popup("library-environment-where", "lib-where-0", "lib-where-list"),
+    popup("library-environment-folder", "lib-folder-widen", "library"),
+    popup("library-environment-browser", "guest-folder-current", "lib-guest-folder"),
     popup("library-except", "lib-except-skill-review-0", "lib-except-skill-review-list"),
     popup("library-preview-account", "lib-preview-account-0", "lib-preview-account-list"),
     popup("library-preview-role", "lib-preview-role-0", "lib-preview-role-list"),
@@ -166,6 +169,8 @@ const OPENS: &[Opens] = &[
     popup("library-create", "lib-create", "lib-create-sheet"),
     popup("library-split", "lib-save", "library"),
     popup("library-folder", "lib-folder-remove", "library"),
+    popup("library-folder-project", "lib-folder-remove", "library"),
+    popup("library-folder-widen", "lib-folder-widen", "library"),
     popup("library-system", "lib-compare", "library"),
     popup("library-incoming", "lib-accept", "lib-inbox"),
     popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
@@ -921,7 +926,7 @@ fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
     assert!(findings.is_empty(), "{}", findings.iter().map(|f| f.why.as_str()).collect::<Vec<_>>().join("\n"));
 }
 
-/// The Accounts and Settings scenes check the whole panel. Each child popup
+/// The Accounts, Settings, and Library scenes check the whole panel. Each child popup
 /// checks the controls it brings forward. Scrolling the panel under a modal
 /// is intentionally blocked, and scrolling away from a menu dismisses it.
 fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
@@ -942,6 +947,7 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
         }
         Some("accounts-parent-claude-list") => selector.starts_with("accounts-") && !selector.starts_with("accounts-parent-claude"),
+        Some("lib-guest-folder") => selector == "library" || (selector.starts_with("lib-") && !selector.starts_with("lib-guest-folder-")),
         _ => false,
     }
 }

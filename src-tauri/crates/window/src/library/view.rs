@@ -1,6 +1,7 @@
 //! The library window's tabs, source status, and file editor.
 
 mod incoming;
+mod places;
 mod scopes;
 
 use super::editor::{StatusKind, forget};
@@ -129,6 +130,9 @@ pub struct LibraryPanel {
     tab: Tab,
     scope: Scope,
     folder: Option<String>,
+    placement_guest: Option<places::Place>,
+    guest_places: places::GuestPlaces,
+    folder_browser: Option<places::FolderBrowser>,
     preview_account: Option<AccountRef>,
     preview_role: Role,
     preview_open: bool,
@@ -167,6 +171,7 @@ impl LibraryPanel {
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.reload(cx)),
+            cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.reconcile_places(cx)),
             cx.subscribe_in(&new_instructions, window, |this, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
                     this.create(false, window, cx);
@@ -191,6 +196,9 @@ impl LibraryPanel {
             tab: Tab::Placement,
             scope: Scope::All,
             folder: None,
+            placement_guest: None,
+            guest_places: Default::default(),
+            folder_browser: None,
             preview_account: None,
             preview_role: Role::Chat,
             preview_open: false,
@@ -215,6 +223,7 @@ impl LibraryPanel {
         if panel.models.core.read(cx).link().state == crate::dto::LinkState::Up {
             panel.load(cx);
         }
+        panel.reconcile_places(cx);
         panel
     }
 
@@ -231,6 +240,7 @@ impl LibraryPanel {
         self.menu = None;
         self.compare = None;
         self.offer = None;
+        self.reconcile_places(cx);
         self.load(cx);
         cx.notify();
     }
@@ -277,6 +287,7 @@ impl LibraryPanel {
             || std::mem::take(&mut self.show_overview)
             || std::mem::take(&mut self.show_problems)
             || self.creation.take().is_some()
+            || self.folder_browser.take().is_some()
             || self.menu.take().is_some()
             || self.renaming.take().is_some()
         {
@@ -317,7 +328,7 @@ impl LibraryPanel {
                     .unwrap_or_default();
                 self.reset(cx);
                 self.tab = Tab::Placement;
-                self.folder = folder;
+                self.select_native_folder(folder, cx);
                 self.pick_scope(scope, cx);
             }
             Next::Close => self.close(cx),
@@ -334,7 +345,7 @@ impl LibraryPanel {
                         let _ = this.update(cx, |v, cx| {
                             if v.on_scope(&scope) {
                                 v.reset(cx);
-                                v.folder = None;
+                                v.select_native_folder(None, cx);
                             }
                         });
                     }
@@ -343,14 +354,14 @@ impl LibraryPanel {
             }
             Next::AddFolder(path) => {
                 let scope = self.scope_host.clone();
-                let task = self.library.update(cx, |l, cx| l.set_folder(&path, true, cx));
+                let task = self.library.update(cx, |l, cx| l.add_folder(path, cx));
                 cx.spawn(async move |this, cx| {
-                    if task.await {
+                    if let Some(path) = task.await {
                         let _ = this.update(cx, |v, cx| {
                             if v.on_scope(&scope) {
                                 v.reset(cx);
                                 v.tab = Tab::Placement;
-                                v.folder = Some(path.clone());
+                                v.select_native_folder(Some(path.clone()), cx);
                                 v.selected = Some(Sel::Folder(path));
                             }
                         });
@@ -401,7 +412,7 @@ impl LibraryPanel {
         self.tab = match &sel {
             Sel::System(_) => Tab::System,
             Sel::Folder(path) => {
-                self.folder = Some(path.clone());
+                self.select_native_folder(Some(path.clone()), cx);
                 Tab::Placement
             }
             _ => Tab::Files,
@@ -531,7 +542,12 @@ impl LibraryPanel {
                         return;
                     }
                     let sel = match entry {
-                        Entry::Skill(_) => Sel::Skill(to),
+                        Entry::Skill(_) => {
+                            for guest in v.guest_places.values() {
+                                guest.place.library.update(cx, |l, cx| l.load_folders(cx).detach());
+                            }
+                            Sel::Skill(to)
+                        }
                         _ => Sel::Instructions(to),
                     };
                     v.editor = None;
@@ -749,6 +765,10 @@ impl Render for LibraryPanel {
         let p = self.models.shell.read(cx).palette();
         let library = self.library.read(cx);
         let (overview, error, busy, sync) = (library.overview.clone(), library.error.clone(), library.busy(), library.sync.clone());
+        let place = self.placement_place();
+        let placed = place.library.read(cx);
+        let placed_overview = placed.overview.clone();
+        let placed_busy = placed.busy();
         let close = self.act(cx, |v, window, cx| {
             if v.may_close(window, cx) {
                 v.close(cx);
@@ -769,7 +789,13 @@ impl Render for LibraryPanel {
                 .child(self.header(o, error.as_deref(), &sync, busy, &p, cx))
                 .when(!self.inbox.open && !self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
                     d.child(match self.tab {
-                        Tab::Placement => self.placement(o, busy, window.viewport_size().height < u(520.), &p, cx),
+                        Tab::Placement => self.placement(
+                            placed_overview.as_ref().unwrap_or(o),
+                            placed_busy,
+                            window.viewport_size().height < u(520.),
+                            &p,
+                            cx,
+                        ),
                         Tab::Files | Tab::System => div()
                             .flex()
                             .flex_1()
@@ -817,9 +843,12 @@ impl Render for LibraryPanel {
         if self.inbox.open {
             return frame.child(self.incoming_sheet(&p, cx));
         }
+        if let Some(browser) = self.folder_browser_sheet(&p, cx) {
+            return frame.child(browser);
+        }
         frame.children(overview.as_ref().and_then(|o| {
             if self.show_overview {
-                Some(self.overview_sheet(o, window.viewport_size().width, &p, cx))
+                Some(self.overview_sheet(placed_overview.as_ref().unwrap_or(o), window.viewport_size().width, &p, cx))
             } else if self.show_problems {
                 Some(self.problems_sheet(o, error.as_deref(), &sync, &p, cx))
             } else {

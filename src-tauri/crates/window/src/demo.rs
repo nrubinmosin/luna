@@ -500,7 +500,9 @@ impl Scene {
                 | "accounts-paste-review"
                 | "accounts-paste-confirmation"
         );
+        let folder_placement_demo = self.name.starts_with("library-environment-");
         if accounts_demo
+            || folder_placement_demo
             || matches!(
                 self.name,
                 "chats-targets"
@@ -547,7 +549,10 @@ impl Scene {
                     });
                 }
             }
-            if accounts_demo || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting") {
+            if accounts_demo
+                || folder_placement_demo
+                || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting")
+            {
                 crate::dialogs::demo::answer_all(&guest);
                 catalog.new_chat.last_folder = Some("/home/agent/projects/parser".into());
                 compact_catalog(&mut catalog);
@@ -576,6 +581,15 @@ impl Scene {
                 kept(&catalog)
             };
             guest.answer(cmd::WINDOW_STATE, saved);
+            if folder_placement_demo {
+                guest.answer(crate::panels::cmd::LIBRARY_FOLDER_OVERVIEW, crate::panels::demo::guest_folder_scope_overview());
+                guest.answer(
+                    cmd::FOLDER_CHILDREN,
+                    json!({
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Asuri"],"next":null,"id":"projects"
+                    }),
+                );
+            }
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
                 if self.name.starts_with("accounts-paste-") {
@@ -1088,6 +1102,9 @@ pub fn scenes() -> Vec<Scene> {
                         "path": "E:\\Projects\\A very long project folder for narrow placement menus", "found": true
                     }));
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-folder-project" | "library-folder-widen" => {
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, crate::panels::demo::folder_scope_overview()));
                 }
                 "library-incoming" => {
                     scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));

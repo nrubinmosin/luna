@@ -1587,6 +1587,7 @@ impl Workspace {
         {
             args["selectors"] = json!({"revision":revision, "moveShared":move_shared});
         }
+        let guest_rules = if !guest { crate::library::guest_account_rule_notice(cx) } else { None };
         self.admitted += 1;
         let (tx, rx) = futures::channel::oneshot::channel();
         cx.spawn(async move |this, cx| {
@@ -1645,6 +1646,14 @@ impl Workspace {
                         cx.notify();
                     });
                 }
+            }
+            if got.is_ok()
+                && let Some(warning) = guest_rules
+            {
+                let _ = this.update(cx, |w, cx| {
+                    w.selector_error = Some(warning);
+                    cx.notify();
+                });
             }
             let _ = tx.send(got);
         })

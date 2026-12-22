@@ -1,7 +1,55 @@
 //! The decisions shown in Placement, using the core's closest-scope rules.
 
-use super::{ALL, AccountRef, Overview};
+use super::{ALL, AccountRef, Folder, Overview};
 use crate::panels::Provider;
+
+/// Sort by the full chain of listed folders, with each parent before any of
+/// its descendants. The core supplies the chain using its own path rules.
+pub(super) fn folder_order(folders: &[Folder]) -> Vec<&Folder> {
+    let mut ordered: Vec<_> = folders.iter().collect();
+    ordered
+        .sort_by(|a, b| a.parents.iter().rev().chain(std::iter::once(&a.path)).cmp(b.parents.iter().rev().chain(std::iter::once(&b.path))));
+    ordered
+}
+
+pub(super) fn folder_summary_text(folder: &Folder) -> String {
+    let caption = "Skill settings cover everything inside, including new repositories. Worktrees follow their project.";
+    if folder.repositories.is_empty() {
+        return caption.into();
+    }
+    let names = folder.repositories.join(", ");
+    if folder.more_repositories == 0 {
+        format!("{caption} Repositories: {names}")
+    } else {
+        format!("{caption} Repositories: {names}, +{}", folder.more_repositories)
+    }
+}
+
+pub(super) fn folder_overrides<'a>(folder: &Folder, folders: &'a [Folder]) -> Vec<&'a str> {
+    folder_order(folders)
+        .into_iter()
+        .filter(|f| !f.skills.is_empty() && f.parents.contains(&folder.path))
+        .map(|f| f.path.as_str())
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn folder_scope_orders_listed_ancestors_and_accepts_an_older_overview() {
+    let folders: Vec<Folder> = serde_json::from_value(serde_json::json!([
+        { "path": "/work/app/tools", "parents": ["/work/app", "/work"], "found": true, "skills": {"review": []} },
+        { "path": "/alpha", "found": true },
+        { "path": "/work/app", "parents": ["/work"], "found": true },
+        { "path": "/work", "found": true, "repositories": ["app", "landing"], "moreRepositories": 2 }
+    ]))
+    .unwrap();
+    let ordered = folder_order(&folders);
+    assert_eq!(ordered.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["/alpha", "/work", "/work/app", "/work/app/tools"]);
+    assert!(ordered[2].scope_parent.is_none());
+    assert!(folder_summary_text(ordered[2]).contains("including new repositories. Worktrees follow their project."));
+    assert!(folder_summary_text(ordered[1]).ends_with("Repositories: app, landing, +2"));
+    assert_eq!(folder_overrides(ordered[1], &folders), ["/work/app/tools"]);
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum Scope {

@@ -408,7 +408,7 @@ pub struct LibraryFolder {
     pub path: String,
     /// The accounts whose sessions here get a skill, by its name, in place
     /// of what it is meant for and of what a folder this one lies in says
-    /// (library/folders.rs `deciding`); empty, no account's. A skill not named here
+    /// (library/folders.rs `gets_in`); empty, no account's. A skill not named here
     /// goes by those.
     pub skills: std::collections::BTreeMap<String, Reach>,
     /// The name its skills wait under (library/folders.rs `folder_slugs`), given once
@@ -579,6 +579,17 @@ pub(crate) fn apply_guest_snapshot(
     change: impl FnOnce(&mut Settings),
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    apply_guest_snapshot_noticing(path, change, write, legacy_notices(), write_legacy_notice)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn apply_guest_snapshot_noticing(
+    path: &std::path::Path,
+    change: impl FnOnce(&mut Settings),
+    write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
+    notices: &LegacyNotices,
+    log: impl FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let lock = crate::secret::open_private(&path.with_extension("json.lock"))?;
     lock.try_lock().map_err(|error| match error {
@@ -591,6 +602,9 @@ pub(crate) fn apply_guest_snapshot(
         // existing settings document, including an empty list, owns its value.
         None => Settings { codex_trusted_roots: vec![crate::environments::PROJECTS.into()], ..Settings::default() },
     };
+    // The guest refresh also serializes settings without the old field.
+    // Refuse to replace that file if its choices cannot be logged first.
+    notice_legacy_choices(&local, notices, log)?;
     change(&mut local);
     let bytes = serde_json::to_vec_pretty(&local)?;
     let invalid = || Error::other("settings verification failed");
@@ -996,6 +1010,39 @@ mod tests {
         assert_eq!(back.library.skills, s.library.skills);
         assert_eq!(back.library.folders[0].skills, s.library.folders[0].skills);
         assert_eq!(back.library.folders[0].slug, "app");
+    }
+
+    #[test]
+    fn guest_refresh_logs_legacy_folder_instructions_before_replacing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let raw = br#"{"library":{"folders":[{"path":"/work","instructions":{"codex/main":"old","claude/work":null}}]}}"#;
+        crate::secret::write_private(&path, raw).unwrap();
+        let seen = LegacyNotices::default();
+        assert!(apply_guest_snapshot_noticing(
+            &path,
+            |_| {},
+            |_, _| panic!("would lose choices"),
+            &seen,
+            |_| Err(std::io::Error::other("log full"))
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        let mut logged = Vec::new();
+        apply_guest_snapshot_noticing(
+            &path,
+            |_| {},
+            crate::secret::write_private,
+            &seen,
+            |line| {
+                logged.push(line.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(logged.len(), 2);
+        assert!(logged.iter().any(|line| line.contains("codex/main")) && logged.iter().any(|line| line.contains("claude/work")));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("codex/main"));
     }
 
     #[test]

@@ -182,7 +182,7 @@ impl GoldenLibrary {
         let lib = LibrarySettings { skills: skills(hidden), folders: vec![folder], ..Default::default() };
         let mut ledger = Ledger::default();
         f.run(&lib, &mut ledger, true);
-        codex_manifests(&lib, &f.accounts, &mut ledger);
+        codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         let dirs = Dirs { root: f.dirs.root.clone(), data: f.dirs.data.clone(), is_default: false };
         HELD.lock().unwrap_or_else(|e| e.into_inner()).push((dirs, lib, f.accounts.clone()));
         GoldenLibrary { folder: repo.to_string_lossy().into_owned(), f }

@@ -209,10 +209,19 @@ not redirect the write. A post-create identity check catches a moved
 parent before the window uses the returned success. The admitted
 same-user peer limit in R3 also applies to the guest UI role.
 
-The Library panel binds to This PC. Library editor replies are outside the
-guest UI reply table. Guest sessions use the local MCP tools to read or
-propose a change. The separate control link stages proposals for Review
-under B10, where the native window owns the decision.
+The Library editor and shared settings bind to This PC. The guest UI Call
+lane admits `library_folder_overview`, `library_set_folder`,
+`library_set_folder_skill`, and `library_widen_folder` for local Placement.
+`library_move_folder_rules` carries confirmed skill renames to a guest
+without changing its account rules.
+Only the selected target's captured attachment can receive its folder writes.
+The relay checks a bounded, typed overview or widen reply, including the
+shape of guest folder paths. A stale attachment cannot use a delayed reply
+or picker choice. Guest replies are displayed as text and guest paths
+stay on the guest. The desktop and guest command allowlists keep shared
+Library writes on This PC. Guest sessions use their local MCP tools to
+read or propose changes. The separate control link stages proposals for
+Review under B10, where the native window owns the decision.
 
 The Windows test build's opt-in background ProviderProbe exposes one
 operator sign-in prompt at a time in a private local directory. Only the
@@ -688,6 +697,10 @@ project paths are checked on that core's OS. The folder browser lists
 directories through a held Linux directory within the volume and refuses
 parent traversal, symlinks along the walk and filesystem crossings. Each
 call scans at most 16,385 entries and returns at most 128 names and 32 KiB.
+Folder placement takes an absolute path on the receiving core and writes
+the receiving core's settings under the Library pass lock. The selected
+project path is a scope and receives no files. The widening command
+checks the repository parent on that core outside the pass lock.
 This is not protection from competing writes by the volume owner, who can
 already change that core's files (R6).
 
@@ -1554,6 +1567,14 @@ policy, since guessing the outcome could change access on unrelated
 targets. Check the actual folder name and shared rules after a connection
 loss. A lost reply or failed second write raises a workspace notice
 that survives closing Accounts (B2, B5).
+
+A confirmed skill rename can ask an attached guest to move only its local
+Library folder skill rules. The guest validates the names, takes the Library lock, and
+changes only `library.folders`. This call cannot rename source files, open
+desktop paths, or change shared policy. An unattached guest or lost reply
+can leave local folder rules on the old name, which the window names in
+its result (B2, B5). A newly selected guest Placement directory must exist
+and resolve inside the guest's projects folder.
 
 A settings parent edited in place has no transaction shared with Luna.
 A valid partial save lasting through two reads 100 ms apart may be

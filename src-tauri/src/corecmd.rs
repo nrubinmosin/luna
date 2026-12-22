@@ -70,12 +70,15 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("arm_power_off", Lane::Call),
     ("disarm_power_off", Lane::Call),
     ("library_overview", Lane::Call),
+    ("library_folder_overview", Lane::Call),
+    ("library_move_folder_rules", Lane::Call),
     ("library_sync", Lane::Call),
     ("library_set_source", Lane::Call),
     ("library_set_instructions", Lane::Call),
     ("library_set_accounts", Lane::Call),
     ("library_set_audience", Lane::Call),
     ("library_set_folder", Lane::Call),
+    ("library_widen_folder", Lane::Call),
     ("library_set_folder_skill", Lane::Call),
     ("library_read", Lane::Call),
     ("library_write_checked", Lane::Call),
@@ -156,7 +159,6 @@ pub(crate) fn shared_account_command(cmd: &str) -> bool {
             | "library_set_audience"
             | "library_set_instructions"
             | "library_set_accounts"
-            | "library_set_folder_skill"
     )
 }
 
@@ -233,6 +235,12 @@ macro_rules! call {
     (res $args:expr, $f:path $(, $name:ident : $ty:ty)*) => {{
         let _a = call!(@args $args, $($name : $ty),*);
         Ok(serde_json::to_value($f($(_a.$name.arg()),*)?).map_err(|e| e.to_string())?)
+    }};
+    (library $args:expr, $f:path $(, $name:ident : $ty:ty)*) => {{
+        let _a = call!(@args $args, $($name : $ty),*);
+        let mut reply = $f($(_a.$name.arg()),*)?;
+        reply.discover_folders();
+        answer(reply)
     }};
     (wait ok $args:expr, $f:path $(, $name:ident : $ty:ty)*) => {{
         let _a = call!(@args $args, $($name : $ty),*);
@@ -337,25 +345,32 @@ pub fn dispatch_as(
         "set_keep_awake" => call!(res args, power::set_keep_awake, on: bool),
         "arm_power_off" => call!(res args, power::arm_power_off, action: String, quiet_s: u64, drain: Option<bool>),
         "disarm_power_off" => call!(ok args, power::disarm_power_off),
-        "library_overview" => call!(res args, lib::library_overview),
-        "library_sync" => call!(res args, lib::library_sync, confirmation: Option<String>),
+        "library_overview" => call!(library args, lib::library_overview),
+        "library_folder_overview" => call!(library args, lib::library_folder_overview),
+        "library_move_folder_rules" => {
+            call!(res args, lib::library_move_folder_rules, provider: Option<Provider>, from: String, to: String)
+        }
+        "library_sync" => call!(library args, lib::library_sync, confirmation: Option<String>),
         "library_set_source" => {
             #[derive(Deserialize)]
             struct A {
                 path: OrEmpty<AbsPath>,
             }
             let A { path } = parse(args)?;
-            answer(lib::library_set_source(path.into_string())?)
+            let mut reply = lib::library_set_source(path.into_string())?;
+            reply.discover_folders();
+            answer(reply)
         }
-        "library_set_instructions" => call!(res args, lib::library_set_instructions, name: Option<String>, accounts: Vec<String>),
-        "library_set_accounts" => call!(res args, lib::library_set_accounts, skill: String, accounts: Vec<String>),
-        "library_set_audience" => call!(res args, lib::library_set_audience, entry: lib::Entry, audience: Audience),
-        "library_set_folder" => call!(res args, lib::library_set_folder, path: AbsPath, listed: bool),
+        "library_set_instructions" => call!(library args, lib::library_set_instructions, name: Option<String>, accounts: Vec<String>),
+        "library_set_accounts" => call!(library args, lib::library_set_accounts, skill: String, accounts: Vec<String>),
+        "library_set_audience" => call!(library args, lib::library_set_audience, entry: lib::Entry, audience: Audience),
+        "library_set_folder" => call!(library args, lib::library_set_folder, path: AbsPath, listed: bool),
+        "library_widen_folder" => call!(library args, lib::library_widen_folder, path: AbsPath),
         "library_set_folder_skill" => {
-            call!(res args, lib::library_set_folder_skill, path: AbsPath, skill: String, accounts: Option<Vec<String>>)
+            call!(library args, lib::library_set_folder_skill, path: AbsPath, skill: String, accounts: Option<Vec<String>>)
         }
         "library_read" => call!(res args, lib::library_read, entry: lib::Entry),
-        "library_write_checked" => call!(res args, lib::library_write_checked,
+        "library_write_checked" => call!(library args, lib::library_write_checked,
             entry: lib::Entry,
             text: String,
             root: AbsPath,
@@ -364,13 +379,13 @@ pub fn dispatch_as(
             force: bool),
         "library_check_system" => call!(ok args, lib::library_check_system, name: String, text: String),
         "library_system_compare" => call!(res args, lib::library_system_compare, name: String),
-        "library_system_reset" => call!(res args, lib::library_system_reset, name: String),
-        "library_new_skill" => call!(res args, lib::library_new_skill, name: String),
-        "library_rename_skill" => call!(res args, lib::library_rename_skill, from: String, to: String),
-        "library_delete_skill" => call!(res args, lib::library_delete_skill, name: String),
-        "library_new_instructions" => call!(res args, lib::library_new_instructions, name: String),
-        "library_rename_instructions" => call!(res args, lib::library_rename_instructions, from: String, to: String),
-        "library_delete_instructions" => call!(res args, lib::library_delete_instructions, name: String),
+        "library_system_reset" => call!(library args, lib::library_system_reset, name: String),
+        "library_new_skill" => call!(library args, lib::library_new_skill, name: String),
+        "library_rename_skill" => call!(library args, lib::library_rename_skill, from: String, to: String),
+        "library_delete_skill" => call!(library args, lib::library_delete_skill, name: String),
+        "library_new_instructions" => call!(library args, lib::library_new_instructions, name: String),
+        "library_rename_instructions" => call!(library args, lib::library_rename_instructions, from: String, to: String),
+        "library_delete_instructions" => call!(library args, lib::library_delete_instructions, name: String),
         "get_accounts_root" => call!(res args, crate::settings::get_accounts_root),
         "set_accounts_root" => {
             #[derive(Deserialize)]
@@ -842,6 +857,15 @@ mod tests {
     }
 
     #[test]
+    fn folder_placement_overview_requires_a_guest_core() {
+        assert_eq!(dispatch("library_folder_overview", json!({})), Err("Environment folder placement requires a guest core.".into()));
+        assert_eq!(
+            dispatch("library_move_folder_rules", json!({"from":"review","to":"audit"})),
+            Err("Environment folder rules require a guest core.".into())
+        );
+    }
+
+    #[test]
     fn a_docker_approval_requires_the_window_role() {
         let answer = json!({
             "nonce":"nonce", "environment":"env", "session":"chat", "launch":"launch",
@@ -875,6 +899,7 @@ mod tests {
             ("delete_account_checked", json!({ "provider": "codex", "name": "a", "id": "id", "path": up })),
             ("library_set_source", json!({ "path": up })),
             ("library_set_folder", json!({ "path": up, "listed": true })),
+            ("library_widen_folder", json!({ "path": up })),
             ("library_set_folder_skill", json!({ "path": up, "skill": "x", "accounts": null })),
             ("library_write_checked", json!({ "entry": {"skill": "x"}, "text": "", "root": up, "rootId": "id", "force": false })),
         ] {

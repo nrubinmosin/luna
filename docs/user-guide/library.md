@@ -256,8 +256,47 @@ person do not apply. The note is a system text too.
 
 A folder you add (a repository, say) is for what belongs to one project but not
 to everyone who works on it. On **Placement**, open **Where** and choose
-**Add folder…** to select a folder with the desktop picker. A folder holding
-several repositories gives its skills to each.
+**Add folder…** to select a folder. Folder settings apply to skills only.
+Instructions follow the account and session role. Skill settings apply to
+everything inside, including repositories added later. Worktrees follow
+their original project's folder even when checked out elsewhere, and so do
+submodules and other repositories inside a worktree.
+When a listed folder inside sets a skill for itself, its setting decides
+there. Placement names those folders and previews repositories directly
+inside the selected folder. **Where** indents listed folders under their
+listed parents.
+
+With Docker environments, **Where** groups folders under **This PC** and
+each environment's name. **Add folder…** in an environment opens its own
+folder browser, with paths under its home displayed as `~`. Choose an
+existing folder under `~/projects` to edit its skill settings. Rules are
+ignored if the folder later resolves outside `~/projects`. Its accounts
+appear in **Scopes**, **Overview**, and **Session preview**. A stopped
+or connecting environment shows its state. An older build needs
+**Refresh** before you can edit its folder settings. If a folder read fails
+while connected, the group shows the reason and lets you retry.
+
+Choose **Everywhere** for shared reach. Skill files, instructions, and
+roles are edited on This PC and delivered to environments.
+If a skill rename cannot reach an environment, Luna names it in the result.
+Its folder settings can still use the old skill name. A This PC account
+rename names environments whose independent folder rules may need review.
+
+When a listed repository shares a parent with other repositories, choose
+**Use for all of <parent>** to move its skill settings to the parent in one
+step. If both folders set the same skill, each keeps its setting and
+Placement names the skills that stay on the repository. Luna removes the
+repository from the list once all of its settings have moved. Skills that
+move use the parent's plugin name when delivered from that folder. Luna
+keeps the child listed and its Codex plugin available until the moved
+skills and their manifest are ready. If preparation fails, Placement shows
+the layout error and you can retry the widen. A parent folder that does
+not answer in time is reported as one Luna could not check.
+
+If a listed folder does not answer when a session starts (a network drive
+that is away, say), Luna goes by its path alone: the skills it keeps out
+stay out, and the skills it gives are left out of that session. Luna's log
+names the folder.
 
 - **Skills per folder:** for each skill a folder can pick the accounts whose
   sessions there get it: every account, a CLI's, some by name, or none. The

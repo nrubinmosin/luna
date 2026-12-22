@@ -41,8 +41,8 @@ pub struct MenuItem {
     pub enabled: bool,
     /// Performs a destructive action.
     pub danger: bool,
-    /// Under a heading: set in.
-    pub indent: bool,
+    /// Levels under a heading or parent item.
+    indent: usize,
     pub on_click: OnClick,
     tip: Option<Vec<SharedString>>,
     informational: bool,
@@ -59,7 +59,7 @@ impl MenuItem {
             ticked: false,
             enabled: true,
             danger: false,
-            indent: false,
+            indent: 0,
             on_click,
             tip: None,
             informational: false,
@@ -94,7 +94,7 @@ impl MenuItem {
         self
     }
 
-    pub fn indent(mut self, indent: bool) -> Self {
+    fn indent(mut self, indent: usize) -> Self {
         self.indent = indent;
         self
     }
@@ -237,7 +237,7 @@ fn line(
             .font_weight(FontWeight::BOLD)
             .text_color(p.text_dim)
             .whitespace_nowrap()
-            .child(text)
+            .child(div().flex_1().min_w_0().truncate().child(text))
             .into_any_element(),
         Line::Item(item) => {
             let MenuItem { id, label, hint, focus, ticked, enabled, danger, indent, on_click, tip, informational, keyboard } = item;
@@ -260,7 +260,7 @@ fn line(
                 .items_center()
                 .gap(u(6.))
                 .relative()
-                .pl(u(if indent { 18. } else { 8. }))
+                .pl(u(8. + 10. * indent.min(6) as f32))
                 .pr(u(8.))
                 .h(row_height)
                 .rounded(u(4.))
@@ -332,12 +332,12 @@ impl Dropdown {
     }
 
     /// Constrain long choices to the menu width and show their text on hover.
-    pub(crate) fn render_tipped(self, p: &Palette, tips: bool, item_tips: &[Option<SharedString>]) -> Stateful<Div> {
+    pub(crate) fn render_tipped(self, p: &Palette, tips: bool, rows: &[(Option<SharedString>, usize)]) -> Stateful<Div> {
         let list_width = self.width.max(u(245.));
-        self.draw(p, Some((list_width, tips)), false, if tips { item_tips } else { &[] })
+        self.draw(p, Some((list_width, tips)), false, rows)
     }
 
-    fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>, tip_face: bool, item_tips: &[Option<SharedString>]) -> Stateful<Div> {
+    fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>, tip_face: bool, rows: &[(Option<SharedString>, usize)]) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
         let fg = if enabled { p.text } else { disabled_text(p) };
         let (hover, shadows) = (hovered(p), sunk(p));
@@ -375,7 +375,7 @@ impl Dropdown {
                 &format!("{id}-list"),
                 p,
                 fitted.map_or(width, |(list_width, _)| list_width),
-                grouped(&id, items, item_tips),
+                grouped(&id, items, rows, fitted.is_some_and(|(_, tips)| tips)),
                 fitted.map(|(_, tips)| tips),
                 None,
             )
@@ -395,7 +395,7 @@ impl Dropdown {
 
 /// The list's lines: each item, and a group's heading before its first.
 /// Items keep their numbers (`{id}-{i}`) whatever the headings between them.
-fn grouped(id: &str, items: Vec<DropItem>, item_tips: &[Option<SharedString>]) -> Vec<Line> {
+fn grouped(id: &str, items: Vec<DropItem>, rows: &[(Option<SharedString>, usize)], tips: bool) -> Vec<Line> {
     let mut out = Vec::with_capacity(items.len());
     let mut under: Option<SharedString> = None;
     for (i, item) in items.into_iter().enumerate() {
@@ -404,8 +404,9 @@ fn grouped(id: &str, items: Vec<DropItem>, item_tips: &[Option<SharedString>]) -
         }
         under.clone_from(&item.group);
         let DropItem { label, chosen, enabled, group, pick } = item;
-        let mut item = MenuItem::new(format!("{id}-{i}"), label, pick).ticked(chosen).enabled(enabled).indent(group.is_some());
-        if let Some(Some(tip)) = item_tips.get(i) {
+        let depth = rows.get(i).map_or(0, |(_, depth)| *depth) + usize::from(group.is_some());
+        let mut item = MenuItem::new(format!("{id}-{i}"), label, pick).ticked(chosen).enabled(enabled).indent(depth);
+        if let Some((Some(tip), _)) = rows.get(i).filter(|_| tips) {
             item = item.truncate(true, vec![tip.clone()]);
         }
         out.push(Line::Item(item));
