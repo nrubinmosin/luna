@@ -135,11 +135,10 @@ impl Io {
     /// A reply to the program's query (a size, a color, the device's
     /// attributes): sent with `reply`, so the core does not count it as a
     /// person typing (pty/control.rs `write_session`); while the session
-    /// runs, input or not.
-    pub fn reply(&self, relay: Option<u64>, data: &str) {
-        if self.relay() == relay {
-            self.write_as(data, true, None, None, false);
-        }
+    /// runs, input or not. The theme's report goes the same way. False when
+    /// it was not sent.
+    pub fn reply(&self, relay: Option<u64>, data: &str) -> bool {
+        self.relay() == relay && self.write_as(data, true, None, None, false)
     }
 
     fn write_as(&self, data: &str, reply: bool, generation: Option<u64>, trace: Option<(u64, bool)>, undo: bool) -> bool {

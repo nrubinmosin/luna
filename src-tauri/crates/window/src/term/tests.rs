@@ -2020,6 +2020,176 @@ fn color_queries_are_answered_from_the_theme(cx: &mut TestAppContext) {
     assert!(reply.contains("rgb:fbfb/f1f1/c7c7"), "the light ground: {reply:?}");
 }
 
+const DARK: &str = "\x1b[?997;1n";
+const LIGHT: &str = "\x1b[?997;2n";
+
+/// The theme's reports since the last take: each a write of its own on the
+/// reply lane, with nothing else among them.
+fn theme_reports(p: &mut Pane) -> Vec<String> {
+    let sent = p.take_all();
+    assert!(sent.iter().all(|w| w["reply"] == true && w["data"].as_str().unwrap().starts_with("\x1b[?997;")), "{sent:?}");
+    sent.iter().map(|w| w["data"].as_str().unwrap().to_owned()).collect()
+}
+
+/// `f` on the window's theme, as the theme button and the system move it.
+fn theme(p: &mut Pane, f: impl FnOnce(&mut crate::models::Shell, &mut gpui::Context<crate::models::Shell>)) {
+    let shell = p.view.read_with(p.cx, |v, _| v.models.shell.clone());
+    shell.update(p.cx, f);
+    p.cx.run_until_parked();
+}
+
+fn cycle(p: &mut Pane) {
+    theme(p, |s, cx| {
+        s.cycle(cx);
+    });
+}
+
+/// A program that asked (mode 2031) hears of each change of light and dark
+/// once, whoever made it, and of nothing else; one that did not ask, or
+/// asked no more, hears nothing.
+fn follows_the_theme(cx: &mut TestAppContext, provider: Provider) {
+    let mut p = open_with(cx, provider, LinkState::Up, demo::attached("", 1));
+    cycle(&mut p); // Light to dark.
+    assert!(theme_reports(&mut p).is_empty(), "never asked");
+    p.output(b"\x1b[?2031h");
+    assert!(theme_reports(&mut p).is_empty(), "nothing changed since: it asks for the colors itself");
+    cycle(&mut p); // To the system's, which is light.
+    assert_eq!(theme_reports(&mut p), [LIGHT]);
+    theme(&mut p, |s, cx| s.set_system_dark(true, cx));
+    assert_eq!(theme_reports(&mut p), [DARK]);
+    theme(&mut p, |s, cx| {
+        s.set_system_dark(true, cx);
+        s.set_active(false, cx);
+        s.set_active(true, cx);
+        cx.notify();
+    });
+    assert!(theme_reports(&mut p).is_empty(), "the same theme");
+    theme(&mut p, |s, cx| s.set_system_dark(false, cx));
+    assert_eq!(theme_reports(&mut p), [LIGHT]);
+    cycle(&mut p); // From the system's light to light.
+    assert!(theme_reports(&mut p).is_empty(), "another choice, the same colors");
+    // Off, as while an editor has the terminal, and by a full reset.
+    for off in ["\x1b[?2031l", "\x1b[?2031h\x1bc"] {
+        p.output(off.as_bytes());
+        cycle(&mut p);
+        theme(&mut p, |s, cx| s.set_system_dark(true, cx));
+        theme(&mut p, |s, cx| s.set_system_dark(false, cx));
+        assert!(theme_reports(&mut p).is_empty(), "{off:?}");
+    }
+}
+
+#[gpui::test]
+fn a_claude_chat_hears_of_each_theme_change_once_if_it_asked(cx: &mut TestAppContext) {
+    follows_the_theme(cx, Provider::Claude);
+}
+
+/// Codex 0.179.0 does not ask in Luna (docs/cli-compatibility.md); one that
+/// does is told the same way.
+#[gpui::test]
+fn a_codex_chat_hears_of_each_theme_change_once_if_it_asked(cx: &mut TestAppContext) {
+    follows_the_theme(cx, Provider::Codex);
+}
+
+/// A theme changed while no pane was attached is told as one attaches, by the
+/// modes the core kept; a session whose mode is off is told nothing.
+#[gpui::test]
+fn a_theme_changed_while_detached_is_told_once_at_the_attach(cx: &mut TestAppContext) {
+    let mut p = open_with(cx, Provider::Claude, LinkState::Up, demo::attached_at("OLD", 1, 3, "\x1b[?2031h"));
+    p.settle();
+    assert_eq!(theme_reports(&mut p), [LIGHT], "attached: what it was told before is not known");
+    p.core(LinkState::Starting);
+    cycle(&mut p);
+    cycle(&mut p);
+    theme(&mut p, |s, cx| s.set_system_dark(true, cx));
+    assert!(theme_reports(&mut p).is_empty(), "nobody to tell");
+    p.core(LinkState::Up);
+    p.settle();
+    assert_eq!(theme_reports(&mut p), [DARK]);
+    p.reattach(demo::attached_at("\x1b[?2031h", 1, 8, "\x1b[?2031l"));
+    cycle(&mut p);
+    assert_eq!(p.phase(), Phase::Live(1));
+    assert!(theme_reports(&mut p).is_empty(), "off as of the backlog's end");
+}
+
+/// A core too old to keep the mode: the backlog's own word on it, if it still
+/// has one.
+#[gpui::test]
+fn an_older_core_leaves_the_theme_mode_to_the_backlog(cx: &mut TestAppContext) {
+    for (backlog, told) in [("\x1b[?2031hOLD", vec![LIGHT]), ("OLD", vec![]), ("\x1b[?2031hOLD\x1b[?2031l", vec![])] {
+        let mut p = open_with(cx, Provider::Claude, LinkState::Starting, demo::attached(backlog, 7));
+        p.host.answer(cmd::SESSION_MODES, json!("\x1b[?2004h"));
+        p.core(LinkState::Up);
+        p.settle();
+        assert_eq!(p.phase(), Phase::Live(7));
+        assert_eq!(theme_reports(&mut p), told, "{backlog:?}");
+    }
+}
+
+/// The query (`CSI ? 996 n`) is answered with or without the mode, in its place
+/// among the other answers; a replayed one is not, and one that crosses the
+/// backlog's end is, once.
+#[gpui::test]
+fn the_theme_query_is_answered_live_and_never_from_a_backlog(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?996n\x1b[c\x1b[?9");
+    p.output(b"96n");
+    let replies = p.take_all();
+    assert!(replies.iter().all(|r| r["reply"] == true), "{replies:?}");
+    assert_eq!(replies.iter().map(|r| r["data"].as_str().unwrap()).collect::<Vec<_>>(), [LIGHT, "\x1b[?6c", LIGHT]);
+    cycle(&mut p);
+    p.output(b"\x1b[?996n");
+    assert_eq!(theme_reports(&mut p), [DARK]);
+
+    let backlog = "\x1b[?996nOLD\x1b[?99";
+    p.reattach(demo::attached_at(backlog, 1, backlog.len() as u64, ""));
+    assert!(theme_reports(&mut p).is_empty(), "answered when it was new");
+    assert!(p.host.output_at("s1", b"6n", Some(backlog.len() as u64)));
+    p.settle();
+    assert_eq!(theme_reports(&mut p), [DARK]);
+}
+
+/// The next program in the same pane has asked for nothing yet.
+#[gpui::test]
+fn a_program_started_after_an_exit_hears_nothing_the_one_before_asked_for(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?2031h");
+    p.tell(event::PTY_EXIT, json!({ "id": "s1", "code": 0, "generation": 1 }));
+    assert_eq!(p.phase(), Phase::Ended);
+    p.reattach(demo::attached("", 2));
+    assert_eq!(p.phase(), Phase::Live(2));
+    cycle(&mut p);
+    assert!(theme_reports(&mut p).is_empty());
+    p.output(b"\x1b[?2031h");
+    cycle(&mut p);
+    assert_eq!(theme_reports(&mut p), [LIGHT]);
+}
+
+/// Inside a synchronized update the theme's query and mode are taken as they
+/// are read; the other queries wait until it is drawn.
+#[gpui::test]
+fn the_theme_query_and_mode_count_inside_a_synchronized_update(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?2026h\x1b[c\x1b[?996n\x1b[?2031h\x1b[?2026l");
+    let replies: Vec<Value> = p.take_all().into_iter().map(|w| w["data"].clone()).collect();
+    assert_eq!(replies, [LIGHT, "\x1b[?6c"]);
+    cycle(&mut p);
+    assert_eq!(theme_reports(&mut p), [DARK]);
+}
+
+/// A report the host refused goes with the window's next change of any kind.
+#[gpui::test]
+fn a_refused_theme_report_goes_again(cx: &mut TestAppContext) {
+    let mut p = open(cx);
+    p.output(b"\x1b[?2031h");
+    p.host.refuse(cmd::WRITE_SESSION, 1);
+    cycle(&mut p);
+    assert!(theme_reports(&mut p).is_empty());
+    theme(&mut p, |s, cx| s.set_active(false, cx));
+    assert_eq!(theme_reports(&mut p), [DARK]);
+    theme(&mut p, |s, cx| s.set_active(true, cx));
+    assert!(theme_reports(&mut p).is_empty());
+}
+
 /// Replies to the program's queries go as replies, which the core does not
 /// count as a person typing; keys do not.
 #[gpui::test]

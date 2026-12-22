@@ -87,7 +87,8 @@ const REPLY_MAX: usize = 64;
 /// (`CSI ? m ; s $ y`), the keyboard protocol's flags (`CSI ? f u`), the text
 /// area's size (`CSI 4|8 ; h ; w t`), a color (`OSC 4|10..19 ; ... rgb:...`
 /// ended by BEL or ST), and the focus coming and going (`CSI I`, `CSI O`);
-/// and a DCS status answer (`DCS 0|1 $|+ r ... ST`). Keys never take these
+/// and a DCS status answer (`DCS 0|1 $|+ r ... ST`); and the pane's own report
+/// of a dark or light theme (`CSI ? 997 ; 1|2 n`). Keys never take these
 /// shapes but for an F3 with modifiers, which shares the cursor's; a paste
 /// is framed, or has no ESC.
 pub(super) fn terminal_reply(data: &str) -> bool {
@@ -3266,7 +3267,7 @@ pub(super) mod tests {
             let s = &sessions[id];
             (s.typed_ms.load(Ordering::Relaxed), s.draft.load(Ordering::Relaxed))
         };
-        for data in ["\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "\x1b[8;30;100t", "\x1b[?62;22c"] {
+        for data in ["\x1b]11;rgb:ffff/ffff/ffff\x1b\\", "\x1b[8;30;100t", "\x1b[?62;22c", "\x1b[?997;1n"] {
             let sent = crate::corecmd::dispatch("write_session", serde_json::json!({ "id": id, "data": data, "reply": true }));
             assert!(sent.is_ok(), "{data:?}: {sent:?}");
             assert_eq!(counts(), (0, 0), "{data:?}");
@@ -3292,6 +3293,8 @@ pub(super) mod tests {
             "\x1b[?6c",
             "\x1b[>0;2600;1c",
             "\x1b[0n",
+            "\x1b[?997;1n",
+            "\x1b[?997;2n",
             "\x1b[12;40R",
             "\x1b[?2004;1$y",
             "\x1b[4;2$y",

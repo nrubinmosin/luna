@@ -328,6 +328,10 @@ pub struct TermPane {
     /// The parser's number for the last hold (`Parser::hold`), which a gap
     /// it tells of carries.
     round: u64,
+    /// Whether the theme was dark when the program last heard of it from this
+    /// pane, or could ask; None when a report could not be sent
+    /// (`follow_theme`).
+    theme_told: Option<bool>,
     marked: Option<Marked>,
     /// Input held behind a paste still reading the clipboard, in order.
     queue: VecDeque<Queued>,
@@ -400,7 +404,10 @@ impl TermPane {
         }
         let focus = cx.focus_handle();
         let subscriptions = vec![
-            cx.observe(&models.shell, |_, _, cx| cx.notify()),
+            cx.observe(&models.shell, |this, _, cx| {
+                this.follow_theme(false, cx);
+                cx.notify();
+            }),
             cx.observe(&models.core, |this, _, cx| this.on_core(cx)),
             cx.observe(&models.status, |this, _, cx| this.on_cli(cx)),
             cx.subscribe(&models.core, |this, _, _: &crate::models::NewEpoch, cx| this.on_core(cx)),
@@ -446,6 +453,7 @@ impl TermPane {
             exit_code: None,
             attaching: None,
             round: 0,
+            theme_told: None,
             marked: None,
             queue: VecDeque::new(),
             queue_full: false,
@@ -747,6 +755,8 @@ impl TermPane {
             }
             self.io.set_live(true);
             self.io.set_typing(true);
+            // Its queries are answered from here on, with this theme.
+            self.theme_told = Some(self.models.shell.read(cx).dark());
             self.drain_input(cx);
             cx.notify();
             return;
@@ -1064,8 +1074,31 @@ impl TermPane {
         self.attaching = None;
         self.io.set_typing(true);
         self.drain_input(cx);
+        self.follow_theme(true, cx);
         self.nudge_repaint(end, cx);
         cx.notify();
+    }
+
+    /// Tells the program that the theme changed, if it asked to be told (mode
+    /// 2031): once a change, and once as the pane has `attached` to a running
+    /// session, since nobody could tell it of a change while no pane was
+    /// there. Claude Code takes a report as a reason to ask for the colors
+    /// again, and draws nothing when they are the same. With the mode off
+    /// nothing goes: while an editor has the terminal, the report would be
+    /// typed into it. A change made then is not made up for: Claude Code turns
+    /// the mode on again after it, but asks for no colors.
+    ///
+    /// Each pane on a session reports for itself, and each answers the
+    /// program's queries with its own colors. With two windows in different
+    /// themes, which of them the program goes by is not defined.
+    fn follow_theme(&mut self, attached: bool, cx: &App) {
+        let dark = self.models.shell.read(cx).dark();
+        // An attach under way reports at its end, by the modes it brings.
+        if !matches!(self.phase, Phase::Live(_)) || self.attaching.is_some() || (!attached && self.theme_told == Some(dark)) {
+            return;
+        }
+        let told = !self.parser.reports_theme() || self.io.reply(self.io.relay(), theme_report(dark));
+        self.theme_told = told.then_some(dark);
     }
 
     /// Makes the CLI paint its screen again: it paints on input or on a
@@ -1176,7 +1209,9 @@ impl TermPane {
                 UiMsg::Reply(event, cost, relay) => {
                     self.parser.took_reply(cost);
                     match event {
-                        Event::PtyWrite(text) => self.io.reply(relay, &text),
+                        Event::PtyWrite(text) => {
+                            self.io.reply(relay, &text);
+                        }
                         Event::TextAreaSizeRequest(reply) => {
                             let g = self.geom.get();
                             let s = g.pty_size();
@@ -1194,6 +1229,10 @@ impl TermPane {
                         }
                         _ => {}
                     }
+                }
+                UiMsg::ThemeQuery(cost, relay) => {
+                    self.parser.took_reply(cost);
+                    self.io.reply(relay, theme_report(self.models.shell.read(cx).dark()));
                 }
             }
         }
@@ -2021,6 +2060,11 @@ async fn retry_sizes(this: gpui::WeakEntity<TermPane>, mut rx: UnboundedReceiver
             break;
         }
     }
+}
+
+/// Dark or light, as a terminal reports it (`CSI ? 997 ; 1 n`, `; 2 n`).
+fn theme_report(dark: bool) -> &'static str {
+    if dark { "\x1b[?997;1n" } else { "\x1b[?997;2n" }
 }
 
 fn button_index(b: MouseButton) -> Option<(usize, mouse::Button)> {

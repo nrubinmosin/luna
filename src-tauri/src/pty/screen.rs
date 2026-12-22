@@ -846,7 +846,8 @@ pub(super) fn cursor_at(bytes: &[u8], rows: u16, cols: u16) -> (u16, u16) {
 
 /// The DEC private modes worth carrying over to a pane that attaches late:
 /// cursor visibility, cursor-key mode, mouse reporting and its encodings
-/// (UTF-8, 1005, and SGR, 1006), focus reporting and bracketed paste. A CLI
+/// (UTF-8, 1005, and SGR, 1006), focus reporting, bracketed paste and reports
+/// of the theme (2031), by which the pane knows to send one. A CLI
 /// can switch these once at start, long gone from the capped scrollback
 /// when a pane reattaches and restores them on a clean terminal.
 /// Without them the pane drew
@@ -855,7 +856,7 @@ pub(super) fn cursor_at(bytes: &[u8], rows: u16, cols: u16) -> (u16, u16) {
 /// repaint. The alternate screen (1049) travels separately at both ends
 /// of the backlog. Never restore synchronized output
 /// (2026), which would freeze the pane if it were replayed mid-frame.
-const KEPT_MODES: &[u16] = &[1, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004];
+const KEPT_MODES: &[u16] = &[1, 25, 1000, 1002, 1003, 1004, 1005, 1006, 2004, 2031];
 
 /// The longest window title kept (`Modes::title`): a thread id is 36.
 const TITLE_MAX: usize = 256;
@@ -1461,6 +1462,25 @@ mod tests {
         m.feed(b"text\x1b[?1000l\x1b[31m\x1b[?");
         m.feed(b"1004h");
         assert_eq!(m.replay(), "\x1b[?25l\x1b[?1000l\x1b[?1004h\x1b[?1006h\x1b[?2004h");
+    }
+
+    /// Claude Code turns 2031 on once at start, and off while an editor has
+    /// the terminal and as it exits.
+    #[test]
+    fn a_wish_for_theme_reports_outlives_the_output_that_made_it() {
+        let (mut sb, mut sent) = (Scrollback::with_capacity(64), Sent::default());
+        let mut write = |sb: &mut Scrollback, bytes: &[u8]| {
+            sb.bytes.extend(bytes);
+            sb.written += bytes.len() as u64;
+            sent.took(bytes, bytes.len());
+            sent.modes()
+        };
+        write(&mut sb, b"\x1b[?2004h\x1b[?2031h\x1b[?1004h");
+        sb.trim(sb.bytes.len());
+        assert_eq!(write(&mut sb, b"later"), "\x1b[?1004h\x1b[?2004h\x1b[?2031h");
+        assert_eq!(sb.all(), b"later");
+        assert_eq!(write(&mut sb, b"\x1b[?2031l"), "\x1b[?1004h\x1b[?2004h\x1b[?2031l");
+        assert_eq!(write(&mut sb, b"\x1bc"), "");
     }
 
     #[test]

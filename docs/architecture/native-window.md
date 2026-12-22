@@ -1552,6 +1552,24 @@ already runs reattaches to it. The pane goes through
   the core does not count it as a person typing (pty/control.rs
   `write_session`, which takes it so only for one terminal answer whole).
   The cursor position query never reaches the pane: the core answers it.
+  Light or dark is told by the convention of
+  [mode 2031](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/),
+  which alacritty does not know, so the parser finds it in the output itself
+  (`ThemeScan`). `CSI ? 996 n` is answered with `CSI ? 997 ; 1 n` (dark) or
+  `; 2 n` (light), in its place among the other answers; inside a
+  synchronized update (2026) at once, ahead of the others, which wait there
+  until it is drawn. A program that
+  turned mode 2031 on is sent the same, unasked, when the window's theme
+  turns from one to the other, by the system or the theme button
+  (`TermPane::follow_theme`). A change made while no pane was attached is
+  not known to anyone, so a pane that attaches sends one report once the
+  modes are in. The core keeps the mode for that (`pty/screen.rs`
+  `KEPT_MODES`); with an older core the backlog's own word on it counts, if
+  it still holds one. With the mode off nothing is sent: it would be typed
+  into whatever reads the keys, such as an editor the CLI has opened. A
+  change made then is not reported later. A new start, and output the pane
+  had to drop (it may have turned the mode off), count as off until the
+  program asks again, whatever is still queued from before (`ThemeMode`).
 - `Ended`: `pty://exit` with its own spawn's number (one heard before the
   start answered is kept for it), said in the pane as `[session exited]`.
   `pty://input-refused` is said in the pane as the page says it. The models
@@ -2655,8 +2673,8 @@ fullscreen sessions, viewport cuts across wide characters, a change in
 pane dimensions during replay and restored modes, output missed after the
 backlog, a reattach past its bound, failed, or answered late, a core replaced
 between two states and the core's start-over, the exit and refused input,
-the wait for the core, focus reports, color queries and the reply lane,
-output past the bound, a synchronized update left open or too long, and an
+the wait for the core, focus reports, color queries, theme reports and the
+reply lane, output past the bound, a synchronized update left open or too long, and an
 idle pane drawing nothing. A test waits
 for the parse before it lets the window's thread run, and tells gpui's test
 scheduler to expect the parser's thread (`allow_parking`). The encoders, box
