@@ -491,8 +491,8 @@ function Invoke-Switch {
             $beforeRefresh = Checkpoint
             if ($Case -ceq 'EndToEnd') {
                 $id = $after
-                $attachmentDirectory = "$root/.luna/attachments/$($acceptanceChats[0].id)"
-                $attachmentHashes = Guest @('/bin/sh', '-ec', 'sha256sum "$1"/*/1-* | sort', 'sh', $attachmentDirectory)
+                $attachmentDirectory = "$root/pasted"
+                $attachmentHashes = Guest @('/bin/sh', '-ec', 'sha256sum "$1"/*/* | sort', 'sh', $attachmentDirectory)
                 $trusted = (Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json).codexTrustedRoots
                 if ($trusted -cnotcontains "$root/projects" -or ($attachmentHashes -split "`n").Count -ne 2) {
                     throw 'Missing trusted projects folder or saved attachments before Refresh'
@@ -517,7 +517,7 @@ function Invoke-Switch {
             if ($Case -ceq 'EndToEnd') {
                 $id = $after
                 $trustedAfter = (Guest @('/usr/bin/cat', "$root/.luna/settings.json") | ConvertFrom-Json).codexTrustedRoots
-                $hashesAfter = Guest @('/bin/sh', '-ec', 'sha256sum "$1"/*/1-* | sort', 'sh', $attachmentDirectory)
+                $hashesAfter = Guest @('/bin/sh', '-ec', 'sha256sum "$1"/*/* | sort', 'sh', $attachmentDirectory)
                 if (($trusted -join "`n") -cne ($trustedAfter -join "`n") -or $hashesAfter -cne $attachmentHashes) {
                     throw 'Refresh changed the trusted folders or attachment contents'
                 }
