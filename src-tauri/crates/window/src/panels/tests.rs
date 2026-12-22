@@ -4,6 +4,7 @@
 
 mod accounts_targets;
 mod library_environment;
+mod library_runs_on;
 
 use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
@@ -221,7 +222,7 @@ fn placement_account_file_radio_activates_from_the_keyboard(cx: &mut TestAppCont
     press(&mut f, "lib-instructions-choice-0");
     f.cx.simulate_keystrokes("tab tab"); // Edit for this file, then the next choice.
     press_enter(&mut f);
-    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS), vec![json!({ "name": "terse", "accounts": ["claude/work", "all"] })]);
+    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": "terse", "scope": "all", "chosen": true })]);
 }
 
 #[cfg(debug_assertions)]
@@ -230,8 +231,8 @@ fn library_placement_links_activate_from_the_keyboard(cx: &mut TestAppContext) {
     let mut f = open(cx);
     f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
     let lib = f.library();
-    press(&mut f, "lib-preview-where");
-    press(&mut f, "lib-preview-where");
+    press(&mut f, "lib-preview-account");
+    press(&mut f, "lib-preview-account");
     f.cx.simulate_keystrokes("tab");
     press_enter(&mut f); // Show scope for the preview's account instructions.
     assert!(f.cx.debug_bounds("lib-instructions-inherit").is_some());
@@ -301,9 +302,12 @@ fn placement_preserves_a_broad_account_file_when_an_account_chooses_none(cx: &mu
     f.library();
     press(&mut f, "lib-scope-claude/work");
     press(&mut f, "lib-instructions-choice-2");
-    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS), vec![json!({ "name": null, "accounts": ["claude/work"] })]);
+    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": null, "scope": "claude/work", "chosen": true })]);
     press(&mut f, "lib-instructions-inherit");
-    assert_eq!(f.calls(cmd::LIBRARY_SET_INSTRUCTIONS).last(), Some(&json!({ "name": "terse", "accounts": [] })));
+    assert_eq!(
+        f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS).last(),
+        Some(&json!({ "name": "terse", "scope": "claude/work", "chosen": false }))
+    );
 }
 
 #[cfg(debug_assertions)]

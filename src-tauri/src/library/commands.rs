@@ -194,15 +194,23 @@ pub fn library_set_source(path: String) -> Result<Overview, String> {
     overview_confirming(true, Some(Confirmation::SourceChanged(&source)))
 }
 
-/// The accounts instructions go into (`name` None: the accounts that get
-/// none), each entry taken from whichever other instructions had it; empty =
-/// none.
-pub fn library_set_instructions(name: Option<String>, accounts: Vec<String>) -> Result<Overview, String> {
-    if let Some(n) = &name {
+/// Makes instructions, or none, one scope's choice for its accounts' own
+/// file, or gives the choice up. The command names the scope, never a whole
+/// reach: every other scope stays as it is.
+pub fn library_choose_instructions(choice: InstructionsChoice) -> Result<Overview, String> {
+    if let Some(n) = &choice.name {
         check_name(n)?;
     }
     let _guard = lock()?;
-    crate::settings::update_checked(|s| set_instruction_reach(&mut s.library, name.as_deref(), accounts))?;
+    crate::settings::update_checked(|s| choose_instructions(&mut s.library, &choice))?;
+    overview_locked(true)
+}
+
+/// The accounts whose sessions get instructions for some roles; empty = none.
+pub fn library_set_instructions(name: String, accounts: Vec<String>) -> Result<Overview, String> {
+    check_name(&name)?;
+    let _guard = lock()?;
+    crate::settings::update_checked(|s| set_role_reach(&mut s.library, &name, accounts))?;
     overview_locked(true)
 }
 
@@ -822,7 +830,13 @@ pub fn library_new_skill(name: String) -> Result<Overview, String> {
     let text = format!(
         "---\nname: {name}\ndescription: What this skill does and when to use it. The model reads only this line until it decides to.\n---\n\n# {name}\n\nThe steps, rules and examples to follow.\n"
     );
-    write_entry_from_disk(&dirs, &Entry::Skill(name), &text, false)?;
+    write_entry_from_disk(&dirs, &Entry::Skill(name.clone()), &text, false)?;
+    // A place left by a skill of the name deleted by hand is not the new one's.
+    if crate::settings::get().library.runs_on.skills.contains_key(&name) {
+        crate::settings::update(|s| {
+            s.library.runs_on.skills.remove(&name);
+        })?;
+    }
     overview_locked(false)
 }
 
@@ -833,19 +847,24 @@ pub fn library_delete_skill(name: String) -> Result<Overview, String> {
     let _guard = lock()?;
     let dirs = Dirs::current();
     delete_skill_folder(&dirs, &name)?;
-    crate::settings::update(|s| {
-        s.library.skills.remove(&name);
-        s.library.audience.skills.remove(&name);
-        for f in &mut s.library.folders {
-            f.skills.remove(&name);
-        }
-    })?;
+    crate::settings::update(|s| forget_skill(&mut s.library, &name))?;
     crate::log::info("library", &format!("skill {name} taken out of the library"));
     overview_locked(true)
 }
 
-/// Skill `from` renamed `to` in the settings: its reach, audience, and
-/// what each folder says of it.
+/// What the settings keep of skill `name` gone: its reach, its audience,
+/// where it runs and what each folder says of it.
+pub(super) fn forget_skill(lib: &mut LibrarySettings, name: &str) {
+    lib.skills.remove(name);
+    lib.audience.skills.remove(name);
+    lib.runs_on.skills.remove(name);
+    for f in &mut lib.folders {
+        f.skills.remove(name);
+    }
+}
+
+/// Skill `from` renamed `to` in the settings: its reach, audience, where it
+/// runs, and what each folder says of it.
 fn rename_skill(lib: &mut LibrarySettings, from: &str, to: &str) {
     if let Some(reach) = lib.skills.remove(from) {
         lib.skills.insert(to.to_string(), reach);
@@ -853,6 +872,7 @@ fn rename_skill(lib: &mut LibrarySettings, from: &str, to: &str) {
     if let Some(audience) = lib.audience.skills.remove(from) {
         lib.audience.skills.insert(to.to_string(), audience);
     }
+    move_place(&mut lib.runs_on.skills, from, to);
     rename_folder_skill(lib, from, to);
 }
 
@@ -1034,23 +1054,25 @@ pub fn library_new_instructions(name: String) -> Result<Overview, String> {
     overview_locked(false)
 }
 
-/// What the settings keep of instructions `name` gone: its reach and its
-/// audience; one made anew under the name inherits neither.
-fn forget_instructions(lib: &mut LibrarySettings, name: &str) {
+/// What the settings keep of instructions `name` gone: its reach, its
+/// audience and where it runs; one made anew under the name inherits none.
+pub(super) fn forget_instructions(lib: &mut LibrarySettings, name: &str) {
     lib.instructions.remove(name);
     lib.audience.instructions.remove(name);
+    lib.runs_on.instructions.remove(name);
 }
 
-/// Instructions `from` renamed `to` in the settings: their reach and
-/// audience move with them, or the next pass would take for every session's
-/// what is given per session.
-fn rename_instructions(lib: &mut LibrarySettings, from: &str, to: &str) {
+/// Instructions `from` renamed `to` in the settings: their reach, audience
+/// and place move with them, or the next pass would take for every session's
+/// what is given per session, or for every place's what runs in one.
+pub(super) fn rename_instructions(lib: &mut LibrarySettings, from: &str, to: &str) {
     if let Some(reach) = lib.instructions.remove(from) {
         lib.instructions.insert(to.to_string(), reach);
     }
     if let Some(audience) = lib.audience.instructions.remove(from) {
         lib.audience.instructions.insert(to.to_string(), audience);
     }
+    move_place(&mut lib.runs_on.instructions, from, to);
 }
 
 /// Renames instructions, their reach with them. Their copies stay as they

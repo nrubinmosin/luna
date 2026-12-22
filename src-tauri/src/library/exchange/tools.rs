@@ -1,6 +1,7 @@
 //! MCP access is always to the calling core's Library. No request names
 //! a source path, an environment, a submitting session, or a decision.
 use super::*;
+use crate::settings::RunsOn;
 use serde_json::{json, Value};
 
 const TEXT_BYTES: usize = 60_000;
@@ -67,6 +68,15 @@ fn list_at(dirs: &Dirs) -> Result<Value> {
                 "key":shown_key, "kind":kind, "name":shown_name,
                 "roles":roles, "version":current.hashes.get(key), "pending":pending.contains(key)
             });
+            let runs_on = match kind {
+                "skill" => settings.runs_on.skill_on(name),
+                "instructions" => settings.runs_on.instructions_on(name),
+                _ if name == system::ENVIRONMENT => RunsOn::Environments,
+                _ => RunsOn::Both,
+            };
+            if runs_on != RunsOn::Both {
+                row["runsOn"] = json!(runs_on);
+            }
             if let Some(reason) = excluded.get(key) {
                 row["excluded"] = json!(reason);
             }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::library::testkit::Fixture;
+use crate::settings::LibrarySettings;
 use std::fs;
 
 fn fixture(tag: &str) -> Fixture {
@@ -1304,7 +1305,7 @@ fn accept_all_refuses_a_plan_that_changed_and_writes_nothing() {
     let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
     assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids()[..1], &layout).unwrap_err().to_string(), batch::STALE);
     // A reach changed while the confirmation is open.
-    let reached = crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&["a"]), ..Default::default() };
+    let reached = LibrarySettings { skills: crate::library::testkit::skills(&["a"]), ..Default::default() };
     let other_layout = batch::test_layout(&reached, &pc.accounts);
     assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &other_layout).unwrap_err().to_string(), batch::STALE);
     assert_eq!(fs::read_to_string(pc.dirs.skills().join("a/SKILL.md")).unwrap(), original);
@@ -1375,7 +1376,7 @@ fn accept_all_holds_what_would_stop_layout_as_a_pass_sees_it() {
     let pc = fixture("batch-last");
     pc.skill("only", "original");
     pc.instructions("one", "kept");
-    let lib = crate::settings::LibrarySettings {
+    let lib = LibrarySettings {
         skills: crate::library::testkit::skills(&["only"]),
         instructions: BTreeMap::from([("one".to_string(), crate::library::testkit::all())]),
         ..Default::default()
@@ -1424,7 +1425,7 @@ fn accept_all_checks_the_limits_on_what_it_writes_after_its_holds() {
     // Proposed while it fits; then instructions take the room.
     propose_as(&mut q, &v, &pc, "s2", json!({"key":"skills/new","action":"write","files":[{"path":"SKILL.md","text":big(900_000)}]}));
     pc.instructions("one", &big(1_000_000));
-    let lib = crate::settings::LibrarySettings {
+    let lib = LibrarySettings {
         skills: crate::library::testkit::skills(&["a", "b"]),
         instructions: BTreeMap::from([("one".to_string(), crate::library::testkit::all())]),
         ..Default::default()
@@ -1655,7 +1656,7 @@ fn accept_all_keeps_its_report_when_the_inbox_or_layout_fails_after_it() {
 fn layout_waits_for_a_write_that_was_cut_short_and_keeps_its_copies() {
     let (pc, v, mut q) = two_edits("batch-layout-waits");
     q.commit(&v).unwrap();
-    let lib = crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&["a", "b"]), ..Default::default() };
+    let lib = LibrarySettings { skills: crate::library::testkit::skills(&["a", "b"]), ..Default::default() };
     let run = |act| crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), act, None).unwrap();
     assert!(run(true).source_problem.is_none());
     let layout = no_layout();
@@ -1706,13 +1707,13 @@ fn a_waiting_layout_names_the_kinds_of_copies_it_would_remove() {
 
 /// `key` replaced by a write cut short with its previous version set aside,
 /// laid out before that.
-fn cut_short(pc: &Fixture, key: &str, value: &Content) -> (Vault, crate::settings::LibrarySettings) {
+fn cut_short(pc: &Fixture, key: &str, value: &Content) -> (Vault, LibrarySettings) {
     let name = item(key).unwrap().1;
     let lib = if key.starts_with("skills/") {
-        crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&[name]), ..Default::default() }
+        LibrarySettings { skills: crate::library::testkit::skills(&[name]), ..Default::default() }
     } else {
         let name = name.strip_suffix(".md").unwrap().to_owned();
-        crate::settings::LibrarySettings { instructions: BTreeMap::from([(name, crate::library::testkit::all())]), ..Default::default() }
+        LibrarySettings { instructions: BTreeMap::from([(name, crate::library::testkit::all())]), ..Default::default() }
     };
     assert!(pass(pc, &lib).source_problem.is_none());
     let (root, current) = source(&pc.dirs).unwrap();
@@ -1723,7 +1724,7 @@ fn cut_short(pc: &Fixture, key: &str, value: &Content) -> (Vault, crate::setting
     (v, lib)
 }
 
-fn pass(pc: &Fixture, lib: &crate::settings::LibrarySettings) -> crate::library::Overview {
+fn pass(pc: &Fixture, lib: &LibrarySettings) -> crate::library::Overview {
     before_layout(&pc.dirs);
     crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), true, None).unwrap()
 }
@@ -1816,7 +1817,7 @@ fn a_new_item_that_fails_to_write_pauses_nothing_and_is_not_written_later() {
     assert_eq!(q.decide(&pc.dirs, &v, &id, &view, true).unwrap_err().to_string(), "Injected publish failure");
     FAIL_PUBLISH.set(None);
     assert!(intent(&v).is_none() && q.pending.contains_key(&id));
-    let lib = crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&["demo"]), ..Default::default() };
+    let lib = LibrarySettings { skills: crate::library::testkit::skills(&["demo"]), ..Default::default() };
     let o = pass(&pc, &lib);
     assert!(o.source_problem.is_none() && !o.written.is_empty());
     assert_eq!(skill_names(&pc), ["demo"]);
@@ -2001,4 +2002,209 @@ fn accept_all_holds_every_edit_while_the_library_is_over_its_limits() {
     assert!(plan.accepted().is_empty());
     let why = "Accepting this with the others goes over the Library limits. Review it separately.";
     assert_eq!(plan.held().iter().map(|(_, reason)| *reason).collect::<Vec<_>>(), [why, why]);
+}
+
+fn run_on(skills: &[(&str, RunsOn)], instructions: &[(&str, RunsOn)]) {
+    let map = |names: &[(&str, RunsOn)]| names.iter().map(|(n, on)| ((*n).to_owned(), *on)).collect();
+    let runs_on = RunPlaces { skills: map(skills), instructions: map(instructions) };
+    crate::library::set_saved(LibrarySettings { runs_on, ..Default::default() });
+}
+
+/// The inventory as `outbound` and the startup seed send it.
+fn sent(pc: &Fixture) -> Manifest {
+    snapshot(pc).for_environments(&places_now().unwrap())
+}
+
+#[test]
+fn an_item_for_this_pc_alone_is_never_sent_and_its_absence_is_no_deletion() {
+    let (pc, guest) = (fixture("place-pc"), fixture("place-guest"));
+    pc.instructions("one", "shared");
+    pc.instructions("private", "for the PC");
+    pc.skill("deploy", "v1");
+    assert!(deliver(&guest, sent(&pc), vec![]).is_none());
+    assert!(guest.dirs.instructions_file("private").is_file() && guest.dirs.skills().join("deploy/SKILL.md").is_file());
+
+    run_on(&[("deploy", RunsOn::ThisPc)], &[("private", RunsOn::ThisPc), ("one", RunsOn::Environments)]);
+    let manifest = sent(&pc);
+    let wire = serde_json::to_string(&manifest).unwrap();
+    assert!(!wire.contains("private") && !wire.contains("deploy"), "neither the files nor the names");
+    assert_eq!(manifest.hashes.keys().collect::<Vec<_>>(), ["instructions/one.md"]);
+    // The environment takes its copies out, and has nothing to send back.
+    assert!(deliver(&guest, manifest.clone(), vec![]).is_none());
+    assert!(!guest.dirs.instructions_file("private").exists() && !guest.dirs.skills().join("deploy").exists());
+    assert!(deliver(&guest, manifest, vec![]).is_none());
+    assert_eq!(snapshot(&pc).hashes.len(), 3, "This PC keeps them all");
+    run_on(&[], &[]);
+    deliver(&guest, sent(&pc), vec![]);
+    assert_eq!(fs::read_to_string(guest.dirs.instructions_file("private")).unwrap(), "for the PC", "back once it runs there");
+}
+
+/// One left out for its size or a link has its environments' copies kept; one
+/// that runs only here has them go.
+#[test]
+fn a_skipped_item_for_this_pc_alone_is_not_named_either() {
+    let mut manifest = Manifest::empty();
+    manifest.skipped.extend(["skills/deploy".to_owned(), "skills/Deploy".into(), "skills/other".into()]);
+    let places = RunPlaces { skills: BTreeMap::from([("deploy".into(), RunsOn::ThisPc)]), ..Default::default() };
+    assert_eq!(manifest.for_environments(&places).skipped, BTreeSet::from(["skills/other".to_owned()]));
+}
+
+#[test]
+fn an_edit_made_before_the_place_changed_still_waits_for_review() {
+    let (pc, guest) = (fixture("place-dirty-pc"), fixture("place-dirty-guest"));
+    pc.instructions("one", "original");
+    deliver(&guest, sent(&pc), vec![]);
+    guest.instructions("one", "edited there");
+    let edit = guest_save(&guest);
+    run_on(&[], &[("one", RunsOn::ThisPc)]);
+    deliver(&guest, sent(&pc), vec![]);
+    assert_eq!(read(&guest), "edited there", "kept until it is decided");
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let id = stage(&mut queue, &vault, edit);
+    let row = &rows(&queue, &vault, &pc)[0];
+    assert!(row["refused"].is_null() && row["conflict"] == false);
+    // Never along with others, where nothing would say where it runs now.
+    let plan = batch::plan_with(&pc.dirs, &queue, &vault, &no_layout());
+    assert!(plan.accepted().is_empty() && plan.held()[0].1.contains("now runs only on This PC"), "{:?}", plan.held());
+    assert!(queue.decide(&pc.dirs, &vault, &id, row["view"].as_str().unwrap(), true).unwrap());
+    assert_eq!(read(&pc), "edited there");
+    assert_eq!(places_now().unwrap().instructions_on("one"), RunsOn::ThisPc, "the edit does not move it");
+    let acks = queue.acks["target"].values().cloned().collect();
+    deliver(&guest, sent(&pc), acks);
+    assert!(!guest.dirs.instructions_file("one").exists());
+}
+
+#[test]
+fn an_environment_cannot_delete_rename_or_replace_what_runs_only_on_this_pc() {
+    let pc = fixture("place-refused");
+    pc.skill("deploy", "v1");
+    pc.skill("shared", "v1");
+    let current = snapshot(&pc);
+    let files: &[(&str, &str)] = &[("SKILL.md", "---\nname: x\ndescription: x\n---\n")];
+    let delete = {
+        let mut edit = guest_edit(&current, "skills/deploy", None, files);
+        (edit.op.submitted, edit.bytes) = (String::new(), None);
+        edit
+    };
+    let replace = {
+        let mut edit = guest_edit(&current, "skills/deploy", None, files);
+        edit.op.base = String::new();
+        edit
+    };
+    // Any base will do for one who has only the name: it is not the current one.
+    let guessed = {
+        let mut edit = guest_edit(&current, "skills/deploy", None, files);
+        edit.op.base = "b".repeat(64);
+        edit
+    };
+    let away = guest_edit(&current, "skills/other", Some("skills/deploy"), files);
+    let onto = guest_edit(&current, "skills/deploy", Some("skills/shared"), files);
+    for (edit, why) in [
+        (delete, "cannot delete"),
+        (replace, "cannot replace"),
+        (guessed, "not made from the version there now"),
+        (away, "cannot rename"),
+        (onto, "cannot rename"),
+    ] {
+        run_on(&[], &[]);
+        let vault = Vault::open(&pc.dirs).unwrap();
+        let mut queue = Queue::default();
+        let id = stage(&mut queue, &vault, edit);
+        assert!(rows(&queue, &vault, &pc)[0]["refused"].is_null(), "{why}: judged as any edit while it runs in both");
+        run_on(&[("deploy", RunsOn::ThisPc)], &[]);
+        let row = rows(&queue, &vault, &pc)[0].clone();
+        assert!(row["refused"].as_str().is_some_and(|r| r.contains(why)), "{row}");
+        let view = row["view"].as_str().unwrap();
+        assert!(queue.decide(&pc.dirs, &vault, &id, view, true).unwrap_err().to_string().contains(why));
+        let plan = batch::plan_with(&pc.dirs, &queue, &vault, &no_layout());
+        assert!(plan.accepted().is_empty() && plan.held()[0].1.contains(why), "{:?}", plan.held());
+        assert_eq!(snapshot(&pc), current);
+        // Reject still answers the environment.
+        assert!(!queue.decide(&pc.dirs, &vault, &id, view, false).unwrap());
+        assert_eq!(queue.acks["target"].len(), 1);
+    }
+    // A session on This PC proposes as before.
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    propose_as(&mut queue, &vault, &pc, "s1", json!({"key":"skills/deploy","base":base(&pc,"skills/deploy"),"action":"delete"}));
+    assert!(rows(&queue, &vault, &pc)[0]["refused"].is_null());
+}
+
+/// The honest way to an unknown base: This PC deleted the item and made
+/// another of the name, for itself.
+#[test]
+fn an_edit_of_an_older_version_cannot_replace_what_runs_only_on_this_pc() {
+    let pc = fixture("place-older");
+    pc.instructions("one", "first");
+    let edit = guest_edit(&snapshot(&pc), "instructions/one.md", None, &[("", "edited there")]);
+    pc.instructions("one", "another, for the PC");
+    run_on(&[], &[("one", RunsOn::ThisPc)]);
+    let vault = Vault::open(&pc.dirs).unwrap();
+    let mut queue = Queue::default();
+    let id = stage(&mut queue, &vault, edit);
+    let row = rows(&queue, &vault, &pc)[0].clone();
+    assert!(row["conflict"] == true && row["refused"].as_str().is_some_and(|r| r.contains("cannot replace")), "{row}");
+    assert!(queue.decide(&pc.dirs, &vault, &id, row["view"].as_str().unwrap(), true).is_err());
+    assert_eq!(read(&pc), "another, for the PC");
+    // The same conflict on an item for both is the person's to settle.
+    run_on(&[], &[]);
+    assert!(rows(&queue, &vault, &pc)[0]["refused"].is_null());
+}
+
+/// As deleting it here: a later item of the name starts anew.
+#[test]
+fn an_accepted_deletion_clears_the_place_and_the_rules_by_either_accept() {
+    for together in [false, true] {
+        let pc = fixture(if together { "place-delete-all" } else { "place-delete" });
+        pc.skill("bench", "v1");
+        pc.skill("stays", "v1");
+        let reach = || BTreeMap::from([("bench".to_owned(), vec!["all".to_owned()]), ("stays".to_owned(), vec!["claude".to_owned()])]);
+        let mut lib = LibrarySettings { skills: reach(), ..Default::default() };
+        lib.runs_on.skills = BTreeMap::from([("bench".to_owned(), RunsOn::Environments)]);
+        lib.audience.skills.insert("bench".into(), crate::settings::Audience::CHATS);
+        lib.folders = vec![crate::settings::LibraryFolder { path: "/repo".into(), skills: reach(), ..Default::default() }];
+        crate::library::set_saved(lib);
+        let mut edit = guest_edit(&snapshot(&pc), "skills/bench", None, &[("SKILL.md", "x")]);
+        (edit.op.submitted, edit.bytes) = (String::new(), None);
+        let vault = Vault::open(&pc.dirs).unwrap();
+        let mut queue = Queue::default();
+        let id = stage(&mut queue, &vault, edit);
+        if together {
+            let plan = batch::plan_with(&pc.dirs, &queue, &vault, &no_layout());
+            assert_eq!(queue.accept_all_for(&pc.dirs, &vault, plan.token(), &plan.ids(), &no_layout()).unwrap().count(), 1);
+        } else {
+            let view = rows(&queue, &vault, &pc)[0]["view"].as_str().unwrap().to_owned();
+            assert!(queue.decide(&pc.dirs, &vault, &id, &view, true).unwrap());
+        }
+        assert!(!pc.dirs.skills().join("bench").exists());
+        let left = crate::library::saved();
+        assert!(left.runs_on.is_empty() && left.audience.is_empty());
+        for skills in [&left.skills, &left.folders[0].skills] {
+            assert_eq!(skills.keys().collect::<Vec<_>>(), ["stays"]);
+        }
+    }
+}
+
+#[test]
+fn an_accepted_rename_keeps_the_place_by_either_accept() {
+    for together in [false, true] {
+        let pc = fixture(if together { "place-rename-all" } else { "place-rename" });
+        pc.instructions("bench", "text");
+        run_on(&[], &[("bench", RunsOn::Environments), ("docker", RunsOn::ThisPc)]);
+        let edit = guest_edit(&snapshot(&pc), "instructions/docker.md", Some("instructions/bench.md"), &[("", "text")]);
+        let vault = Vault::open(&pc.dirs).unwrap();
+        let mut queue = Queue::default();
+        let id = stage(&mut queue, &vault, edit);
+        if together {
+            let plan = batch::plan_with(&pc.dirs, &queue, &vault, &no_layout());
+            assert_eq!(queue.accept_all_for(&pc.dirs, &vault, plan.token(), &plan.ids(), &no_layout()).unwrap().count(), 1);
+        } else {
+            let view = rows(&queue, &vault, &pc)[0]["view"].as_str().unwrap().to_owned();
+            assert!(queue.decide(&pc.dirs, &vault, &id, &view, true).unwrap());
+        }
+        assert!(pc.dirs.instructions_file("docker").is_file());
+        let places = places_now().unwrap();
+        assert_eq!(places.instructions, BTreeMap::from([("docker".to_owned(), RunsOn::Environments)]));
+    }
 }

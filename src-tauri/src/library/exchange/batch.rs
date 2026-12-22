@@ -29,6 +29,7 @@ use std::rc::Rc;
 pub(crate) const STALE: &str = "Review changed. Refresh the list before accepting.";
 const SEVERAL: &str = "Several edits target this item.";
 const CASE: &str = "Two names differ only in case. Review them separately.";
+const ONLY_HERE: &str = "This item now runs only on This PC. Review it separately.";
 const NEWER: &str = "A newer version is on This PC.";
 const BINARY: &str = "Contains a binary file.";
 const REQUESTED: &str = "A session asked for a decision on this edit. Decide it separately.";
@@ -427,6 +428,7 @@ impl Queue {
         // which items sessions have.
         let over = reasons.values().any(|why| *why == OVER_LIMITS);
         let mut versions = Versions::new(vault, current);
+        let places = places_now()?;
         let mut changes = Vec::new();
         let mut held: BTreeMap<&str, String> = BTreeMap::new();
         for (id, row) in &self.pending {
@@ -437,6 +439,10 @@ impl Queue {
                 let why =
                     reasons.iter().find(|(k, _)| k.to_uppercase() == key.to_uppercase()).map_or("Item could not be read safely.", |r| *r.1);
                 Some(format!("Excluded on This PC. {why}"))
+            } else if let Some(why) = row.refused(current, &places) {
+                Some(why.into())
+            } else if row.elsewhere(current, &places) {
+                Some(ONLY_HERE.into())
             } else if folded(row).iter().any(|key| targets[key].0 > 1) {
                 let spellings = folded(row).iter().any(|key| targets[key].1.len() > 1);
                 Some(if spellings { CASE } else { SEVERAL }.into())
@@ -606,13 +612,15 @@ impl Queue {
             let expected = current.digest_of(change.original());
             let write = vault
                 .blob(&change.new)
-                .and_then(|new| replace(dirs, &root, vault, &change.key, change.from.as_deref(), expected, new.as_ref()));
+                .and_then(|new| install(dirs, &root, vault, &change.key, change.from.as_deref(), expected, new.as_ref()));
             if let Err(error) = write {
                 // A write that stopped partway left its intent: recovery
                 // finishes it, or puts a rename back. One it can't finish
                 // keeps its intent, and the journal, for the next.
                 match recover(dirs, &root, vault) {
-                    Ok(()) if installed(&root, &change.key, change.from.as_deref(), &change.new).unwrap_or(false) => {}
+                    Ok(()) if installed(&root, &change.key, change.from.as_deref(), &change.new).unwrap_or(false) => {
+                        forget_deleted(&change.key, change.from.as_deref(), &change.new);
+                    }
                     Ok(()) => {
                         failure = Some(error.to_string());
                         break;
@@ -678,6 +686,7 @@ impl Queue {
         };
         for edit in &journal.edits {
             if self.pending.contains_key(&edit.id) && installed(root, &edit.key, edit.from.as_deref(), &edit.new).unwrap_or(false) {
+                forget_deleted(&edit.key, edit.from.as_deref(), &edit.new);
                 self.resolve(vault, &edit.id)?;
             }
         }

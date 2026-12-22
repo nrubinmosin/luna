@@ -38,6 +38,8 @@
 //! - `audience`: whose sessions one is for — every session, or some of the
 //!   roles (the person's chats, leads, helpers) — and how each CLI keeps it
 //!   from the others.
+//! - `runs_on`: where one runs, on This PC, in environments or both, which
+//!   every other rule comes after.
 //! - `role`: what a session is told of its role at memory level: Luna's
 //!   default for it, the library's entries for it and its constraints,
 //!   composed for each CLI.
@@ -56,7 +58,7 @@
 
 use crate::accounts::AccountInfo;
 use crate::provider::Provider;
-use crate::settings::{Audience, LibraryFolder, LibrarySettings, Reach};
+use crate::settings::{Audience, LibraryFolder, LibrarySettings, Reach, RunPlace, RunsOn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +75,7 @@ mod overview;
 mod pass;
 mod reach;
 mod role;
+mod runs_on;
 mod session_plugin;
 mod skills;
 mod system;
@@ -89,6 +92,7 @@ pub(crate) use overview::*;
 pub(crate) use pass::*;
 pub(crate) use reach::*;
 pub(crate) use role::*;
+pub(crate) use runs_on::*;
 pub(crate) use session_plugin::*;
 pub(crate) use skills::*;
 

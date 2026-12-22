@@ -1,5 +1,6 @@
 //! Only the native window may consume a review token. MCP can request
 //! the dialog, but neither a request nor a delivery can accept anything.
+use super::super::places_now;
 use super::*;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -42,6 +43,34 @@ impl Row {
             || self.op.from.is_some() && current.items.contains_key(&self.op.key)
     }
 
+    /// Whether the edit is an environment's and touches an item This PC has
+    /// that runs only here.
+    fn elsewhere(&self, current: &Manifest, places: &RunPlaces) -> bool {
+        self.target != LOCAL && [self.op.original(), self.op.key.as_str()].into_iter().any(|key| only_here(current, places, key))
+    }
+
+    /// Why This PC will not take the edit: an environment never had an item
+    /// that runs only here, or has it no more, so its delete or rename says
+    /// nothing about the item, and what it made under the name is another.
+    /// An edit of the content is for the person to judge only where it names
+    /// the version This PC has now, which only one that had it can.
+    fn refused(&self, current: &Manifest, places: &RunPlaces) -> Option<&'static str> {
+        let there = |key: &str| only_here(current, places, key);
+        if self.target == LOCAL {
+            None
+        } else if self.op.from.is_some() && (there(self.op.original()) || there(&self.op.key)) {
+            Some("This item runs only on This PC. An environment cannot rename it or take its name.")
+        } else if self.op.submitted.is_empty() && there(&self.op.key) {
+            Some("This item runs only on This PC. An environment cannot delete it.")
+        } else if self.op.base.is_empty() && there(&self.op.key) {
+            Some("This PC has an item of this name that runs only here. An environment cannot replace it.")
+        } else if self.conflicts(current) && there(&self.op.key) {
+            Some("This item runs only on This PC, and this edit was not made from the version there now. An environment cannot replace it.")
+        } else {
+            None
+        }
+    }
+
     fn item_label(&self, loaded: bool) -> String {
         let mut label = match &self.op.from {
             Some(from) => format!("{} → {}", escaped(from), escaped(&self.op.key)),
@@ -63,6 +92,14 @@ impl Row {
         Ok(index.max(summary).max(2 * ACK_BYTES))
     }
 }
+/// Whether This PC has the item, in any case of its name, and runs it only
+/// here.
+fn only_here(current: &Manifest, places: &RunPlaces, key: &str) -> bool {
+    let folded = key.to_uppercase();
+    let mut keys = current.items.keys().chain(&current.skipped);
+    runs_on(places, key) == RunsOn::ThisPc && keys.any(|k| k.to_uppercase() == folded)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Layout {
@@ -433,6 +470,9 @@ impl Queue {
                 return Err(CHANGED.into());
             }
             if accept {
+                if let Some(why) = row.refused(&current, &places_now()?) {
+                    return Err(why.into());
+                }
                 let key = &row.op.key;
                 let blob = vault.blob(&row.op.submitted)?;
                 row.op.validate(blob.as_ref())?;
@@ -461,7 +501,7 @@ impl Queue {
                     }
                 };
                 let from = row.op.from.as_deref().filter(|k| current.items.contains_key(*k));
-                replace(dirs, &root, vault, key, from, &digest(current.items.get(row.op.original())), blob.as_ref())?;
+                install(dirs, &root, vault, key, from, &digest(current.items.get(row.op.original())), blob.as_ref())?;
             }
             self.resolve(vault, id)?;
             return Ok(accept);
@@ -480,6 +520,7 @@ impl Queue {
     }
     fn show(&self, vault: &Vault, current: &Manifest, window: bool, page: Option<(&str, &str, usize)>) -> Result<Value> {
         let mut rows = Vec::new();
+        let places = places_now()?;
         for (id, row) in &self.pending {
             if page.is_some_and(|p| p.0 != id) {
                 continue;
@@ -496,6 +537,9 @@ impl Queue {
                 "conflict":row.conflicts(current),
                 "ageSeconds":now().saturating_sub(row.at)/1000,
             });
+            if let Some(why) = row.refused(current, &places) {
+                shown["refused"] = json!(why);
+            }
             if window {
                 shown["view"] = json!(view);
                 shown["key"] = json!(hash(&(&row.target, row.op.original())));
@@ -575,6 +619,49 @@ impl Queue {
         }
         Ok(reply)
     }
+}
+
+/// An item's kind and name as the settings have it.
+fn named(key: &str) -> Result<(Kind, String)> {
+    let (kind, name) = item(key)?;
+    Ok((kind, name.strip_suffix(".md").unwrap_or(name).to_owned()))
+}
+
+/// An accepted deletion is on This PC: what the settings say of the item goes
+/// too (`forget_entry`), whichever way the files went. Not of a system text,
+/// whose deletion brings Luna's own back.
+fn forget_deleted(key: &str, from: Option<&str>, new: &str) {
+    if from.is_some() || !new.is_empty() {
+        return;
+    }
+    let forget = || -> Result<()> {
+        match named(key)? {
+            (Kind::System, _) => Ok(()),
+            (kind, name) => Ok(super::super::forget_entry(kind == Kind::Skill, &name)?),
+        }
+    };
+    if let Err(error) = forget() {
+        crate::log::warn("library", &format!("Cannot clear the placement of a deleted Library item: {error}"));
+    }
+}
+
+/// Writes an accepted edit into the Library (`replace`). A rename takes the
+/// item's place with it, before the files move: an environment's new name for
+/// an item does not change where it runs. A deletion takes the item's
+/// placement after.
+fn install(dirs: &Dirs, root: &Dir, vault: &Vault, key: &str, from: Option<&str>, expected: &str, value: Option<&Content>) -> Result<()> {
+    let carry = |done: bool| -> Result<()> {
+        let Some(from) = from else { return Ok(()) };
+        let ((kind, from), (_, to)) = (named(from)?, named(key)?);
+        Ok(super::super::carry_place(kind == Kind::Skill, &from, &to, done)?)
+    };
+    carry(false)?;
+    replace(dirs, root, vault, key, from, expected, value)?;
+    if let Err(error) = carry(true) {
+        crate::log::warn("library", &format!("Cannot clear where a renamed Library item ran: {error}"));
+    }
+    forget_deleted(key, from, &digest(value));
+    Ok(())
 }
 
 fn blob_bytes(content: Option<&Content>) -> Result<usize> {
@@ -991,7 +1078,7 @@ pub(crate) fn outbound(target: &str, cursor: &mut Cursor, environment_text: bool
             || cursor.generation != generation
             || !offer.decisions.is_empty()
         {
-            let manifest = source(dirs)?.1.for_peer(environment_text);
+            let manifest = source(dirs)?.1.for_environments(&places_now()?).for_peer(environment_text);
             cursor.skipped = manifest.skipped.iter().cloned().collect();
             let revision = manifest.revision();
             if revision != cursor.revision || !offer.decisions.is_empty() {

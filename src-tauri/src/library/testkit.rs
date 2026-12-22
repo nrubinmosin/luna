@@ -107,6 +107,17 @@ pub(super) fn backed_up(dirs: &Dirs) -> Vec<String> {
         .collect()
 }
 
+/// The click that makes `name`, or none, the choice of `scope`.
+pub(super) fn choose(lib: &mut LibrarySettings, name: Option<&str>, scope: &str) {
+    choose_instructions(lib, &InstructionsChoice { name: name.map(Into::into), scope: scope.into(), chosen: true }).unwrap();
+}
+
+/// The click that has `scope` go by the wider ones again, `name` its choice
+/// until then.
+pub(super) fn inherit(lib: &mut LibrarySettings, name: Option<&str>, scope: &str) {
+    choose_instructions(lib, &InstructionsChoice { name: name.map(Into::into), scope: scope.into(), chosen: false }).unwrap();
+}
+
 pub(super) fn all() -> Reach {
     vec![ALL.into()]
 }

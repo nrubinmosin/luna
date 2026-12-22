@@ -65,6 +65,10 @@ pub struct Overview {
     /// The instructions each account gets, by `provider/name`; an account
     /// that gets none is not there.
     pub instructions_for: BTreeMap<String, String>,
+    /// Files for one place the settings still name and the library no longer
+    /// has: nothing is laid out from them, and they keep their scopes there
+    /// from a file for both places (settings.rs `LibrarySettings::at`).
+    pub missing_instructions: Vec<InstructionsInfo>,
     /// The `instructions.md` of before there could be several, still in the
     /// library beside `instructions/main.md`: nothing is laid out from it.
     pub old_instructions: Option<String>,
@@ -279,11 +283,14 @@ fn overview_with_stage(
         beside_inventory.clone_from(&source_problem);
         source_problem = source_problem.or(inventory_problem);
     }
+    // What does not run here takes no part below in what goes where; the
+    // window is still shown it with the reach it has saved.
+    let effective = lib.at(here());
     let mut units = if found { units(dirs, &lib, &accounts, &skills, &instructions) } else { Vec::new() };
     let ready = root_id.as_deref().filter(|_| if unfinished.is_some() { &beside_inventory } else { &source_problem }.is_none());
     let removal_confirmation = ready.and_then(|id| {
         replacement_pending.or_else(|| {
-            confirm_removal(dirs, id, &lib, &accounts, &units, &ledger)
+            confirm_removal(dirs, id, &effective, &accounts, &units, &ledger)
                 .filter(|pending| unfinished.is_none() && Some(pending.token.as_str()) != token)
         })
     });
@@ -329,7 +336,7 @@ fn overview_with_stage(
     let have = |name: &str| instructions.as_ref().map_or(true, |found| found.contains_key(name));
     let instructions_for = accounts
         .iter()
-        .filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&lib, have, a).ok()??.to_string())))
+        .filter_map(|a| Some((format!("{}/{}", a.provider.as_str(), a.name), chosen(&effective, have, a).ok()??.to_string())))
         .collect();
     let audience_changes = lib
         .instructions
@@ -344,6 +351,7 @@ fn overview_with_stage(
         .map(|(info, _)| SkillInfo {
             accounts: lib.skills.get(&info.name).cloned().unwrap_or_default(),
             audience: skill_audience(&lib, &info.name),
+            runs_on: lib.runs_on.skill_on(&info.name),
             ..info
         })
         .collect();
@@ -369,12 +377,19 @@ fn overview_with_stage(
         .collect();
     // An entry given per session that some Codex session could not be given
     // at all, its config's own developer_instructions leaving no room (role.rs).
-    let role_problems = if found { codex_overflows(dirs, &lib, &accounts) } else { Vec::new() };
+    let role_problems = if found { codex_overflows(dirs, &effective, &accounts) } else { Vec::new() };
     let info = |name: &String, text| {
         let mut i = instructions_info(name, text, &lib);
         i.problem = i.problem.or_else(|| role_problems.iter().find(|p| &p.entry == name).map(|p| p.message.clone()));
         i
     };
+    let missing_instructions = lib
+        .instructions
+        .keys()
+        .filter(|name| source_problem.is_none() && found && !have(name))
+        .filter(|name| laid_into_accounts(&lib, name) && lib.runs_on.instructions_on(name) != RunsOn::Both)
+        .map(|name| instructions_info(name, &Err("Missing from the library".into()), &lib))
+        .collect();
     let settings_problems = lib
         .instructions
         .iter()
@@ -403,6 +418,7 @@ fn overview_with_stage(
         role_problems,
         audience_changes,
         instructions_for,
+        missing_instructions,
         old_instructions: old_instructions.is_file().then(|| old_instructions.to_string_lossy().into_owned()),
         skills,
         no_instructions: account_instruction_reach(&lib.no_instructions).unwrap_or_default().to_vec(),
@@ -577,7 +593,7 @@ impl LayoutCheck {
 
     fn pauses(&self, dirs: &Dirs, skills: &Result<Skills, String>, instructions: &Result<Instructions, String>) -> [bool; 2] {
         let units = units(dirs, &self.lib, &self.accounts, skills, instructions);
-        let (kinds, _) = removal_kinds(dirs, &self.lib, &self.accounts, &units, &self.ledger);
+        let (kinds, _) = removal_kinds(dirs, &self.lib.at(here()), &self.accounts, &units, &self.ledger);
         [kinds.contains(&"skill copies"), kinds.contains(&"instructions copies")]
     }
 
@@ -599,6 +615,7 @@ impl LayoutCheck {
                                 problem: None,
                                 accounts: Vec::new(),
                                 audience: Audience::EVERY,
+                                runs_on: RunsOn::Both,
                             };
                             skills.insert(name.into(), (info, Ok(Files::new())));
                         } else {

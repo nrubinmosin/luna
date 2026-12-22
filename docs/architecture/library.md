@@ -30,6 +30,7 @@ are private window files scoped to the target, separate from the source files.
 | --- | --- |
 | `library/mod.rs` | the library's folders, the ledger, the pass lock |
 | `library/reach.rs` | whom a skill or instructions file is for |
+| `library/runs_on.rs` | where an entry runs: the place this core is, its change, what a rename or an accepted return carries |
 | `library/audience.rs` | which roles each entry reaches and how it is delivered; recognition of old chats-only copies at paths wanted by every-session entries |
 | `library/role.rs` | what a session is told of its role: its role's system texts, the layers composed, Codex's `developer_instructions`, the notes served |
 | `library/skills.rs` | the library's own files, read and checked fit to copy |
@@ -84,14 +85,74 @@ selectors, or all account instructions if it has no positive scope. The
 overview reports the problem, and layout leaves their copies and ledger
 records in place until the reach is repaired. Edits validate the reach
 they change, preserving other reaches for separate repair.
-Setting a reach takes each selector from other account instructions
-(`give_instructions`). If settings contain competing files at the same
+A choice names one selector and takes that one alone from other account
+instructions (`choose_instructions`). If settings contain competing files at the same
 closeness, the first by name wins and the no-instructions choice takes
 priority. An account's own file where no
 instructions go can be taken in as new instructions named after it. The old
 single `instructions.md` moves to `instructions/main.md` at the first pass; with
 both present neither is touched and every instructions unit is `failed` until
 resolved.
+
+## Places
+
+`library.runsOn` in the settings says where an entry runs
+([ADR-0047](../adr/0047-where-library-entries-run.md)): `thisPc` or
+`environments` by kind and name, absent for both. It comes before reaches,
+folders and audiences. `LibrarySettings::at(place)` is the settings without
+what does not run at `place`, out of every map and every folder's skills, and
+everything that lays out, shows or launches works on `at(here())`:
+`pass.rs` `units`, `overview.rs` (the instructions each account gets, the
+removal confirmation, Codex's overflows, `LayoutCheck`), `folders.rs`
+`folder_args`. `runs_on::here` is Environments for a guest core
+(`core_volume::root`) and This PC otherwise. The entries themselves are listed
+with their saved reach and their place (`runsOn` in the overview).
+
+- **Account instructions.** At one selector a file for a single place goes
+  before a file for both and before **no instructions**, which is for both:
+  `at` takes the selector out of theirs. Their saved reach stays, for the
+  other place. `choose_instructions` therefore takes a selector for good only
+  from files of the same place, from everyone when the chosen file is for
+  both, and from a file for both once each place has a file of its own.
+  `library_set_runs_on` refuses a place only where the file would share a
+  selector with another that runs in the same places, or with **None** when it
+  runs in both (`runs_on.rs` `tie`), or where any file would be left with no
+  account (`left_with_nobody`). `library_set_audience` refuses to make a file
+  every session's if some selector of it would win no account in any place it
+  runs, or if another file would be left with none.
+- **A file missing from the library** that ran in one place still takes its
+  selectors there in `at`, which reads settings only (an environment is sent
+  its result). The overview lists it in `missing_instructions`; the window
+  counts it as its scope's choice, says in Session preview that it is missing,
+  and lets the file for both places be selected again.
+- **A change** saves the setting and runs a pass at once under the usual
+  confirmation of the last copies. While that waits, `left_behind` goes
+  through the skills Luna's ledger notes in the account, and a session has
+  hidden each that does not run here or that the library no longer has under
+  that name, as after a rename or a deletion. A library that will not read
+  hides nothing for the second reason, nor does one where a write has set a
+  skill aside (`exchange::set_aside`) and is not finished. An unreadable ledger hides every skill
+  that does not run here. An account's instructions file cannot be hidden from
+  its CLI, so it is read until the pass removes it. One edited by hand is left
+  there (`pass.rs`).
+- **New, renamed, deleted.** A rename carries the place, a deletion clears it
+  (an accepted deletion from Review too, `forget_entry`),
+  and a new entry drops one left by an entry of its name deleted by hand. The
+  window sets a new entry's place right after making it and before its roles
+  and reach, which give it to accounts.
+- **Environments.** `environments/seed.rs` sends the whole map, since an
+  environment's folder rules are its own, and the rest as `at(Environments)`
+  has it: no reach or audience of what runs only on This PC, and each selector
+  of a file for environments only taken from those for both, which an older
+  core would pick between by name. The items themselves stay out of
+  the exchange ([below](#environment-working-copies)).
+- **The window** takes places from This PC's overview. An environment's
+  overview lacks what it is not sent, so `Overview::placed_by` adds those
+  entries from This PC's and puts This PC's place on the rest. **Session
+  preview** keeps the environment it looks at apart from **Where**, reads its
+  folder overview again when picked and after each delivery
+  (`environment://delivery`, which the monitor sends for every settings
+  revision an environment applied), and stays on it when the link goes.
 
 ## Audiences
 
@@ -117,7 +178,7 @@ in `folder_args`, keeps from it what is not for its role and gives it what is:
   account: it reaches each session of its roles as one of its role layers
   (`SessionSkills::role_entries`, every such entry whose reach takes the
   account, in name order; `no_instructions` is about an account's own file and
-  does not hold them back), so `give_instructions` makes reaches exclusive only
+  does not hold them back), so `choose_instructions` makes reaches exclusive only
   among entries laid into accounts. Made every session's, such an entry would
   join that competition with a reach it was never given against them:
   `library_set_audience` refuses it while another laid entry, or
@@ -256,6 +317,9 @@ worktree (a submodule, a clone) maps with the worktree around it
 (`checkout::project_work_folder`). The closest real directory
 that sets a skill decides, and an exclusion wins when two aliases of one
 directory both set it. Windows compares directory identity.
+
+A skill that does not run where a folder is has no reach controls there, only
+its place and a link to it.
 
 **Where** groups targets in the host window. Each connected guest is asked
 for `library_folder_overview` through its UI attachment, and the window keeps
@@ -791,6 +855,23 @@ existing reach settings, account ledger and inventory confirmations.
 Only the originating environment receives its inventory token back,
 after the window confirms that inventory.
 
+Environments are offered This PC's manifest without the items that run only
+there (`Manifest::for_environments`, from the settings file as it is at that
+moment; if it will not read, nothing is offered). Such an item is in neither
+the hashes, the items nor the exclusions, so an environment that had it
+archives and removes it as one This PC no longer has, and journals no
+operation: its absence there never comes back as a deletion. A return that
+would touch one is held to `Row::refused`: a delete, a rename from or onto its
+name, and an item whose base is empty or is not This PC's current version can
+be rejected but not accepted, singly or in a batch, and the row carries the
+reason (`refused`). Names compare case-folded. An edit whose base is the
+current version is still the person's to judge, one at a time: Accept all
+holds it (`Row::elsewhere`). `replace` changes files alone. `install` does the
+rest: an accepted rename has the place written under the new name before the
+files move and the old one dropped after, and an accepted deletion clears all
+the settings say of the item (`forget_deleted`), also where recovery finished
+the write.
+
 Both sides keep `library-conflicts` in Luna data outside the source.
 `guest.json` journals bases and pending operations. Each operation has a
 random ID and binds the source, item, base hash and submitted hash.
@@ -823,8 +904,8 @@ Other items stay reviewable.
 Accept all (`exchange/batch.rs`) builds a plan under the Library lock from
 the inbox and a full scan of This PC's source: each pending row either
 qualifies or stays with a reason. A row stays when single Accept would want
-more than a click: an exclusion on This PC (with the scan's reason), a
-second row for the same item by either name (case folded; "Two names
+more than a click: an exclusion on This PC (with the scan's reason), a change to
+what runs only on This PC, a second row for the same item by either name (case folded; "Two names
 differ only in case." where the names differ), a pending session request,
 a conflict (the `conflict` test of the row view), a binary file among the
 changed ones, or an unreadable submission. Unapproved environment layouts

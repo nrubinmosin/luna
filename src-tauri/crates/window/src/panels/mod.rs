@@ -51,9 +51,11 @@ pub mod cmd {
     pub const LIBRARY_MOVE_FOLDER_RULES: &str = "library_move_folder_rules";
     pub const LIBRARY_SYNC: &str = "library_sync";
     pub const LIBRARY_SET_SOURCE: &str = "library_set_source";
+    pub const LIBRARY_CHOOSE_INSTRUCTIONS: &str = "library_choose_instructions";
     pub const LIBRARY_SET_INSTRUCTIONS: &str = "library_set_instructions";
     pub const LIBRARY_SET_ACCOUNTS: &str = "library_set_accounts";
     pub const LIBRARY_SET_AUDIENCE: &str = "library_set_audience";
+    pub const LIBRARY_SET_RUNS_ON: &str = "library_set_runs_on";
     pub const LIBRARY_SET_FOLDER: &str = "library_set_folder";
     pub const LIBRARY_WIDEN_FOLDER: &str = "library_widen_folder";
     pub const LIBRARY_SET_FOLDER_SKILL: &str = "library_set_folder_skill";
@@ -178,9 +180,11 @@ pub mod cmd {
         LIBRARY_MOVE_FOLDER_RULES,
         LIBRARY_SYNC,
         LIBRARY_SET_SOURCE,
+        LIBRARY_CHOOSE_INSTRUCTIONS,
         LIBRARY_SET_INSTRUCTIONS,
         LIBRARY_SET_ACCOUNTS,
         LIBRARY_SET_AUDIENCE,
+        LIBRARY_SET_RUNS_ON,
         LIBRARY_SET_FOLDER,
         LIBRARY_WIDEN_FOLDER,
         LIBRARY_SET_FOLDER_SKILL,
@@ -760,7 +764,9 @@ pub(crate) fn describe(cx: &App) -> String {
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
 /// (the library's folder), `sync`, `menu <id>` (the library's or the
-/// accounts' drop-down open), `library-overview`, `library-problems`, `compare <system text>`,
+/// accounts' drop-down open), `library-overview`, `library-problems`,
+/// `library-runs-on` (as the entry picked's link from Placement does),
+/// `library-preview-place <name>|pc`, `library-placement-end`, `compare <system text>`,
 /// `page <key>`, `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
@@ -867,6 +873,9 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             let (name, path) = rest.split_once(' ').map_or((rest, None), |(name, path)| (name, Some(path)));
             v.update(cx, |v, cx| v.drive_guest_place(name, path, window, cx))
         }
+        ("library-runs-on", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_runs_on(window, cx)),
+        ("library-placement-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_placement_end(cx)),
+        ("library-preview-place", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_preview_place(rest, cx)),
         ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
         ("library-accept-all", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept_all(rest == "open", cx)),
         ("library-saved", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_saved(cx)),

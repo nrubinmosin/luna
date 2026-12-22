@@ -350,9 +350,11 @@ mod tests {
             "library_sync",
             "library_set_accounts",
             "library_set_audience",
+            "library_set_runs_on",
             "library_set_folder",
             "library_set_folder_skill",
             "library_widen_folder",
+            "library_choose_instructions",
             "library_set_instructions",
         ] {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");

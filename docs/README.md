@@ -93,6 +93,7 @@
 | [0044](adr/0044-the-cli-says-what-holds-the-pc.md) | Only what a session's CLI says it runs holds the PC, never its processes | Accepted |
 | [0045](adr/0045-environment-facts-and-library-rules.md) | Luna describes the environment and the library provides rules | Accepted |
 | [0046](adr/0046-authority-is-one-bit.md) | Compare authority by one bit, and let the operator give more | Accepted |
+| [0047](adr/0047-where-library-entries-run.md) | This PC decides where a library entry runs, and every core holds to it | Accepted |
 
 New decisions start from the [template](adr/0000-template.md).
 

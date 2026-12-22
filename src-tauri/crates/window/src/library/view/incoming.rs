@@ -53,6 +53,10 @@ struct Edit {
     conflict: bool,
     #[serde(default)]
     excluded: bool,
+    /// Why it can only be rejected, whatever is read of it: it would change
+    /// what runs only on This PC.
+    #[serde(default)]
+    refused: Option<String>,
 }
 
 impl Edit {
@@ -64,7 +68,7 @@ impl Edit {
         !self.load && self.binary.iter().all(|file| self.checked.contains(file))
     }
     fn complete(&self) -> bool {
-        !self.excluded && self.read_to_end()
+        !self.excluded && self.refused.is_none() && self.read_to_end()
     }
     fn read_to_end(&self) -> bool {
         self.confirmed() && self.page + 1 >= self.pages
@@ -868,7 +872,7 @@ impl LibraryPanel {
             let accept = self.act(cx, move |v, _, cx| v.inbox_call(Some((&take, true)), cx));
             let reject = self.act(cx, move |v, _, cx| v.inbox_call(Some((&keep, false)), cx));
             let unit = self.inbox.plan.as_ref().and_then(|plan| plan.unit(&edit.id));
-            let reason = unit.and_then(|u| u.reason.clone()).filter(|_| !edit.conflict || edit.excluded);
+            let reason = unit.and_then(|u| u.reason.clone()).filter(|_| edit.refused.is_none() && (!edit.conflict || edit.excluded));
             let request = edit
                 .request
                 .as_ref()
@@ -888,7 +892,12 @@ impl LibraryPanel {
                     // Where it goes, who asked and who wrote it on one line:
                     // a short window keeps the diff's first lines in view.
                     .child(ui::note(p, wrap(&heading)).selector(|| "lib-edit-sources".into()))
-                    .when(edit.conflict && !edit.excluded, |d| {
+                    .children(
+                        edit.refused
+                            .as_ref()
+                            .map(|why| ui::alert(p, Tone::Attention, wrap(why)).debug_selector(|| "lib-edit-refused".into())),
+                    )
+                    .when(edit.conflict && !edit.excluded && edit.refused.is_none(), |d| {
                         d.child(ui::alert(p, Tone::Attention, "Conflict. Accept replaces the newer copy on This PC."))
                     })
                     .children(reason.map(|why| ui::note(p, wrap(&why))))
@@ -1316,6 +1325,16 @@ mod tests {
         assert!(inbox.current().unwrap().request.is_none());
         assert!(inbox.can_decide(&shown, true));
     }
+    /// What would change an item only for This PC can be rejected, not taken.
+    #[test]
+    fn a_refused_edit_can_only_be_rejected() {
+        let row: Edit = serde_json::from_value(json!({
+            "id":"a","item":"skills/release","target":"work","view":"shown","pages":1,"refused":"This item runs only on This PC."
+        }))
+        .unwrap();
+        assert!(row.read_to_end() && !row.complete());
+    }
+
     #[test]
     fn excluded_review_cannot_be_accepted() {
         let row: Edit = serde_json::from_value(json!({"id":"a","item":"file","target":"work","view":"shown","excluded":true})).unwrap();

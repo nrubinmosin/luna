@@ -100,6 +100,63 @@ pub fn guest_folder_scope_overview() -> Value {
     o
 }
 
+/// A library split by where its entries run: an account file of each place,
+/// and skills of one place beside one of both.
+pub fn runs_on_overview() -> Value {
+    let mut o = overview();
+    o["instructions"][0]["runsOn"] = json!("thisPc");
+    o["instructions"][2]["problem"] = Value::Null;
+    o["instructions"][2]["description"] = json!("How a lead reports");
+    o["instructions"][2]["accounts"] = json!(["all"]);
+    o["instructions"][2]["runsOn"] = json!("environments");
+    let instructions = o["instructions"].as_array_mut().unwrap();
+    instructions.insert(0, json!({ "name": "env-rules", "description": "Working in a container", "accounts": ["all"], "audience": "every", "runsOn": "environments" }));
+    o["skills"] = json!([
+        { "name": "deploy-check", "description": "Checks a deployment before it goes out.", "accounts": ["all"], "audience": "every", "runsOn": "environments" },
+        o["skills"][1], o["skills"][0]
+    ]);
+    o["skills"][1]["runsOn"] = json!("thisPc");
+    o["system"].as_array_mut().unwrap().push(json!({ "name": "environment", "kind": "role", "state": "luna", "version": "0.31.0",
+        "sha256": "5d1f0c3b7a9e2468bd", "path": "C:\\lib\\system\\environment\\TEXT.md", "problem": null }));
+    o
+}
+
+/// One file split in two: `main` for both places, and `pc-rules`, for This PC
+/// only, chosen for all accounts beside it.
+pub fn split_overview() -> Value {
+    let mut o = runs_on_overview();
+    o["instructions"] = json!([
+        { "name": "main", "description": "Talking to the operator", "accounts": ["all"], "audience": "every" },
+        { "name": "pc-rules", "description": "Windows, its shell and its drives", "accounts": ["all"], "audience": "every", "runsOn": "thisPc" },
+        { "name": "terse", "description": "Short answers", "accounts": [], "audience": "every" },
+    ]);
+    o["instructionsFor"] = json!({ "claude/work": "pc-rules", "claude/home": "pc-rules", "codex/main": "pc-rules" });
+    for place in o["places"].as_array_mut().unwrap().iter_mut().filter(|place| place["instructions"].is_string()) {
+        place["instructions"] = json!("pc-rules");
+    }
+    o
+}
+
+/// The same as an environment has it, which is sent nothing of This PC's own.
+pub fn guest_runs_on_overview() -> Value {
+    let mut o = runs_on_overview();
+    let guest = guest_folder_scope_overview();
+    for field in ["root", "accounts", "folders"] {
+        o[field] = guest[field].clone();
+    }
+    for kind in ["instructions", "skills"] {
+        o[kind].as_array_mut().unwrap().retain(|entry| entry["runsOn"] != "thisPc");
+    }
+    o["instructionsFor"] = json!({ "claude/guest-work": "env-rules" });
+    let account = json!({ "kind": "account", "provider": "claude", "name": "guest-work" });
+    o["places"] = json!([
+        { "instructions": "env-rules", "target": account, "status": "current" },
+        { "skill": "review", "target": account, "status": "current" },
+        { "skill": "deploy-check", "target": account, "status": "current" }
+    ]);
+    o
+}
+
 /// Every command of the panels' answered as a person's Luna might.
 pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::ENVIRONMENT_WORK, json!([]));
@@ -174,9 +231,11 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::LIBRARY_SYNC, overview());
     for c in [
         cmd::LIBRARY_SET_SOURCE,
+        cmd::LIBRARY_CHOOSE_INSTRUCTIONS,
         cmd::LIBRARY_SET_INSTRUCTIONS,
         cmd::LIBRARY_SET_ACCOUNTS,
         cmd::LIBRARY_SET_AUDIENCE,
+        cmd::LIBRARY_SET_RUNS_ON,
         cmd::LIBRARY_SET_FOLDER,
         cmd::LIBRARY_SET_FOLDER_SKILL,
         cmd::LIBRARY_SYSTEM_RESET,
@@ -320,7 +379,20 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-except", vec!["panel library", "library-except"]),
         ("library-preview-account", vec!["panel library", "menu lib-preview-account"]),
         ("library-preview-role", vec!["panel library", "menu lib-preview-role"]),
-        ("library-preview-where", vec!["panel library", "menu lib-preview-where"]),
+        ("library-runs-on", vec!["panel library", "select skill deploy-check", "library-runs-on"]),
+        ("library-runs-on-system", vec!["panel library", "select system environment"]),
+        ("library-runs-on-placement", vec!["panel library"]),
+        ("library-runs-on-split", vec!["panel library"]),
+        ("library-runs-on-folder", vec!["panel library", "select folder E:\\Projects\\luna", "library-placement-end"]),
+        ("library-runs-on-overview", vec!["panel library", "library-overview"]),
+        ("library-runs-on-review", vec!["panel library", "library-incoming"]),
+        (
+            "library-environment-runs-on-folder",
+            vec!["panel library", "library-guest-place work /home/agent/projects/Asuri/asuri-app", "library-placement-end"],
+        ),
+        ("library-environment-runs-on-place", vec!["panel library", "menu lib-preview-place"]),
+        ("library-environment-runs-on-preview", vec!["panel library", "library-preview-place work", "library-placement-end"]),
+        ("library-environment-runs-on-stopped", vec!["panel library", "library-preview-place staging"]),
         (
             "library-create",
             vec![

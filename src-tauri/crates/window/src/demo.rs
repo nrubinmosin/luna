@@ -583,7 +583,10 @@ impl Scene {
             };
             guest.answer(cmd::WINDOW_STATE, saved);
             if folder_placement_demo {
-                guest.answer(crate::panels::cmd::LIBRARY_FOLDER_OVERVIEW, crate::panels::demo::guest_folder_scope_overview());
+                let split = self.name.starts_with("library-environment-runs-on");
+                let overview =
+                    if split { crate::panels::demo::guest_runs_on_overview() } else { crate::panels::demo::guest_folder_scope_overview() };
+                guest.answer(crate::panels::cmd::LIBRARY_FOLDER_OVERVIEW, overview);
                 guest.answer(
                     cmd::FOLDER_CHILDREN,
                     json!({
@@ -1094,7 +1097,27 @@ pub fn scenes() -> Vec<Scene> {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {
                 n if n.starts_with("properties-") => scene.kept = kept(&chats_state(2, true)),
-                "library-except" | "library-preview-account" | "library-preview-where" | "library-create" => {
+                n if n.starts_with("library-runs-on") || n.starts_with("library-environment-runs-on") => {
+                    let split = n == "library-runs-on-split";
+                    let overview = if split { crate::panels::demo::split_overview() } else { crate::panels::demo::runs_on_overview() };
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                    if n == "library-runs-on-review" {
+                        scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
+                        scene.answers.push((
+                            crate::panels::cmd::LIBRARY_BATCH,
+                            json!({"token":"demo","accept":[],"hold":[{"id":"1","view":"shown","target":"work","item":"skills/release",
+                                "paths":[["Delete","SKILL.md"]],
+                                "reason":"This item runs only on This PC. An environment cannot delete it."}]}),
+                        ));
+                        scene.answers.push((
+                            crate::panels::cmd::LIBRARY_INBOX,
+                            json!([{"id":"1","target":"work","item":"skills/release","view":"shown","page":0,"pages":1,
+                                "refused":"This item runs only on This PC. An environment cannot delete it.",
+                                "diff":"Deleted SKILL.md\n- Cut the release from master."}]),
+                        ));
+                    }
+                }
+                "library-except" | "library-preview-account" | "library-create" => {
                     let mut overview = crate::panels::demo::overview();
                     overview["accounts"].as_array_mut().expect("demo accounts").push(json!({
                         "provider": "codex", "name": "a-very-long-account-name-for-testing-narrow-placement-lists"

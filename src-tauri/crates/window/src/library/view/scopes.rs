@@ -1,5 +1,7 @@
-use super::super::placement::{AccountFile, account_files, change_reach, file_from, folder_ticks, positive_accounts, reach_at, reach_from};
-use super::super::placement::{folder_order, folder_overrides, folder_summary_text};
+use super::super::placement::{
+    AccountFile, account_files, change_reach, choice_label, competing, file_from, files_in_words, folder_order, folder_overrides,
+    folder_summary_text, folder_ticks, positive_accounts, reach_at, reach_from, used_in,
+};
 use super::super::{Folder, Place, PlaceTarget};
 use super::places::Place as PlacementPlace;
 use super::*;
@@ -15,34 +17,63 @@ struct Placement<'a> {
     cx: &'a Context<'a, LibraryPanel>,
 }
 
+impl Placement<'_> {
+    /// Where its sessions run; None for Everywhere, which is both.
+    fn runs_in(&self) -> Option<RunPlace> {
+        runs_in(&self.place, self.folder)
+    }
+}
+
+fn runs_in(place: &PlacementPlace, folder: Option<&Folder>) -> Option<RunPlace> {
+    if place.guest() { Some(RunPlace::Environments) } else { folder.map(|_| RunPlace::ThisPc) }
+}
+
+/// What to say in place of any reach where `runs_on` leaves `place` out.
+fn forbidden(runs_on: RunsOn, place: Option<RunPlace>) -> Option<String> {
+    place.filter(|place| !runs_on.takes(*place)).map(|_| runs_on.qualify("Doesn't run here"))
+}
+
 struct Placed<'a> {
     entry: Entry,
     reach: &'a [String],
     audience: Audience,
+    runs_on: RunsOn,
     problem: Option<&'a str>,
 }
 
 enum MapColumn<'a> {
-    Instructions,
+    /// The account files as they stand in one place; None: in both alike.
+    Instructions(Option<RunPlace>),
     Entry(Placed<'a>),
 }
 
 impl MapColumn<'_> {
     fn name(&self) -> &str {
         match self {
-            Self::Instructions => "Account file",
+            Self::Instructions(_) => "Account file",
             Self::Entry(item) => item.entry.name(),
         }
     }
 
-    fn standing(&self, scope: &Scope, o: &Overview, folder: Option<&Folder>) -> (String, bool) {
+    /// The place it speaks of, under its name.
+    fn place(&self) -> Option<&'static str> {
         match self {
-            Self::Instructions => match file_from(o, scope) {
+            Self::Instructions(place) => place.map(RunPlace::label),
+            Self::Entry(item) => item.runs_on.only(),
+        }
+    }
+
+    fn standing(&self, scope: &Scope, o: &Overview, folder: Option<&Folder>, place: Option<RunPlace>) -> (String, bool) {
+        match self {
+            Self::Instructions(at) => match file_from(o, scope, at.unwrap_or(RunPlace::ThisPc)) {
                 Some((source, file)) if &source == scope => (file.label().to_owned(), true),
                 Some((source, file)) => (format!("{} · from {}", file.label(), source.label()), false),
                 None => ("No choice".into(), false),
             },
             Self::Entry(item) => {
+                if let Some(forbidden) = forbidden(item.runs_on, place) {
+                    return (forbidden, false);
+                }
                 let source = setting_folder(o, folder, item.entry.name());
                 let reach = source.map_or(item.reach, |f| f.skills[item.entry.name()].as_slice());
                 let result = match reach_from(reach, scope) {
@@ -67,6 +98,7 @@ fn skills(o: &Overview) -> impl Iterator<Item = Placed<'_>> {
         entry: Entry::Skill(s.name.clone()),
         reach: &s.accounts,
         audience: s.audience,
+        runs_on: s.runs_on,
         problem: s.problem.as_deref(),
     })
 }
@@ -76,6 +108,7 @@ fn additions(o: &Overview) -> impl Iterator<Item = Placed<'_>> {
         entry: Entry::Instructions(i.name.clone()),
         reach: &i.accounts,
         audience: i.audience,
+        runs_on: i.runs_on,
         problem: i.problem.as_deref(),
     })
 }
@@ -94,13 +127,7 @@ pub(super) fn select_entry(entry: &Entry) -> Sel {
 }
 
 pub(super) fn instruction_ties(o: &Overview) -> Vec<String> {
-    Scope::all(o)
-        .iter()
-        .filter_map(|scope| {
-            let files = account_files(o, scope);
-            (files.len() > 1).then(|| tie(scope, &files))
-        })
-        .collect()
+    Scope::all(o).iter().filter(|scope| competing(o, scope)).map(|scope| tie(scope, &account_files(o, scope))).collect()
 }
 
 fn tie(scope: &Scope, files: &[AccountFile]) -> String {
@@ -115,6 +142,21 @@ fn setting_folder<'a>(o: &'a Overview, folder: Option<&'a Folder>, name: &str) -
         .find(|f| !f.ignored && f.skills.contains_key(name))
 }
 
+const UNREAD: (&str, &str) = ("Reading…", "is being read");
+const OUTDATED: (&str, &str) = ("Needs refresh", "needs a refresh");
+
+/// The registered environments, by name.
+fn guests(cx: &App) -> Vec<&(String, Models)> {
+    let mut guests: Vec<_> = cx
+        .try_global::<crate::Targets>()
+        .into_iter()
+        .flat_map(|t| t.0.iter())
+        .filter(|(_, m)| matches!(m.host.binding().target, crate::identity::Target::Docker(_)))
+        .collect();
+    guests.sort_by(|(a, _), (b, _)| a.cmp(b));
+    guests
+}
+
 impl LibraryPanel {
     pub(super) fn placement(&self, o: &Overview, busy: bool, compact: bool, p: &Palette, cx: &Context<Self>) -> Div {
         let place = self.placement_place();
@@ -126,6 +168,7 @@ impl LibraryPanel {
             .gap(u(8.))
             .p(u(4.))
             .when_some(folder, |d, f| d.child(self.folder_scope(f, &page)))
+            .when(page.runs_in().is_none(), |d| d.child(ui::note(p, "Account reach applies in the places each file runs.")))
             .child(
                 div()
                     .flex()
@@ -227,13 +270,7 @@ impl LibraryPanel {
             },
             (None, 0),
         )];
-        let mut guests: Vec<_> = cx
-            .try_global::<crate::Targets>()
-            .into_iter()
-            .flat_map(|t| t.0.iter())
-            .filter(|(_, m)| matches!(m.host.binding().target, crate::identity::Target::Docker(_)))
-            .collect();
-        guests.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let guests = guests(cx);
         let native_group = (!guests.is_empty()).then(|| SharedString::from("This PC"));
         let native = self.native_place();
         entries.extend(self.place_items(&native, native_group, page));
@@ -480,6 +517,7 @@ impl LibraryPanel {
 
     fn scope_list(&self, page: &Placement<'_>) -> Div {
         let (o, p, cx, folder) = (page.overview, page.palette, page.cx, page.folder);
+        let place = page.runs_in();
         let list = div()
             .flex()
             .flex_col()
@@ -490,7 +528,7 @@ impl LibraryPanel {
                 let id = format!("lib-scope-{}", scope.key());
                 let selector = id.clone();
                 let depth = scope.ancestors().count() - 1;
-                let summary = scope_summary(o, folder, &scope);
+                let summary = scope_summary(o, folder, &scope, place);
                 ui::list::row(p, self.scope == scope)
                     .h(u(35.))
                     .child(
@@ -530,21 +568,32 @@ impl LibraryPanel {
     fn account_files_card(&self, page: &Placement<'_>) -> Div {
         let (o, p, cx) = (page.overview, page.palette, page.cx);
         let own = account_files(o, &self.scope);
-        let inherited = self.scope.parent().and_then(|parent| file_from(o, &parent));
-        let inherited_label = match &inherited {
-            Some((scope, file)) => format!("Inherit · {} from {}", file.label(), scope.label()),
+        let tied = competing(o, &self.scope);
+        let from = |found: Option<(Scope, AccountFile)>| match found {
+            Some((scope, file)) => format!("{} from {}", file.label(), scope.label()),
+            None => "no account file".into(),
+        };
+        let inherited_label = match self.scope.parent() {
+            Some(parent) => format!("Inherit · {}", files_in_words(o, &parent, from)),
             None => "Inherit · no account file".into(),
         };
+        // A choice for one place leaves the other to the wider scopes.
+        let left = RunPlace::ALL.into_iter().find(|place| !own.is_empty() && !own.iter().any(|file| file.runs_on(o).takes(*place)));
+        let left = left.map(|place| {
+            let label = place.label();
+            let found = self.scope.parent().and_then(|parent| file_from(o, &parent, place));
+            format!("{label}: {}", from(found))
+        });
         let mut card =
             ui::card(p).gap(u(3.)).child(div().font_weight(FontWeight::BOLD).child("Account instructions file")).child(ui::note(
                 p,
                 "One file per account: CLAUDE.md for Claude Code or AGENTS.md for Codex. None leaves the account's own file alone.",
             ));
-        if own.len() > 1 {
+        if tied {
             card = card.child(ui::alert(p, Tone::Attention, tie(&self.scope, &own)));
         }
-        if self.scope != Scope::All && own.len() <= 1 {
-            let chosen = own.first().cloned();
+        if self.scope != Scope::All && !tied {
+            let chosen = own.clone();
             let scope = self.scope.clone();
             card = card.child(
                 ui::radio(
@@ -552,11 +601,9 @@ impl LibraryPanel {
                     p,
                     inherited_label.clone(),
                     own.is_empty(),
-                    !page.busy && chosen.is_some(),
+                    !page.busy && !own.is_empty(),
                     self.act(cx, move |v, _, cx| {
-                        if let Some(file) = &chosen {
-                            v.library.update(cx, |l, cx| l.set_account_file(file, &scope, false, cx));
-                        }
+                        v.library.update(cx, |l, cx| l.inherit_account_files(chosen.clone(), scope.clone(), cx));
                     }),
                 )
                 .when(!page.busy && !own.is_empty(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
@@ -569,10 +616,19 @@ impl LibraryPanel {
             .filter(|i| !i.per_session)
             .map(|i| AccountFile::File(i.name.clone()))
             .chain(std::iter::once(AccountFile::None));
-        card.children(choices.enumerate().map(|(i, file)| {
+        let card = card.children(choices.enumerate().map(|(i, file)| {
             let scope = self.scope.clone();
-            let on = own.as_slice() == std::slice::from_ref(&file);
-            let label = file.label().to_owned();
+            // One for each place where they differ.
+            let on = !tied && own.contains(&file);
+            let label = choice_label(o, &self.scope, &file);
+            // Chosen again, one for both places takes back the other.
+            let left = used_in(o, &self.scope, &file);
+            let mut tip: Vec<SharedString> = vec![label.clone().into()];
+            if let Some((place, other)) = &left {
+                let taken = if *place == RunPlace::ThisPc { "environments" } else { "This PC" };
+                tip.push(format!("{} has {taken}. Select {} again to use it in both places.", other.label(), file.label()).into());
+            }
+            let held = on && left.is_none();
             let edit = file.name().map(|name| {
                 let selected = Sel::Instructions(name.to_owned());
                 ui::Button::new(format!("lib-instructions-edit-{i}"), "Edit")
@@ -591,17 +647,18 @@ impl LibraryPanel {
                 on,
                 !page.busy,
                 self.act(cx, move |v, _, cx| {
-                    if !on {
-                        v.library.update(cx, |l, cx| l.set_account_file(&file, &scope, true, cx));
+                    if !held {
+                        v.library.update(cx, |l, cx| l.choose_account_file(&file, &scope, true, cx)).detach();
                     }
                 }),
             )
             .flex_1()
             .min_w_0()
             .when(!page.busy, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
-            .tip(self.tips, p, vec![label.into()]);
+            .tip(self.tips, p, tip);
             div().flex().gap(u(5.)).items_center().child(radio).children(edit)
-        }))
+        }));
+        card.children(left.map(|left| self.short_text("lib-instructions-left", left, Some(p.text_dim), p).flex_none()))
     }
 
     fn placement_card<'a>(&self, label: &'static str, skill: bool, entries: impl Iterator<Item = Placed<'a>>, page: &Placement<'_>) -> Div {
@@ -655,6 +712,32 @@ impl LibraryPanel {
         let entry = placed.entry;
         let key = entry_id(&entry);
         let name = entry.name();
+        if let Some(forbidden) = forbidden(placed.runs_on, page.runs_in()) {
+            let file = select_entry(&entry);
+            return div()
+                .flex()
+                .items_center()
+                .gap(u(5.))
+                // Where the other rows have their box.
+                .child(div().flex_none().w(u(14.)))
+                .child(
+                    self.short_text(format!("lib-name-{key}"), name.to_owned(), None, p)
+                        .flex_none()
+                        .max_w(relative(0.32))
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(self.short_text(format!("lib-reach-summary-{key}"), forbidden, Some(p.text_dim), p))
+                .child(
+                    ui::Button::new(format!("lib-entry-runs-on-{key}"), "Runs on")
+                        .small()
+                        .flat()
+                        .on_click_rc(self.act(cx, move |v, w, cx| v.guard(Next::RunsOn(file.clone()), w, cx)))
+                        .render(p)
+                        .focusable()
+                        .tab_stop(true)
+                        .focus(|style| style.bg(p.raise)),
+                );
+        }
         let own_folder_reach = page.folder.filter(|f| !f.ignored).and_then(|folder| folder.skills.get(name));
         let decides = setting_folder(o, page.folder, name);
         let reach = decides.map_or(placed.reach, |folder| folder.skills[name].as_slice());
@@ -679,6 +762,7 @@ impl LibraryPanel {
             (None, _, Some((scope, false))) => format!("Kept out by {}", scope.label()),
             (None, _, None) => "Not placed".into(),
         };
+        let summary = if page.runs_in().is_none() { placed.runs_on.qualify(summary) } else { summary };
         let on = from.as_ref().is_some_and(|(_, on)| *on);
         let next = if on && self.scope == Scope::All { None } else { Some(!on) };
         let scope = self.scope.clone();
@@ -872,8 +956,11 @@ fn an_unchecked_or_ignored_folder_cannot_seed_inherited_reach() {
     assert!(seed(json).is_none());
 }
 
-fn scope_summary(o: &Overview, folder: Option<&Folder>, scope: &Scope) -> String {
+fn scope_summary(o: &Overview, folder: Option<&Folder>, scope: &Scope, place: Option<RunPlace>) -> String {
     let local = |entry: &Placed<'_>| {
+        if forbidden(entry.runs_on, place).is_some() {
+            return None;
+        }
         let reach = folder
             .and_then(|folder| folder.skills.get(entry.entry.name()))
             .map_or_else(|| if folder.is_none() { entry.reach } else { &[] }, Vec::as_slice);
@@ -881,7 +968,10 @@ fn scope_summary(o: &Overview, folder: Option<&Folder>, scope: &Scope) -> String
     };
     let mut parts = Vec::new();
     if folder.is_none() {
-        parts.extend(account_files(o, scope).first().map(|file| file.label().to_owned()));
+        let files = account_files(o, scope);
+        // Of several that compete, the first; else one for each place.
+        let shown = if competing(o, scope) { 1 } else { files.len() };
+        parts.extend(files.iter().take(shown).map(|file| choice_label(o, scope, file)));
         let additions = additions(o).filter(|entry| local(entry) == Some(true)).count();
         if additions > 0 {
             parts.push(format!("{additions} additional"));
@@ -982,7 +1072,27 @@ impl LibraryPanel {
                 .child(div().flex_1().font_weight(FontWeight::BOLD).child("Session preview"))
                 .children(toggle);
         }
-        let account = self.preview_account.as_ref().filter(|a| o.accounts.contains(a)).or_else(|| o.accounts.first());
+        // A folder fixes the place; Everywhere, it is chosen here.
+        let fixed = page.runs_in().is_some();
+        let target = if fixed { None } else { self.preview_target.as_ref() };
+        let models = target.and_then(|target| crate::target_models(target, cx));
+        let seen = models.as_ref().map(|models| self.guest_standing(models, cx));
+        let guest = target.and_then(|target| self.guest_place(target)).filter(|_| seen == Some(None));
+        let placed = guest.and_then(|place| Some((place, place.library.read(cx).overview.clone()?.placed_by(o))));
+        let unavailable = target.filter(|_| placed.is_none()).map(|target| {
+            let name = crate::target_name(target, cx).unwrap_or("The environment");
+            let (_, why) = seen.flatten().unwrap_or(UNREAD);
+            format!("{name} {why}. Session preview is unavailable.")
+        });
+        let other = placed.as_ref().map(|(place, overview)| Placement { overview, place: (*place).clone(), folder: None, ..*page });
+        let (page, everywhere) = (other.as_ref().unwrap_or(page), page);
+        let o = page.overview;
+        let account = self
+            .preview_account
+            .as_ref()
+            .filter(|a| o.accounts.contains(a))
+            .or_else(|| o.accounts.first())
+            .filter(|_| unavailable.is_none());
         let account_items = o
             .accounts
             .iter()
@@ -1018,12 +1128,21 @@ impl LibraryPanel {
             .items_center()
             .gap(u(6.))
             .child(div().font_weight(FontWeight::BOLD).child("Session preview"))
+            .child(if fixed {
+                let name = page.place.guest().then(|| crate::target_name(page.place.scope.target(), cx)).flatten();
+                let name = name.unwrap_or(RunPlace::ThisPc.label()).to_owned();
+                ui::badge(p, None, name).debug_selector(|| "lib-preview-place-fixed".into()).into_any_element()
+            } else {
+                self.preview_place_picker(everywhere).into_any_element()
+            })
             .child(self.picker("lib-preview-role", self.preview_role.label().into(), role_items, 88., page, &[]))
             .when_some(account, |d, a| d.child(self.picker("lib-preview-account", a.key(), account_items, 145., page, &[])))
-            .child(self.where_picker("lib-preview-where", page))
             .children(toggle);
         let mut lines = div().flex().flex_col().gap(u(2.)).pb(u(3.));
-        if let Some(account) = account {
+        if let Some(unavailable) = unavailable {
+            lines = lines.child(ui::note(p, unavailable).debug_selector(|| "lib-preview-unavailable".into()));
+        } else if let Some(account) = account {
+            let runs_in = page.runs_in().unwrap_or(RunPlace::ThisPc);
             let scope = Scope::Account(account.clone());
             let key = account.key();
             let note = if o.source_problem.is_some() || o.removal_confirmation.is_some() {
@@ -1038,7 +1157,7 @@ impl LibraryPanel {
                 None
             };
             lines = lines.children(note.map(|note| ui::note(p, note)));
-            let picked = file_from(o, &scope);
+            let picked = file_from(o, &scope, runs_in);
             let effective = o.instructions_for.get(&key);
             let (origin, summary) = match picked {
                 Some((source, AccountFile::File(name))) if effective == Some(&name) => {
@@ -1048,7 +1167,8 @@ impl LibraryPanel {
                 Some((source, AccountFile::None)) if effective.is_none() => (source.clone(), format!("None · from {}", source.label())),
                 Some((source, choice)) => {
                     let actual = effective.map_or("none", String::as_str);
-                    (source.clone(), format!("{actual} · {} sets {}", source.label(), choice.label()))
+                    let gone = if choice.missing(o) { ", which is missing from the library" } else { "" };
+                    (source.clone(), format!("{actual} · {} sets {}{gone}", source.label(), choice.label()))
                 }
                 None => (Scope::All, "No account file is placed here".into()),
             };
@@ -1057,6 +1177,13 @@ impl LibraryPanel {
                 crate::panels::Provider::Codex => "AGENTS.md",
             };
             lines = lines.child(self.preview_line("account-file", filename.into(), summary, Some((origin, None)), page));
+            // A choice that would reach the account, were it to run here.
+            for file in o.instructions.iter().filter(|i| !i.per_session && !i.runs_on.takes(runs_in)) {
+                if reach_from(&file.accounts, &scope).is_some_and(|(_, on)| on) {
+                    let id = format!("account-{}", file.name);
+                    lines = lines.child(self.left_out(&id, &file.name, file.runs_on, Sel::Instructions(file.name.clone()), "File", page));
+                }
+            }
             let mut additional = additions(o).peekable();
             if additional.peek().is_some() {
                 lines = lines.child(ui::fade(p).my(u(1.))).child(ui::note(p, "Additional instructions"));
@@ -1070,6 +1197,21 @@ impl LibraryPanel {
             for entry in skills(o) {
                 lines = lines.child(ui::fade(p).my(u(1.))).child(self.preview_row(entry, account, &scope, page));
             }
+            for text in shown_system(o).filter(|text| text.runs_on() != RunsOn::Both) {
+                lines = lines.child(ui::fade(p).my(u(1.)));
+                let sel = Sel::System(text.name.clone());
+                lines = lines.child(if text.runs_on().takes(runs_in) {
+                    let whose = if text.state == "library" { "yours" } else { "Luna's own" };
+                    self.preview_line(&text.name, text.name.clone(), format!("Gets · {whose}"), None, page).child(self.file_link(
+                        &text.name,
+                        sel,
+                        "System text",
+                        page,
+                    ))
+                } else {
+                    self.left_out(&text.name, &text.name, text.runs_on(), sel, "System text", page)
+                });
+            }
         } else {
             lines = lines.child(ui::note(p, "Add an account to see what its sessions get."));
         }
@@ -1081,7 +1223,74 @@ impl LibraryPanel {
             .child(ui::scroll("lib-preview-scroll", p, div().max_h(u(height)).child(lines)).tracked(&self.preview_scroll))
     }
 
+    /// Why an environment can show no preview, if it cannot: a word for its
+    /// row in the list, and what completes its name in a sentence.
+    fn guest_standing(&self, models: &Models, cx: &App) -> Option<(&'static str, &'static str)> {
+        use crate::dto::LinkState;
+        let library = self.guest_place(&models.host.binding().target).map(|place| place.library.read(cx));
+        match models.core.read(cx).link().state {
+            LinkState::Up => match library {
+                Some(l) if l.folder_load_error.as_deref() == Some("the core has no command library_folder_overview") => Some(OUTDATED),
+                Some(l) if l.folder_load_error.is_some() => Some(("Unavailable", "did not answer")),
+                Some(l) if l.overview.is_some() => None,
+                _ => Some(UNREAD),
+            },
+            LinkState::Starting => Some(("Connecting…", "is connecting")),
+            LinkState::Stopped => Some(("Stopped", "is stopped")),
+            LinkState::Mismatch => Some(OUTDATED),
+            LinkState::Down | LinkState::Elevated => Some(("Unavailable", "is not connected")),
+        }
+    }
+
+    fn preview_place_picker(&self, page: &Placement<'_>) -> Stateful<Div> {
+        let cx = page.cx;
+        let mut items = vec![DropItem {
+            label: RunPlace::ThisPc.label().into(),
+            chosen: self.preview_target.is_none(),
+            enabled: true,
+            group: None,
+            pick: self.act(cx, |v, _, cx| v.preview_at(None, cx)),
+        }];
+        items.extend(guests(cx).into_iter().map(|(name, models)| {
+            let target = models.host.binding().target;
+            let label = match self.guest_standing(models, cx) {
+                Some((word, _)) => format!("{name} · {word}"),
+                None => name.clone(),
+            };
+            DropItem {
+                label: label.into(),
+                chosen: self.preview_target.as_ref() == Some(&target),
+                enabled: true,
+                group: None,
+                pick: self.act(cx, move |v, _, cx| v.preview_at(Some(target.clone()), cx)),
+            }
+        }));
+        let face = items.iter().find(|item| item.chosen).map_or_else(String::new, |item| item.label.to_string());
+        self.picker("lib-preview-place", face, items, 175., page, &[])
+    }
+
+    fn file_link(&self, id: &str, sel: Sel, label: &'static str, page: &Placement<'_>) -> Stateful<Div> {
+        ui::Button::new(format!("lib-preview-source-{id}"), label)
+            .small()
+            .flat()
+            .on_click_rc(self.act(page.cx, move |v, w, cx| v.select(sel.clone(), w, cx)))
+            .render(page.palette)
+            .focusable()
+            .tab_stop(true)
+            .focus(|style| style.bg(page.palette.raise))
+    }
+
+    /// A row of what does not run where the preview looks, whatever its
+    /// reach and roles.
+    fn left_out(&self, id: &str, name: &str, runs_on: RunsOn, sel: Sel, link: &'static str, page: &Placement<'_>) -> Div {
+        self.preview_line(id, name.to_owned(), runs_on.qualify("Left out"), None, page).child(self.file_link(id, sel, link, page))
+    }
+
     fn preview_row(&self, placed: Placed<'_>, account: &AccountRef, scope: &Scope, page: &Placement<'_>) -> Div {
+        if !placed.runs_on.takes(page.runs_in().unwrap_or(RunPlace::ThisPc)) {
+            let sel = select_entry(&placed.entry);
+            return self.left_out(&entry_id(&placed.entry), placed.entry.name(), placed.runs_on, sel, "File", page);
+        }
         let folder =
             if matches!(placed.entry, Entry::Skill(_)) { setting_folder(page.overview, page.folder, placed.entry.name()) } else { None };
         let reach = folder.map_or(placed.reach, |f| f.skills[placed.entry.name()].as_slice());
@@ -1138,20 +1347,8 @@ impl LibraryPanel {
         };
         let id = entry_id(&placed.entry);
         if verdict == Verdict::OtherRole {
-            if page.place.guest() {
-                return self.preview_line(&id, placed.entry.name().to_owned(), message, None, page);
-            }
-            let file = select_entry(&placed.entry);
-            return self.preview_line(&id, placed.entry.name().to_owned(), message, None, page).child(
-                ui::Button::new(format!("lib-preview-source-{id}"), "File")
-                    .small()
-                    .flat()
-                    .on_click_rc(self.act(page.cx, move |v, w, cx| v.select(file.clone(), w, cx)))
-                    .render(page.palette)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus(|style| style.bg(page.palette.raise)),
-            );
+            let link = self.file_link(&id, select_entry(&placed.entry), "File", page);
+            return self.preview_line(&id, placed.entry.name().to_owned(), message, None, page).child(link);
         }
         let target = (origin.unwrap_or_else(|| scope.clone()), folder.map(|f| f.path.clone()));
         self.preview_line(&id, placed.entry.name().to_owned(), message, Some(target), page)
@@ -1190,10 +1387,16 @@ impl LibraryPanel {
         });
         let place = self.placement_place();
         let folder = self.placement_folder(o, &place);
+        let runs_in = runs_in(&place, folder);
         let paths = place.scope.session_paths();
         let scopes = Scope::all(o);
-        let columns: Vec<_> = (folder.is_none().then_some(MapColumn::Instructions))
+        // A row for each place once some account file runs in one alone.
+        let split = o.instructions.iter().any(|i| !i.per_session && i.runs_on != RunsOn::Both);
+        let files = if split { RunPlace::ALL.map(Some).to_vec() } else { vec![None] };
+        let columns: Vec<_> = files
             .into_iter()
+            .filter(|_| folder.is_none())
+            .map(MapColumn::Instructions)
             .chain(additions(o).filter(|_| folder.is_none()).map(MapColumn::Entry))
             .chain(skills(o).map(MapColumn::Entry))
             .collect();
@@ -1236,12 +1439,24 @@ impl LibraryPanel {
                         .flex()
                         .gap(u(8.))
                         .child(
-                            self.short_text(format!("lib-map-{group}-{row}"), entry.name().to_owned(), Some(p.text_dim), p)
+                            div()
+                                .flex()
+                                .flex_col()
                                 .flex_none()
-                                .w(u(142.)),
+                                .w(u(142.))
+                                .child(
+                                    self.short_text(format!("lib-map-{group}-{row}"), entry.name().to_owned(), Some(p.text_dim), p)
+                                        .flex_none(),
+                                )
+                                .children(
+                                    entry
+                                        .place()
+                                        .filter(|_| folder.is_none())
+                                        .map(|place| div().truncate().text_size(u(11.)).text_color(p.text_dim).child(place)),
+                                ),
                         )
                         .children(scopes.iter().enumerate().map(|(n, scope)| {
-                            let (label, own) = entry.standing(scope, o, folder);
+                            let (label, own) = entry.standing(scope, o, folder, runs_in);
                             self.short_text(format!("lib-map-{group}-{row}-{n}"), label, Some(if own { p.text } else { p.text_dim }), p)
                                 .when(own, |cell| cell.font_weight(FontWeight::BOLD))
                         }))
@@ -1291,6 +1506,53 @@ mod tests {
         let child = Folder { path: "child".into(), parents: vec!["parent".into(), "root".into()], ..Default::default() };
         let o = Overview { folders: vec![root, parent, child], ..Default::default() };
         assert_eq!(setting_folder(&o, o.folders.last(), "review").map(|f| f.path.as_str()), Some("root"));
+    }
+
+    /// The place comes before any reach, a folder's own setting included, and
+    /// Everywhere names it beside the reach that is saved.
+    #[test]
+    fn a_place_an_entry_does_not_run_in_comes_before_its_reach() {
+        let folder = Folder { path: "inner".into(), skills: [("deploy".into(), vec!["all".into()])].into(), ..Default::default() };
+        let o = Overview {
+            skills: vec![
+                crate::library::Skill {
+                    name: "deploy".into(),
+                    accounts: vec!["all".into()],
+                    runs_on: RunsOn::Environments,
+                    ..Default::default()
+                },
+                crate::library::Skill { name: "review".into(), accounts: vec!["all".into()], ..Default::default() },
+            ],
+            instructions: vec![
+                crate::library::Instructions {
+                    name: "env".into(),
+                    accounts: vec!["all".into()],
+                    runs_on: RunsOn::Environments,
+                    ..Default::default()
+                },
+                crate::library::Instructions {
+                    name: "pc".into(),
+                    accounts: vec!["all".into()],
+                    runs_on: RunsOn::ThisPc,
+                    ..Default::default()
+                },
+            ],
+            folders: vec![folder],
+            ..Default::default()
+        };
+        let folder = o.folders.first();
+        let deploy = MapColumn::Entry(skills(&o).next().unwrap());
+        let standing = |folder, place| deploy.standing(&Scope::All, &o, folder, place).0;
+        assert_eq!(standing(folder, Some(RunPlace::ThisPc)), "Doesn't run here · Environments only");
+        assert_eq!(standing(folder, Some(RunPlace::Environments)), "Set here");
+        assert_eq!((standing(None, None).as_str(), deploy.place()), ("Set here", Some("Environments only")));
+        let files = |place| MapColumn::Instructions(Some(place)).standing(&Scope::All, &o, None, None).0;
+        assert_eq!(RunPlace::ALL.map(files), ["pc", "env"]);
+        assert!(instruction_ties(&o).is_empty());
+
+        assert_eq!(scope_summary(&o, folder, &Scope::All, Some(RunPlace::ThisPc)), "Inherits");
+        assert_eq!(scope_summary(&o, folder, &Scope::All, Some(RunPlace::Environments)), "Sets: 1 skills");
+        assert_eq!(scope_summary(&o, None, &Scope::All, None), "Sets: env · Environments only · pc · This PC only · 2 skills");
     }
 
     #[test]

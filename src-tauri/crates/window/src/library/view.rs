@@ -7,13 +7,13 @@ mod scopes;
 use super::editor::{StatusKind, forget};
 use super::placement::Scope;
 use super::{
-    AccountRef, Audience, AudienceChange, Draft, EditorDoc, Entry, Library, Overview, Role, SyncState, SystemCompare, describe,
-    shown_system,
+    AccountRef, Audience, AudienceChange, Draft, EditorDoc, Entry, Library, Overview, Role, RunPlace, RunsOn, SyncState, SystemCompare,
+    describe, shown_system,
 };
 use crate::desktop::{Pick, PickKind};
 use crate::host::Attachment;
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
-use crate::models::{Models, NewEpoch};
+use crate::models::{DeliveryChanged, Models, NewEpoch};
 use crate::panels::{PanelLayer, Save, ask, cmd};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -46,6 +46,7 @@ enum EditorView {
 struct Creation {
     skill: bool,
     audience: Audience,
+    runs_on: RunsOn,
     placement: Option<(Scope, Option<String>)>,
 }
 
@@ -53,7 +54,12 @@ impl Creation {
     fn account_file_slot_taken(&self, overview: Option<&Overview>) -> bool {
         !self.skill
             && self.audience.every()
-            && self.placement.as_ref().zip(overview).is_some_and(|((scope, _), o)| !super::placement::account_files(o, scope).is_empty())
+            && self.placement.as_ref().zip(overview).is_some_and(|((scope, _), o)| super::placement::slot_taken(o, scope, self.runs_on))
+    }
+
+    /// The folder it is made for is on This PC, where it would not run.
+    fn folder_forbidden(&self) -> bool {
+        !self.runs_on.takes(RunPlace::ThisPc) && self.placement.as_ref().is_some_and(|(_, folder)| folder.is_some())
     }
 }
 
@@ -61,6 +67,7 @@ struct FileInfo<'a> {
     description: &'a str,
     problem: Option<&'a str>,
     audience: Audience,
+    runs_on: RunsOn,
     reach: &'a [String],
 }
 
@@ -101,6 +108,8 @@ enum Ask {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     Select(Sel),
+    /// Its file, at the choice of where it runs.
+    RunsOn(Sel),
     Tab(Tab),
     Placement {
         scope: String,
@@ -135,6 +144,9 @@ pub struct LibraryPanel {
     folder_browser: Option<places::FolderBrowser>,
     preview_account: Option<AccountRef>,
     preview_role: Role,
+    /// The environment Session preview looks at while Where is Everywhere;
+    /// None: This PC.
+    preview_target: Option<crate::identity::Target>,
     preview_open: bool,
     inbox: incoming::Inbox,
     /// Review's heading, Accept all and the confirmation's Cancel, for the
@@ -142,6 +154,9 @@ pub struct LibraryPanel {
     review_focus: gpui::FocusHandle,
     accept_all_focus: gpui::FocusHandle,
     cancel_focus: gpui::FocusHandle,
+    /// The Runs on row, for its link from Placement to land on.
+    runs_focus: gpui::FocusHandle,
+    detail_scroll: ScrollHandle,
     show_overview: bool,
     show_problems: bool,
     scope_scroll: ScrollHandle,
@@ -176,6 +191,7 @@ impl LibraryPanel {
         let subs = vec![
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.reload(cx)),
+            cx.subscribe(&models.core, |v, _, change: &DeliveryChanged, cx| v.delivered(&change.id, cx)),
             cx.subscribe(&models.shell, |v, _, _: &crate::TargetsChanged, cx| v.reconcile_places(cx)),
             cx.subscribe_in(&new_instructions, window, |this, _, e: &InputEvent, window, cx| {
                 if matches!(e, InputEvent::PressEnter { .. }) {
@@ -206,11 +222,14 @@ impl LibraryPanel {
             folder_browser: None,
             preview_account: None,
             preview_role: Role::Chat,
+            preview_target: None,
             preview_open: false,
             inbox: Default::default(),
             review_focus: cx.focus_handle(),
             accept_all_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
+            runs_focus: cx.focus_handle(),
+            detail_scroll: ScrollHandle::new(),
             show_overview: false,
             show_problems: false,
             scope_scroll: ScrollHandle::new(),
@@ -322,6 +341,13 @@ impl LibraryPanel {
     fn go(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
         match next {
             Next::Select(sel) => self.show(sel, None, window, cx),
+            Next::RunsOn(sel) => {
+                self.show(sel, None, window, cx);
+                // It is the last of what the file is.
+                self.detail_scroll.scroll_to_bottom();
+                let handle = self.runs_focus.clone();
+                window.defer(cx, move |window, cx| handle.focus(window, cx));
+            }
             Next::Tab(tab) => {
                 self.reset(cx);
                 self.tab = tab;
@@ -458,6 +484,19 @@ impl LibraryPanel {
         cx.spawn_in(window, async move |this, cx| {
             if task.await {
                 if let Some(setup) = setup {
+                    // Before anything else is said of it: until then it runs
+                    // in both places.
+                    if setup.runs_on != RunsOn::Both {
+                        let task = library.update(cx, |l, cx| l.set_runs_on(&entry, setup.runs_on, cx));
+                        if !task.await {
+                            let _ = this.update_in(cx, |v, w, cx| {
+                                if v.on_scope(&scope) {
+                                    v.finish_creation(field, &entry, w, cx);
+                                }
+                            });
+                            return;
+                        }
+                    }
                     if !setup.audience.every() {
                         let task = library.update(cx, |l, cx| l.set_audience(&entry, setup.audience, cx));
                         if !task.await {
@@ -469,7 +508,7 @@ impl LibraryPanel {
                             return;
                         }
                     }
-                    if let Some((scope, folder)) = &setup.placement {
+                    if let Some((scope, folder)) = setup.placement.as_ref().filter(|_| !setup.folder_forbidden()) {
                         let reach = vec![scope.key()];
                         let task = library.update(cx, |l, cx| {
                             if setup.account_file_slot_taken(l.overview.as_ref()) {
@@ -477,6 +516,8 @@ impl LibraryPanel {
                             }
                             if let Some(folder) = folder {
                                 l.set_folder_skill(folder, entry.name(), Some(reach), cx)
+                            } else if !skill && setup.audience.every() {
+                                l.choose_account_file(&super::placement::AccountFile::File(entry.name().to_owned()), scope, true, cx)
                             } else {
                                 l.set_reach(&entry, reach, cx)
                             }
@@ -510,6 +551,7 @@ impl LibraryPanel {
         self.creation = Some(Creation {
             skill,
             audience: if place && !skill { Audience { chat: true, lead: false, helper: false } } else { Audience::default() },
+            runs_on: RunsOn::Both,
             placement: place.then(|| (self.scope.clone(), self.folder.clone())),
         });
         cx.notify();
@@ -551,9 +593,7 @@ impl LibraryPanel {
                     }
                     let sel = match entry {
                         Entry::Skill(_) => {
-                            for guest in v.guest_places.values() {
-                                guest.place.library.update(cx, |l, cx| l.load_folders(cx).detach());
-                            }
+                            v.read_guests(cx);
                             Sel::Skill(to)
                         }
                         _ => Sel::Instructions(to),
@@ -698,6 +738,40 @@ impl LibraryPanel {
             .render(p, false)
     }
 
+    /// The boxes of the places something runs in; `change` takes the next
+    /// choice. The last one ticked keeps its place in the tab order and
+    /// cannot be unticked.
+    fn place_boxes(
+        &self,
+        id: &str,
+        runs_on: RunsOn,
+        busy: bool,
+        p: &Palette,
+        cx: &Context<Self>,
+        change: impl Fn(&mut Self, RunsOn, &mut Context<Self>) + Clone + 'static,
+    ) -> [Stateful<Div>; 2] {
+        RunPlace::ALL.map(|place| {
+            let next = runs_on.flipped(place);
+            let change = change.clone();
+            ui::check(
+                &format!("{id}-{}", place.key()),
+                p,
+                place.label(),
+                runs_on.takes(place),
+                !busy && next.is_some(),
+                self.act(cx, move |v, _, cx| {
+                    if let Some(next) = next {
+                        change(v, next, cx);
+                    }
+                }),
+            )
+            .focusable()
+            .tab_stop(true)
+            .focus(|style| style.bg(p.raise))
+            .when(next.is_none(), |d| d.tip(self.tips, p, vec![ONE_PLACE.into()]))
+        })
+    }
+
     fn audience_boxes(&self, entry: &Entry, audience: Audience, reach: &[String], busy: bool, p: &Palette, cx: &Context<Self>) -> Div {
         div().flex().flex_wrap().gap(u(12.)).children(Role::ALL.map(|role| {
             let on = audience.has(role);
@@ -715,8 +789,14 @@ impl LibraryPanel {
                 self.act(cx, move |v, _, cx| {
                     if let Some(next) = next {
                         if matches!(entry, Entry::Instructions(_)) && next.every() != audience.every() && !reach.is_empty() {
-                            let change = v.library.read(cx).overview.as_ref().and_then(|o| o.audience_changes.get(entry.name()));
-                            let summary = audience_summary(change, audience, next);
+                            let overview = v.library.read(cx).overview.as_ref();
+                            let change = overview.and_then(|o| o.audience_changes.get(entry.name()));
+                            let mut summary = audience_summary(change, audience, next);
+                            // The accounts listed are This PC's, which get none of it.
+                            let runs_on = overview.and_then(|o| o.instructions.iter().find(|i| i.name == entry.name())).map(|i| i.runs_on);
+                            if runs_on == Some(RunsOn::Environments) {
+                                summary.push_str("\nThis file runs in environments only. The change applies to their accounts.");
+                            }
                             v.ask = Some(if change.is_some_and(|c| c.refusal.is_some()) {
                                 Ask::AudienceRefused(summary)
                             } else {
@@ -729,8 +809,16 @@ impl LibraryPanel {
                     }
                 }),
             )
+            .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
         }))
     }
+}
+
+const ONE_PLACE: &str = "Choose at least one place.";
+
+/// A name beside its boxes, as the choices of a file are laid out.
+fn choice_row(p: &Palette, label: &'static str) -> Div {
+    div().flex().flex_wrap().items_center().gap(u(12.)).py(u(2.)).child(div().flex_none().w(u(80.)).text_color(p.text_dim).child(label))
 }
 
 fn audience_summary(change: Option<&AudienceChange>, before: Audience, after: Audience) -> String {
@@ -777,7 +865,10 @@ impl Render for LibraryPanel {
             (overview.is_some() && self.inbox.open && self.ask.is_none() && self.creation.is_none()).then(|| self.review(&p, window, cx));
         let place = self.placement_place();
         let placed = place.library.read(cx);
-        let placed_overview = placed.overview.clone();
+        let placed_overview = match (&placed.overview, &overview) {
+            (Some(guest), Some(pc)) if place.guest() => Some(guest.clone().placed_by(pc)),
+            (shown, _) => shown.clone(),
+        };
         let placed_busy = placed.busy();
         let close = self.act(cx, |v, window, cx| {
             if v.may_close(window, cx) {
@@ -1077,12 +1168,22 @@ impl LibraryPanel {
             .into_any_element()
     }
 
-    fn line(&self, id: String, text: (String, String), sel: Sel, flag: Option<&str>, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        let (label, details) = text;
+    /// A file's row: its name, what it is and, on a line of its own, the one
+    /// place it runs in.
+    fn line(
+        &self,
+        id: String,
+        (label, details, only): (String, String, Option<&'static str>),
+        sel: Sel,
+        flag: Option<&str>,
+        p: &Palette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let chosen = self.selected.as_ref() == Some(&sel);
         let selector = id.clone();
+        let small = |text: String| div().truncate().font_weight(FontWeight::NORMAL).text_size(u(11.)).child(text);
         ui::list::row(p, chosen)
-            .h(u(38.))
+            .h(u(if only.is_some() { 56. } else { 38. }))
             .child(
                 div()
                     .relative()
@@ -1091,14 +1192,18 @@ impl LibraryPanel {
                     .flex()
                     .flex_col()
                     .child(div().truncate().child(label.clone()))
-                    .child(div().truncate().font_weight(FontWeight::NORMAL).text_size(u(11.)).child(details.clone())),
+                    .child(small(details.clone()))
+                    .children(only.map(|only| {
+                        let selector = format!("{id}-only");
+                        small(only.into()).debug_selector(move || selector)
+                    })),
             )
             .id(SharedString::from(id))
             .selector(move || selector.clone())
             .focusable()
             .tab_stop(true)
             .focus(|style| style.bg(p.raise))
-            .tip(self.tips, p, vec![label.into(), details.into()])
+            .tip(self.tips, p, [label, details].into_iter().chain(only.map(str::to_owned)).map(Into::into).collect())
             .children(flag.map(|f| ui::badge(p, Some(p.attention), f.to_owned())))
             .on_click({
                 let act = self.act(cx, move |v, window, cx| v.select(sel.clone(), window, cx));
@@ -1214,7 +1319,7 @@ impl LibraryPanel {
                 };
                 col = col.child(self.line(
                     format!("lib-sys-{}", s.name),
-                    (s.name.clone(), s.state_words()),
+                    (s.name.clone(), s.state_words(), s.runs_on().only()),
                     Sel::System(s.name.clone()),
                     flag,
                     p,
@@ -1229,7 +1334,7 @@ impl LibraryPanel {
                 let details = if details.is_empty() { "Instructions" } else { details };
                 col = col.child(self.line(
                     format!("lib-ins-{}", i.name),
-                    (i.name.clone(), details.into()),
+                    (i.name.clone(), details.into(), i.runs_on.only()),
                     Sel::Instructions(i.name.clone()),
                     flag,
                     p,
@@ -1243,7 +1348,7 @@ impl LibraryPanel {
                 let details = if details.is_empty() { "Skill" } else { details };
                 col = col.child(self.line(
                     format!("lib-skill-{}", s.name),
-                    (s.name.clone(), details.into()),
+                    (s.name.clone(), details.into(), s.runs_on.only()),
                     Sel::Skill(s.name.clone()),
                     flag,
                     p,
@@ -1259,6 +1364,7 @@ impl LibraryPanel {
         let skill = setup.skill;
         let field = if skill { &self.new_skill } else { &self.new_instructions };
         let slot_taken = setup.account_file_slot_taken(self.library.read(cx).overview.as_ref());
+        let forbidden = setup.folder_forbidden();
         let close = self.act(cx, |v, _, cx| {
             v.creation = None;
             cx.notify();
@@ -1266,7 +1372,7 @@ impl LibraryPanel {
         let create = ui::primary(
             "lib-create",
             p,
-            if setup.placement.is_some() && !slot_taken { "Create and place here" } else { "Create" },
+            if setup.placement.is_some() && !slot_taken && !forbidden { "Create and place here" } else { "Create" },
             !busy && !field.read(cx).value().trim().is_empty(),
             self.act(cx, move |v, w, cx| v.create(skill, w, cx)),
         )
@@ -1277,7 +1383,7 @@ impl LibraryPanel {
             .p(u(10.))
             .gap(u(8.))
             .child(div().flex().items_center().gap(u(8.)).child("Name").child(ui::field(p, Input::new(field).appearance(false)).flex_1()))
-            .child(div().flex().items_center().gap(u(8.)).child("Written for").children(Role::ALL.map(|role| {
+            .child(choice_row(p, "Written for").children(Role::ALL.map(|role| {
                 let next = setup.audience.flipped(role);
                 ui::check(
                     &format!("lib-create-{}", role.key()),
@@ -1294,13 +1400,22 @@ impl LibraryPanel {
                 )
                 .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
             })))
+            .child(choice_row(p, "Runs on").children(self.place_boxes("lib-create-runs", setup.runs_on, busy, p, cx, |v, next, cx| {
+                if let Some(setup) = v.creation.as_mut() {
+                    setup.runs_on = next;
+                    cx.notify();
+                }
+            })))
+            .child(ui::note(p, ONE_PLACE))
             .when_some(setup.placement.as_ref(), |d, (scope, folder)| {
                 let location = folder
                     .as_ref()
                     .map_or_else(|| scope.label(), |f| format!("{} · {}", self.models.host.session_paths().leaf(f), scope.label()));
                 d.child(ui::note(
                     p,
-                    if slot_taken {
+                    if forbidden {
+                        setup.runs_on.qualify("Placement · Doesn't run here")
+                    } else if slot_taken {
                         format!("{} already has a choice. Select the new file in Placement after creating it.", scope.label())
                     } else {
                         format!("Placement · {location}")
@@ -1341,7 +1456,13 @@ impl LibraryPanel {
                 Some(i) => self
                     .file_info(
                         Entry::Instructions(name),
-                        FileInfo { description: &i.description, problem: i.problem.as_deref(), audience: i.audience, reach: &i.accounts },
+                        FileInfo {
+                            description: &i.description,
+                            problem: i.problem.as_deref(),
+                            audience: i.audience,
+                            runs_on: i.runs_on,
+                            reach: &i.accounts,
+                        },
                         busy,
                         p,
                         cx,
@@ -1353,7 +1474,13 @@ impl LibraryPanel {
                 Some(s) => self
                     .file_info(
                         Entry::Skill(name),
-                        FileInfo { description: &s.description, problem: s.problem.as_deref(), audience: s.audience, reach: &s.accounts },
+                        FileInfo {
+                            description: &s.description,
+                            problem: s.problem.as_deref(),
+                            audience: s.audience,
+                            runs_on: s.runs_on,
+                            reach: &s.accounts,
+                        },
                         busy,
                         p,
                         cx,
@@ -1415,7 +1542,10 @@ impl LibraryPanel {
             // What the file is, which scrolls and gives way first where the
             // window is short, so that the editor keeps its room and Save
             // stays in the window under it.
-            .child(ui::scroll("lib-detail", p, div().flex_shrink(1.).max_h(u(if short_split { 80. } else { 250. })).child(info)))
+            .child(
+                ui::scroll("lib-detail", p, div().flex_shrink(1.).max_h(u(if short_split { 80. } else { 250. })).child(info))
+                    .tracked(&self.detail_scroll),
+            )
             .when(files, |d| {
                 d.child(
                     div()
@@ -1645,6 +1775,8 @@ impl LibraryPanel {
             let names = folders.iter().map(|f| self.models.host.session_paths().leaf(&f.path)).collect::<Vec<_>>().join(", ");
             format!("Everywhere · {} · Folder settings in {names}", describe(file.reach))
         };
+        let reach = file.runs_on.qualify(reach);
+        let placed = entry.clone();
         let target = Next::Placement {
             folder: folders.first().filter(|_| scope.is_none()).map(|f| f.path.clone()),
             scope: scope.unwrap_or_else(|| Scope::All.key()),
@@ -1684,7 +1816,7 @@ impl LibraryPanel {
             .child(
                 ui::card(p)
                     .gap(u(4.))
-                    .child("Written for")
+                    .child(choice_row(p, "Written for").child(self.audience_boxes(&entry, file.audience, file.reach, busy, p, cx)))
                     .child(ui::note(
                         p,
                         match entry {
@@ -1693,7 +1825,19 @@ impl LibraryPanel {
                             _ => "Luna adds this file when sessions of these roles start.",
                         },
                     ))
-                    .child(self.audience_boxes(&entry, file.audience, file.reach, busy, p, cx)),
+                    .child(ui::fade(p))
+                    .child(
+                        choice_row(p, "Runs on")
+                            .id("lib-runs-on")
+                            .debug_selector(|| "lib-runs-on".into())
+                            .track_focus(&self.runs_focus)
+                            .rounded(u(4.))
+                            .focus(|style| style.bg(p.raise))
+                            .children(self.place_boxes("lib-runs-on", file.runs_on, busy, p, cx, move |v, next, cx| {
+                                v.library.update(cx, |l, cx| l.set_runs_on(&placed, next, cx)).detach()
+                            })),
+                    )
+                    .child(ui::note(p, ONE_PLACE)),
             )
     }
 
@@ -1736,6 +1880,7 @@ impl LibraryPanel {
                         self.act(cx, move |v, window, cx| v.guard(Next::Reset(reset.clone()), window, cx)),
                     )),
             )
+            .children(s.runs_on().only().map(|only| ui::note(p, only)))
             .child(ui::note(p, s.what()))
             .child(if s.state == "broken" { ui::alert(p, Tone::Attention, s.state_words()) } else { ui::note(p, s.state_words()) });
         match compared {
@@ -1841,6 +1986,10 @@ impl LibraryPanel {
 
     pub fn new_instructions_field(&self) -> Entity<InputState> {
         self.new_instructions.clone()
+    }
+
+    pub fn previews(&self, role: Role) -> bool {
+        self.preview_role == role
     }
 
     /// A question is up.

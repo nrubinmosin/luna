@@ -10,7 +10,10 @@
 
 use crate::boundary::{AbsPath, AccountPath, OrEmpty, SETTINGS_MAX};
 use crate::provider::Provider;
-use crate::{library as lib, settings::Audience};
+use crate::{
+    library as lib,
+    settings::{Audience, RunsOn},
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
@@ -75,9 +78,11 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("library_move_folder_rules", Lane::Call),
     ("library_sync", Lane::Call),
     ("library_set_source", Lane::Call),
+    ("library_choose_instructions", Lane::Call),
     ("library_set_instructions", Lane::Call),
     ("library_set_accounts", Lane::Call),
     ("library_set_audience", Lane::Call),
+    ("library_set_runs_on", Lane::Call),
     ("library_set_folder", Lane::Call),
     ("library_widen_folder", Lane::Call),
     ("library_set_folder_skill", Lane::Call),
@@ -158,6 +163,8 @@ pub(crate) fn shared_account_command(cmd: &str) -> bool {
             | "move_account_selectors"
             | "set_agent_account"
             | "library_set_audience"
+            | "library_set_runs_on"
+            | "library_choose_instructions"
             | "library_set_instructions"
             | "library_set_accounts"
     )
@@ -370,9 +377,15 @@ pub fn dispatch_as(
             reply.discover_folders();
             answer(reply)
         }
-        "library_set_instructions" => call!(library args, lib::library_set_instructions, name: Option<String>, accounts: Vec<String>),
+        "library_choose_instructions" => {
+            let mut reply = lib::library_choose_instructions(parse(args)?)?;
+            reply.discover_folders();
+            answer(reply)
+        }
+        "library_set_instructions" => call!(library args, lib::library_set_instructions, name: String, accounts: Vec<String>),
         "library_set_accounts" => call!(library args, lib::library_set_accounts, skill: String, accounts: Vec<String>),
         "library_set_audience" => call!(library args, lib::library_set_audience, entry: lib::Entry, audience: Audience),
+        "library_set_runs_on" => call!(library args, lib::library_set_runs_on, entry: lib::Entry, runs_on: RunsOn),
         "library_set_folder" => call!(library args, lib::library_set_folder, path: AbsPath, listed: bool),
         "library_widen_folder" => call!(library args, lib::library_widen_folder, path: AbsPath),
         "library_set_folder_skill" => {

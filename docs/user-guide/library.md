@@ -54,6 +54,11 @@ Review** it names the items it leaves for you to review one by one, and why:
 - "A newer version is on This PC." The item changed here since the edit
   was made (a conflict). Accept it on its own if the edit should win.
 - "Excluded on This PC." with the reason the item is excluded.
+- "This item runs only on This PC." with what the environment cannot do to
+  it. Review offers only **Reject** for these
+  ([Where things run](#where-things-run)).
+- "This item now runs only on This PC." An environment edited the version you
+  have here. Accept it on its own if you want the edit.
 - "Contains a binary file." Single review asks you to check each one.
 - "Several edits target this item." Two edits of one item are never
   accepted together.
@@ -218,6 +223,75 @@ to This PC and lets it reach other environments.
   name is read from the front matter when there is one, and left empty when
   there is not.
 
+## Where things run
+
+Under **Runs on** on **Files**, or when you make a new file, choose **This PC**,
+**Environments**, or both. Environments means every Docker environment, those
+you add later too. Everything starts in both, and at least one place stays on.
+A file that runs in one place says **This PC only** or **Environments only** in
+the list.
+
+The place comes before accounts, folders and roles. A skill for environments
+only is on no account of This PC, whatever its reach or a folder's setting
+says, and its saved reach counts again when you turn This PC back on. So with
+two instructions files, one only for This PC and one only for Environments, you
+can choose both for **All accounts** in Placement: each account gets the one
+for where its session runs. If a scope's choice runs in one place only,
+Placement shows what the scope inherits for the other.
+
+You can split one instructions file in two without a gap. Say `main` runs in
+both places and is the choice for **All accounts**. Make `pc-rules`, turn off
+**Environments** for it and choose it for **All accounts** too: sessions on
+This PC get `pc-rules` at once, and `main` goes on in environments. Placement
+then shows `main` as **used in Environments**. In the same scope a file for
+one place always goes before one for both, and before **None**. A closer scope
+still decides first. Select `main` again to use it in both places. A choice
+changes only the scope you make it in. If you then
+choose an Environments file as well, `main` has no place left in that scope
+and is no longer chosen there.
+
+A change takes effect at once: Luna lays out copies where the file runs now
+and takes out those where it no longer does. If those are the last copies of
+their kind, layout waits for **Confirm removal** first
+([When it is laid out](#when-it-is-laid-out)). Until you confirm, sessions have
+the skills hidden, but still read the instructions file that is in their
+account. Two copies can outlast that:
+
+- If you edited `CLAUDE.md` or `AGENTS.md` in the account by hand and no other
+  file goes there, Luna leaves it, and sessions on that account keep reading
+  it. Delete it yourself if you don't want it.
+- Codex accepts only a limited list of hidden skills. With very many copies
+  waiting, a Codex chat can still see the last of them until you confirm.
+
+Luna refuses a change that would give one scope two instructions files that run
+in the same places, or that would leave any file with no account, and says
+which. Change the accounts of one of them first.
+
+If you delete a file for one place from the library folder yourself, it keeps
+its scopes there: **Session preview** says that it is missing, and sessions in
+that place get no file from that scope. Choose another file for the scope, or
+select the one for both places again.
+
+Environments receive only the files that run there. For a file that runs only
+on This PC, an environment's deletion or rename, a file it made under the same
+name, or an edit of any version but the one you have now cannot be accepted in
+Review; reject it. Nothing an environment sends changes where a file runs.
+Environments can see the names of the files that run only on This PC, not
+their text.
+
+An environment that is not connected gets the change when it is connected
+again. Until then its sessions use the copy they have and can edit it, and
+you can still accept such an edit if your version hasn't changed.
+
+An environment with an older build does not receive files for This PC only
+either, but until you **Refresh** it, its sessions can still get one it already
+has: while removing its last copies waits for you to confirm, or while it has
+an edit of that file that you have not decided on and a folder there gives the
+file. If you go back to an older Luna, it runs everything in both places and
+drops these choices when it next saves settings, so set them again afterwards.
+
+The `environment` [system text](#system-texts) runs in environments only.
+
 ## Whose sessions: chats, leads, helpers
 
 Luna starts sessions in three roles: your own **chats**; **leads**, the
@@ -252,7 +326,8 @@ one off. At least one stays on.
   every account one of its choices takes in, as closely or more (an account
   by name beats a provider, a provider beats **all**, and Claude Code and
   Codex together hold all): only one could go into the account's file, and
-  this one would reach nobody there. Change either one's accounts first.
+  this one would reach nobody there. A file that runs in both places is refused
+  only if that holds in both. Change either one's accounts first.
   Remove any exclusions from the file's reach before turning all three roles
   back on.
 - **Instructions for your chats only** go per session like any other file
@@ -590,16 +665,22 @@ copies that need attention.
   **Use inherited reach** to go by the closest outer folder with a setting
   for that skill. A folder reach with no accounts keeps the skill out of
   every session there. Folder pages hold skills for Claude Code and Codex.
+  A skill that does not run where the folder is says so in place of its reach,
+  with a link to its **Runs on** choice.
   **Overview** shows the scope decisions for the selected location.
-- **Session preview:** choose a role and an account. Its **Where** selector
-  follows the placement view, and vice versa. Each line says what the
-  session gets, where it comes from, or why it was left out. Select
-  **Show scope** to see the deciding placement or **File** to view the
-  roles written into that entry. In a short window, choose **Show** to
+- **Session preview:** choose a place, a role and an account. **Place** is
+  This PC or one of your environments, with its own accounts; a project folder
+  in **Where** fixes it. Each line says what the
+  session gets, where it comes from, or why it was left out: "Left out · This
+  PC only" and "Left out · Environments only" come before any reach or role.
+  Select **Show scope** to see the deciding placement, **File** to view the
+  roles and places of that entry, or **System text** for the `environment`
+  text. An environment that is stopped or not connected has no preview, and
+  the line says which. In a short window, choose **Show** to
   expand the preview. Codex project configuration can affect delivery of
   additional instructions.
-- **Files:** edit skills and instructions and choose the roles they are
-  written for. **Source**, **Split**, and **Preview** switch between editing
+- **Files:** edit skills and instructions, and choose the roles they are
+  written for and [where they run](#where-things-run). **Source**, **Split**, and **Preview** switch between editing
   and rendered Markdown. **Reload** reads the latest file from disk.
   **Open Placement** opens the scope where the file is configured.
   **Copy name** copies a name you can use in a chat. **Rename**

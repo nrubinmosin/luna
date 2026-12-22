@@ -1837,7 +1837,8 @@ each path argument through boundary.rs's `AbsPath`, `AccountPath` or
 
 Library placement uses the backend's selectors directly. Account files
 accept positive selectors and resolve conflicts at the chosen scope through
-`library_set_instructions`. If settings were edited by hand and several
+`library_choose_instructions`, which names that scope alone;
+`library_set_instructions` sets the reach of instructions for some roles. If settings were edited by hand and several
 choices tie, the backend chooses None first, then the first file by name.
 The panel reports the tie and lets the user choose a single file or None.
 The backend collapses redundant positive skill

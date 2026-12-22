@@ -2,6 +2,7 @@
 //! host path, supplies a layout token for This PC or decides a return.
 use super::{check_name, check_skill_name, system, Dirs, INSTRUCTIONS_DIR};
 use crate::held::{Dir, EntryKind};
+use crate::settings::{RunPlace, RunPlaces, RunsOn};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -214,6 +215,18 @@ impl Content {
     }
 }
 
+/// Where the item at `key` runs. By its name as a file system that folds case
+/// would take it: one spelled otherwise on disk is still kept here.
+fn runs_on(places: &RunPlaces, key: &str) -> RunsOn {
+    let (names, name) = match key.split_once('/') {
+        Some(("skills", name)) => (&places.skills, name),
+        Some((INSTRUCTIONS_DIR, name)) => (&places.instructions, name.strip_suffix(".md").unwrap_or(name)),
+        _ => return RunsOn::Both,
+    };
+    let folded = || names.iter().find(|(n, _)| n.to_uppercase() == name.to_uppercase()).map(|(_, on)| on);
+    names.get(name).or_else(folded).copied().unwrap_or_default()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
@@ -231,6 +244,18 @@ impl Manifest {
             self.items.remove(ENVIRONMENT_TEXT_KEY);
             self.skipped.remove(ENVIRONMENT_TEXT_KEY);
         }
+        self
+    }
+
+    /// Only what runs in environments: an item for This PC alone leaves
+    /// neither its files nor its name in what they are sent. Nor is it one of
+    /// the skipped, whose copies an environment keeps: it takes its own copy
+    /// out, as of an item deleted here, and returns no deletion for it.
+    fn for_environments(mut self, places: &RunPlaces) -> Self {
+        let goes = |key: &String| runs_on(places, key).takes(RunPlace::Environments);
+        self.hashes.retain(|key, _| goes(key));
+        self.items.retain(|key, _| goes(key));
+        self.skipped.retain(goes);
         self
     }
 
@@ -398,9 +423,10 @@ struct ExportPage {
 
 pub(crate) fn snapshot(environment_text: bool) -> std::result::Result<Manifest, String> {
     let _guard = super::lock()?;
+    let places = super::places_now()?;
     source(&Dirs::current())
         .map(|(_, manifest)| {
-            let mut manifest = manifest.for_peer(environment_text);
+            let mut manifest = manifest.for_environments(&places).for_peer(environment_text);
             if !environment_text {
                 manifest.skipped.insert(ENVIRONMENT_TEXT_KEY.into());
             }
@@ -450,6 +476,12 @@ pub(super) fn before_layout(dirs: &Dirs) -> std::result::Result<(), String> {
     }
     host::before_layout(dirs);
     Ok(())
+}
+
+/// Whether `name` in the Library is a previous version a write set aside: the
+/// write is not finished, and what it replaces is not gone.
+pub(super) fn set_aside(name: &str) -> bool {
+    name.starts_with(".luna-") && name.ends_with(".old")
 }
 
 /// Why account layout has to wait for the Library (recovery.rs `unfinished`).

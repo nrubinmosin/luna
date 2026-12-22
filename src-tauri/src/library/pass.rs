@@ -514,6 +514,8 @@ pub(super) fn units(
     skills: &Result<Skills, String>,
     instructions: &Result<Instructions, String>,
 ) -> Vec<Unit> {
+    // Where an entry runs comes before every rule below.
+    let lib = &lib.at(here());
     let mut out = Vec::new();
     let account = |a: &AccountInfo| Target::Account { provider: a.provider, name: a.name.clone() };
     // A skill's files; while the skills will not list, every one a failure.
@@ -1502,7 +1504,7 @@ mod tests {
         f.run(&lib, &mut ledger, true);
         assert_eq!(f.read(0, "CLAUDE.md"), "For everyone.\n");
 
-        give_instructions(&mut lib, Some("work"), reach(&["claude/work"]));
+        choose(&mut lib, Some("work"), "claude/work");
         let p = f.run(&lib, &mut ledger, false);
         assert_eq!(Fixture::status(&p, &f.account(0).join("CLAUDE.md")), Status::Behind);
         f.run(&lib, &mut ledger, true);
@@ -1511,7 +1513,7 @@ mod tests {
         // Changed by hand, then given other instructions: replaced, what was
         // there backed up.
         std::fs::write(f.account(2).join("CLAUDE.md"), "Mine now.\n").unwrap();
-        give_instructions(&mut lib, Some("work"), reach(&["claude/work", "claude/home"]));
+        choose(&mut lib, Some("work"), "claude/home");
         let p = f.run(&lib, &mut ledger, true);
         let place = p.places.iter().find(|x| Path::new(&x.dest) == f.account(2).join("CLAUDE.md")).unwrap();
         assert_eq!((place.status, place.instructions.as_deref()), (Status::Current, Some("work")));
@@ -1519,7 +1521,8 @@ mod tests {
         assert_eq!(backed_up(&f.dirs), ["Mine now.\n"]);
 
         // Back to the first: Luna's copy follows again.
-        give_instructions(&mut lib, Some("work"), Vec::new());
+        inherit(&mut lib, Some("work"), "claude/work");
+        inherit(&mut lib, Some("work"), "claude/home");
         f.run(&lib, &mut ledger, true);
         assert_eq!(f.read(0, "CLAUDE.md"), "For everyone.\n");
     }

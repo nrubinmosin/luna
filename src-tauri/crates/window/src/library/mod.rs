@@ -101,6 +101,9 @@ pub struct Overview {
     pub no_instructions: Vec<String>,
     /// The instructions each account gets, by `provider/name`.
     pub instructions_for: BTreeMap<String, String>,
+    /// Files for one place that the library no longer has and the settings
+    /// still name: they keep their scopes there, and nothing is laid out.
+    pub missing_instructions: Vec<Instructions>,
     /// The instructions.md of before there could be several.
     pub old_instructions: Option<String>,
     pub skills: Vec<Skill>,
@@ -173,6 +176,30 @@ impl Overview {
     fn places(&self, status: &str) -> impl Iterator<Item = &Place> {
         self.places.iter().filter(move |p| p.status == status)
     }
+
+    /// An environment's overview with every file's place as This PC keeps it.
+    /// The environment is sent none that runs only on This PC, so those come
+    /// from here, and a copy it still lists from before says nothing.
+    fn placed_by(mut self, pc: &Overview) -> Overview {
+        for from in &pc.instructions {
+            match self.instructions.iter_mut().find(|i| i.name == from.name) {
+                Some(i) => i.runs_on = from.runs_on,
+                None if from.runs_on == RunsOn::ThisPc => self.instructions.push(from.clone()),
+                None => {}
+            }
+        }
+        for from in &pc.skills {
+            match self.skills.iter_mut().find(|s| s.name == from.name) {
+                Some(s) => s.runs_on = from.runs_on,
+                None if from.runs_on == RunsOn::ThisPc => self.skills.push(from.clone()),
+                None => {}
+            }
+        }
+        let order = |name: &str| (name.to_lowercase(), name.to_owned());
+        self.instructions.sort_by_cached_key(|i| order(&i.name));
+        self.skills.sort_by_cached_key(|s| order(&s.name));
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -184,6 +211,7 @@ pub struct Instructions {
     pub problem: Option<String>,
     pub accounts: Vec<String>,
     pub audience: Audience,
+    pub runs_on: RunsOn,
     /// For some roles only: given to each of their sessions as Luna starts
     /// it, never put into an account.
     pub per_session: bool,
@@ -198,6 +226,7 @@ pub struct Skill {
     pub problem: Option<String>,
     pub accounts: Vec<String>,
     pub audience: Audience,
+    pub runs_on: RunsOn,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -262,6 +291,11 @@ impl SystemText {
         self.state != "luna"
     }
 
+    /// The one text of these that only some sessions' place decides.
+    pub fn runs_on(&self) -> RunsOn {
+        if self.name == "environment" { RunsOn::Environments } else { RunsOn::Both }
+    }
+
     /// Whose text is served, in words.
     pub fn state_words(&self) -> String {
         let sha = &self.sha256[..self.sha256.len().min(12)];
@@ -279,7 +313,7 @@ impl SystemText {
     /// What it is, as the page says it.
     pub fn what(&self) -> &'static str {
         match self.name.as_str() {
-            "environment" => "For sessions in Docker environments only.",
+            "environment" => "Read by every session in a Docker environment, above the facts Luna adds about it.",
             "role-lead" => {
                 "What a lead (a helper started with Luna's tools, able to start helpers of its own) is told of its role, read as an instructions file of its own at every turn."
             }
@@ -326,6 +360,75 @@ impl Role {
             Role::Lead => "Leads",
             Role::Helper => "Helpers",
         }
+    }
+}
+
+/// The two places a session runs in: this PC, or any Docker environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunPlace {
+    ThisPc,
+    Environments,
+}
+
+impl RunPlace {
+    pub const ALL: [RunPlace; 2] = [RunPlace::ThisPc, RunPlace::Environments];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RunPlace::ThisPc => "pc",
+            RunPlace::Environments => "env",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RunPlace::ThisPc => "This PC",
+            RunPlace::Environments => "Environments",
+        }
+    }
+}
+
+/// Where an entry runs, which comes before its accounts, folders and roles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RunsOn {
+    #[default]
+    Both,
+    ThisPc,
+    Environments,
+}
+
+impl RunsOn {
+    pub fn takes(self, place: RunPlace) -> bool {
+        match self {
+            RunsOn::Both => true,
+            RunsOn::ThisPc => place == RunPlace::ThisPc,
+            RunsOn::Environments => place == RunPlace::Environments,
+        }
+    }
+
+    /// With `place` flipped; None where that leaves it nowhere to run.
+    pub fn flipped(self, place: RunPlace) -> Option<RunsOn> {
+        match (self, place) {
+            (RunsOn::Both, RunPlace::ThisPc) => Some(RunsOn::Environments),
+            (RunsOn::Both, RunPlace::Environments) => Some(RunsOn::ThisPc),
+            (on, place) => (!on.takes(place)).then_some(RunsOn::Both),
+        }
+    }
+
+    /// What its row says of it; nothing where it runs in both.
+    pub fn only(self) -> Option<&'static str> {
+        match self {
+            RunsOn::Both => None,
+            RunsOn::ThisPc => Some("This PC only"),
+            RunsOn::Environments => Some("Environments only"),
+        }
+    }
+
+    /// `text`, with its place where that is one alone.
+    pub fn qualify(self, text: impl Into<String>) -> String {
+        let text = text.into();
+        self.only().map_or_else(|| text.clone(), |only| format!("{text} · {only}"))
     }
 }
 
@@ -848,14 +951,9 @@ impl Library {
         }
     }
 
-    /// The accounts an entry is meant for.
-    pub fn set_reach(&mut self, entry: &Entry, mut reach: Vec<String>, cx: &mut Context<Self>) -> Task<bool> {
-        if let Entry::Instructions(n) = entry {
-            let into_accounts = self.overview.as_ref().is_some_and(|o| o.instructions.iter().any(|i| i.name == *n && !i.per_session));
-            if into_accounts {
-                reach.retain(|r| !r.starts_with('!'));
-            }
-        }
+    /// The accounts a skill or instructions for some roles are meant for. An
+    /// account's own file is chosen scope by scope (`choose_account_file`).
+    pub fn set_reach(&mut self, entry: &Entry, reach: Vec<String>, cx: &mut Context<Self>) -> Task<bool> {
         let reach = tidy(reach);
         match entry {
             Entry::Skill(n) => self.run(cmd::LIBRARY_SET_ACCOUNTS, json!({ "skill": n, "accounts": reach }), cx),
@@ -864,17 +962,44 @@ impl Library {
         }
     }
 
-    fn set_account_file(&mut self, file: &placement::AccountFile, scope: &placement::Scope, set: bool, cx: &mut Context<Self>) {
+    /// Makes a file, or none, the choice of `scope` for its accounts' own
+    /// file, or gives it up there. The core is told the scope alone, so that
+    /// no other scope changes with it.
+    fn choose_account_file(
+        &mut self,
+        file: &placement::AccountFile,
+        scope: &placement::Scope,
+        chosen: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<bool> {
         if self.busy() {
-            return;
+            return Task::ready(false);
         }
-        let Some(o) = &self.overview else { return };
-        let reach = placement::change_reach(file.reach(o), scope, set.then_some(true));
-        self.run(cmd::LIBRARY_SET_INSTRUCTIONS, json!({ "name": file.name(), "accounts": reach }), cx).detach();
+        let choice = json!({ "name": file.name(), "scope": scope.key(), "chosen": chosen });
+        self.run(cmd::LIBRARY_CHOOSE_INSTRUCTIONS, choice, cx)
+    }
+
+    /// Back to what `scope` inherits: its choices taken out, one for each
+    /// place where it has two.
+    fn inherit_account_files(&mut self, files: Vec<placement::AccountFile>, scope: placement::Scope, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for file in files {
+                let Ok(task) = this.update(cx, |l, cx| l.choose_account_file(&file, &scope, false, cx)) else { return };
+                if !task.await {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     pub fn set_audience(&mut self, entry: &Entry, audience: Audience, cx: &mut Context<Self>) -> Task<bool> {
         self.run(cmd::LIBRARY_SET_AUDIENCE, json!({ "entry": entry, "audience": audience }), cx)
+    }
+
+    /// Where an entry runs.
+    pub fn set_runs_on(&mut self, entry: &Entry, runs_on: RunsOn, cx: &mut Context<Self>) -> Task<bool> {
+        self.run(cmd::LIBRARY_SET_RUNS_ON, json!({ "entry": entry, "runsOn": runs_on }), cx)
     }
 
     /// A folder listed, saying nothing yet; or taken off with all it says.
@@ -985,6 +1110,44 @@ mod tests {
         assert_eq!(chats.flipped(Role::Chat), None);
         assert_eq!(chats.flipped(Role::Lead), Some(Audience { chat: true, lead: true, helper: false }));
         assert_eq!(serde_json::to_value(Entry::Instructions("main".into())).unwrap(), json!({ "instructions": "main" }));
+    }
+
+    #[test]
+    fn a_place_reads_as_the_core_says_it_and_never_leaves_an_entry_nowhere() {
+        let read: Vec<Skill> = serde_json::from_value(
+            json!([{ "name": "a" }, { "name": "b", "runsOn": "thisPc" }, { "name": "c", "runsOn": "environments" }]),
+        )
+        .unwrap();
+        assert_eq!(read.iter().map(|s| s.runs_on).collect::<Vec<_>>(), [RunsOn::Both, RunsOn::ThisPc, RunsOn::Environments]);
+        assert_eq!(serde_json::to_value(RunsOn::ThisPc).unwrap(), json!("thisPc"));
+        assert_eq!(RunsOn::Both.flipped(RunPlace::ThisPc), Some(RunsOn::Environments));
+        assert_eq!(RunsOn::ThisPc.flipped(RunPlace::ThisPc), None);
+        assert_eq!(RunsOn::ThisPc.flipped(RunPlace::Environments), Some(RunsOn::Both));
+        assert_eq!(RunsOn::Environments.qualify("Set here"), "Set here · Environments only");
+        assert_eq!(RunsOn::Both.qualify("Set here"), "Set here");
+    }
+
+    /// An environment is sent nothing that runs only on This PC, and one
+    /// that has not taken a change yet still lists its old copy: This PC's
+    /// word on the place is the one shown.
+    #[test]
+    fn an_environments_overview_takes_the_places_from_this_pc() {
+        let skill = |name: &str, runs_on| Skill { name: name.into(), runs_on, ..Default::default() };
+        let pc = Overview {
+            skills: vec![skill("audit", RunsOn::ThisPc), skill("deploy", RunsOn::Environments), skill("old", RunsOn::ThisPc)],
+            instructions: vec![Instructions { name: "pc-rules".into(), runs_on: RunsOn::ThisPc, ..Default::default() }],
+            ..Default::default()
+        };
+        let guest = Overview {
+            skills: vec![skill("deploy", RunsOn::Both), skill("mine", RunsOn::Both), skill("old", RunsOn::Both)],
+            ..Default::default()
+        };
+        let shown = guest.placed_by(&pc);
+        assert_eq!(
+            shown.skills.iter().map(|s| (s.name.as_str(), s.runs_on)).collect::<Vec<_>>(),
+            [("audit", RunsOn::ThisPc), ("deploy", RunsOn::Environments), ("mine", RunsOn::Both), ("old", RunsOn::ThisPc)]
+        );
+        assert_eq!(shown.instructions[0].name, "pc-rules");
     }
 
     #[test]

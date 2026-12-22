@@ -80,6 +80,11 @@ impl Shared {
         // The guest already resolves its own accounts and Library under
         // its private volume. There is no host project mount to map.
         let library = s.library;
+        // What runs only on This PC keeps its reach here: an environment gets
+        // neither the item (exchange.rs `Manifest::for_environments`) nor any
+        // reach, so one too old to know `runsOn` lays none out. It is told
+        // which those are all the same, for its own folder rules and copy.
+        let shared = library.at(settings::RunPlace::Environments);
         let skipped = Skipped {
             accounts_root: s.accounts_root.is_some(),
             trusted_roots: s.codex_trusted_roots.len(),
@@ -93,10 +98,11 @@ impl Shared {
                 delegate_auto_compact_tokens: s.delegate_auto_compact_tokens,
                 copy_on_select: s.copy_on_select,
                 library: LibrarySettings {
-                    instructions: library.instructions,
-                    no_instructions: library.no_instructions,
-                    skills: library.skills,
-                    audience: library.audience,
+                    instructions: shared.instructions,
+                    no_instructions: shared.no_instructions,
+                    skills: shared.skills,
+                    audience: shared.audience,
+                    runs_on: library.runs_on,
                     ..LibrarySettings::default()
                 },
             },
@@ -114,6 +120,7 @@ impl Shared {
         local.library.no_instructions = self.library.no_instructions;
         local.library.skills = self.library.skills;
         local.library.audience = self.library.audience;
+        local.library.runs_on = self.library.runs_on;
         local.keep_awake = false;
     }
 }
@@ -634,6 +641,46 @@ mod tests {
         assert!(guest.settings_sync_on_start);
         assert_eq!(guest.settings_parents.codex.as_deref(), Some("guest-parent"));
         assert!(guest.settings_parents.claude.is_none());
+    }
+
+    /// An environment is told where every entry runs, for its own folder
+    /// rules, and given no reach of one that runs only on This PC: a core
+    /// that does not know `runsOn` has nothing to lay out.
+    #[test]
+    fn an_environment_gets_the_places_and_no_reach_of_what_runs_only_on_this_pc() {
+        use crate::settings::{LibraryFolder, RunPlace, RunPlaces, RunsOn};
+        let all = || vec!["all".to_owned()];
+        let mut host = Settings::default();
+        host.library.instructions = [("pc".to_owned(), all()), ("bench".to_owned(), all())].into();
+        host.library.skills = [("deploy".to_owned(), all()), ("notes".to_owned(), all())].into();
+        host.library.runs_on = RunPlaces {
+            instructions: [("pc".to_owned(), RunsOn::ThisPc), ("bench".to_owned(), RunsOn::Environments)].into(),
+            skills: [("deploy".to_owned(), RunsOn::ThisPc)].into(),
+        };
+        let places = host.library.runs_on.clone();
+        let mut seq = None;
+        let (doc, _) = Snapshot::from_settings(host.clone(), &mut seq).unwrap();
+        let old: serde_json::Value = serde_json::from_str(&doc.payload).unwrap();
+        assert_eq!(old["library"]["instructions"], serde_json::json!({"bench":["all"]}));
+        assert_eq!(old["library"]["skills"], serde_json::json!({"notes":["all"]}));
+        let mut guest = Settings::default();
+        let skills = [("deploy".to_owned(), all())].into();
+        guest.library.folders = vec![LibraryFolder { path: "/home/agent/projects/a".into(), skills, ..Default::default() }];
+        doc.validate().unwrap().merge(&mut guest);
+        assert_eq!(guest.library.runs_on, places);
+        assert!(guest.library.folders[0].skills.contains_key("deploy"), "its own rule is kept");
+        assert!(guest.library.at(RunPlace::Environments).folders[0].skills.is_empty(), "and does nothing while the skill runs elsewhere");
+        // Nor of what one for environments only takes from one for both: such
+        // a core would pick between the two by name.
+        host.library.instructions.insert("a-shared".to_owned(), vec!["all".to_owned(), "codex".to_owned()]);
+        let (split, _) = Snapshot::from_settings(host.clone(), &mut seq).unwrap();
+        let old: serde_json::Value = serde_json::from_str(&split.payload).unwrap();
+        assert_eq!(old["library"]["instructions"], serde_json::json!({"a-shared":["codex"],"bench":["all"]}));
+        host.library.runs_on = RunPlaces::default();
+        let (both, _) = Snapshot::from_settings(host, &mut seq).unwrap();
+        assert_ne!(both.revision(), doc.revision());
+        both.validate().unwrap().merge(&mut guest);
+        assert!(guest.library.runs_on.is_empty() && guest.library.skills.contains_key("deploy"));
     }
 
     #[test]

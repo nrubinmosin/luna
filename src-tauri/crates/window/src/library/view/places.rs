@@ -25,6 +25,8 @@ impl Place {
 
 pub(super) struct GuestPlace {
     pub(super) place: Place,
+    /// It took a delivery while it was busy, and is read again after.
+    stale: bool,
     _observe: Subscription,
 }
 
@@ -55,13 +57,24 @@ impl LibraryPanel {
                     library.load_folders(cx).detach();
                     library
                 });
-                let observe = cx.observe(&library, |_, _, cx| cx.notify());
-                GuestPlace { place: Place { scope, library }, _observe: observe }
+                let target = scope.target().clone();
+                let observe = cx.observe(&library, move |v, _, cx| {
+                    if v.guest_places.get(&target).is_some_and(|guest| guest.stale) {
+                        v.read_guest(&target, cx);
+                    }
+                    cx.notify();
+                });
+                GuestPlace { place: Place { scope, library }, stale: false, _observe: observe }
             });
         }
         if self.placement_guest.as_ref().is_some_and(|place| !self.knows_place(place)) {
+            // The preview stays on the environment and says how it stands.
             self.select_native_folder(None, cx);
             self.show_overview = false;
+        }
+        // An environment taken away for good is none to look at.
+        if self.preview_target.as_ref().is_some_and(|target| crate::target_name(target, cx).is_none()) {
+            self.preview_target = None;
         }
         if self.folder_browser.as_ref().is_some_and(|browser| !self.knows_place(&browser.place)) {
             self.folder_browser = None;
@@ -103,8 +116,48 @@ impl LibraryPanel {
             self.scope = Scope::All;
             self.preview_account = None;
         }
+        if folder.is_some() {
+            self.preview_target = guest.then(|| place.scope.target().clone());
+        }
         self.placement_guest = guest.then_some(place);
         self.folder = folder;
+        self.close_menu(cx);
+    }
+
+    /// What each connected environment gives its sessions, read again.
+    pub(super) fn read_guests(&self, cx: &mut Context<Self>) {
+        for guest in self.guest_places.values() {
+            guest.place.library.update(cx, |l, cx| l.load_folders(cx).detach());
+        }
+    }
+
+    /// An environment told that a newer revision of the shared settings and
+    /// the Library reached it: only now does it answer by them.
+    pub(super) fn delivered(&mut self, id: &str, cx: &mut Context<Self>) {
+        let target = self.guest_places.keys().find(|target| matches!(target, Target::Docker(at) if at.as_str() == id)).cloned();
+        if let Some(target) = target {
+            self.read_guest(&target, cx);
+        }
+    }
+
+    fn read_guest(&mut self, target: &Target, cx: &mut Context<Self>) {
+        let Some(guest) = self.guest_places.get_mut(target) else { return };
+        // An answer already on its way may be from before.
+        guest.stale = guest.place.library.read(cx).busy();
+        if !guest.stale && guest.place.scope.ensure_current().is_ok() {
+            guest.place.library.clone().update(cx, |l, cx| l.load_folders(cx).detach());
+        }
+    }
+
+    pub(super) fn preview_at(&mut self, target: Option<Target>, cx: &mut Context<Self>) {
+        if self.preview_target != target {
+            self.preview_account = None;
+        }
+        // Its own answer, as it stands now.
+        if let Some(place) = target.as_ref().and_then(|target| self.guest_place(target)).filter(|p| !p.library.read(cx).busy()) {
+            place.library.clone().update(cx, |l, cx| l.load_folders(cx).detach());
+        }
+        self.preview_target = target;
         self.close_menu(cx);
     }
 
@@ -153,6 +206,34 @@ impl LibraryPanel {
 
 #[cfg(any(test, luna_test, feature = "shots"))]
 impl LibraryPanel {
+    /// The Runs on link of the file picked, as Placement's does.
+    pub(crate) fn drive_runs_on(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.selected.clone() else { return false };
+        self.guard(Next::RunsOn(sel), window, cx);
+        true
+    }
+
+    /// Placement and its preview at their ends, for a shot of what is there.
+    pub(crate) fn drive_placement_end(&mut self, cx: &mut Context<Self>) -> bool {
+        self.placement_scroll.scroll_to_bottom();
+        self.preview_scroll.scroll_to_bottom();
+        cx.notify();
+        true
+    }
+
+    /// Session preview's Place, by the environment's name or `pc`.
+    pub(crate) fn drive_preview_place(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        let target = cx
+            .try_global::<crate::Targets>()
+            .and_then(|targets| targets.0.iter().find(|(label, _)| label == name).map(|(_, m)| m.host.binding().target));
+        if target.is_none() && name != "pc" {
+            return false;
+        }
+        self.preview_at(target, cx);
+        self.preview_open = true;
+        true
+    }
+
     pub(crate) fn drive_guest_place(&mut self, name: &str, path: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let place = cx.try_global::<crate::Targets>().and_then(|targets| {
             let (_, models) = targets.0.iter().find(|(label, _)| label == name)?;

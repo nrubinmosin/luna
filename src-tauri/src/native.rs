@@ -1193,6 +1193,7 @@ mod tests {
             "set_agent_account",
             "library_set_accounts",
             "library_set_audience",
+            "library_set_runs_on",
             "library_overview",
             "library_write_checked",
             "read_text_file",
@@ -1275,7 +1276,15 @@ mod tests {
                 Ok(json!(cmd)),
             );
         }
-        for cmd in ["library_set_accounts", "library_set_instructions", "library_set_audience", "library_sync", "library_set_source"] {
+        for cmd in [
+            "library_set_accounts",
+            "library_choose_instructions",
+            "library_set_instructions",
+            "library_set_audience",
+            "library_set_runs_on",
+            "library_sync",
+            "library_set_source",
+        ] {
             assert!(target::guard(cmd).is_err(), "{cmd}");
         }
     }

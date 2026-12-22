@@ -351,15 +351,15 @@ pub fn session_args(provider: Provider, account_path: &str, folder: &str, role: 
         return folder_args(&dirs, &lib, &a, folder, role);
     }
     let lib = crate::settings::get().library;
-    if lib.folders.is_empty() && lib.audience.is_empty() {
-        return SessionSkills { role_text: role_text_name(role), ..Default::default() };
-    }
+    let dirs = Dirs::for_source(lib.source.as_deref());
+    let plain = lib.folders.is_empty() && lib.audience.is_empty() && lib.runs_on.is_empty();
     let account = crate::accounts::list_accounts()
         .unwrap_or_default()
         .into_iter()
         .find(|a| a.provider == provider && crate::pty::same_dir(&a.path, account_path));
-    match account {
-        Some(a) => folder_args(&Dirs::for_source(lib.source.as_deref()), &lib, &a, folder, role),
+    // With no rule at all, only a copy left of a skill gone is to be hidden.
+    match account.filter(|a| !plain || !left_behind(&dirs, &lib, a).is_empty()) {
+        Some(a) => folder_args(&dirs, &lib, &a, folder, role),
         None => SessionSkills { role_text: role_text_name(role), ..Default::default() },
     }
 }
@@ -377,6 +377,10 @@ fn folder_args_for_projects(
     projects: Option<PathBuf>,
 ) -> SessionSkills {
     use luna_window::dto::LibraryReceiptKind::*;
+    // Where an entry runs comes first (runs_on.rs): no folder's rule, checked
+    // or not, brings back what does not run here.
+    let saved = lib;
+    let lib = &saved.at(here());
     let scopes = folder_scope::ScopeIndex::new(&lib.folders, Some(folder), projects);
     let listed = folder_slugs(&lib.folders);
     let lies_in: Vec<_> = listed
@@ -391,6 +395,13 @@ fn folder_args_for_projects(
     });
     let (hidden, by_audience, mut receipt) = hidden_here(lib, a, &scopes, &lies_in, role, content.is_some());
     let mut hidden: BTreeSet<_> = hidden.into_iter().collect();
+    for (name, why) in left_behind(dirs, saved, a) {
+        hidden.insert(match a.provider {
+            Provider::Claude => name.clone(),
+            Provider::Codex => skill_path(&Path::new(&a.path).join("skills"), &name),
+        });
+        receipt.push(super::receipt(HiddenSkill, name, Some(why.into())));
+    }
     let source_ready = content.is_some();
     let mut content = content.unwrap_or_default();
     if source_ready || a.provider == Provider::Codex {

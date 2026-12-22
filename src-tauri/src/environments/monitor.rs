@@ -865,10 +865,13 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut published = None;
     loop {
         // Publish the same summary as the initial registry read. Never
-        // hold the observation lock while notifying window readers.
-        let current = row_status(id);
+        // hold the observation lock while notifying window readers. A newer
+        // revision applied is told even where the summary reads as before:
+        // Session preview then asks the environment again.
+        let current = (row_status(id), delivery.applied.clone());
         if published.as_ref() != Some(&current) {
-            crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":current.0,"error":current.1}));
+            let told = &current.0;
+            crate::emit::to_ui("environment://delivery", serde_json::json!({"id":id.as_str(),"summary":told.0,"error":told.1}));
             published = Some(current);
         }
         let started;
