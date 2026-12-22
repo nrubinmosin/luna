@@ -1666,7 +1666,7 @@ impl TermPane {
     }
 
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = (!self.models.host.session_paths().is_guest() && links::modifier(window.modifiers()))
+        let cell = (self.links_open() && links::modifier(window.modifiers()))
             .then(|| self.geom.get().link_cell(window.mouse_position()))
             .flatten();
         if self.link_cell != cell {
@@ -1676,8 +1676,14 @@ impl TermPane {
         }
     }
 
+    /// The file viewer reads only This PC's files, so a pane of a Docker
+    /// environment offers no file links until it can read the guest's.
+    pub(super) fn links_open(&self) -> bool {
+        !self.models.host.session_paths().is_guest()
+    }
+
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
-        if self.models.host.session_paths().is_guest() || !links::modifier(mods) {
+        if !self.links_open() || !links::modifier(mods) {
             return None;
         }
         let (col, row) = self.geom.get().link_cell(pos)?;
