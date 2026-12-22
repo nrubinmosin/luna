@@ -1,6 +1,6 @@
 ---
 name: luna-security-review
-description: Security checklist for a Luna change, built from docs/security/threat-model.md — which of Luna's own trust boundaries it crosses, which STRIDE rows and MCP authorization rows it touches, which negative test it needs, when the threat model itself must change — plus an independent adversarial review. Luna answers for its own surfaces only (the hub's token and admission, a session's reach over its subtree, its files and their ACLs, the window–core link, the updater and CLI downloads), not for the CLIs' modes, sandboxes or network. Use it whenever a change touches the hub (hub.rs, admit.rs), the core's endpoint or its peer check (endpoint/, peer/, coreproc.rs, corelink.rs, corecmd.rs, ipc.rs), MCP tools or who may call them (mcp/, agents/admission.rs, agents/registry.rs, agents/answer.rs, agents/handover.rs, agents/spawn/), the native window's commands (native.rs and native/, the window's own and those it passes to the core), how a CLI process is launched (argv, environment, files handed to it), private files and ACLs (secret.rs, paths.rs, boundary.rs), account-folder or library writes, the updater or the installer (installer.nsi, hooks.nsh) — before calling such a change done, or when someone asks "is this safe?" or for a security review of Luna code.
+description: Security checklist for a Luna change, built from docs/security/threat-model.md — which of Luna's own trust boundaries it crosses, which STRIDE rows and MCP authorization rows it touches, which negative test it needs, when the threat model itself must change — plus an independent adversarial review. Luna answers for its own surfaces only (the hub's token and admission, a session's reach over its subtree, its files and their ACLs, the window–core link, the updater and CLI downloads), not for the CLIs' modes, sandboxes or network. Use it whenever a change touches the hub (hub.rs, admit.rs), the core's endpoint or its peer check (endpoint/, peer/, coreproc.rs, corelink.rs, corecmd.rs, ipc.rs), MCP tools or who may call them (mcp/, agents/admission.rs, agents/registry.rs, agents/answer.rs, agents/authority.rs, agents/escalate.rs, agents/operator.rs, agents/handover.rs, agents/spawn/), the native window's commands (native.rs and native/, the window's own and those it passes to the core), how a CLI process is launched (argv, environment, files handed to it), private files and ACLs (secret.rs, paths.rs, boundary.rs), account-folder or library writes, the updater or the installer (installer.nsi, hooks.nsh) — before calling such a change done, or when someone asks "is this safe?" or for a security review of Luna code.
 ---
 
 # Security review
@@ -28,20 +28,26 @@ It guarantees **nothing about the CLIs' own security**: their permission
 modes, sandboxes and network are theirs, run as their settings and the flags a
 session asked for say. There is no ladder ranking modes (`agents/privilege.rs`
 is gone; admission is `agents/admission.rs`), and what a CLI observably does
-is recorded in `docs/cli-compatibility.md`, not claimed as Luna's.
+is recorded in `docs/cli-compatibility.md`, not claimed as Luna's. Luna
+compares one bit (ADR-0046, `agents/authority.rs`): a session is unrestricted
+in Claude Code's `bypassPermissions` or Codex's `danger-full-access`, whatever
+the approval, and held in any other mode.
 
 This decides what a finding is. A change that passes a mode, an approval or a
 sandbox flag a caller asked for is reviewed for Luna's side only: is the value
 spelled exactly or taken from a fixed list, does it go as an argv element
 never through a shell, is it the right session that may name it (admission),
 and does Luna's text claim nothing the CLI does not guarantee. "The CLI's
-sandbox does not contain X" or "the helper could do more than its parent" is
+sandbox does not contain X" or "one held mode allows more than another" is
 not a finding against Luna: say it is the CLI's and leave it out of the
-verdict. Do not ask for a cap, a comparison or a guarantee the amendment
-removed. What does stay Luna's: no helper rooted in, inside or above the
-data folder (`reaches_luna`), text a CLI reads as a command going only into
-one's own helpers (`command_reach`), no token or hub secret on a command line
-or in a log.
+verdict. Do not ask for a ranking of held modes. A way past the one bit is a
+finding: a held session that, without the operator's yes, starts an
+unrestricted helper or has a helper's permission allowed; a say that outlives
+its process or turn; or a request that shows the operator less than their yes
+covers, or says it holds for less long than it does. What else stays Luna's:
+no helper rooted in, inside or above the data folder (`reaches_luna`), text a
+CLI reads as a command going only into one's own helpers (`command_reach`),
+no token or hub secret on a command line or in a log.
 
 ## 1. Place the change
 
@@ -53,7 +59,7 @@ numbers over this table's):
 |---|---|
 | B1 (retired) the WebView page; the native terminal draws CLI text, answers terminal queries back into the session, and allows one guest clipboard write under a local copy grant (`crates/window/src/term/mod.rs`, `UiMsg::Reply` and `UiMsg::Copy`; B2 in the threat model) | nothing: a change that brings back a page, a web view or markup rendered from a CLI's text is a new boundary, for the person to decide |
 | B2 window → core (the core's endpoint: a named pipe on Windows, a Unix socket elsewhere; no token, the OS-attested peer is the key), and the window's own commands, run in the window process | `endpoint/`, `peer/`, `ipc.rs`, `coreproc.rs`, `corecmd.rs` (`COMMANDS`, dispatch), `corelink.rs` (`passes`) and `corelink/v1.rs`, `native.rs` (`dispatch`, `OWN`, `OWN_SENT`) and `native/` (`panels.rs`, `dialogs.rs`, `desktop.rs`), `boundary.rs` (account and folder path arguments) |
-| B3 sessions → hub (hooks, MCP): who is admitted to which tool, and how far | `hub.rs`, `admit.rs`, `mcp/` (`dispatch.rs`, `args.rs`), `agents/registry.rs`, `agents/admission.rs`, `agents/answer.rs`, `agents/handover.rs`, `agents/spawn/` |
+| B3 sessions → hub (hooks, MCP): who is admitted to which tool, and how far | `hub.rs`, `admit.rs`, `mcp/` (`dispatch.rs`, `args.rs`), `agents/registry.rs`, `agents/admission.rs`, `agents/answer.rs`, `agents/authority.rs`, `agents/escalate.rs`, `agents/operator.rs`, `agents/handover.rs`, `agents/spawn/`, `background/ask.rs`, `background/appserver.rs`, `background/events.rs`, `crates/window/src/dialogs/approval.rs`, `crates/window/src/dialogs/mod.rs` |
 | B4 core → CLI processes: how they are started, not what their mode allows | `pty/spawn.rs`, `pty/start.rs`, `background/command.rs`, `claude/launch.rs`, `codex/launch.rs`, text Luna types into a session |
 | B5 core → account and project folders | `library/`, `accounts.rs`, `account_settings/`, `claude/trust.rs`, `codex/trust.rs`, `codex/config.rs`, `claude/oauth.rs` |
 | B6 updater | `desktop/updater.rs` (its key in `src-tauri/updater.json`), `windows/installer.nsi`, release signing |
