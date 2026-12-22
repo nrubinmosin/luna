@@ -635,7 +635,8 @@ pub(crate) fn codex_chat_trust_key(id: &str, account_path: &str, folder: &str) -
 const CORE_SETTINGS: [&str; 3] = ["resumeOnRestart", "connectors", "constraints"];
 
 /// Retired handoff and context thresholds are dropped as session settings
-/// come in (`register`, persist.rs `take_up_chats`).
+/// come in (`register`, persist.rs `take_up_chats`), and modes recorded in
+/// Luna's own words are put in Codex's.
 const RETIRED_SETTINGS: [&str; 5] = ["handoff", "budgetPct", "budgetTokens", "budgetBreach", "budgetTold"];
 
 /// `settings` without `RETIRED_SETTINGS`.
@@ -645,6 +646,7 @@ pub(super) fn without_retired(mut settings: serde_json::Value) -> serde_json::Va
             o.remove(key);
         }
     }
+    crate::codex::defaults::carry_mode_settings(&mut settings);
     settings
 }
 

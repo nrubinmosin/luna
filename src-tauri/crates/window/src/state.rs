@@ -20,7 +20,7 @@ pub const BOARDS: usize = 5;
 /// file aside as it was.
 pub const VERSION: u32 = 1;
 
-pub(crate) type CriticalKey = Vec<(String, String, Option<String>, String, usize, Option<String>, bool)>;
+pub(crate) type CriticalKey = Vec<(String, String, Option<String>, String, usize, Option<String>)>;
 /// A board's name on the title bar.
 pub fn board_label(board: usize) -> &'static str {
     ["I", "II", "III", "IV", "V"].get(board).copied().unwrap_or("?")
@@ -127,26 +127,27 @@ pub struct Chat {
     /// The person's Codex trust choice for this chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_trust: Option<crate::dto::ProjectTrust>,
-    /// Claude Code: a family's label (`Opus`) or a full id. Codex: its model,
-    /// none for Codex's own default.
+    /// This and the five below: what the person picked, in the words the
+    /// chat's CLI takes. None, an empty effort and a network not on are not
+    /// picked: the chat starts with no flag for it, on what the CLI's own
+    /// files say (`spec_for`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default)]
     pub effort: String,
-    /// Claude Code's permission mode, by Luna's label (`Ask`, `Edits`, ...).
+    /// Claude Code's `permissions.defaultMode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perm: Option<String>,
-    /// Codex's approval policy and sandbox.
+    /// Codex's `approval_policy`, `approvals_reviewer` and `sandbox_mode`,
+    /// and `network.enabled` with its `read-only` sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sandbox: Option<String>,
-    /// Resolve the permission mode on the first successful start.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub default_mode: bool,
-    /// The mode and source returned by that start, in the CLI's spelling.
+    pub reviewer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_permission: Option<crate::dto::ResolvedPermission>,
+    pub sandbox: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network: bool,
     /// A helper's asks of a Claude chat: no edit tools, an agent to run as.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
@@ -174,10 +175,10 @@ pub struct SessionStart {
 }
 
 impl Chat {
-    /// An explicit model wins over a Codex model reported by the session.
+    /// The model picked, else the one Codex reports the session runs.
     pub fn pane_model(&self) -> &str {
         match self.provider {
-            Provider::Claude => self.model.as_deref().unwrap_or_default(),
+            Provider::Claude => self.model.as_deref().unwrap_or("Claude Code default"),
             Provider::Codex => self.model.as_deref().or(self.model_seen.as_deref()).unwrap_or("Codex default"),
         }
     }
@@ -505,6 +506,11 @@ pub struct WindowState {
     /// wrote.
     #[serde(default)]
     pub codex_bypass_moved: bool,
+    /// The chats' settings are in their CLIs' own words. False for a list a
+    /// build before that wrote, whose chats are carried over as it is read
+    /// (`carry_settings`).
+    #[serde(default)]
+    pub cli_settings: bool,
     /// Up over the board, this run only.
     #[serde(skip)]
     pub peek: Option<Peek>,
@@ -615,7 +621,7 @@ fn read_chat(c: &serde_json::Value, lost: &mut Lost) -> Option<Chat> {
 
 /// One kept folder, its chats read one by one (those left out counted in
 /// `lost`); None where the folder itself does not read.
-fn read_folder(f: &serde_json::Value, lost: &mut Lost) -> Option<Folder> {
+fn read_folder(f: &serde_json::Value, carry: bool, lost: &mut Lost) -> Option<Folder> {
     let mut obj = f.as_object()?.clone();
     let chats = obj.insert("chats".into(), serde_json::Value::Array(Vec::new()));
     if obj.get("start").is_some_and(|s| !s.is_null() && serde_json::from_value::<FolderStart>(s.clone()).is_err()) {
@@ -625,8 +631,11 @@ fn read_folder(f: &serde_json::Value, lost: &mut Lost) -> Option<Folder> {
     let mut folder: Folder = serde_json::from_value(serde_json::Value::Object(obj)).ok()?;
     match chats {
         Some(serde_json::Value::Array(chats)) => {
-            for c in &chats {
-                match read_chat(c, lost) {
+            for mut c in chats {
+                if carry {
+                    carry_settings(&mut c);
+                }
+                match read_chat(&c, lost) {
                     Some(c) => folder.chats.push(c),
                     None => lost.chats += 1,
                 }
@@ -636,6 +645,69 @@ fn read_folder(f: &serde_json::Value, lost: &mut Lost) -> Option<Folder> {
         Some(_) => lost.chats += 1,
     }
     Some(folder)
+}
+
+/// A chat saved while Luna had words of its own for a chat's settings, in its
+/// CLI's: started again it runs as it did, and never with more. A mode left
+/// to the CLI is none picked; `auto-review` is what Codex's
+/// `--approve-for-me` stood for, whatever sandbox was saved beside it, as that
+/// never applied; `read-only-net` is `read-only` with its network on. A word
+/// that is neither, or none, is the most guarded setting, as it was. What a
+/// start had made of a mode left to the defaults goes over the chat's own.
+pub(crate) fn carry_settings(chat: &mut serde_json::Value) {
+    use serde_json::{Value, json};
+    let Some(c) = chat.as_object_mut() else { return };
+    let to_default = c.remove("defaultMode") == Some(Value::Bool(true));
+    let started = c.remove("resolvedPermission").filter(Value::is_object);
+    let word = |c: &serde_json::Map<String, Value>, key: &str, by_start: &str| {
+        let said = started.as_ref().map_or_else(|| c.get(key), |s| s.get(by_start));
+        said.and_then(Value::as_str).unwrap_or_default().trim().to_owned()
+    };
+    fn put(c: &mut serde_json::Map<String, Value>, key: &str, value: Option<&str>) {
+        match value {
+            Some(value) => c.insert(key.into(), json!(value)),
+            None => c.remove(key),
+        };
+    }
+    if c.get("provider").and_then(Value::as_str) == Some("codex") {
+        let (approval, sandbox) = (word(c, "approval", "approval").to_lowercase(), word(c, "sandbox", "sandbox").to_lowercase());
+        let sandbox = match sandbox.as_str() {
+            "codex" | "profile" => (None, false),
+            "read-only-net" => (Some("read-only"), true),
+            "workspace-write" => (Some("workspace-write"), false),
+            "danger-full-access" => (Some("danger-full-access"), false),
+            _ => (Some("read-only"), false),
+        };
+        let (approval, reviewer, (sandbox, network)) = match approval.as_str() {
+            _ if to_default => (None, None, (None, false)),
+            "auto-review" => (Some("on-request"), Some("auto_review"), (Some("workspace-write"), false)),
+            "codex" | "granular" => (None, None, sandbox),
+            "never" => (Some("never"), None, sandbox),
+            "" | "on-request" | "on-failure" => (Some("on-request"), None, sandbox),
+            _ => (Some("on-request"), None, (Some("read-only"), false)),
+        };
+        put(c, "approval", approval);
+        put(c, "reviewer", reviewer);
+        put(c, "sandbox", sandbox);
+        c.insert("network".into(), json!(network));
+        return;
+    }
+    let perm = word(c, "perm", "permissionMode");
+    let perm = match perm.as_str() {
+        _ if to_default => None,
+        "claude" if started.is_some() => None,
+        "Edits" => Some("acceptEdits"),
+        "Plan only" => Some("plan"),
+        "Auto" => Some("auto"),
+        "Bypass" => Some("bypassPermissions"),
+        mode @ ("acceptEdits" | "plan" | "auto" | "dontAsk" | "bypassPermissions") => Some(mode),
+        _ => Some("default"),
+    };
+    // A family's label is its alias with a capital, and maybe a version after it.
+    let model = c.get("model").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+    let model = model.split(' ').next().filter(|m| !m.is_empty());
+    put(c, "perm", perm);
+    put(c, "model", model);
 }
 
 /// One kept board, each layout's panes held to four; None where it says no
@@ -676,6 +748,7 @@ impl Default for WindowState {
             imported: None,
             prefs_to_import: None,
             codex_bypass_moved: true,
+            cli_settings: true,
             peek: None,
             active_pane: 0,
             merged: Vec::new(),
@@ -703,10 +776,11 @@ impl WindowState {
             lost.version = Some(version.unwrap_or(0));
         }
         let mut state = WindowState::default();
+        let carry = !setting(obj, "cliSettings", &mut lost).unwrap_or(false);
         match obj.get("folders") {
             Some(Value::Array(folders)) => {
                 for f in folders {
-                    match read_folder(f, &mut lost) {
+                    match read_folder(f, carry, &mut lost) {
                         Some(f) => state.folders.push(f),
                         None => {
                             lost.folders += 1;
@@ -759,8 +833,8 @@ impl WindowState {
 
     /// 0.20.0 started every new Codex chat as never + danger-full-access (its
     /// dialog had no word for Codex's own), whatever config.toml said: once,
-    /// the Codex chats saved as that pair move to Codex's own (`codex` for
-    /// both, no flag), so they run as the config says. A row keeps no date
+    /// the Codex chats saved as that pair move to none set, so they run as
+    /// the config says. A row keeps no date
     /// or version to tell 0.20.0's from an older import's or a Bypass chosen
     /// on purpose, so every such chat moves; a list imported from 0.19 by
     /// this build starts moved, untouched. Done once: a Bypass chosen again
@@ -775,8 +849,7 @@ impl WindowState {
         for c in self.folders.iter_mut().flat_map(|f| f.chats.iter_mut()) {
             if c.provider == Provider::Codex && c.approval.as_deref() == Some("never") && c.sandbox.as_deref() == Some("danger-full-access")
             {
-                c.approval = Some(crate::dialogs::CODEX_OWN.to_owned());
-                c.sandbox = Some(crate::dialogs::CODEX_OWN.to_owned());
+                (c.approval, c.sandbox) = (None, None);
                 moved.push((c.id.clone(), c.name.clone()));
             }
         }
@@ -786,8 +859,8 @@ impl WindowState {
     /// The log's line for one chat `move_codex_bypass` moved.
     pub fn codex_bypass_moved_line(id: &str, name: &str) -> String {
         format!(
-            "Codex chat {id} \"{name}\": saved as never + danger-full-access, now on Codex's own approval and sandbox \
-             (no flag) from its next start; a session of it still running keeps the full bypass until it is started again"
+            "Codex chat {id} \"{name}\": saved as never + danger-full-access, now with neither set, so Codex goes by its \
+             config.toml from its next start; a session of it still running keeps the full bypass until it is started again"
         )
     }
 
@@ -1359,17 +1432,9 @@ impl WindowState {
         self.folders
             .iter()
             .flat_map(|f| {
-                f.chats.iter().map(|c| {
-                    (
-                        f.path.clone(),
-                        c.id.clone(),
-                        c.session_id.clone(),
-                        c.account.clone(),
-                        c.board,
-                        c.worktree_path.clone(),
-                        c.resolved_permission.is_some(),
-                    )
-                })
+                f.chats
+                    .iter()
+                    .map(|c| (f.path.clone(), c.id.clone(), c.session_id.clone(), c.account.clone(), c.board, c.worktree_path.clone()))
             })
             .collect()
     }
@@ -1378,6 +1443,7 @@ impl WindowState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn guest_folders_keep_linux_case_in_workspace_state() {
@@ -1404,13 +1470,13 @@ mod tests {
             session_id: None,
             tools: false,
             codex_trust: None,
-            model: Some("Opus".into()),
+            model: Some("claude-opus-5-6".into()),
             effort: "high".into(),
-            perm: Some("Ask".into()),
+            perm: Some("default".into()),
             approval: None,
+            reviewer: None,
             sandbox: None,
-            default_mode: false,
-            resolved_permission: None,
+            network: false,
             read_only: false,
             agent: None,
             model_seen: None,
@@ -1894,18 +1960,18 @@ mod tests {
     }
 
     /// The Codex chats 0.20.0 saved as never + danger-full-access move to
-    /// Codex's own once, each named for the log; any other pair, and a
+    /// none set once, each named for the log; any other pair, and a
     /// Claude Code chat in Bypass, stay as they are.
     #[test]
-    fn codex_chats_saved_in_the_full_bypass_move_to_codexs_own() {
+    fn codex_chats_saved_in_the_full_bypass_move_to_none_set() {
         let mut s = WindowState::default();
         for c in [
             codex("bypass", "never", "danger-full-access"),
             codex("asks", "on-request", "danger-full-access"),
             codex("never", "never", "workspace-write"),
             codex("closed", "on-request", "read-only"),
-            codex("own", "codex", "codex"),
-            Chat { perm: Some("Bypass".into()), ..chat("claude", 0) },
+            codex("on-failure", "on-request", "workspace-write"),
+            Chat { perm: Some("bypassPermissions".into()), ..chat("claude", 0) },
         ] {
             s.add_chat("/repo", c, true, || "f1".into());
         }
@@ -1913,13 +1979,13 @@ mod tests {
         assert!(!old.codex_bypass_moved);
         let before = old.clone();
         assert_eq!(old.move_codex_bypass(), Some(vec![("bypass".to_string(), "chat bypass".to_string())]));
-        assert_eq!(modes(&old, "bypass"), (Some("codex".into()), Some("codex".into())));
-        for id in ["asks", "never", "closed", "own", "claude"] {
+        assert_eq!(modes(&old, "bypass"), (None, None));
+        for id in ["asks", "never", "closed", "on-failure", "claude"] {
             assert_eq!(old.find(id), before.find(id), "{id} is as it was");
         }
         assert!(old.codex_bypass_moved);
         let line = WindowState::codex_bypass_moved_line("bypass", "chat bypass");
-        assert!(line.contains("bypass") && line.contains("\"chat bypass\"") && line.contains("Codex's own"), "{line}");
+        assert!(line.contains("bypass") && line.contains("\"chat bypass\"") && line.contains("neither set"), "{line}");
         assert!(line.contains("next start") && line.contains("still running keeps the full bypass"), "{line}");
     }
 
@@ -1942,6 +2008,96 @@ mod tests {
         let mut new = WindowState::default();
         new.add_chat("/repo", codex("picked", "never", "danger-full-access"), true, || "f1".into());
         assert_eq!(new.move_codex_bypass(), None);
+    }
+
+    /// A list from before the CLIs' own words: every chat starts as it did,
+    /// and one whose words say nothing in the most guarded mode.
+    #[test]
+    fn saved_settings_are_carried_to_the_clis_words() {
+        let claude = |chat: serde_json::Value| ("claude", chat);
+        let codex = |chat: serde_json::Value| ("codex", chat);
+        let cases = [
+            claude(json!({ "perm": "Ask", "model": "Opus" })),
+            claude(json!({ "perm": "Edits", "model": "claude-opus-4-7" })),
+            claude(json!({ "perm": "Plan only", "model": "Opus 4.1" })),
+            claude(json!({ "perm": "Auto" })),
+            claude(json!({ "perm": "Bypass" })),
+            claude(json!({ "perm": "" })),
+            claude(json!({})),
+            claude(json!({ "perm": "yolo" })),
+            claude(json!({ "perm": "Bypass", "defaultMode": true })),
+            claude(json!({ "resolvedPermission": { "modeFrom": "cli", "permissionMode": "claude" } })),
+            claude(json!({ "perm": "Auto", "resolvedPermission": { "modeFrom": "luna", "permissionMode": "auto" } })),
+            codex(json!({ "approval": "on-request", "sandbox": "workspace-write", "model": "gpt-6" })),
+            codex(json!({ "approval": "never", "sandbox": "danger-full-access" })),
+            codex(json!({ "approval": "auto-review", "sandbox": "danger-full-access" })),
+            codex(json!({ "approval": "on-request", "sandbox": "read-only-net" })),
+            codex(json!({ "approval": "codex", "sandbox": "codex" })),
+            codex(json!({ "approval": "granular", "sandbox": "profile" })),
+            codex(json!({ "approval": "codex", "sandbox": "danger-full-access" })),
+            codex(json!({ "approval": "on-failure", "sandbox": "workspace-write" })),
+            codex(json!({ "approval": "untrusted", "sandbox": "danger-full-access" })),
+            codex(json!({ "approval": "never", "sandbox": "bogus" })),
+            codex(json!({})),
+            codex(json!({ "approval": "codex", "sandbox": "codex", "defaultMode": true })),
+            codex(json!({ "approval": "auto-review", "sandbox": "workspace-write",
+                "resolvedPermission": { "modeFrom": "closed", "approval": "on-request", "sandbox": "read-only" } })),
+        ];
+        let got: Vec<String> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(i, (provider, mut chat))| {
+                let c = chat.as_object_mut().unwrap();
+                for (k, v) in
+                    [("id", json!(format!("c{i}"))), ("name", json!("n")), ("provider", json!(provider)), ("account", json!("work"))]
+                {
+                    c.insert(k.into(), v);
+                }
+                let file = json!({ "version": VERSION, "folders": [{ "id": "f", "path": "/repo", "open": true, "chats": [chat] }] });
+                let (state, lost) = WindowState::read(&file).unwrap();
+                assert!(!lost.any() && state.cli_settings);
+                // Read back as this build writes it, it is not carried again.
+                let (again, _) = WindowState::read(&serde_json::from_str(&state.to_text()).unwrap()).unwrap();
+                assert_eq!(again.chats().next(), state.chats().next());
+                let c = state.chats().next().unwrap();
+                let word = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+                match c.provider {
+                    Provider::Claude => format!("{} {}", word(&c.model), word(&c.perm)),
+                    Provider::Codex => {
+                        format!("{} {} {}{}", word(&c.approval), word(&c.reviewer), word(&c.sandbox), if c.network { "+net" } else { "" })
+                    }
+                }
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "opus default",
+                "claude-opus-4-7 acceptEdits",
+                "opus plan",
+                "- auto",
+                "- bypassPermissions",
+                "- default",
+                "- default",
+                "- default",
+                "- -",
+                "- -",
+                "- auto",
+                "on-request - workspace-write",
+                "never - danger-full-access",
+                "on-request auto_review workspace-write",
+                "on-request - read-only+net",
+                "- - -",
+                "- - -",
+                "- - danger-full-access",
+                "on-request - workspace-write",
+                "on-request - read-only",
+                "never - read-only",
+                "on-request - read-only",
+                "- - -",
+                "on-request - read-only",
+            ]
+        );
     }
 
     /// Windows folds either slash and case; Linux and macOS fold only a
@@ -1971,9 +2127,10 @@ mod tests {
     #[test]
     fn a_codex_pane_uses_the_model_seen_when_none_is_selected() {
         let mut c = chat("a", 0);
-        assert_eq!(c.pane_model(), "Opus");
-        c.provider = Provider::Codex;
+        assert_eq!(c.pane_model(), "claude-opus-5-6");
         c.model = None;
+        assert_eq!(c.pane_model(), "Claude Code default");
+        c.provider = Provider::Codex;
         assert_eq!(c.pane_model(), "Codex default");
         c.model_seen = Some("gpt-6".into());
         assert_eq!(c.pane_model(), "gpt-6");

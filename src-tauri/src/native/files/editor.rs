@@ -1,3 +1,4 @@
+use crate::editor::{arguments, resolve, BLANK};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -140,13 +141,7 @@ fn spawn(command: Command) -> io::Result<()> {
 }
 
 fn command(setting: &str, file: &Path, resolve: impl FnOnce(&Path) -> Result<PathBuf, String>) -> Result<Command, String> {
-    let setting = setting.trim();
-    #[cfg(windows)]
-    let setting = if setting.is_empty() { "notepad" } else { setting };
-    #[cfg(not(windows))]
-    if setting.is_empty() {
-        return Err("Set an editor in Settings first.".into());
-    }
+    let setting = Some(setting.trim()).filter(|s| !s.is_empty()).or(BLANK).ok_or("Set an editor in Settings first.")?;
     if setting.contains('\0') {
         return Err("The editor command contains an invalid character.".into());
     }
@@ -158,121 +153,11 @@ fn command(setting: &str, file: &Path, resolve: impl FnOnce(&Path) -> Result<Pat
     Ok(command)
 }
 
-#[cfg(unix)]
-fn arguments(setting: &str) -> Result<Vec<String>, String> {
-    shell_words::split(setting).map_err(|_| "Check the quotes in the editor command.".into())
-}
-
-#[cfg(windows)]
-fn arguments(setting: &str) -> Result<Vec<String>, String> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::UI::Shell::CommandLineToArgvW;
-
-    let mut count = 0;
-    let setting = HSTRING::from(setting);
-    // SAFETY: setting is NUL terminated. A successful call yields count
-    // pointers to NUL-terminated strings in one LocalFree allocation.
-    unsafe {
-        let argv = CommandLineToArgvW(&setting, &mut count);
-        if argv.is_null() {
-            return Err("Could not read the editor command.".into());
-        }
-        let words = std::slice::from_raw_parts(argv, count as usize).iter().map(|arg| arg.to_string()).collect::<Result<_, _>>();
-        let _ = LocalFree(Some(HLOCAL(argv.cast())));
-        words.map_err(|_| "The editor command contains an invalid character.".into())
-    }
-}
-
-fn resolve(program: &Path) -> Result<PathBuf, String> {
-    #[cfg(windows)]
-    if ["notepad", "notepad.exe"].iter().any(|name| program.as_os_str().eq_ignore_ascii_case(name)) {
-        return windows_program(&system_notepad()?);
-    }
-    let resolved = if program.is_absolute() {
-        program.to_owned()
-    } else {
-        if program.file_name() != Some(program.as_os_str()) {
-            return Err("Use an editor name on PATH or the full path to its program.".into());
-        }
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        on_path(program, &path).ok_or("The editor program was not found on PATH.")?
-    };
-    #[cfg(windows)]
-    let resolved = windows_program(&resolved)?;
-    Ok(resolved)
-}
-
-#[cfg(windows)]
-fn system_notepad() -> Result<PathBuf, String> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    let mut buffer = vec![0; 260];
-    // SAFETY: the API writes at most the length of the supplied buffer.
-    let mut len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
-    if len >= buffer.len() {
-        buffer.resize(len, 0);
-        // SAFETY: same buffer contract as above.
-        len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
-    }
-    if len == 0 || len >= buffer.len() {
-        return Err("The Windows system directory could not be found.".into());
-    }
-    Ok(PathBuf::from(OsString::from_wide(&buffer[..len])).join("notepad.exe"))
-}
-
-#[cfg(windows)]
-fn windows_program(program: &Path) -> Result<PathBuf, String> {
-    let program = std::path::absolute(program).map_err(|err| err.to_string())?;
-    let spelling = program.as_os_str().to_string_lossy();
-    // Rust tests the suffix, including a file named just ".cmd" or ".bat".
-    let batch = spelling.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
-    // The pinned standard library escapes argv, but not these characters
-    // in the batch launcher's own pathname.
-    if batch && spelling.contains(['%', '^']) {
-        return Err("The batch editor's path cannot contain % or ^.".into());
-    }
-    Ok(program)
-}
-
-#[cfg(unix)]
-fn on_path(program: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    use nix::unistd::{access, AccessFlags};
-
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(program))
-        .find(|candidate| candidate.is_file() && access(candidate.as_path(), AccessFlags::X_OK).is_ok())
-}
-
-#[cfg(windows)]
-fn on_path(program: &Path, path: &std::ffi::OsStr) -> Option<PathBuf> {
-    let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-    on_windows_path(program, path, &extensions)
-}
-
-#[cfg(windows)]
-fn on_windows_path(program: &Path, path: &std::ffi::OsStr, extensions: &str) -> Option<PathBuf> {
-    let names = if program.extension().is_some() {
-        vec![program.to_owned()]
-    } else {
-        extensions
-            .split(';')
-            .map(str::trim)
-            .filter(|ext| [".exe", ".cmd", ".bat", ".com"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
-            .map(|ext| program.with_extension(&ext[1..]))
-            .collect()
-    };
-    std::env::split_paths(path)
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .find(|candidate| candidate.is_file())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use crate::editor::{on_windows_path, system_notepad, windows_program};
     use std::ffi::OsStr;
 
     #[test]

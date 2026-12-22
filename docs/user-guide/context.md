@@ -35,8 +35,8 @@ With default settings:
 | Session | Every request | Once | Per event |
 | --- | --- | --- | --- |
 | Chat without **Luna tools** | 0 | 0 | 0 |
-| Chat with **Luna tools** | ~2,830 on This PC with 21 tools, ~2,690 in a guest with 19 tools | 0 | notices of the sessions it started or wrote to; guide topics it reads |
-| Lead | ~2,850 on This PC with 19 tools, ~2,710 in a guest with 17, including instructions and its role text | the note after its task, ~42 (Codex: after every task) | the same as a chat |
+| Chat with **Luna tools** | ~2,890 on This PC with 21 tools, ~2,750 in a guest with 19 tools | 0 | notices of the sessions it started or wrote to; guide topics it reads |
+| Lead | ~2,910 on This PC with 19 tools, ~2,770 in a guest with 17, including instructions and its role text | the note after its task, ~42 (Codex: after every task) | the same as a chat |
 | Helper | ~210: its role text | the note after its task, ~42 (Codex: after every task) | 0 |
 
 Added to these where you turn them on: a role text you made longer goes with
@@ -168,14 +168,14 @@ included. Checked by `context_page.rs`.
 | Text | Characters | ~Tokens |
 | --- | ---: | ---: |
 | `instructions` | 613 | 153 |
-| `tools` | 10,705 | 2,676 |
-| `tools-lead` | 9,167 | 2,292 |
-| `tools-guest` | 10,151 | 2,538 |
-| `tools-guest-lead` | 8,613 | 2,153 |
-| `per-request-chat` | 11,318 | 2,830 |
-| `per-request-lead` | 11,391 | 2,848 |
-| `per-request-guest-chat` | 10,764 | 2,691 |
-| `per-request-guest-lead` | 10,837 | 2,709 |
+| `tools` | 10,946 | 2,737 |
+| `tools-lead` | 9,408 | 2,352 |
+| `tools-guest` | 10,392 | 2,598 |
+| `tools-guest-lead` | 8,854 | 2,214 |
+| `per-request-chat` | 11,559 | 2,890 |
+| `per-request-lead` | 11,632 | 2,908 |
+| `per-request-guest-chat` | 11,005 | 2,751 |
+| `per-request-guest-lead` | 11,078 | 2,770 |
 | `per-request-helper` | 919 | 230 |
 | `role-lead` | 1,611 | 403 |
 | `role-helper` | 919 | 230 |
@@ -186,7 +186,7 @@ included. Checked by `context_page.rs`.
 | `guide-index-guest` | 554 | 139 |
 | `guide-sessions` | 5,487 | 1,372 |
 | `guide-accounts` | 1,392 | 348 |
-| `guide-spawning` | 2,478 | 620 |
+| `guide-spawning` | 2,914 | 729 |
 | `guide-getting` | 1,662 | 416 |
 | `guide-answering` | 2,832 | 708 |
 | `guide-restart` | 1,013 | 253 |

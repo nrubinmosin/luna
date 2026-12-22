@@ -659,7 +659,9 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
             None,
             None,
             None,
+            None,
             crate::codex::trust::project_trust(&folder),
+            None,
         )),
     };
     struct Chat(String, String);
@@ -865,6 +867,8 @@ fn check_project_hooks(trust: HookTrust) {
             resume,
             false,
             Some(false),
+            None,
+            None,
             None,
             None,
             None,

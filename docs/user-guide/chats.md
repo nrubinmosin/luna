@@ -182,42 +182,52 @@ These boxes add something to the CLI only when you ask for it:
 **Ctrl+Shift+N** opens the dialog instead when the folder is not trusted in the
 account, since whether to trust it is yours to say.
 
-**Claude Code:** model, effort and permission mode.
+Under each setting the dialog says where its value comes from: the file that
+sets it, or **not set**, when the CLI picks. Luna passes only what you pick in
+the dialog, for this chat alone; the line then offers the way back. The rest is
+the CLI's own, as in a terminal: a new chat goes by its files, and a resumed
+one comes back in the mode the CLI saved with the conversation (Claude Code
+does not bring back `bypassPermissions` or `default`, and goes by its files
+there). Modes are named as in the CLI's settings files.
+Ticking or clearing **Trust this project for this chat** reads them again,
+since Codex takes a project's `config.toml` only where it trusts the project.
+Create waits until the files have answered. A file Luna cannot read is named
+at the top. A setting no other file gives then reads **not known**, and the
+chat goes by that file all the same.
+
+**Claude Code:**
 
 - Model: a drop-down of the models Claude Code offers this account, as its own
-  `/model` does: each family's current model first (it runs by its alias,
-  such as `opus`, so the chat follows the family to its next version), older
-  versions under **More…** (each runs by its full id). The model a chat gets
-  with nothing changed, the one the settings files name, is marked
-  "· default". Luna reads the list
-  from the account's own Claude Code cache, or asks Claude Code for it in the
-  background; until either has answered, and for an account that never
-  signed in, it lists Fable, Opus, Sonnet and Haiku.
+  `/model` does, older versions under **More…**. The first line passes no
+  model and names the one your settings files give, or **not set**. A model you
+  pick is passed by its full id, such as `claude-opus-5-6`, so the chat stays on
+  that version. To follow a family, set its alias (`opus`) in Claude Code's
+  settings. Luna reads the list from the account's own Claude Code cache, or
+  asks Claude Code for it in the background. For an account that has never
+  signed in, it lists Claude Code's aliases.
 - Effort: `low/medium/high/xhigh/max` and `ultracode`, each with the hint
-  Claude Code gives it, if any, as a tooltip. A family's current model (`opus`)
-  opens with no level lit: Luna passes none, and Claude Code picks by its own
-  settings (what `/effort` saved for the model) or the model's default. A
-  version under **More…**, which runs by its full id, offers the levels Claude
-  Code lists for it, none for one that takes no effort, such as Haiku 4.5. It
-  opens on the level the settings files keep for it, else on its default, and
-  the line under it names the file and key. The account's top-level
-  `effortLevel` counts only for older models, as in Claude Code; a project's or
-  a managed one counts for every model.
+  Claude Code gives it, if any, as a tooltip. The level lit is the one the
+  settings files keep for the model, else the model's default; the line under
+  it names the file and key. With an alias or no model set, none is lit:
+  Claude Code picks by its own settings (what `/effort` saved for the model)
+  or the model's default. For a full id the dialog offers the levels Claude
+  Code lists for it, none for one that takes no effort, such as Haiku 4.5. The
+  account's top-level `effortLevel` counts only for older models, as in Claude
+  Code; a project's or a managed one counts for every model.
   A level you pick is passed as it is and stays when you pick another model.
   Whether the model takes it is up to Claude Code: 2.1.354 ignores a level it
   does not know and runs at the default.
-- Permission mode: **Ask** (`default`, confirm
-  every action), **Edits** (`acceptEdits`), **Plan only** (`plan`), **Auto**
-  (`auto`) and **Bypass** (`bypassPermissions`). In Auto Claude Code decides
+- `permissions.defaultMode`: `default` (asks before edits and commands),
+  `acceptEdits`, `plan`, `auto`, `dontAsk` (refuses what is not allowed
+  already) and `bypassPermissions`. In `auto` Claude Code decides
   for itself, with its own review of risky actions. Where that review cannot
   run at all, it starts in its Manual mode, which asks first; where it cannot
   judge one action later on, it refuses that action ("Auto mode could not
-  evaluate this action and is blocking it for safety"). The dialog opens on
-  the configured `permissions.defaultMode`. Luna leaves that selection to
-  Claude Code. With no configured mode, the dialog opens on Auto and Luna
-  passes `--permission-mode auto`. Unreadable settings or a non-string mode
-  leave the choice to Claude Code. Picking a mode passes it explicitly.
-  Create waits until the files have answered.
+  evaluate this action and is blocking it for safety"). With no mode set,
+  Claude Code picks: 2.1.354 starts a chat in auto mode. `auto` and
+  `bypassPermissions` count only in the account's settings and in managed
+  ones. Claude Code ignores them in a project's own files, trusted or not,
+  and goes by the account's mode; the dialog shows that one.
 
 Isolation runs `claude --worktree` (Claude Code 2.1.325's `-w, --worktree
 [name]`), which makes `<folder>/.claude/worktrees/<name>` on a
@@ -229,38 +239,33 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Model: a drop-down from Codex's own catalog, in Codex's order: the list it
   caches for the account (`models_cache.json`), or `codex debug models`
   directly for an account that has never run; never another account's, since
-  what an account may run follows its plan. The model a chat gets with
-  nothing changed is marked "· default": the account's `config.toml` model, or
-  the first Codex lists. It is always passed as `--model`.
+  what an account may run follows its plan. The first line passes no model and
+  names the one `config.toml` gives, or **not set**.
 - Reasoning effort as that model takes it (`low … ultra`, each level's
-  description as a tooltip), opening on the model's default and following the
-  model when another is picked, unless a settings file names a level or one was
-  picked by hand. With neither a level nor a default known, none is lit and
-  Codex picks.
-- Approval policy (`Codex's own/on-request/never/auto-review`) and sandbox
-  mode (`Codex's own/read-only/read-only-net/workspace-write/danger-full-access`).
-  Both open on **Codex's own** when a config layer sets `approval_policy`,
-  `sandbox_mode`, `approvals_reviewer` or `default_permissions`, including
-  in managed config or a project layer Codex may distrust. Luna
-  passes no mode flags for that choice. When no layer sets a mode, both
-  open on Luna's default, Auto-review in `workspace-write`.
-  0.20.0 started every new
-  Codex chat in `never` + `danger-full-access` whatever `config.toml` said,
-  so on its first start 0.20.1 moves each Codex chat saved with that pair
-  to Codex's own, once, and names each in Luna's log. Luna cannot tell
-  those from one where you chose that pair yourself, so pick it again
-  where you meant it: it is not moved a second time. `never` +
-  `danger-full-access` is passed as `--dangerously-bypass-approvals-and-sandbox`.
-  `auto-review` is Codex's `--approve-for-me` (for a helper, the settings it
-  stands for): what Codex would ask you goes to
-  a reviewer model, which approves or declines so the turn goes on, always in
-  `workspace-write`. A `config.toml` Luna cannot read (one that does not
-  parse, or names an approval, sandbox or profile Luna does not know) opens on
-  `on-request` with `read-only`, passed, marked "Luna's safe choice";
-  `on-failure` is `on-request`. A config saying `approval_policy =
-  "untrusted"`, which Codex 0.169 refuses to start on, is named in an error
-  and the chat is not started, unless a project's own config may say
-  otherwise, when Codex decides.
+  description as a tooltip). The level lit is the one a settings file names,
+  else the model's default. With neither known, none is lit and Codex picks.
+- `approval_policy`: `on-request` or `never`.
+- `approvals_reviewer`: `user` (you answer what Codex asks) or `auto_review`
+  (a reviewer model approves or declines, and the turn goes on). It matters
+  only where Codex asks.
+- `sandbox_mode`: `read-only`, `workspace-write` or `danger-full-access`. With
+  `read-only` picked, `network.enabled` gives its commands the network. Luna
+  passes that pair as a permission profile of its own for the run, since
+  Codex has no `sandbox_mode` for it.
+- Each of the three is picked and passed by itself. What Codex's
+  `--approve-for-me` turns on is `on-request`, `auto_review` and
+  `workspace-write` together. `never` with `danger-full-access` is passed as
+  `--dangerously-bypass-approvals-and-sandbox`.
+- A value of `config.toml` the dialog has no button for, such as a `granular`
+  policy or a profile in `default_permissions`, is shown as it is written. A
+  config saying `approval_policy = "untrusted"`, which Codex 0.169 refuses to
+  start on, is named in an error and the chat is not started, unless a
+  project's own config may say otherwise, when Codex decides.
+- 0.20.0 started every new Codex chat in `never` with `danger-full-access`
+  whatever `config.toml` said, so on its first start 0.20.1 or later moves each
+  Codex chat saved with that pair to neither set, once, and names each in
+  Luna's log. Luna cannot tell those from one where you chose that pair
+  yourself, so pick it again where you meant it: it is not moved a second time.
 - What a sandbox holds is Codex's own, not Luna's. Seen on Windows with Codex
   0.169.0: `read-only` writes nothing, `workspace-write` only the folder and
   temp (not `.git`); both read what you can, and their "no network" stops
@@ -319,27 +324,26 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   again. Codex's `/new` opens another thread inside the running process and
   keeps the pane's existing grant set.
 
-**Luna reads defaults from the CLI's files** for that account in that folder.
+**What the dialog shows is read from the CLI's files** for that account in that
+folder.
 Claude Code: the account's `settings.json`, the project's
 `.claude/settings.json` and `.claude/settings.local.json`, then the machine-wide
-managed file and its `managed-settings.d` drop-ins for permission mode.
-Luna reads files for this choice. Claude Code also has registry and
-server-managed settings that Luna does not read.
+managed file and its `managed-settings.d` drop-ins. Claude Code
+also has registry and server-managed settings, which Luna does not read or
+show.
 Codex: its machine-wide `config.toml`, the account's, then the
-project's `.codex/config.toml`, which Codex applies according to its trust
-decisions. The line under each
-control names the file it came from; changing one says so and offers the way
-back. An override belongs to that chat and is never remembered as a default.
-The first successful start saves Luna's default mode or its Codex fallback
-with the chat for restarts and resumes. A chat on the CLI's own mode saves
-that choice, so the CLI reads its own settings at each start and picks up
-later edits.
+project's `.codex/config.toml` where Codex trusts it, then the managed ones.
+What you pick belongs to that chat and is never remembered as a default.
+
+A chat from an earlier Luna keeps the settings it ran with, now in the CLI's
+words: `auto-review` is `on-request`, `auto_review` and `workspace-write`, and
+`read-only-net` is `read-only` with `network.enabled`.
 
 **Ctrl+Shift+N** takes the folder and account of the chat on screen.
 If there is no chat on screen or its folder is gone, it uses the folder
 and account New chat would select on that target. It opens the dialog
-when you need to choose a folder or account. Quick chat uses the chosen
-account's CLI settings and the folder's saved choices for worktree and Luna tools. A new
+when you need to choose a folder or account. Quick chat passes no setting, so
+the CLI goes by its own files, and uses the folder's saved choices for worktree and Luna tools. A new
 chat opens in a free pane or grows the board when **Auto-tile** is on. If
 there is no room to add a pane, the chat opens full size over the board.
 
@@ -453,6 +457,17 @@ Ctrl+_ and supported Codex versions use Alt+Z. Both chords do nothing when
 the CLI's version or keybindings leave the undo shortcut uncertain. This
 applies to Docker chats even when the Luna window runs on Windows. Windows
 chats and sign-in terminals use the CLI's native keys.
+
+In a chat on This PC, **Ctrl+G** opens the whole prompt you are writing, pasted
+parts included, in the [editor you set](settings.md#sections), or in Notepad on
+Windows if you set none. Save and close it, and the text is back in the prompt.
+Both CLIs do this themselves: Luna gives them the editor as `VISUAL`. If
+`VISUAL` or `EDITOR` is already set where Luna was started, or in the `env` of
+Claude Code's settings, that one stays; if Luna cannot read those settings, it
+gives none. On macOS and Linux with no editor set,
+Codex says that none is. Until the editor is closed, messages from agents
+wait, as they do for a draft, and Claude Code leaves its terminal blank. In a
+Docker chat Ctrl+G goes by what the environment has set.
 
 ## Opening a file from a chat
 

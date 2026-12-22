@@ -292,6 +292,8 @@ pub enum TermDemo {
     Ime,
     /// A session that exited.
     Exited,
+    /// A Codex sandbox the environment cannot provide, with the way on.
+    SandboxRefused,
     /// The core being found: the pane waits and says so.
     Waiting,
     AttachmentProgress,
@@ -441,10 +443,15 @@ impl Scene {
             });
         }
         if self.name == "dialog-new-chat" {
-            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::claude_luna_defaults());
+            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::nothing_set(Provider::Claude));
         }
-        if self.name == "dialog-new-chat-codex" {
-            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, crate::dialogs::demo::codex_luna_defaults());
+        if self.name == "dialog-new-chat-unread" {
+            let mut defaults = crate::dialogs::demo::nothing_set(Provider::Claude);
+            defaults["unread"] = json!(r"C:\accounts\anthropic\work\settings.json");
+            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, defaults);
+        }
+        if self.name == "dialog-new-chat-codex-picked" {
+            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, crate::dialogs::demo::nothing_set(Provider::Codex));
         }
         if self.name == "dialog-new-chat-untrusted" {
             host.answer(crate::dialogs::cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
@@ -770,9 +777,9 @@ pub fn term_state() -> crate::state::WindowState {
         effort: "high".into(),
         perm: Some("Ask".into()),
         approval: None,
+        reviewer: None,
         sandbox: None,
-        default_mode: false,
-        resolved_permission: None,
+        network: false,
         read_only: false,
         agent: None,
         model_seen: None,
@@ -871,6 +878,7 @@ pub fn term_output(demo: TermDemo) -> String {
         TermDemo::Selection
         | TermDemo::Ime
         | TermDemo::Exited
+        | TermDemo::SandboxRefused
         | TermDemo::Waiting
         | TermDemo::AttachmentProgress
         | TermDemo::AttachmentError
@@ -1052,6 +1060,7 @@ pub fn scenes() -> Vec<Scene> {
             term("term-selection", TermDemo::Selection),
             term("term-ime", TermDemo::Ime),
             term("term-exited", TermDemo::Exited),
+            term("term-sandbox-refused", TermDemo::SandboxRefused),
             term("term-waiting", TermDemo::Waiting),
             term("term-attachment-progress", TermDemo::AttachmentProgress),
             term("term-attachment-error", TermDemo::AttachmentError),

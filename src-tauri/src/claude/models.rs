@@ -13,15 +13,17 @@
 //!    stale catalog is returned at once meanwhile, and refreshed behind;
 //! 3. Claude Code's four aliases, as Luna listed them before it asked.
 //!
-//! Both formats are the CLI's, and the catalog file is not documented: each
-//! is read strictly, and anything unexpected skips that source (logged once
-//! per account and source) rather than offer a half-read list.
+//! Both formats are the CLI's, and the catalog file is not documented: a
+//! model in a form Luna does not know is left out of the list by itself, and
+//! a file or an answer that is no list at all skips that source (each logged
+//! once per account and source).
 //!
-//! What Luna passes to `--model` (`slug`): a family's main model goes by its
-//! alias (`opus`), so a chat follows the family to its next version as the
-//! CLI does; any other model by its full id (`claude-opus-4-7`). A catalog
-//! model gets the alias when it is in the `main` section and the alias its
-//! `short_name` spells is one `provider_alias_targets` points at it.
+//! What is offered, and passed to `--model` when picked, is a model's full id
+//! (`ClaudeModel::id`): the model that was picked, whatever the family's alias
+//! comes to mean. The alias (`slug`) is known beside it, for a name a person,
+//! a file or a saved chat has. A catalog model gets it when it is in the
+//! `main` section and the alias its `short_name` spells is one
+//! `provider_alias_targets` points at it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -37,7 +39,8 @@ use crate::provider::Provider;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeModel {
-    /// What `--model` is given: an alias or a full id (module doc).
+    /// The family's alias where this is its main model, else the full id
+    /// (module doc).
     pub slug: String,
     /// The full id the slug stands for, where the source says.
     pub model_id: Option<String>,
@@ -49,6 +52,14 @@ pub struct ClaudeModel {
     pub effort_hints: BTreeMap<String, String>,
     /// Listed under "More…": an older version, not a family's main model.
     pub more: bool,
+}
+
+impl ClaudeModel {
+    /// What `--model` is given: the full id, or the alias where the source
+    /// does not say it.
+    pub fn id(&self) -> &str {
+        self.model_id.as_deref().unwrap_or(&self.slug)
+    }
 }
 
 /// The aliases Luna listed before it asked the CLI, and lists still where it
@@ -97,7 +108,8 @@ fn is_alias(s: &str) -> bool {
 
 /// The catalog file as Claude Code 2.1.322 writes it: `version` 2, `fetchedAt`
 /// and `staleAt` in ms, `catalog.config.models[]`, and
-/// `catalog.config.provider_alias_targets`. None on any surprise.
+/// `catalog.config.provider_alias_targets`. None when it is no such file; a
+/// model or an alias in another form is left out and counted (`odd`).
 fn parse_catalog(text: &str) -> Option<Catalog> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     if v["version"].as_u64() != Some(2) || v["catalog"]["surface"].as_str() != Some("cc") {
@@ -110,15 +122,16 @@ fn parse_catalog(text: &str) -> Option<Catalog> {
     // itself; `per_provider` is for Bedrock, Vertex and the like, which Luna's
     // accounts do not run on.
     let targets: HashMap<&str, &str> = config["provider_alias_targets"]
-        .as_object()?
-        .iter()
-        .map(|(alias, t)| Some((alias.as_str(), t["default"].as_str()?)))
-        .collect::<Option<_>>()?;
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(alias, t)| Some((alias.as_str(), t["default"].as_str()?)))
+        .collect();
     let entries = config["models"].as_array()?;
     if entries.is_empty() {
         return None;
     }
-    let models = entries
+    let rows: Vec<Option<Option<ClaudeModel>>> = entries
         .iter()
         .map(|m| {
             let more = match m["section"].as_str()? {
@@ -173,15 +186,19 @@ fn parse_catalog(text: &str) -> Option<Catalog> {
                 more,
             }))
         })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    Some(Catalog { models, fetched_at, stale_at })
+        .collect();
+    let odd = rows.iter().filter(|r| r.is_none()).count();
+    // Not one of them reads: another format, not a list with odd rows.
+    if odd == rows.len() {
+        return None;
+    }
+    Some(Catalog { models: rows.into_iter().flatten().flatten().collect(), odd, fetched_at, stale_at })
 }
 
 struct Catalog {
     models: Vec<ClaudeModel>,
+    /// The rows left out for their form.
+    odd: usize,
     fetched_at: u64,
     stale_at: u64,
 }
@@ -199,8 +216,14 @@ fn read_catalog(account_path: &str) -> Option<Catalog> {
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let (_, newest) = files.into_iter().next()?;
     let parsed = std::fs::read_to_string(&newest).ok().and_then(|t| parse_catalog(&t));
-    if parsed.is_none() {
-        surprise(account_path, "catalog", &format!("{} is not in the format Luna knows; skipping it", newest.display()));
+    match &parsed {
+        None => surprise(account_path, "catalog", &format!("{} is not in the format Luna knows; skipping it", newest.display())),
+        Some(c) if c.odd > 0 => surprise(
+            account_path,
+            "catalog-row",
+            &format!("{}: {} models are not in the format Luna knows; leaving them out", newest.display(), c.odd),
+        ),
+        Some(_) => {}
     }
     parsed
 }
@@ -213,7 +236,8 @@ fn read_catalog(account_path: &str) -> Option<Catalog> {
 /// `supportedEffortLevels`), with `account` saying whether it was the
 /// account's list at all: signed out it is `{tokenSource: "none", …}`,
 /// signed in `{email, subscriptionType, apiProvider}` with no `tokenSource`.
-/// None on any surprise; `Some((models, signed_in))` otherwise.
+/// None when it is no such answer, or not one model in it reads; `Some((models,
+/// signed_in))` otherwise, without a model in a form Luna does not know.
 fn parse_initialize(line: &str, request_id: &str) -> Option<(Vec<ClaudeModel>, bool)> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v["type"] != "control_response" || v["response"]["request_id"] != request_id || v["response"]["subtype"] != "success" {
@@ -228,7 +252,7 @@ fn parse_initialize(line: &str, request_id: &str) -> Option<(Vec<ClaudeModel>, b
         // The CLI's own "Default (recommended)" entry: the model it stands
         // for is listed under its own name too.
         .filter(|m| m["value"] != "default")
-        .map(|m| {
+        .filter_map(|m| {
             let value = m["value"].as_str().filter(|s| !s.is_empty())?;
             let name = m["displayName"].as_str().filter(|s| !s.is_empty())?;
             let efforts = match (&m["supportsEffort"], &m["supportedEffortLevels"]) {
@@ -245,7 +269,7 @@ fn parse_initialize(line: &str, request_id: &str) -> Option<(Vec<ClaudeModel>, b
                 more: !is_alias(value),
             })
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     (!models.is_empty()).then_some((models, signed_in))
 }
 
@@ -1140,7 +1164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_surprise_skips_the_whole_file() {
+    fn a_catalog_that_is_no_such_file_is_skipped() {
         let bad = |f: &dyn Fn(&mut serde_json::Value)| {
             let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
             f(&mut v);
@@ -1149,18 +1173,40 @@ mod tests {
         assert!(bad(&|v| v["version"] = 3.into()));
         assert!(bad(&|v| v["staleAt"] = "soon".into()));
         assert!(bad(&|v| v["catalog"]["config"]["models"] = serde_json::json!([])));
-        assert!(bad(&|v| v["catalog"]["config"]["models"][2]["section"] = "featured".into()));
         assert!(bad(&|v| {
-            let model = &mut v["catalog"]["config"]["models"][2];
-            model["section"] = "featured".into();
-            model["disabled"] = true.into();
+            for m in v["catalog"]["config"]["models"].as_array_mut().unwrap() {
+                m["id"] = serde_json::Value::Null;
+            }
         }));
-        assert!(bad(&|v| v["catalog"]["config"]["models"][0]["disabled"] = "true".into()));
-        assert!(bad(&|v| v["catalog"]["config"]["models"][1]["id"] = serde_json::Value::Null));
-        assert!(bad(&|v| v["catalog"]["config"]["models"][0]["runtime"]["effort_levels"] = serde_json::json!(["low", 5])));
-        assert!(bad(&|v| v["catalog"]["config"]["models"][0]["thinking"] = serde_json::json!({})));
-        assert!(bad(&|v| v["catalog"]["config"]["provider_alias_targets"] = serde_json::Value::Null));
         assert!(parse_catalog("{not json").is_none());
+    }
+
+    /// One odd row says nothing of the others.
+    #[test]
+    fn a_model_in_an_unknown_form_is_left_out_alone() {
+        let whole = catalog().models;
+        let without = |index: usize, f: &dyn Fn(&mut serde_json::Value)| {
+            let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
+            let model = &mut v["catalog"]["config"]["models"][index];
+            let id = model["id"].as_str().unwrap().to_owned();
+            f(model);
+            let c = parse_catalog(&v.to_string()).unwrap();
+            assert_eq!(c.odd, 1, "{id}");
+            let left: Vec<_> = whole.iter().filter(|m| m.model_id.as_deref() != Some(&id)).cloned().collect();
+            assert!(c.models == left && left.len() + 1 == whole.len(), "{id}: {:?}", slugs(&c.models));
+        };
+        without(2, &|m| m["section"] = "featured".into());
+        without(0, &|m| m["disabled"] = "true".into());
+        without(1, &|m| m["id"] = serde_json::Value::Null);
+        without(0, &|m| m["runtime"]["effort_levels"] = serde_json::json!(["low", 5]));
+        without(0, &|m| m["thinking"] = serde_json::json!({}));
+        // An alias that points nowhere Luna can read leaves its model by id.
+        let mut v: serde_json::Value = serde_json::from_str(CATALOG).unwrap();
+        v["catalog"]["config"]["provider_alias_targets"]["opus"] = 5.into();
+        let c = parse_catalog(&v.to_string()).unwrap();
+        assert_eq!((c.odd, slugs(&c.models)[..2].to_vec()), (0, vec!["claude-opus-5-5", "fable"]));
+        v["catalog"]["config"]["provider_alias_targets"] = serde_json::Value::Null;
+        assert!(parse_catalog(&v.to_string()).unwrap().models.iter().all(|m| m.slug == m.id()));
     }
 
     #[test]
@@ -1202,6 +1248,12 @@ mod tests {
         assert!(signed_in);
         assert!(m[1].more && m[1].efforts.is_empty());
         assert!(parse_initialize(&ok, "r2").is_none(), "another request's answer");
+        let odd = serde_json::json!([
+            { "value": "opus" },
+            { "value": "sonnet", "displayName": "Sonnet", "supportedEffortLevels": "high" },
+            { "value": "haiku", "displayName": "Haiku" }
+        ]);
+        assert_eq!(slugs(&parse_initialize(&line(odd), "r1").unwrap().0), ["haiku"], "each by itself");
         assert!(parse_initialize(&line(serde_json::json!([{ "value": "opus" }])), "r1").is_none());
         assert!(parse_initialize(&line(serde_json::json!({ "opus": {} })), "r1").is_none());
         assert!(parse_initialize(

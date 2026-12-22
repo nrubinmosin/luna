@@ -64,7 +64,7 @@ use crate::provider::Provider;
 use portable_pty::{ChildKiller, PtySize};
 use screen::{Drawn, Modes, Scrollback, Sent};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What the UI sends a session, in the order it sent it.
@@ -338,6 +338,16 @@ struct Session {
     /// The person has pressed Claude Code's Ctrl+S, and a draft of theirs may
     /// be stashed, to come back unasked (see `has_draft`).
     stashing: Arc<AtomicBool>,
+    /// When the person last pressed a key that opens the prompt in their
+    /// editor (`opens_editor`), or `EDITING_SEEN`; zero for neither. What
+    /// comes back is text no key was typed for, so the screen is read until
+    /// it shows the prompt again (`has_draft`).
+    editing: Arc<AtomicU64>,
+    /// Their last key was Ctrl+X, which Claude Code's Ctrl+X Ctrl+E begins
+    /// with.
+    ctrl_x: Arc<AtomicBool>,
+    /// `Modes::aways` as of the last look at the screen.
+    aways: Arc<AtomicU32>,
     /// Claude Code has said it is removing its worktree on its way out,
     /// latched by the reader as the line came (`removal::ExitLine`): ending
     /// it now would leave the tree half deleted (control.rs `shut_down`).

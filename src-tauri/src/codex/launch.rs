@@ -29,11 +29,10 @@ pub(crate) struct ChatStart<'a> {
     pub(crate) worktree: bool,
     pub(crate) model: Option<&'a str>,
     pub(crate) effort: &'a str,
-    /// As Luna runs it (codex/defaults.rs `launch_mode`); `OWN`, Codex's own
-    /// from its config, gets no flag.
+    /// The modes as Luna passes them (codex/defaults.rs `ChatModes`): `OWN`,
+    /// or no reviewer, is left to Codex's config and gets no flag.
     pub(crate) approval: &'a str,
-    /// The sandbox it runs in: `AUTO_REVIEW_SANDBOX` under the reviewer;
-    /// `OWN` gets no flag.
+    pub(crate) reviewer: Option<&'a str>,
     pub(crate) sandbox: &'a str,
     /// The name of Luna's profile for that sandbox, new on every start
     /// (`profile_args`); None where Codex's own mode serves (`takes_profile`).
@@ -144,37 +143,28 @@ pub(crate) fn chat_args_with_guard(
         applied.push(Item::Approval.with("--dangerously-bypass-approvals-and-sandbox"));
         applied.push(Item::Sandbox.with("danger-full-access, in --dangerously-bypass-approvals-and-sandbox"));
     } else {
-        if approval == AUTO_REVIEW {
-            args.push("--approve-for-me".into());
-            applied.push(Item::Approval.with("--approve-for-me"));
-            applied.push(Item::Sandbox.with(format!("{sandbox}, Codex's own under --approve-for-me")));
-        } else {
-            // `--ask-for-approval` takes `on-request` and `never` alone
-            // (0.169.0); Codex's own (`OWN`) gets no flag.
-            if approval != OWN {
-                args.push("--ask-for-approval".into());
-                args.push(approval.to_string());
-                applied.push(Item::Approval.with(format!("--ask-for-approval {approval}")));
+        // `--ask-for-approval` takes `on-request` and `never` alone (0.169.0).
+        if approval != OWN {
+            args.push("--ask-for-approval".into());
+            args.push(approval.to_string());
+            applied.push(Item::Approval.with(format!("--ask-for-approval {approval}")));
+        }
+        // Without its profile, `--sandbox read-only-net`, which Codex
+        // refuses: never a sandbox looser than the one asked for.
+        match s.profile.filter(|_| takes_profile(sandbox, cfg!(windows))) {
+            Some(profile) => {
+                let held = profile_args(profile, sandbox == READ_ONLY_NET, s.deny);
+                applied.push(sandbox_applied(sandbox, &held));
+                args.extend(held);
+                if let Some(dir) = s.deny {
+                    applied.push(core_deny_applied(profile, dir));
+                }
             }
-            // A person's chat keeps whatever reviewer its account or project
-            // names (a helper's turn is kept to a person's: background/command.rs).
-            // Without its profile, `--sandbox read-only-net`, which Codex
-            // refuses: never a sandbox looser than the one asked for.
-            match s.profile.filter(|_| takes_profile(sandbox, cfg!(windows))) {
-                Some(profile) => {
-                    let held = profile_args(profile, sandbox == READ_ONLY_NET, s.deny);
-                    applied.push(sandbox_applied(sandbox, &held));
-                    args.extend(held);
-                    if let Some(dir) = s.deny {
-                        applied.push(core_deny_applied(profile, dir));
-                    }
-                }
-                None if sandbox == OWN => {}
-                None => {
-                    args.push("--sandbox".into());
-                    args.push(sandbox.to_string());
-                    applied.push(Item::Sandbox.with(format!("--sandbox {sandbox}")));
-                }
+            None if sandbox == OWN => {}
+            None => {
+                args.push("--sandbox".into());
+                args.push(sandbox.to_string());
+                applied.push(Item::Sandbox.with(format!("--sandbox {sandbox}")));
             }
         }
         if let Some(sb) = codex_windows_sandbox(sandbox).filter(|_| !s.own_windows_sandbox) {
@@ -190,6 +180,13 @@ pub(crate) fn chat_args_with_guard(
         if !s.git_envs.is_empty() {
             applied.push(git_ssl_applied(s.git_envs));
         }
+    }
+    // Codex has no flag for it but `--approve-for-me`, which brings an approval
+    // and a sandbox of its own.
+    if let Some(reviewer) = s.reviewer {
+        let reviewer = reviewer_override(reviewer);
+        args.extend(["-c".to_string(), reviewer.clone()]);
+        applied.push(Item::Reviewer.with(format!("-c {reviewer}")));
     }
     args.extend(no_update_check());
     applied.push(Item::NoAutoUpdate.with(format!("-c {NO_UPDATE_CHECK}")));
@@ -252,7 +249,8 @@ pub(crate) const HOOKS_VALUE: &str = "-c hooks.UserPromptSubmit, -c hooks.PostTo
 /// A sandbox held by the `-c` overrides `held` (`profile_args`,
 /// `sandbox_args`), as applied: the overrides themselves, none secret.
 pub(crate) fn sandbox_applied(sandbox: &str, held: &[String]) -> Applied {
-    Item::Sandbox.with(format!("{sandbox}: {}", held.join(" ")))
+    let mode = if sandbox == READ_ONLY_NET { "read-only" } else { sandbox };
+    Item::Sandbox.with(format!("{mode}: {}", held.join(" ")))
 }
 
 /// Luna's profile keeping `dir`, its `core/`, from the session, as applied.
@@ -342,12 +340,10 @@ pub(crate) fn copy_on_select_as_read(read: Result<CopyOnSelect, String>) -> Copy
     read.unwrap_or(CopyOnSelect::Off)
 }
 
-/// What `--approve-for-me` stands for, as `-c` overrides: Codex 0.167.0 turns the
-/// flag into exactly these (`take_auto_review_config_overrides`,
-/// utils/cli/src/shared_options.rs at rust-v0.167.0). `codex app-server` has
-/// no such flag but takes `-c`, so a helper's turns pass these.
-pub(crate) const AUTO_REVIEW_OVERRIDES: [&str; 3] =
-    ["approvals_reviewer=\"auto_review\"", "approval_policy=\"on-request\"", "sandbox_mode=\"workspace-write\""];
+/// Who answers what Codex would ask, `user` or `auto_review`, as a `-c`.
+pub(crate) fn reviewer_override(reviewer: &str) -> String {
+    format!("approvals_reviewer=\"{reviewer}\"")
+}
 
 /// The thread overrides that keep a helper to Luna's MCP server. Build each
 /// table as one object so a name containing a dot stays a single key, and
@@ -388,11 +384,13 @@ pub(crate) const LUNA_SERVER: &str = "luna";
 /// may start commands anyway.
 pub(crate) const INERT_HEADERS_HELPER: &str = "echo {}";
 
-/// Luna's name for Codex's `--approve-for-me`: what Codex would ask goes to a
-/// reviewer model. It takes no `--ask-for-approval` or `--sandbox` and runs
-/// in `workspace-write`.
+/// What Luna called Codex's `--approve-for-me` before it used Codex's own
+/// settings alone: `approval_policy` `on-request`, `approvals_reviewer`
+/// `auto_review` and `sandbox_mode` `workspace-write`, which Codex turns the
+/// flag into (0.179.0, utils/cli/src/shared_options.rs). Read in what was
+/// saved then (codex/defaults.rs `chat_modes`, `carry_mode_settings`) and
+/// refused in a spawn, never passed or shown.
 pub(crate) const AUTO_REVIEW: &str = "auto-review";
-pub(crate) const AUTO_REVIEW_SANDBOX: &str = "workspace-write";
 
 /// Codex puts the id of the thread it is on in the window title, which no pane
 /// shows (`PtyManager::codex_thread`): what follows it through a `/new`, a
@@ -400,8 +398,10 @@ pub(crate) const AUTO_REVIEW_SANDBOX: &str = "workspace-write";
 /// before either has a rollout (codex/session/rollouts.rs `rollout_for`).
 const CODEX_TITLE: &str = "tui.terminal_title=[\"thread-id\"]";
 
-/// Luna's own sandbox value: Codex's read-only with the network on, which
-/// `sandbox_mode` cannot say (see `profile_args`).
+/// Inside Luna, Codex's read-only sandbox with `network.enabled` on, which
+/// `sandbox_mode` cannot say (see `profile_args`): the two settings as one
+/// word, in the spelling saved helpers have. Shown and asked for as the two
+/// (codex/defaults.rs `mode_settings`).
 pub(crate) const READ_ONLY_NET: &str = "read-only-net";
 
 /// Whether a session in `sandbox` is kept from Luna's `core/`, where the
@@ -625,6 +625,7 @@ mod tests {
                 model: None,
                 effort: "low",
                 approval: OWN,
+                reviewer: None,
                 sandbox: OWN,
                 profile: None,
                 deny: None,
@@ -668,6 +669,7 @@ mod tests {
             model: None,
             effort: "low",
             approval: OWN,
+            reviewer: None,
             sandbox: OWN,
             profile: None,
             deny: None,
@@ -713,7 +715,7 @@ mod tests {
     #[test]
     fn a_chats_modes_are_flags_only_where_it_names_them() {
         let argv = |approval: &str, sandbox: &str, resume: Option<&str>| {
-            let m = crate::pty::codex_modes(approval, sandbox);
+            let m = crate::pty::codex_modes(crate::codex::defaults::chat_modes(approval, None, sandbox, false));
             let start = ChatStart {
                 id: "c1",
                 folder: "C:/p",
@@ -726,6 +728,7 @@ mod tests {
                 model: None,
                 effort: "low",
                 approval: &m.approval,
+                reviewer: m.reviewer.as_deref(),
                 sandbox: &m.sandbox,
                 profile: m.profile.as_deref(),
                 deny: m.deny.as_deref(),
@@ -752,7 +755,7 @@ mod tests {
                 flag("--ask-for-approval"),
                 sandbox,
                 args.iter().any(|a| a == "--dangerously-bypass-approvals-and-sandbox"),
-                args.iter().any(|a| a == "--approve-for-me"),
+                args.iter().any(|a| a == "approvals_reviewer=\"auto_review\""),
             )
         };
         let s = |v: &str| Some(v.to_string());
@@ -767,11 +770,12 @@ mod tests {
             (("on-request", "danger-full-access"), (s("on-request"), s("danger-full-access"), false, false)),
             (("on-request", READ_ONLY_NET), (s("on-request"), read_only_net, false, false)),
             ((OWN, "workspace-write"), (None, s("workspace-write"), false, false)),
-            // `--approve-for-me` brings its sandbox, whatever the chat saved.
-            (("auto-review", OWN), (None, None, false, true)),
-            (("auto-review", "danger-full-access"), (None, None, false, true)),
+            (("", ""), (None, None, false, false)),
+            // What an older window called auto-review brings its sandbox,
+            // whatever the chat saved.
+            (("auto-review", OWN), (s("on-request"), s("workspace-write"), false, true)),
+            (("auto-review", "danger-full-access"), (s("on-request"), s("workspace-write"), false, true)),
             // A word Luna does not know is the closed pair, never the bypass.
-            (("", ""), (s("on-request"), read_only.clone(), false, false)),
             (("untrusted", "danger-full-access"), (s("on-request"), read_only.clone(), false, false)),
         ] {
             assert_eq!(argv(asked.0, asked.1, None), want, "{asked:?}");

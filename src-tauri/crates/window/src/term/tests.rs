@@ -13,7 +13,7 @@
 //! expect a thread of the pane's own: `allow_parking`).
 
 use super::paste::{Provider, Quoting, quote};
-use super::{Phase, SessionSpec, TermPane};
+use super::{CodexDefaults, Phase, SessionSpec, TermPane, choice, retry_approval};
 use crate::demo::{self, FakeHost};
 use crate::desktop::Clip;
 use crate::dto::{CoreState, LinkState, ThemePref};
@@ -1807,7 +1807,9 @@ fn a_guest_codex_sandbox_refusal_leaves_the_chat_available_for_an_explicit_retry
     assert_eq!(p.phase(), Phase::Ended);
     let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
     assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0]["sandbox"], "read-only");
+    assert_eq!((&starts[0]["approval"], &starts[0]["sandbox"]), (&json!(""), &json!("")), "nothing was picked");
+    let with = p.view.read_with(p.cx, |v, _| v.retry_with.clone());
+    assert_eq!(with.as_deref(), Some("the approval_policy saved with its conversation"));
     assert!(starts[0]["resume"].is_string());
     p.host.fail(cmd::ENSURE_CODEX_SESSION, None);
     p.view.update(p.cx, |v, cx| v.retry_full_access(cx));
@@ -1815,10 +1817,57 @@ fn a_guest_codex_sandbox_refusal_leaves_the_chat_available_for_an_explicit_retry
     let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
     assert_eq!(starts.len(), 2);
     assert_eq!(starts[1]["sandbox"], "danger-full-access");
-    assert_eq!(starts[1]["approval"], "on-request");
+    assert_eq!(starts[1]["approval"], "", "only the sandbox was asked for");
     assert_eq!(starts[1]["resume"], starts[0]["resume"]);
     assert_eq!(starts[1]["accountPath"], starts[0]["accountPath"]);
     assert_eq!(p.phase(), Phase::Live(2));
+}
+
+/// The button passes the sandbox alone, so what goes with it is said first.
+#[test]
+fn the_full_access_retry_names_the_approval_that_goes_with_it() {
+    let set = |value: &str, source: &str| Some(choice::Setting { value: value.into(), source: source.into(), key: None });
+    let files = |approval| Some(Some(CodexDefaults { approval, ..Default::default() }));
+    let new = json!({ "approval": "", "resume": null });
+    for (args, said, want) in [
+        (&new, None, None),
+        (&new, files(set("never", "account")), Some("approval_policy never, from the account's config.toml")),
+        (&new, files(set("never", "project")), Some("approval_policy never, from the project's .codex/config.toml")),
+        (&new, files(None), Some("Codex's own approval_policy, as none is set")),
+        (&new, Some(None), Some("an approval_policy Luna does not know")),
+        (
+            &new,
+            Some(Some(CodexDefaults { unread: Some("/a/config.toml".into()), approval: set("never", "account"), ..Default::default() })),
+            Some("an approval_policy Luna does not know: it cannot read /a/config.toml"),
+        ),
+        (&json!({ "approval": "on-request", "resume": "x" }), None, Some("approval_policy on-request, picked for this chat")),
+        (&json!({ "approval": "", "resume": "x" }), None, Some("the approval_policy saved with its conversation")),
+    ] {
+        assert_eq!(retry_approval(args, said).as_deref(), want, "{args}");
+    }
+}
+
+/// A new chat's comes from the files, asked with the trust it starts with.
+#[gpui::test]
+fn a_refused_new_codex_chat_asks_which_approval_goes_with_full_access(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(cmd::LIST_ACCOUNTS, json!([{ "provider": "codex", "name": "work", "path": "/home/agent/.luna/accounts/openai/work" }]));
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Starting, demo::attached("", 2));
+    p.core(LinkState::Up);
+    p.view.update(p.cx, |v, _| v.spec.args["resume"] = Value::Null);
+    p.host.defer(crate::dialogs::cmd::CODEX_DEFAULTS);
+    p.view.update(p.cx, |v, cx| v.on_exit(2, Some(1), true, cx));
+    p.cx.run_until_parked();
+    assert_eq!(p.view.read_with(p.cx, |v, _| v.retry_with.clone()), None);
+    let asked = p.host.calls_of(crate::dialogs::cmd::CODEX_DEFAULTS);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["accountPath"], "/home/agent/.luna/accounts/openai/work");
+    assert!(p.host.resolve(crate::dialogs::cmd::CODEX_DEFAULTS, Ok(json!({ "approval": { "value": "never", "source": "account" } }))));
+    p.cx.run_until_parked();
+    let with = p.view.read_with(p.cx, |v, _| v.retry_with.clone());
+    assert_eq!(with.as_deref(), Some("approval_policy never, from the account's config.toml"));
 }
 
 #[gpui::test]

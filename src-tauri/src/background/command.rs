@@ -311,67 +311,51 @@ pub(super) fn build_command(
             // `settings_differ`).
             let mut typed = serde_json::Map::new();
             let mut config = serde_json::Map::new();
-            if s.auto_review {
-                typed.insert("approvalPolicy".into(), json!("on-request"));
-                typed.insert("approvalsReviewer".into(), json!("auto_review"));
-                typed.insert("sandbox".into(), json!(crate::codex::launch::AUTO_REVIEW_SANDBOX));
-                // What `--approve-for-me` stands for, which the server has no
-                // flag for: the same overrides on every turn.
-                for o in crate::codex::launch::AUTO_REVIEW_OVERRIDES {
-                    args.extend(["-c".into(), o.to_string()]);
-                }
-                let [reviewer, policy, sandbox] = crate::codex::launch::AUTO_REVIEW_OVERRIDES;
-                applied.push(Item::Approval.with(format!("-c {reviewer} -c {policy}")));
-                applied.push(Item::Sandbox.with(format!("-c {sandbox}")));
-            } else {
-                // What it asks comes to its caller (appserver.rs): the approval
-                // its parent named, or none, and its config decides.
-                if let Some(approval) = &s.approval {
-                    typed.insert("approvalPolicy".into(), json!(approval));
-                    let policy = format!("approval_policy=\"{approval}\"");
-                    let mut said = format!("-c {policy}");
-                    args.extend(["-c".into(), policy]);
-                    if s.asks_person {
-                        use crate::codex::defaults::HELPER_REVIEWER;
-                        typed.insert("approvalsReviewer".into(), json!(HELPER_REVIEWER));
-                        let reviewer = format!("approvals_reviewer=\"{HELPER_REVIEWER}\"");
-                        said = format!("-c {reviewer} {said}");
-                        args.extend(["-c".into(), reviewer]);
-                    }
-                    applied.push(Item::Approval.with(said));
-                } else if let Some(approval) = e.observed.codex_approval.as_ref().filter(|_| resume.is_some()) {
-                    typed.insert("approvalPolicy".into(), approval.clone());
-                    applied.push(Item::Approval.with(format!("approval policy {approval} of the resumed thread")));
-                }
-                // A spawn that named none runs in the sandbox Codex's own config
-                // settles on, with no flag of Luna's; its read-only still takes
-                // Luna's profile where that keeps it out of Luna's `core/`
-                // (codex/launch.rs `denies_core`).
-                let sandbox = if s.own_mode && !crate::codex::launch::takes_profile(&s.mode, cfg!(windows)) {
-                    Vec::new()
-                } else {
-                    crate::pty::codex_sandbox_args(&s.mode)
-                };
-                if !sandbox.is_empty() {
-                    applied.push(crate::codex::launch::sandbox_applied(&s.mode, &sandbox));
-                }
-                // A plain sandbox mode typed as `sandbox`; Luna's own profile
-                // (read-only-net, a core deny), defined by `-c`, typed by its
-                // name as `permissions` (experimental, never beside
-                // `sandbox`), which the server's `activePermissionProfile`
-                // answers (0.169.0, seen live).
-                if sandbox.iter().any(|a| a.starts_with("sandbox_mode=")) {
-                    typed.insert("sandbox".into(), json!(s.mode));
-                }
-                let profile = sandbox.iter().find_map(|a| a.strip_prefix("default_permissions=\"").and_then(|r| r.strip_suffix('"')));
-                if let Some(profile) = profile {
-                    typed.insert("permissions".into(), json!(profile));
-                }
-                if let Some((profile, dir)) = profile_deny(&sandbox) {
-                    applied.push(crate::codex::launch::core_deny_applied(&profile, &dir));
-                }
-                args.extend(sandbox);
+            // What it asks comes to its caller (appserver.rs): the approval its
+            // spawn named, or Luna's default; else its config decides.
+            if let Some(approval) = &s.approval {
+                typed.insert("approvalPolicy".into(), json!(approval));
+                let policy = format!("approval_policy=\"{approval}\"");
+                applied.push(Item::Approval.with(format!("-c {policy}")));
+                args.extend(["-c".into(), policy]);
+            } else if let Some(approval) = e.observed.codex_approval.as_ref().filter(|_| resume.is_some()) {
+                typed.insert("approvalPolicy".into(), approval.clone());
+                applied.push(Item::Approval.with(format!("approval policy {approval} of the resumed thread")));
             }
+            if let Some(reviewer) = &s.reviewer {
+                typed.insert("approvalsReviewer".into(), json!(reviewer));
+                let reviewer = crate::codex::launch::reviewer_override(reviewer);
+                applied.push(Item::Reviewer.with(format!("-c {reviewer}")));
+                args.extend(["-c".into(), reviewer]);
+            }
+            // A spawn that named none runs in the sandbox Codex's own config
+            // settles on, with no flag of Luna's; its read-only still takes
+            // Luna's profile where that keeps it out of Luna's `core/`
+            // (codex/launch.rs `denies_core`).
+            let sandbox = if s.own_mode && !crate::codex::launch::takes_profile(&s.mode, cfg!(windows)) {
+                Vec::new()
+            } else {
+                crate::pty::codex_sandbox_args(&s.mode)
+            };
+            if !sandbox.is_empty() {
+                applied.push(crate::codex::launch::sandbox_applied(&s.mode, &sandbox));
+            }
+            // A plain sandbox mode typed as `sandbox`; Luna's own profile
+            // (its network on, a core deny), defined by `-c`, typed by its
+            // name as `permissions` (experimental, never beside
+            // `sandbox`), which the server's `activePermissionProfile`
+            // answers (0.169.0, seen live).
+            if sandbox.iter().any(|a| a.starts_with("sandbox_mode=")) {
+                typed.insert("sandbox".into(), json!(s.mode));
+            }
+            let profile = sandbox.iter().find_map(|a| a.strip_prefix("default_permissions=\"").and_then(|r| r.strip_suffix('"')));
+            if let Some(profile) = profile {
+                typed.insert("permissions".into(), json!(profile));
+            }
+            if let Some((profile, dir)) = profile_deny(&sandbox) {
+                applied.push(crate::codex::launch::core_deny_applied(&profile, &dir));
+            }
+            args.extend(sandbox);
             if let Some(path) = crate::pty::codex_sandbox_path(&s.mode) {
                 envs.push(("PATH", path));
                 applied.push(Item::SandboxPath.with("PATH without …\\Microsoft\\WindowsApps"));
@@ -466,7 +450,7 @@ impl CodexOpen {
         }
 
         let prompt = luna && snapshot.prompt_for_spawn(approval, &spec.account_path);
-        let inherited_exception = luna && resume && !spec.auto_review && spec.approval.is_none() && !prompt;
+        let inherited_exception = luna && resume && spec.approval.is_none() && !prompt;
         if let Some(url) = &self.luna_url {
             let servers = config.entry("mcp_servers").or_insert_with(|| json!({}));
             let mut server = launch::helper_mcp_config(url, prompt || inherited_exception);
@@ -963,22 +947,22 @@ mod tests {
     }
 
     #[test]
-    fn auto_review_is_the_overrides_codex_own_flag_stands_for_on_every_turn() {
+    fn a_named_reviewer_goes_with_the_approval_and_the_sandbox_on_every_turn() {
         let mut e = entry(Provider::Codex);
         e.spec.mode = "workspace-write".into();
-        e.spec.auto_review = true;
+        e.spec.approval = Some("on-request".into());
+        e.spec.reviewer = Some("auto_review".into());
         let overrides = strings(&[
             "-c",
-            "approvals_reviewer=\"auto_review\"",
-            "-c",
             "approval_policy=\"on-request\"",
+            "-c",
+            "approvals_reviewer=\"auto_review\"",
             "-c",
             "sandbox_mode=\"workspace-write\"",
         ]);
         for session in [None, Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_string())] {
             e.session = session;
             let (args, _, _, applied) = command_for(&e, "x").unwrap();
-            assert!(!args.contains(&"--approve-for-me".to_string()), "the server has no such flag: {args:?}");
             assert!(args.windows(6).any(|w| w == overrides.as_slice()), "{args:?}");
             assert_eq!(args.iter().filter(|a| a.starts_with("approval_policy=") || a.starts_with("sandbox_mode=")).count(), 2, "{args:?}");
             assert!(applied.iter().any(|a| a.value.contains("approvals_reviewer")), "the Applied list says what went");
@@ -1642,13 +1626,13 @@ mod tests {
 
     #[test]
     fn golden_headless_codex_sandboxes_and_the_reviewer() {
-        // (sandbox, auto review, what holds it, whether Windows sandboxes it)
+        // (sandbox, the reviewer named, what holds it, whether Windows sandboxes it)
         let read_only_net = codex_held(golden::codex_read_only_net());
         let reviewer = strings(&[
             "-c",
-            "approvals_reviewer=\"auto_review\"",
-            "-c",
             "approval_policy=\"on-request\"",
+            "-c",
+            "approvals_reviewer=\"auto_review\"",
             "-c",
             "sandbox_mode=\"workspace-write\"",
         ]);
@@ -1658,18 +1642,20 @@ mod tests {
             ("read-only-net", false, read_only_net, true),
             ("workspace-write", true, codex_held(reviewer), true),
         ];
-        for (mode, auto_review, held, sandboxed) in cases {
-            let id = format!("golden-bg-codex-{mode}-{auto_review}");
+        for (mode, reviewed, held, sandboxed) in cases {
+            let id = format!("golden-bg-codex-{mode}-{reviewed}");
             let r = Redact::for_chat(&id);
             let mut e = entry(Provider::Codex);
             e.spec.mode = mode.into();
-            e.spec.auto_review = auto_review;
+            if reviewed {
+                (e.spec.approval, e.spec.reviewer) = (Some("on-request".into()), Some("auto_review".into()));
+            }
             for session in [None, Some("0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_string())] {
                 e.session = session;
                 let t = turn(&e, &id, &r);
                 let mut want = codex_turn("C:\\p", &r);
                 want.extend(held.clone());
-                assert_eq!(t.args, want, "{mode} {auto_review}");
+                assert_eq!(t.args, want, "{mode} {reviewed}");
                 assert_eq!(t.open.as_ref().unwrap()["params"]["config"], thread_config(false, sandboxed));
                 let mut envs = codex_turn_envs(&id, sandboxed);
                 if mode == crate::codex::launch::READ_ONLY_NET {
@@ -1677,10 +1663,11 @@ mod tests {
                     // sandbox's PATH.
                     envs.splice(1..1, golden::codex_git_ssl());
                 }
-                assert_eq!(t.envs, envs, "{mode} {auto_review}");
-                if auto_review {
-                    assert_eq!(t.value("approval"), Some("-c approvals_reviewer=\"auto_review\" -c approval_policy=\"on-request\""));
-                    assert_eq!(t.value("sandbox"), Some("-c sandbox_mode=\"workspace-write\""));
+                assert_eq!(t.envs, envs, "{mode} {reviewed}");
+                if reviewed {
+                    assert_eq!(t.value("approval"), Some("-c approval_policy=\"on-request\""));
+                    assert_eq!(t.value("approvals-reviewer"), Some("-c approvals_reviewer=\"auto_review\""));
+                    assert_eq!(t.value("sandbox"), Some("workspace-write: -c sandbox_mode=\"workspace-write\""));
                 }
             }
         }
@@ -1713,19 +1700,20 @@ mod tests {
         assert_eq!(t.value("approval"), Some("-c approval_policy=\"on-request\""));
         assert!(t.role.as_deref().is_some_and(|l| l.contains("You may start helpers of your own")), "a lead's role");
 
-        for (approval, auto_review, prompt) in [(Some("never"), false, cfg!(target_os = "macos")), (None, false, true), (None, true, true)]
+        for (approval, reviewer, prompt) in
+            [(Some("never"), None, cfg!(target_os = "macos")), (None, None, true), (Some("on-request"), Some("auto_review"), true)]
         {
             e.spec.approval = approval.map(str::to_owned);
-            e.spec.auto_review = auto_review;
+            e.spec.reviewer = reviewer.map(str::to_owned);
             let t = turn(&e, ID, &r);
             let mut config = thread_config(false, true);
             config["mcp_servers"]["luna"] = luna_config_alone(prompt);
             assert!(t.value("luna-tools").is_some_and(|value| value.contains("http_headers_helper")));
-            assert_eq!(t.open.unwrap()["params"]["config"], config, "{approval:?} {auto_review}");
+            assert_eq!(t.open.unwrap()["params"]["config"], config, "{approval:?} {reviewer:?}");
         }
 
         e.spec.approval = Some("on-request".into());
-        e.spec.auto_review = false;
+        e.spec.reviewer = None;
         // A token without tools gives no server: what Codex asks comes as the
         // server's requests, not through Luna's tools.
         e.spec.tools = false;

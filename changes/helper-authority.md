@@ -26,6 +26,6 @@
 
 - Codex helpers started without a mode, where no setting names one, run in
   `on-request` with `workspace-write`, and their approvals go to the session
-  above them. They used to run in Auto-review. New chats still do.
+  above them. They used to run in Auto-review.
 - Buttons that cannot be pressed are gray in both themes, whatever they are
   for, with a label that can be read. The main ones used to stay blue.

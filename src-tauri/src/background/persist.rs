@@ -875,6 +875,7 @@ pub(super) fn seen_when_taken_up(e: &mut Entry, seen_out: bool) {
 pub(super) fn taken_up(mut s: Saved) -> Entry {
     let queued = s.queued && s.queue.as_ref().is_none_or(|q| !q.is_empty());
     retire_handoff(&mut s);
+    s.spec.carry_reviewer();
     let stopped = s.running || s.cut_short;
     let resumable = turn_known_over(&s);
     let first: Vec<Queued> = lone_opening(&mut s, stopped).into_iter().collect();

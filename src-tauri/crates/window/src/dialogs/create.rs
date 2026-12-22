@@ -6,7 +6,7 @@
 //! Luna creates no worktree, the CLI makes its own from the flag the chat
 //! keeps.
 
-use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_sandbox_blocked, codex_stock, model_label_of};
+use super::choice::{ClaudeSettings, CodexDefaults, CodexSettings, Settings, codex_sandbox_blocked};
 use super::cmd;
 use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Attachment;
@@ -15,7 +15,7 @@ use crate::panels::ask;
 use crate::state::{Chat, Folder, NameSource, Placed, Status};
 use crate::status::dto::Orphan;
 use crate::term::paste::Provider;
-use crate::workspace::{Account, Workspace, claude_worktree_folder, is_worktree, new_id, perm_label};
+use crate::workspace::{Account, Workspace, claude_worktree_folder, is_worktree, new_id};
 use gpui::{App, AsyncApp, Context};
 use serde::Deserialize;
 use serde_json::json;
@@ -66,7 +66,6 @@ pub struct Make {
     pub folder: String,
     pub account: Account,
     pub settings: Settings,
-    pub default_mode: bool,
     pub worktree: bool,
     /// Luna's MCP tools attached.
     pub tools: bool,
@@ -94,7 +93,6 @@ impl Make {
             folder: folder.to_owned(),
             account,
             settings,
-            default_mode: false,
             worktree: false,
             tools: false,
             trust: false,
@@ -154,28 +152,28 @@ fn build(make: &Make, ws: &Workspace, cx: &App) -> Chat {
         effort: String::new(),
         perm: None,
         approval: None,
+        reviewer: None,
         sandbox: None,
-        default_mode: make.default_mode,
-        resolved_permission: None,
+        network: false,
         read_only: make.read_only,
         agent: make.agent.clone(),
         model_seen: None,
         adopt: None,
     };
-    match &make.settings {
-        Settings::Claude(ClaudeSettings { model, effort, perm }) => {
-            chat.model = Some(model.clone());
-            chat.effort = effort.clone();
-            chat.perm = Some(perm.clone());
-        }
-        Settings::Codex(CodexSettings { model, effort, approval, sandbox }) => {
-            chat.model = model.clone();
-            chat.effort = effort.clone();
-            chat.approval = Some(approval.clone());
-            chat.sandbox = Some(sandbox.clone());
+    settle(&mut chat, make.settings.clone());
+    chat
+}
+
+/// Gives `chat` its settings.
+fn settle(chat: &mut Chat, settings: Settings) {
+    match settings {
+        Settings::Claude(ClaudeSettings { model, effort, perm }) => (chat.model, chat.effort, chat.perm) = (model, effort, perm),
+        Settings::Codex(CodexSettings { model, effort, approval, reviewer, sandbox, network }) => {
+            (chat.model, chat.effort) = (model, effort);
+            (chat.approval, chat.reviewer) = (approval, reviewer);
+            (chat.sandbox, chat.network) = (sandbox, network);
         }
     }
-    chat
 }
 
 /// Makes the chat: the checks first, then listed and, for a person's own,
@@ -236,9 +234,9 @@ impl Workspace {
     /// by that id. The settings matter only if its CLI starts again (resuming
     /// the CLI's session where the scan found one): what the core's registry
     /// says it was started with, its Luna tools included; where it says
-    /// nothing, the stock model and effort and the most guarded modes (Ask;
-    /// on-request, read-only), never the stock's Bypass or full access, which
-    /// would hand a session that may have run guarded more than it had. On
+    /// nothing, no model or effort and the most guarded modes (`default`;
+    /// `on-request`, `read-only`), as a session left to its CLI's settings
+    /// may have run more guarded than they are now. On
     /// the account Luna lists at the path it runs on, into the folder a
     /// Claude Code worktree was made in, else the one it runs in, and onto
     /// the board on screen. A Codex worktree's folder, under the account's
@@ -274,29 +272,30 @@ impl Workspace {
             effort: String::new(),
             perm: None,
             approval: None,
+            reviewer: None,
             sandbox: None,
-            default_mode: false,
-            resolved_permission: None,
+            network: false,
             read_only: known.read_only,
             agent: known.agent.clone(),
             model_seen: None,
             adopt: o.start.clone(),
         };
-        match provider {
+        let effort = known.effort.unwrap_or_default();
+        let guarded = |mode: &str| modes.is_none().then(|| mode.to_owned());
+        let settings = match provider {
             Provider::Claude => {
-                let ClaudeSettings { model, effort, .. } = claude_stock();
-                chat.model = Some(known.model.as_deref().map_or(model, model_label_of));
-                chat.effort = known.effort.clone().unwrap_or(effort);
-                chat.perm = Some(known.permission_mode.as_deref().and_then(perm_label).unwrap_or("Ask").to_owned());
+                Settings::Claude(ClaudeSettings { model: known.model, effort, perm: known.permission_mode.or_else(|| guarded("default")) })
             }
-            Provider::Codex => {
-                let CodexSettings { model, effort, .. } = codex_stock();
-                chat.model = if modes.is_some() { known.model.clone() } else { model };
-                chat.effort = known.effort.clone().unwrap_or(effort);
-                chat.approval = Some(known.approval.clone().unwrap_or_else(|| "on-request".into()));
-                chat.sandbox = Some(known.sandbox.clone().unwrap_or_else(|| "read-only".into()));
-            }
-        }
+            Provider::Codex => Settings::Codex(CodexSettings {
+                model: known.model,
+                effort,
+                approval: known.approval.or_else(|| guarded("on-request")),
+                reviewer: known.approvals_reviewer,
+                sandbox: known.sandbox.or_else(|| guarded("read-only")),
+                network: known.network_enabled,
+            }),
+        };
+        settle(&mut chat, settings);
         self.add_chat(&folder, chat, !codex_worktree, cx)
     }
 
@@ -535,14 +534,14 @@ async fn quick(models: &Models, host: &Attachment, start: &QuickStart, cx: &mut 
     // The saved start says worktree for every folder, but the dialog shows
     // that box only in git; a chat made without the dialog asks the same
     // question, and a folder outside git gets no worktree flag.
-    let (settings, own_sandbox) = super::new_chat::defaults_of(host, &account, folder).await;
-    if matches!(&settings, Settings::Codex(codex) if codex_sandbox_blocked(codex, own_sandbox))
-        && cx.update(|cx| codex_sandbox_unavailable(models, cx))
-    {
-        return Err(QuickError::Refused(crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE.into()));
+    if account.provider == Provider::Codex && cx.update(|cx| codex_sandbox_unavailable(models, cx)) {
+        let own = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, json!({ "accountPath": account.path, "folder": folder })).await;
+        if codex_sandbox_blocked(&CodexSettings::default(), own.map(|d| d.own_sandbox).unwrap_or_default()) {
+            return Err(QuickError::Refused(crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE.into()));
+        }
     }
+    let settings = Settings::none(account.provider);
     let mut make = Make::new(folder, account, settings);
-    make.default_mode = true;
     make.worktree = start.worktree && check.in_git;
     make.tools = start.tools;
     create(models, host, make, cx).await.map_err(QuickError::Refused)

@@ -1117,6 +1117,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         ));
         assert!(early.err().unwrap().contains("still a helper"));
         assert_eq!(background_promoted(id.into(), None), Ok(true));

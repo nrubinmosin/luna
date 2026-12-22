@@ -1,6 +1,8 @@
 # ADR-0046: Compare authority by one bit, and let the operator give more
 
-- **Status:** Accepted
+- **Status:** Accepted, amended by
+  [ADR-0048](0048-chats-run-on-the-clis-own-settings.md): a new chat gets no
+  mode of Luna's, and `auto-review` is no longer a value of Luna's
 - **Date:** 2026-12-22
 
 ## Context

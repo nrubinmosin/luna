@@ -15,10 +15,6 @@
 //!    refreshes the cache file as it does;
 //! 3. `codex debug models --bundled`, the catalog built into the binary,
 //!    for when there is no network.
-//!
-//! A helper's requested model uses the account's own list (`models_known`),
-//! then the bundled list (`bundled_models`). If neither is available, the
-//! CLI is left to refuse what it does not take.
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -91,7 +87,8 @@ pub(crate) fn catalog_windows(bytes: &[u8]) -> Option<HashMap<String, CatalogWin
     let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
     let mut windows = HashMap::new();
     for model in v["models"].as_array()? {
-        let slug = model["slug"].as_str()?;
+        // One in a form Luna does not know says nothing of the others.
+        let Some(slug) = model["slug"].as_str() else { continue };
         let n = |key: &str| model[key].as_u64().filter(|n| *n > 0);
         windows.entry(slug.to_owned()).or_insert_with(|| CatalogWindow {
             context_window: n("context_window"),
@@ -238,14 +235,6 @@ fn bundled_cache() -> &'static BundledCache {
 
 /// The built-in catalog belongs to the CLI version, so it can be reused
 /// across accounts. A failed read can be retried after a short cooldown.
-pub fn bundled_models(account_path: &str) -> Vec<CodexModel> {
-    if crate::elevation::guard().is_err() {
-        return Vec::new();
-    }
-    let Ok((exe, _on_version, prefix)) = crate::cli::for_account(Provider::Codex, account_path, None) else { return Vec::new() };
-    bundled_for_cli(&exe, prefix, account_path)
-}
-
 fn bundled_for_cli(exe: &Path, prefix: &'static [&'static str], account_path: &str) -> Vec<CodexModel> {
     if !crate::token_use::allowed("asking Codex for its bundled models", account_path) {
         return Vec::new();

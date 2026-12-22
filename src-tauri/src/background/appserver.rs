@@ -354,7 +354,7 @@ fn start_fresh(e: &mut Entry, why: &str, heard: &mut Heard) {
     if !rpc_of(e).is_some_and(|rpc| rpc.open["method"] == "thread/resume") {
         return broke(e, format!("the thread would not open: {why}"), heard);
     }
-    let inherited_approval = !e.spec.auto_review && e.spec.approval.is_none();
+    let inherited_approval = e.spec.approval.is_none();
     heard.approval_changed = e.observed.codex_approval.take().is_some();
     let Some(rpc) = rpc_mut(e) else { return };
     rpc.open["method"] = json!("thread/start");

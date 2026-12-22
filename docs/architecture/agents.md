@@ -287,17 +287,9 @@ that hold, so ownership and idleness are what it removes; `remove` refuses a cha
 
 ## Spawning
 
-For a model named in a Codex spawn, Luna checks the selected account's
-`models_cache.json` or its recent online model list first. If neither is
-available, it checks the visible models in the CLI's bundled catalog when the
-effective configuration uses OpenAI's own catalog. A custom provider, catalog,
-endpoint or unresolved configuration skips the bundled model check. Luna
-reuses the catalog for that CLI binary or runs `codex debug models --bundled`
-with a 10-second deadline outside the registry lock. If the catalog is
-unavailable, Codex receives the requested model and can reject it at launch.
-The bundled check applies only to explicit requests. A Claude spawn uses the
-account's catalog or cached `initialize` answer, with four family aliases
-on a fresh account. It also passes through names containing a known family.
+A model a spawn names goes to either CLI as given, checked only for reading as
+a model's name (`agents/spawn/background.rs` `model_id`): which models an
+account may run is its CLI's to say. None named, no `--model` goes.
 An effort a spawn names goes to either CLI as given, checked only for being
 one word ([providers.md](providers.md#defaults)).
 
@@ -383,16 +375,21 @@ number of helpers a line keeps between turns is not capped: each is a
 registry entry and its files, with no CLI process (but what its turns left
 running, which `luna_session_stop` ends).
 
-**Mode when omitted.** With no `permissionMode` for Claude Code or neither
-`approval` nor `sandbox` for Codex, a mode in the CLI's config gets no mode
+**Mode when omitted.** With no `permissionMode` for Claude Code or none of
+`approval`, `approvalsReviewer` and `sandbox` for Codex, a mode in the CLI's config gets no mode
 override (`background_spec`, `Spec::own_mode`, `settings.modeFrom: "cli"`).
 Otherwise Luna passes Claude Code `--permission-mode auto`, or Codex
 `on-request`, `workspace-write` and the reviewer `user`
-(`codex/defaults.rs` `HELPER_APPROVAL`, `Spec::asks_person`; `modeFrom:
+(`codex/defaults.rs` `HELPER_APPROVAL`, `HELPER_REVIEWER`; `modeFrom:
 "luna"`). An unreadable or unsupported
 Codex layer still takes precedence and gets `on-request` and `read-only`
 (`modeFrom: "closed"`). A mode named is validated, and compared with the
-caller's by one bit alone ([Authority](#authority)). Codex approval requests
+caller's by one bit alone ([Authority](#authority)). `CodexModes::of` refuses
+`auto-review` and `read-only-net`, once values of Luna's, with the settings to
+pass instead; in the registry a session's modes are the CLI's keys and words,
+null where they are left to it (`codex/defaults.rs` `mode_settings`), and
+those an older core recorded are carried over (`carry_mode_settings`).
+Codex approval requests
 come to the caller as held asks, except when a reviewer model answers them
 ([background helpers](background-helpers.md#asks)).
 
@@ -402,8 +399,8 @@ Only the windows the provider reported count, whatever their name: one it did
 not send is neither room nor full, and an account with none at all is taken
 like one whose usage is unknown.
 `readOnly: true` takes Edit, Write and NotebookEdit from Claude Code (whose Bash
-can still write) and puts Codex in `read-only` (or `read-only-net`); it is
-refused with Claude Code's `acceptEdits`, Codex's `auto-review` or any other
+can still write) and puts Codex in `read-only` (with `networkEnabled`, its
+network on); it is refused with Claude Code's `acceptEdits` or any other
 Codex sandbox named (`agents/spawn/role.rs`). Claude's
 "read-only" is a list of tools, not an OS sandbox: Luna never confines Claude
 Code, and a session is held only by its permission mode and its rules, unless
@@ -418,11 +415,11 @@ the core refuses a client its OS marks confined, Codex's sandbox among them
   `Read(//<core>/**)` to its file tools (`claude_read_deny`; a Windows drive
   as `//e/…`). A rule, not a sandbox: Bash, where it runs unasked, reads
   anything.
-- Codex off Windows: `read-only` and `read-only-net` run under a profile of
+- Codex off Windows: `read-only`, with or without its network, runs under a profile of
   Luna's, named afresh at every start, that extends `:read-only` and denies
   `core/` (`codex/launch.rs` `denies_core`, `profile_args`), the path in the
   TOML value so its dots survive Codex's `-c` key split. `workspace-write`
-  (and `auto-review`) stays Codex's own mode, as `:workspace` drops an
+  stays Codex's own mode, as `:workspace` drops an
   account's `[sandbox_workspace_write]` roots and network.
 - Codex on Windows: no deny. The unelevated sandbox refuses every command
   under a profile with one; its restricted token is refused the core's pipe
@@ -475,7 +472,9 @@ held, and held modes are not compared
 - **What a helper would run in** (`unrestricted_child`): the named mode, else
   the config's. `claude/defaults.rs` `configured_mode` and `codex/defaults.rs`
   `reach` read the layers for this one question. A file that will not read and
-  a value Luna does not know count as unrestricted. For Codex a named approval
+  a value Luna does not know count as unrestricted. A project's own
+  `bypassPermissions` or `auto` does not: Claude Code ignores both there and
+  goes by the account's mode (`claude/defaults.rs` `in_force`). For Codex a named approval
   or sandbox beats every layer but the managed ones, and a layer Codex may
   distrust adds to what it might be without settling it. For a chat, as a
   parent, the same doubt counts as held.
@@ -996,8 +995,8 @@ turn, stopped on a prompt (once per stop) or exited.
 - A message past 8,000 characters reaches a chat as a file
   under `<data>/agents/` (a `Read` allow rule in a Claude Code chat's
   `--settings` when it has tools, an `--add-dir` for a Claude Code helper with
-  tools or an agent above; Codex sandboxes read anywhere, but `read-only` and
-  `read-only-net` off Windows are denied `core/` (F3) — `workspace-write` and
+  tools or an agent above; Codex sandboxes read anywhere, but `read-only`, with its
+  network or without, is off Windows denied `core/` (F3) — `workspace-write` and
   every Windows sandbox still read it, the latter through the data folder's
   private DACL), swept after a week.
 

@@ -213,7 +213,7 @@ can type into it and answer its model's questions with `scope: "all"`
 
 - `readOnly: true` makes a checker: it takes Edit, Write and NotebookEdit from
   Claude Code (whose Bash can still write: a tool list, not a sandbox) and puts
-  Codex in `read-only`, or `read-only-net` if asked.
+  Codex in `read-only`, with the network if `networkEnabled` asks for it.
 - `agent: "<name>"` runs Claude Code as an agent the project or account defines
   (`--agent`); Codex has no such thing and refuses it.
 - `account` can be a list of one provider's accounts: the first signed in with
@@ -237,8 +237,14 @@ can type into it and answer its model's questions with `scope: "all"`
   ranks none of them, with one exception: a helper runs **unrestricted** only
   if the session starting it does, or you allow it
   ([Unrestricted helpers](#unrestricted-helpers)).
-- When a spawn omits `permissionMode` for Claude Code or both `approval`
-  and `sandbox` for Codex, Luna leaves a configured mode to the CLI
+- A `model` is passed on as named, and none named leaves it to the CLI's
+  settings. Luna checks it against no list: the CLI takes it, or the helper's
+  turn fails with what the CLI says. `luna_account_get` lists the ids.
+- A Codex helper whose spawn names a model and no effort runs at the
+  `model_reasoning_effort` of its config. Where none is set, it runs at the
+  model's own default.
+- When a spawn omits `permissionMode` for Claude Code or `approval`,
+  `approvalsReviewer` and `sandbox` for Codex, Luna leaves a configured mode to the CLI
   (`settings.modeFrom: "cli"`). If no config sets a mode, Luna passes the
   CLI's own **Auto**: `auto` for Claude Code, `on-request` in
   `workspace-write` for Codex, whose approvals then come to the session above
@@ -247,16 +253,22 @@ can type into it and answer its model's questions with `scope: "all"`
   names an unsupported mode, Luna passes `on-request` with `read-only`
   (`modeFrom: "closed"`). See the effective defaults in `luna_account_get`
   and the mode source in session get settings.
-  Managed settings count as configured modes. If Claude Code's settings
-  cannot be read or its `defaultMode` is not a string, the mode stays
+  Managed settings count as configured modes. `auto` and `bypassPermissions`
+  in a project's own Claude Code settings do not: Claude Code ignores them
+  there. If Claude Code's settings
+  cannot be read or its `defaultMode` is no plain word, the mode stays
   with Claude Code (`modeFrom: "cli"`), and the helper counts as one that may
   run unrestricted.
-- A Codex helper's approval is `never`, `on-request` (`on-failure` is read as
-  it) or `auto-review`. An `on-request` helper's parent receives a permission
+- A Codex helper takes Codex's own settings: `approval` is `approval_policy`
+  (`never` or `on-request`, `on-failure` being read as it),
+  `approvalsReviewer` is `approvals_reviewer` (`user` or `auto_review`) and
+  `sandbox` is `sandbox_mode`. `networkEnabled: true` goes with
+  `read-only` alone. An `on-request` helper's parent receives a permission
   ask and answers a spawn with `allow` and the current `askId`
-  ([Approving a helper spawn](#approving-a-helper-spawn)). With `auto-review`,
-  a reviewer model answers in `workspace-write`, and any other sandbox is
-  refused.
+  ([Approving a helper spawn](#approving-a-helper-spawn)), unless
+  `approvalsReviewer` is `auto_review`: then a reviewer model answers.
+  `auto-review` and `read-only-net`, words Luna once had for such
+  combinations, are refused with what to pass instead.
 - `constraints` is text the helper and every session
   it starts in turn are told, last among their instructions, at every start,
   and resume. A spawn adds its own to the ones its caller carries, word
@@ -363,8 +375,8 @@ marked where shortened, line breaks shown as `⏎`, and `luna_session_get` has
 the rest. Where Claude Code says
 so, `ask.source` tells whether the helper itself asks or one of its subagents
 does. A Codex helper's approvals come the same way, as permissions, by the
-effective approval it was spawned with. In Auto-review a reviewer model
-answers instead.
+effective approval it was spawned with. With the reviewer `auto_review` a
+model answers instead.
 In
 one of your own chats an agent may answer only a question its model asked
 (`scope: "all"`); a permission there is yours.
@@ -473,7 +485,8 @@ yours unless the parent runs unrestricted
 - **Claude Code** in `default` asks. In `auto`, the classifier checks the call.
   In `bypassPermissions`, the mode allows the call. Settings rules still apply.
   Changing modes in the pane takes effect for the next call.
-- **Codex** in `on-request` asks. In `auto-review`, a reviewer model decides.
+- **Codex** in `on-request` asks. With the reviewer `auto_review`, a model
+  decides.
   Luna pre-approves spawn at launch when it passes `never` and can rule
   out managed approval overrides. A helper can use the policy Codex reports
   on its first turn when it resumes. If the saved thread is gone, the new
@@ -629,22 +642,21 @@ What a sandbox holds is Codex's own, not Luna's; these are what was seen of
 it (Codex 0.169.0, [CLI compatibility](../cli-compatibility.md)).
 
 - In Docker environments that block user namespaces, `luna_session_spawn`
-  refuses Codex's sandboxed modes and Auto-review. If Luna cannot resolve
+  refuses Codex's sandboxed modes. If Luna cannot resolve
   Codex's own setting, Codex applies it at startup. Choose
   `danger-full-access` explicitly to run within the container's limits,
   or use **This PC** for a sandboxed helper.
-- Codex under `read-only`, `read-only-net` or `workspace-write` (so also
-  `auto-review`) runs commands in its Windows sandbox, without the Store's app
+- Codex under `read-only` or `workspace-write` runs commands in its Windows sandbox, without the Store's app
   aliases on its PATH. Where the account names no `windows.sandbox`, Luna
   passes the unelevated one (no administrator, no extra accounts), as Codex
   runs no command in those sandboxes without one; one the account names is
   left as it is.
-- `read-only-net` and `danger-full-access` have the network. `read-only` and
-  `workspace-write` do not by default, but on Windows Codex only points proxy
+- `danger-full-access` has the network, and `read-only` with `networkEnabled`.
+  `read-only` and `workspace-write` do not by default, but on Windows Codex only points proxy
   variables at a dead port, so ssh and raw sockets still connect: that keeps
-  tools off the network by accident, not data in. `read-only-net` is Luna's
-  value (Codex's read-only with network, passed per run, never written to
-  `config.toml`); `auto-review` cannot use it.
+  tools off the network by accident, not data in. `networkEnabled` is passed
+  as a permission profile for the run (`extends = ":read-only"`,
+  `network.enabled = true`), never written to `config.toml`.
 - On Windows, schannel TLS (built-in `curl`, `Invoke-WebRequest`) and Git's
   bundled ssh fail under the sandbox; `gh`, Python, plain http and git over https
   work (Luna sets git's `http.sslBackend=openssl` there unless you chose one).
@@ -656,7 +668,7 @@ it (Codex 0.169.0, [CLI compatibility](../cli-compatibility.md)).
   the OS does not mark as confined, so Codex's sandbox on Windows and Linux is
   refused whatever it can read. Sessions are still kept out of the folder
   where the CLI allows it, as a second wall (off Windows the core's socket is
-  there): off Windows, `read-only` and `read-only-net` sessions cannot read
+  there): off Windows, `read-only` sessions cannot read
   it. `workspace-write` sessions, and every sandbox on Windows, still can:
   Codex offers no way to deny them a folder that keeps your other settings for
   those sandboxes. Claude Code's file tools are denied it everywhere; its Bash

@@ -11,7 +11,7 @@ use super::folder::folder_refusal;
 use super::same_dir;
 use super::spawn::{spawn, Attached, Launch};
 use crate::claude::launch::{self as claude_launch, claude_settings, with_role, HelperSettings, CLAUDE_MCP_TOKEN_ENV};
-use crate::codex::launch::{self as codex_launch, AUTO_REVIEW, AUTO_REVIEW_SANDBOX, READ_ONLY_NET};
+use crate::codex::launch::{self as codex_launch, READ_ONLY_NET};
 use crate::provider::Provider;
 use std::collections::BTreeMap;
 use std::fs::Metadata;
@@ -324,15 +324,13 @@ fn codex_core_deny(sandbox: &str) -> Option<String> {
     codex_launch::denies_core(sandbox, cfg!(windows)).then(|| crate::ipc::core_dir().to_string_lossy().into_owned())
 }
 
-/// A chat's approval and sandbox as it is started, from the words the window
-/// saved: as Luna runs them (codex/defaults.rs `launch_mode`: what it does not
-/// know closed, `on-failure` as `on-request`, Codex's own `OWN` with no flag),
-/// `auto-review` in its own sandbox, and what the sandbox takes from this
-/// machine, worked out ahead of the registration: the profile's new name and
-/// what it denies, PATH and git's entries (each nothing in a sandbox that
-/// takes none).
+/// A chat's modes as it is started (codex/defaults.rs `chat_modes`), and what
+/// its sandbox takes from this machine, worked out ahead of the registration:
+/// the profile's new name and what it denies, PATH and git's entries (each
+/// nothing in a sandbox that takes none).
 pub(crate) struct CodexModes {
     pub(crate) approval: String,
+    pub(crate) reviewer: Option<String>,
     pub(crate) sandbox: String,
     pub(crate) profile: Option<String>,
     pub(crate) deny: Option<String>,
@@ -340,15 +338,15 @@ pub(crate) struct CodexModes {
     pub(crate) git_envs: Vec<(&'static str, String)>,
 }
 
-pub(crate) fn codex_modes(approval: &str, sandbox: &str) -> CodexModes {
-    let (approval, sandbox) = crate::codex::defaults::launch_mode(approval, sandbox);
-    let sandbox = if approval == AUTO_REVIEW { AUTO_REVIEW_SANDBOX.to_string() } else { sandbox };
+pub(crate) fn codex_modes(modes: crate::codex::defaults::ChatModes) -> CodexModes {
+    let crate::codex::defaults::ChatModes { approval, reviewer, sandbox } = modes;
     CodexModes {
         profile: codex_profile(&sandbox),
         deny: codex_core_deny(&sandbox),
         sandbox_path: codex_sandbox_path(&sandbox),
         git_envs: codex_git_envs(&sandbox),
         approval,
+        reviewer,
         sandbox,
     }
 }
@@ -744,7 +742,8 @@ pub async fn ensure_claude_session(
     // An adopted orphan's first start: an attach to that start alone
     // (`spawn`).
     attach: Option<super::Start>,
-    mode_from: Option<luna_window::dto::ModeSource>,
+    // Settings' editor, for Ctrl+G (`editor::for_chat`).
+    editor: Option<String>,
 ) -> Result<Attached, String> {
     not_a_helper(&id)?;
     let on = account_path.clone();
@@ -823,28 +822,26 @@ pub async fn ensure_claude_session(
         };
         let read_only = read_only.unwrap_or(false);
         let agent = agent.filter(|a| !a.is_empty());
-        let default_mode = permission_mode.trim().is_empty().then(|| crate::claude::defaults::chat_mode(&account_path, &folder));
-        use luna_window::dto::ModeSource;
-        let mode_from =
-            default_mode.as_ref().map(|mode| if mode.mode_source() == "cli" { ModeSource::Cli } else { ModeSource::Luna }).or(mode_from);
-        // A CLI-owned chat keeps following Claude's settings on every start.
+        // None named, or `claude` from a window that said it so: Claude Code
+        // goes by its own settings, on this start as on every later one.
         let own_mode = crate::claude::defaults::OWN_MODE;
-        let permission_mode =
-            if mode_from == Some(ModeSource::Cli) { own_mode.to_owned() } else { default_mode.map_or(permission_mode, |mode| mode.value) };
+        let permission_mode = Some(permission_mode.trim()).filter(|m| !m.is_empty()).unwrap_or(own_mode).to_owned();
+        let named_mode = (permission_mode != own_mode).then_some(permission_mode.as_str());
         let mut settings = with_role(
             serde_json::json!({
-                "model": model, "effort": effort, "permissionMode": permission_mode, "worktree": worktree,
+                "model": Some(&model).filter(|m| !m.is_empty()),
+                "effort": effort, "permissionMode": named_mode, "worktree": worktree,
             }),
             read_only,
             agent.as_deref(),
         );
-        if let Some(source) = mode_from {
-            settings["modeFrom"] = serde_json::json!(source);
+        if named_mode.is_none() {
+            settings["modeFrom"] = "cli".into();
         }
         use crate::agents::authority;
         let unrestricted = authority::claude_chat(&permission_mode, agent.as_deref(), &account_path, &folder);
         settings[authority::UNRESTRICTED] = unrestricted.into();
-        if asked_to_resume && permission_mode == own_mode {
+        if asked_to_resume && named_mode.is_none() {
             settings[authority::RESUMES_BY_SETTINGS] = (unrestricted && authority::resumes_by_settings(transcript.as_deref())).into();
         }
         // A login session is not a chat, so not one agents may see or write to.
@@ -882,7 +879,7 @@ pub async fn ensure_claude_session(
             account_path: &account_path,
             model: &model,
             effort: &effort,
-            permission_mode: (permission_mode != own_mode).then_some(&permission_mode),
+            permission_mode: named_mode,
             resume: resume.as_deref(),
             worktree: worktree.then_some(worktree_name.as_deref()),
             settings: Some((&settings_given, &settings_applied)),
@@ -909,6 +906,9 @@ pub async fn ensure_claude_session(
             applied.push(crate::applied::Item::LibrarySkillsOff.with(why));
         }
         applied.extend(copy_on_select);
+        if !login {
+            give_editor(&mut envs, &mut applied, editor.as_deref(), Provider::Claude, &account_path, &folder);
+        }
         Ok(Launch {
             provider: Provider::Claude,
             account_sign_in,
@@ -918,7 +918,11 @@ pub async fn ensure_claude_session(
             args,
             envs,
             resume,
-            describe: format!("model {model} perm {permission_mode} worktree {worktree}"),
+            describe: format!(
+                "model {} perm {} worktree {worktree}",
+                if model.is_empty() { "default" } else { &model },
+                named_mode.unwrap_or("default of its settings")
+            ),
             applied,
             skills_unhidden: 0,
             reserved,
@@ -935,6 +939,21 @@ fn codex_login_args(in_environment: bool) -> Vec<String> {
         args.push("--device-auth".to_owned());
     }
     args
+}
+
+/// The person's editor for a chat's Ctrl+G, where it has none of its own.
+fn give_editor(
+    envs: &mut Vec<(&'static str, String)>,
+    applied: &mut Vec<crate::applied::Applied>,
+    setting: Option<&str>,
+    provider: Provider,
+    account: &str,
+    folder: &str,
+) {
+    if let Some((name, line)) = crate::editor::for_chat(setting, provider, account, folder) {
+        applied.push(crate::applied::Item::Editor.with(format!("{name}={line}")));
+        envs.push((name, line));
+    }
 }
 
 /// A Codex session. `folder` is where it runs: the project, which `worktree`
@@ -958,8 +977,13 @@ pub async fn ensure_codex_session(
     account_id: Option<String>,
     // An adopted orphan's first start (`spawn`).
     attach: Option<super::Start>,
-    mode_from: Option<luna_window::dto::ModeSource>,
+    // `user` or `auto_review`: who answers what Codex asks.
+    approvals_reviewer: Option<String>,
+    // With the sandbox `read-only`: its network on.
+    network_enabled: Option<bool>,
     trust_folder: Option<luna_window::dto::ProjectTrust>,
+    // As for Claude Code.
+    editor: Option<String>,
 ) -> Result<Attached, String> {
     not_a_helper(&id)?;
     let on = account_path.clone();
@@ -1009,24 +1033,19 @@ pub async fn ensure_codex_session(
         let trust_key = run_trust.as_ref().map(|(key, _)| key.as_str());
         let trust = run_trust.as_ref().map(|(key, item)| (trust::trust_override(key), *item));
         let chosen_model = model.as_deref().map(str::trim).filter(|m| !m.is_empty());
-        crate::codex::defaults::refuses_untrusted(&account_path, &folder, trust_key)?;
-        let default_mode = (approval.trim().is_empty() && sandbox.trim().is_empty())
-            .then(|| crate::codex::defaults::chat_mode(&account_path, &folder, trust_key));
-        let (approval, sandbox) = default_mode.map_or((approval.as_str(), sandbox.as_str()), |mode| mode.flags());
-        let modes = codex_modes(approval, sandbox);
-        let (approval, sandbox) = (modes.approval.as_str(), modes.sandbox.as_str());
+        use crate::codex::defaults;
+        defaults::refuses_untrusted(&account_path, &folder, trust_key)?;
+        let modes = codex_modes(defaults::chat_modes(&approval, approvals_reviewer.as_deref(), &sandbox, network_enabled == Some(true)));
+        let (approval, reviewer, sandbox) = (modes.approval.as_str(), modes.reviewer.as_deref(), modes.sandbox.as_str());
         let tools = tools.unwrap_or(false);
-        let mut settings = serde_json::json!({
-            "model": chosen_model,
-            "effort": effort, "approval": approval, "sandbox": sandbox,
-        });
+        let mut settings = defaults::mode_settings(Some(approval), reviewer, sandbox);
+        settings["model"] = serde_json::json!(chosen_model);
+        settings["effort"] = serde_json::json!(effort);
         if let (false, Some(grant)) = (dropped_trust, trust_folder) {
             settings[crate::agents::CODEX_TRUST] = serde_json::json!(grant);
         }
-        if let Some(mode) = default_mode {
-            settings["modeFrom"] = serde_json::json!(mode.source());
-        } else if let Some(source) = mode_from {
-            settings["modeFrom"] = serde_json::json!(source);
+        if approval == defaults::OWN && reviewer.is_none() && sandbox == defaults::OWN {
+            settings["modeFrom"] = "cli".into();
         }
         // Started into a worktree Codex makes in the account's folder: Luna's
         // own word for it, before any rollout says where the chat runs.
@@ -1072,7 +1091,7 @@ pub async fn ensure_codex_session(
         }
         let copy_on_select = codex_launch::copy_on_select_as_read(read);
         let guard = crate::environments::guard::Launch::for_session(&id, crate::environments::guard::Mode::Codex)?;
-        let (args, envs, mut applied) = codex_launch::chat_args_with_guard(
+        let (args, mut envs, mut applied) = codex_launch::chat_args_with_guard(
             &codex_launch::ChatStart {
                 id: &id,
                 folder: launch_folder,
@@ -1085,13 +1104,14 @@ pub async fn ensure_codex_session(
                 model: chosen_model,
                 effort: &effort,
                 approval,
+                reviewer,
                 sandbox,
                 profile: modes.profile.as_deref(),
                 deny: modes.deny.as_deref(),
                 sandbox_path: modes.sandbox_path.as_deref(),
                 git_envs: &modes.git_envs,
                 mcp: mcp.as_ref().map(|(url, token)| (url.as_str(), token.as_str())),
-                prompt_for_spawn: mcp.is_some() && crate::codex::defaults::prompt_for_spawn(Some(approval), &account_path, &folder),
+                prompt_for_spawn: mcp.is_some() && defaults::prompt_for_spawn(Some(approval), &account_path, &folder),
                 // Its status hooks post where a Claude Code chat's do.
                 hooks: hook_url.as_deref().zip(hook_curl.as_deref()),
                 skill_args: &skills.args,
@@ -1123,6 +1143,7 @@ pub async fn ensure_codex_session(
         if let Some(carried) = crate::agents::carried_into(&id, resume.as_deref()) {
             applied.push(crate::applied::Item::RoleLayersKept.with(format!("this conversation still carries {carried}")));
         }
+        give_editor(&mut envs, &mut applied, editor.as_deref(), Provider::Codex, &account_path, &folder);
         let named = |v: &str| if v.is_empty() { "default".to_owned() } else { v.to_owned() };
         let describe = format!(
             "model {} effort {} approval {approval} sandbox {sandbox}",
@@ -1383,7 +1404,6 @@ mod tests {
         describe: String,
         settings: Option<serde_json::Value>,
         registered: serde_json::Value,
-        permission: Option<luna_window::dto::ResolvedPermission>,
         skills_unhidden: usize,
         mcp: Option<serde_json::Value>,
         instructions: Option<String>,
@@ -1443,7 +1463,6 @@ mod tests {
             describe: l.describe,
             settings,
             registered,
-            permission: attached.permission,
             skills_unhidden: attached.skills_unhidden,
             mcp,
             instructions,
@@ -1473,13 +1492,13 @@ mod tests {
         model: &'static str,
         effort: &'static str,
         mode: &'a str,
-        mode_from: Option<luna_window::dto::ModeSource>,
         worktree: bool,
         worktree_name: Option<&'static str>,
         resume: Option<String>,
         tools: Option<bool>,
         read_only: Option<bool>,
         agent: Option<&'static str>,
+        editor: Option<&'static str>,
     }
 
     impl ClaudeAsk<'_> {
@@ -1490,13 +1509,13 @@ mod tests {
                 model: "opus",
                 effort: "high",
                 mode: "default",
-                mode_from: None,
                 worktree: false,
                 worktree_name: None,
                 resume: None,
                 tools: None,
                 read_only: None,
                 agent: None,
+                editor: None,
             }
         }
 
@@ -1522,7 +1541,7 @@ mod tests {
                 s(self.agent),
                 None,
                 None,
-                self.mode_from,
+                self.editor.map(str::to_owned),
             )
         }
     }
@@ -1765,78 +1784,38 @@ mod tests {
         }
     }
 
+    /// What nobody named is Claude Code's own: no flag for a model, an effort
+    /// or a mode, whatever its settings say, unreadable ones too, on the first
+    /// start and on a resume.
     #[test]
-    fn golden_claude_chat_defaults_to_auto_unless_settings_choose() {
-        use luna_window::dto::PermissionFlags;
-
-        if crate::claude::defaults::managed_mode_for_test() {
-            return;
-        }
-        let account = std::env::temp_dir().join(format!("luna-golden-claude-mode-{}", std::process::id()));
-        std::fs::create_dir_all(&account).unwrap();
-        let acc = account.to_string_lossy().into_owned();
-        let id = "golden-claude-luna-mode";
-        let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
-        let s = ClaudeAsk { account: acc.clone(), mode: "", ..ClaudeAsk::chat() }.start(id, &r);
-        assert!(s.args.windows(2).any(|a| a == ["--permission-mode", "auto"]));
-        assert_eq!(s.value("permission-mode"), Some("--permission-mode auto"));
-        assert_eq!(s.registered["modeFrom"], "luna");
-        assert_eq!(s.registered["permissionMode"], "auto");
-        let first = s.permission.expect("the start returns its resolved mode");
-        let PermissionFlags::Claude { permission_mode } = &first.flags else { panic!("expected Claude's flags") };
-
-        std::fs::write(account.join("settings.json"), r#"{ "permissions": { "defaultMode": "plan" } }"#).unwrap();
+    fn golden_claude_chat_with_nothing_named_passes_no_setting() {
+        let account = std::env::temp_dir().join(format!("luna-golden-claude-unset-{}", std::process::id()));
         let sid = "d447ff66-759a-4b99-b2d2-66a188831ff0";
         std::fs::create_dir_all(account.join("projects").join("test")).unwrap();
         std::fs::write(account.join("projects").join("test").join(format!("{sid}.jsonl")), "{}\n").unwrap();
-        let id = "golden-claude-saved-mode";
-        let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
-        let s = ClaudeAsk {
-            account: acc.clone(),
-            mode: permission_mode.as_str(),
-            mode_from: Some(first.mode_from),
-            resume: Some(sid.into()),
-            ..ClaudeAsk::chat()
-        }
-        .start(id, &r);
-        assert_eq!(s.value("permission-mode"), Some("--permission-mode auto"));
-        assert_eq!(s.resume.as_deref(), Some(sid));
-        assert_eq!(s.permission.as_ref(), Some(&first));
-
-        std::fs::write(account.join("settings.json"), r#"{ "permissions": { "defaultMode": "dontAsk" } }"#).unwrap();
-        let id = "golden-claude-cli-mode";
-        let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
-        let s = ClaudeAsk { account: acc.clone(), mode: "", ..ClaudeAsk::chat() }.start(id, &r);
-        assert!(!s.args.iter().any(|a| a == "--permission-mode"));
-        assert_eq!(s.value("permission-mode"), None);
-        assert_eq!(s.registered["modeFrom"], "cli");
-        let first = s.permission.expect("the start returns the CLI-owned mode");
-        let PermissionFlags::Claude { permission_mode } = &first.flags else { panic!("expected Claude's flags") };
-        assert_eq!(permission_mode, crate::claude::defaults::OWN_MODE);
-
-        std::fs::write(account.join("settings.json"), r#"{ "permissions": { "defaultMode": "default" } }"#).unwrap();
-        let id = "golden-claude-cli-resume";
-        let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
-        let resumed = ClaudeAsk {
-            account: acc.clone(),
-            mode: permission_mode.as_str(),
-            mode_from: Some(first.mode_from),
-            resume: Some(sid.into()),
-            ..ClaudeAsk::chat()
-        }
-        .start(id, &r);
-        assert!(!resumed.args.iter().any(|a| a == "--permission-mode"));
-        assert_eq!(resumed.resume.as_deref(), Some(sid));
-        assert_eq!(resumed.permission, Some(first));
-
-        for (i, body) in ["{broken", r#"{ "permissions": { "defaultMode": 0 } }"#].into_iter().enumerate() {
+        let acc = account.to_string_lossy().into_owned();
+        let bodies = [
+            "{}",
+            r#"{ "model": "opus", "effortLevel": "low", "permissions": { "defaultMode": "plan" } }"#,
+            r#"{ "permissions": { "defaultMode": 0 } }"#,
+            "{broken",
+        ];
+        let id = "golden-claude-unset";
+        for (i, body) in bodies.into_iter().enumerate() {
             std::fs::write(account.join("settings.json"), body).unwrap();
-            let id = format!("golden-claude-unreadable-{i}");
-            let r = Redact::for_chat(&id).with(acc.clone(), "<acc>");
-            let s = ClaudeAsk { account: acc.clone(), mode: "", ..ClaudeAsk::chat() }.start(&id, &r);
-            assert_eq!(s.value("permission-mode"), None);
-            assert_eq!(s.registered["modeFrom"], "cli");
-            assert_eq!(s.registered["permissionMode"], "claude");
+            // `claude` is how a window before 0.21 said it.
+            for (mode, resume) in [("", None), ("claude", None), ("", Some(sid)), ("claude", Some(sid))] {
+                let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
+                let ask =
+                    ClaudeAsk { account: acc.clone(), model: "", effort: "", mode, resume: resume.map(str::to_owned), ..ClaudeAsk::chat() };
+                let s = ask.start(id, &r);
+                let mut want = resume.map_or_else(Vec::new, |sid| strings(&["--resume", sid]));
+                want.extend(strings(&["--settings", "<settings-file>"]));
+                assert_eq!(s.args, want, "{i} {mode}");
+                assert!(["model", "effort", "permission-mode"].iter().all(|k| s.value(k).is_none()), "{:?}", s.keys());
+                assert_eq!((&s.registered["model"], &s.registered["permissionMode"]), (&serde_json::Value::Null, &serde_json::Value::Null));
+                assert_eq!(s.registered["modeFrom"], "cli");
+            }
         }
         let _ = std::fs::remove_dir_all(&account);
     }
@@ -2283,13 +2262,15 @@ mod tests {
         model: Option<&'static str>,
         effort: &'static str,
         approval: &'static str,
+        reviewer: Option<&'static str>,
         sandbox: &'static str,
-        mode_from: Option<luna_window::dto::ModeSource>,
+        network: Option<bool>,
         worktree: Option<bool>,
         resume: Option<&'static str>,
         login: bool,
         tools: Option<bool>,
         trust_folder: Option<luna_window::dto::ProjectTrust>,
+        editor: Option<&'static str>,
     }
 
     const CODEX_ACC: &str = "/golden/acc-codex";
@@ -2302,13 +2283,15 @@ mod tests {
                 model: Some("gpt-5.5"),
                 effort: "medium",
                 approval: "on-request",
+                reviewer: None,
                 sandbox: "workspace-write",
-                mode_from: None,
+                network: None,
                 worktree: None,
                 resume: None,
                 login: false,
                 tools: None,
                 trust_folder: None,
+                editor: None,
             }
         }
 
@@ -2333,8 +2316,10 @@ mod tests {
                 self.tools,
                 None,
                 None,
-                self.mode_from,
+                s(self.reviewer),
+                self.network,
                 self.trust_folder,
+                self.editor.map(str::to_owned),
             )
         }
     }
@@ -2621,15 +2606,9 @@ mod tests {
         crate::codex::config::use_empty_machine_layers_for_test();
         const ID: &str = "golden-codex-tooled";
         let r = Redact::for_chat(ID);
-        for (approval, prompt) in [("never", cfg!(target_os = "macos")), ("on-request", true), (AUTO_REVIEW, true), ("codex", true)] {
+        for (approval, prompt) in [("never", cfg!(target_os = "macos")), ("on-request", true), ("codex", true)] {
             let s = CodexAsk { model: None, effort: "high", approval, tools: Some(true), ..CodexAsk::chat() }.start(ID, &r);
-            let flags = if approval == AUTO_REVIEW {
-                let mut args = strings(&["-c", "model_reasoning_effort=\"high\"", "--approve-for-me"]);
-                args.extend(golden::codex_windows_sandbox());
-                args
-            } else {
-                codex_flags(None, "high", approval, "workspace-write")
-            };
+            let flags = codex_flags(None, "high", approval, "workspace-write");
             assert_eq!(s.args, codex_args(&[], flags, golden::codex_mcp(prompt)), "{approval}");
             // A chat's project servers may start commands anyway: its `luna`
             // table keeps a header command, unlike a connectors-off helper's.
@@ -2651,6 +2630,11 @@ mod tests {
         };
         let mut read_only_net = strings(&["--ask-for-approval", "on-request"]);
         read_only_net.extend(golden::codex_read_only_net());
+        let auto_review = || {
+            let mut asks = codex_asks("on-request", "workspace-write");
+            asks.extend(strings(&["-c", "approvals_reviewer=\"auto_review\""]));
+            asks
+        };
         // (approval, sandbox, the flags for them, PATH cut for the sandbox, the approval and sandbox it runs in)
         let cases: [(&str, &str, Vec<String>, bool, (&str, &str)); 9] = [
             (
@@ -2668,8 +2652,9 @@ mod tests {
                 ("on-request", "danger-full-access"),
             ),
             ("on-request", "read-only-net", with_windows(read_only_net), true, ("on-request", "read-only-net")),
-            // The reviewer model takes the sandbox it runs in, whatever was asked.
-            ("auto-review", "read-only", with_windows(strings(&["--approve-for-me"])), true, ("auto-review", "workspace-write")),
+            // A window from before Luna used Codex's words alone: what
+            // `--approve-for-me` stands for, whatever sandbox was saved.
+            ("auto-review", "danger-full-access", auto_review(), true, ("on-request", "workspace-write")),
             // `--ask-for-approval` refuses all but on-request and never
             // (0.169.0): Codex's alias as what it stands for, and what Luna
             // does not know, `untrusted` (which 0.169.0 no longer runs) and
@@ -2790,53 +2775,97 @@ mod tests {
         let _ = std::fs::remove_file(crate::paths::data_dir().join("hooks").join(format!("{}.json", crate::paths::id_file_name(id))));
     }
 
+    /// What nobody named is Codex's own: no flag for a model, an effort or a
+    /// mode, whatever its config says, unreadable too, on the first start and
+    /// on a resume.
     #[test]
-    fn golden_codex_chat_defaults_to_auto_review() {
+    fn golden_codex_chat_with_nothing_named_passes_no_setting() {
         crate::codex::config::use_empty_machine_layers_for_test();
-        const ID: &str = "golden-codex-luna-mode";
-        let r = Redact::for_chat(ID);
-        let s = CodexAsk { approval: "", sandbox: "", ..CodexAsk::chat() }.start(ID, &r);
-        let mut flags = strings(&["--model", "gpt-5.5", "-c", "model_reasoning_effort=\"medium\"", "--approve-for-me"]);
-        flags.extend(golden::codex_windows_sandbox());
-        assert_eq!(s.args, codex_args(&[], flags, Vec::new()));
-        assert_eq!(s.registered["modeFrom"], "luna");
-        assert_eq!(s.registered["approval"], "auto-review");
-        assert_eq!(s.registered["sandbox"], "workspace-write");
-    }
-
-    #[test]
-    fn golden_codex_chat_resumes_with_its_saved_closed_mode() {
-        crate::codex::config::use_empty_machine_layers_for_test();
-        let account = std::env::temp_dir().join(format!("luna-golden-codex-closed-mode-{}", std::process::id()));
+        let account = std::env::temp_dir().join(format!("luna-golden-codex-unset-{}", std::process::id()));
         std::fs::create_dir_all(&account).unwrap();
-        let file = account.join("config.toml");
-        std::fs::write(&file, "approval_policy = \"sometimes\"\n").unwrap();
         let acc = account.to_string_lossy().into_owned();
-        let id = "golden-codex-closed-first";
-        let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
-        let first = CodexAsk { account: acc.clone(), approval: "", sandbox: "", ..CodexAsk::chat() }.start(id, &r);
-        let flags = codex_flags(Some("gpt-5.5"), "medium", "on-request", "read-only");
-        assert_eq!(first.args, codex_args(&[], flags.clone(), Vec::new()));
-        let permission = first.permission.expect("the start returns its resolved mode");
-        assert_eq!(permission.mode_from, luna_window::dto::ModeSource::Closed);
-
-        std::fs::write(file, "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n").unwrap();
-        let id = "golden-codex-closed-resume";
-        let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
         const THREAD: &str = "019a0000-0000-7000-8000-00000000aced";
-        let resumed = CodexAsk {
-            account: acc,
-            approval: "on-request",
-            sandbox: "read-only",
-            mode_from: Some(permission.mode_from),
-            resume: Some(THREAD),
-            ..CodexAsk::chat()
+        let bodies = [
+            "",
+            "model = \"gpt-5.5\"\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n",
+            "approval_policy = \"sometimes\"\n",
+            "approval_policy = [",
+        ];
+        let id = "golden-codex-unset";
+        for (i, body) in bodies.into_iter().enumerate() {
+            std::fs::write(account.join("config.toml"), body).unwrap();
+            for (resume, head) in [(None, &[][..]), (Some(THREAD), &["resume", THREAD][..])] {
+                let r = Redact::for_chat(id).with(acc.clone(), "<acc>");
+                let ask = CodexAsk { account: acc.clone(), model: None, effort: "", approval: "", sandbox: "", resume, ..CodexAsk::chat() };
+                let s = ask.start(id, &r);
+                assert_eq!(s.args, codex_args(head, codex_asks("codex", "codex"), Vec::new()), "{i}");
+                assert!(["model", "effort", "approval", "sandbox"].iter().all(|k| s.value(k).is_none()), "{:?}", s.keys());
+                for key in ["model", "approval", "approvalsReviewer", "sandbox"] {
+                    assert_eq!(s.registered[key], serde_json::Value::Null, "{key}");
+                }
+                assert_eq!(s.registered["modeFrom"], "cli");
+            }
         }
-        .start(id, &r);
-        assert_eq!(resumed.args, codex_args(&["resume", THREAD], flags, Vec::new()));
-        assert_eq!(resumed.permission, Some(permission));
         let _ = std::fs::remove_dir_all(account);
     }
+
+    /// Ctrl+G opens the prompt in the person's editor: as `VISUAL` alone, in a
+    /// chat, not a sign-in, and shown with what else Luna applied.
+    #[test]
+    fn golden_a_chat_is_given_the_editor_for_ctrl_g() {
+        if ["VISUAL", "EDITOR"].iter().any(|name| std::env::var_os(name).is_some()) {
+            return;
+        }
+        crate::codex::config::use_empty_machine_layers_for_test();
+        #[cfg(windows)]
+        let (setting, line) = (r#""C:\my tools\ed.exe" --wait"#, r#"VISUAL="C:\my tools\ed.exe" --wait"#);
+        #[cfg(not(windows))]
+        let (setting, line) = ("'/my tools/ed' --wait", "VISUAL='/my tools/ed' --wait");
+        let editor = Some(setting);
+        let given = |s: &Started| s.envs.iter().filter(|(k, _)| k == "VISUAL" || k == "EDITOR").cloned().collect::<Vec<_>>();
+        let want = [("VISUAL".to_string(), line.strip_prefix("VISUAL=").unwrap().to_string())];
+        let id = "golden-claude-editor";
+        let s = ClaudeAsk { editor, ..ClaudeAsk::chat() }.start(id, &Redact::for_chat(id));
+        assert_eq!((given(&s).as_slice(), s.value("editor")), (&want[..], Some(line)));
+        let id = "golden-codex-editor";
+        let s = CodexAsk { editor, ..CodexAsk::chat() }.start(id, &Redact::for_chat(id));
+        assert_eq!((given(&s).as_slice(), s.value("editor")), (&want[..], Some(line)));
+
+        let id = "golden-codex-login-editor";
+        let s = CodexAsk { folder: CODEX_ACC.into(), login: true, editor, ..CodexAsk::chat() }.start(id, &Redact::for_chat(id));
+        assert_eq!(given(&s), []);
+        let id = "golden-claude-login-editor";
+        let ask = ClaudeAsk { editor, ..ClaudeAsk::chat() };
+        let s = ClaudeAsk { folder: ask.account.clone(), ..ask }.start(id, &Redact::for_chat(id));
+        assert_eq!(given(&s), []);
+    }
+
+    /// Each setting goes by itself, in Codex's words, and is kept in them.
+    #[test]
+    fn golden_codex_chat_passes_only_the_settings_named() {
+        const ID: &str = "golden-codex-named";
+        let r = Redact::for_chat(ID);
+        let bare = || CodexAsk { model: None, effort: "", approval: "", sandbox: "", ..CodexAsk::chat() };
+        let reviewer = bare().start(ID, &r);
+        assert!(!reviewer.args.iter().any(|a| a.starts_with("approvals_reviewer")));
+        for named in ["user", "auto_review"] {
+            let s = CodexAsk { reviewer: Some(named), ..bare() }.start(ID, &r);
+            let value = format!("approvals_reviewer=\"{named}\"");
+            assert!(s.args.windows(2).any(|a| a[0] == "-c" && a[1] == value), "{:?}", s.args);
+            assert!(!s.args.iter().any(|a| a == "--ask-for-approval" || a == "--sandbox"), "{:?}", s.args);
+            assert_eq!(s.value("approvals-reviewer"), Some(format!("-c {value}").as_str()));
+            assert_eq!((&s.registered["approvalsReviewer"], &s.registered["modeFrom"]), (&named.into(), &serde_json::Value::Null));
+        }
+        let s = CodexAsk { sandbox: "read-only", network: Some(true), ..bare() }.start(ID, &r);
+        let mut flags = golden::codex_read_only_net();
+        flags.extend(golden::codex_windows_sandbox());
+        assert_eq!(s.args, codex_args(&[], flags, Vec::new()));
+        assert_eq!((&s.registered["sandbox"], &s.registered["networkEnabled"]), (&"read-only".into(), &true.into()));
+        // The network goes with `read-only` alone.
+        let s = CodexAsk { sandbox: "workspace-write", network: Some(true), ..bare() }.start(ID, &r);
+        assert_eq!(s.args, codex_args(&[], codex_asks("codex", "workspace-write"), Vec::new()));
+    }
+
     #[test]
     fn golden_codex_chat_in_a_library_folder_gets_its_plugin_and_keeps_its_skills_off() {
         const ID: &str = "golden-codex-library";

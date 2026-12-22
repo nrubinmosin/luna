@@ -299,12 +299,12 @@ pub fn dispatch_as(
             id: String, folder: AbsPath, account_path: AccountPath, model: String, effort: String,
             permission_mode: String, worktree: bool, worktree_name: Option<String>, resume: Option<String>,
             tools: Option<bool>, read_only: Option<bool>, agent: Option<String>, account_id: Option<String>,
-            attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>),
+            attach: Option<pty::Start>, editor: Option<String>),
         "ensure_codex_session" => call!(wait res args, pty::ensure_codex_session; guest_ui,
             id: String, folder: AbsPath, account_path: AccountPath, model: Option<String>, effort: String,
             approval: String, sandbox: String, worktree: Option<bool>, resume: Option<String>, login: bool,
-            tools: Option<bool>, account_id: Option<String>, attach: Option<pty::Start>, mode_from: Option<luna_window::dto::ModeSource>,
-            trust_folder: Option<luna_window::dto::ProjectTrust>),
+            tools: Option<bool>, account_id: Option<String>, attach: Option<pty::Start>, approvals_reviewer: Option<String>,
+            network_enabled: Option<bool>, trust_folder: Option<luna_window::dto::ProjectTrust>, editor: Option<String>),
         "write_session" => {
             call!(res args, pty::write_for, id: String, data: String, reply: Option<bool>, generation: Option<u64>, undo: Option<bool>)
         }

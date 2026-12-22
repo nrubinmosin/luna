@@ -56,6 +56,7 @@ pub mod bench;
 mod tests;
 
 use crate::desktop::{Clip, ClipboardGuard, Pending};
+use crate::dialogs::choice::{self, CodexDefaults};
 use crate::dto::LinkState;
 use crate::host::{Attachment, cmd};
 use crate::models::Models;
@@ -189,8 +190,6 @@ struct Attached {
     #[serde(default)]
     parts: Vec<crate::dto::BacklogPart>,
     #[serde(default)]
-    permission: Option<crate::dto::ResolvedPermission>,
-    #[serde(default)]
     skills_unhidden: usize,
 }
 
@@ -311,6 +310,9 @@ pub struct TermPane {
     /// damaged since) ends the pane after `CLI_RESTARTS` rather than loop.
     cli_restarts: u8,
     sandbox_refused: bool,
+    /// The approval the chat would run with on that retry, in words
+    /// (`retry_approval`); None until it is known.
+    retry_with: Option<String>,
     /// An adopted orphan's first start was refused, its session gone: this
     /// pane starts nothing again by itself (a core come up or replaced, a
     /// start-over, a CLI's download), as each would launch a CLI nobody
@@ -438,6 +440,7 @@ impl TermPane {
             cli_installed,
             cli_restarts: 0,
             sandbox_refused: false,
+            retry_with: None,
             adopt_gone: false,
             heard: Vec::new(),
             exit_code: None,
@@ -679,7 +682,7 @@ impl TermPane {
         let id = self.spec.id.clone();
         let adopting = self.spec.args.get("attach").is_some_and(|a| !a.is_null());
         let attached = answer.and_then(|v| serde_json::from_value::<Attached>(v).map_err(|e| e.to_string()));
-        let Attached { backlog, generation, backlog_end, modes, alternate, mut parts, permission, skills_unhidden } = match attached {
+        let Attached { backlog, generation, backlog_end, modes, alternate, mut parts, skills_unhidden } = match attached {
             Ok(a) => a,
             // The core went away under the start: it waits for the next,
             // an adopted orphan's still held to its session.
@@ -713,7 +716,7 @@ impl TermPane {
         };
         // An adopted orphan's first start attached, or any other started:
         // the starts after it are any chat's (`Workspace::start_answered`).
-        self.models.workspace.update(cx, |w, cx| w.start_answered(&id, permission, cx));
+        self.models.workspace.update(cx, |w, cx| w.start_answered(&id, cx));
         self.ran = true;
         self.cli_restarts = 0;
         self.attachment_generation(generation);
@@ -780,7 +783,7 @@ impl TermPane {
             && self.spec.provider == Provider::Codex
             && why == crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE
         {
-            self.sandbox_refused = true;
+            self.offer_full_access(cx);
             self.start_failed(&why, cx);
             return;
         }
@@ -824,6 +827,42 @@ impl TermPane {
         self.cancel_attachment("start-failed");
         self.phase = Phase::Ended;
         cx.notify();
+    }
+
+    /// Offers `retry_full_access`, which passes the sandbox alone: the
+    /// approval that goes with it is said beside it.
+    fn offer_full_access(&mut self, cx: &mut Context<Self>) {
+        self.sandbox_refused = true;
+        self.retry_with = retry_approval(&self.spec.args, None);
+        if self.retry_with.is_some() {
+            return;
+        }
+        let args = json!({
+            "accountPath": self.spec.args["accountPath"],
+            "folder": self.spec.args["folder"],
+            "trustFolder": self.spec.args["trustFolder"],
+        });
+        let said = crate::panels::ask::<CodexDefaults>(&self.scope, crate::dialogs::cmd::CODEX_DEFAULTS, args);
+        let asked = self.asked;
+        cx.spawn(async move |this, cx| {
+            let said = said.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.asked == asked {
+                    this.retry_with = retry_approval(&this.spec.args, Some(said.ok()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The same, for the shots.
+    #[cfg(feature = "shots")]
+    pub(crate) fn demo_sandbox_refused(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Ended;
+        (self.spec.args["approval"], self.spec.args["resume"]) = (json!(""), Value::Null);
+        self.parser.notice(&format!("\r\n{}\r\n", crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
+        self.offer_full_access(cx);
     }
 
     fn retry_full_access(&mut self, cx: &mut Context<Self>) {
@@ -1071,7 +1110,7 @@ impl TermPane {
         self.queue.clear();
         self.phase = Phase::Ended;
         if sandbox_unavailable && self.scope.session_paths().is_guest() && self.spec.provider == Provider::Codex {
-            self.sandbox_refused = true;
+            self.offer_full_access(cx);
             self.parser.notice(&format!("\r\n{}\r\n", crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
         }
         if self.exit_code.is_some_and(|code| code != 0)
@@ -1997,6 +2036,27 @@ fn mods_of(m: &gpui::Modifiers) -> Mods {
     Mods { shift: m.shift, alt: m.alt, ctrl: m.control }
 }
 
+/// The approval a Codex chat started with `args` runs with, in Codex's words
+/// and where it is from: the one picked, the one saved with the conversation
+/// it resumes, or what the files say (`said`: None before they were asked,
+/// `Some(None)` where there was no answer). None: the files are to be asked.
+fn retry_approval(args: &Value, said: Option<Option<CodexDefaults>>) -> Option<String> {
+    if let Some(picked) = args["approval"].as_str().filter(|a| !a.is_empty()) {
+        return Some(format!("approval_policy {picked}, picked for this chat"));
+    }
+    if args["resume"].is_string() {
+        return Some("the approval_policy saved with its conversation".into());
+    }
+    Some(match said? {
+        Some(CodexDefaults { unread: Some(file), .. }) => format!("an approval_policy Luna does not know: it cannot read {file}"),
+        Some(CodexDefaults { approval: Some(s), .. }) => {
+            format!("approval_policy {}, from {}", s.value, choice::source(Provider::Codex, &s.source))
+        }
+        Some(_) => "Codex's own approval_policy, as none is set".into(),
+        None => "an approval_policy Luna does not know".into(),
+    })
+}
+
 fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
@@ -2151,16 +2211,37 @@ impl Render for TermPane {
             .children(strip)
             .children(for_cli)
             .when(self.sandbox_refused && self.phase == Phase::Ended, |term| {
+                let with = self.retry_with.as_deref().unwrap_or("an approval_policy Luna is reading");
                 term.child(
                     div()
-                        .id("term-sandbox-retry")
-                        .selector(|| "term-sandbox-retry".into())
+                        .id("term-sandbox")
                         .absolute()
                         .bottom_0()
+                        .left_0()
                         .right_0()
-                        .p(u(8.))
-                        .on_click(cx.listener(|this, _, _, cx| this.retry_full_access(cx)))
-                        .child(crate::kit::face(&shell, "Retry with danger-full-access")),
+                        .flex()
+                        .items_center()
+                        .gap(u(8.))
+                        .px(u(8.))
+                        .py(u(2.))
+                        .bg(shell.info)
+                        .text_color(shell.on_status)
+                        .border_t_1()
+                        .border_color(shell.frame)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(SharedString::from(format!("Retrying changes only the sandbox. With it goes {with}."))),
+                        )
+                        .child(
+                            div()
+                                .id("term-sandbox-retry")
+                                .selector(|| "term-sandbox-retry".into())
+                                .flex_none()
+                                .on_click(cx.listener(|this, _, _, cx| this.retry_full_access(cx)))
+                                .child(crate::kit::face(&shell, "Retry with danger-full-access")),
+                        ),
                 )
             });
         // The transfer buttons sit over the terminal without sending

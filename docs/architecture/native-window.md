@@ -779,7 +779,7 @@ oldError }`):
 **Codex's full bypass of 0.20.0.** 0.20.0's dialog had no word for Codex's
 own approval and sandbox and saved every new Codex chat as `never` +
 `danger-full-access`. Once, as the list is loaded, the Codex chats saved
-with that pair move to `codex` for both (`WindowState::move_codex_bypass`),
+with that pair move to neither set (`WindowState::move_codex_bypass`),
 each logged by id and name, and the list is written with
 `codexBypassMoved: true`, so a pair chosen again later stays. 0.20.0
 rewrites the list with the fields it knows and drops that one, so the host
@@ -789,6 +789,19 @@ written once a list saying it is saved, and adds `codexBypassMoved` to the
 keeps no date or version that tells 0.20.0's from a 0.19 import's or a
 choice made on purpose, so every such chat moves; a list a build of this
 one begins or imports from 0.19 starts marked and has none moved.
+
+**Settings in the CLIs' words.** A chat's `model`, `effort`, `perm`,
+`approval`, `reviewer`, `sandbox` and `network` are what was picked for it, in
+the words its CLI takes, and absent where nothing was. A list without
+`cliSettings: true` was written while Luna had labels and values of its own:
+each chat is carried over as it is read (`carry_settings`), so that it starts
+as it did and never with more. `Plan only` is `plan`, `Opus` is `opus`,
+`auto-review` is the three Codex settings it stood for, `read-only-net` is
+`read-only` with the network, and a mode left to the CLI is none picked. What
+says nothing becomes `default`, or `on-request` with `read-only`. The 0.19
+import goes through the same function. An older Luna that opens a carried list
+does not know the CLI's words and starts those chats in `default`, or in
+`on-request` with `read-only`.
 
 **Import.** With no list, or one whose import failed and was left empty
 (`import_retryable`: `imported.ok` false and no chats), `window_state`
@@ -1434,7 +1447,8 @@ files on This PC. On macOS and Linux the action requires a saved command. The bi
 offers the same action next to Open folder, with Copy path as an extra
 action beyond the mockup. A click sends only the path to the host. The host
 reads the saved command and repeats the held walk through the regular file
-before handing its pathname to the editor as the final argument. Startup
+before handing its pathname to the editor as the final argument (the
+command is read by `editor.rs`, as for a chat's Ctrl+G). Startup
 errors appear inline. See B2 in the [threat model](../security/threat-model.md).
 
 The viewer uses the kit scrim without backdrop blur and a leading ellipsis
@@ -2115,8 +2129,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   The remaining controls cover the folder (the ones a person launched in, a
   picker for others, remembered once browsed to, Forget for one holding no
   chats), account (which says the CLI), Luna's tools, a worktree box, trust,
-  then the CLI's own settings: model, effort and permission mode for Claude
-  Code, model, reasoning effort, approval and sandbox for Codex. The opening
+  then the CLI's own settings: model, effort and `permissions.defaultMode` for
+  Claude Code, model, reasoning effort, `approval_policy`,
+  `approvals_reviewer` and `sandbox_mode` for Codex. The opening
   folder, the last creation folder for this target, or the sole listed folder
   is the selected first row. The same choice runs when the catalog arrives
   late. With no selection, Create is disabled and folder checks wait. In an
@@ -2128,21 +2143,19 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Workspace::start_in`); flipped, they offer "back to …" and "keep for this
   folder" (`Workspace::keep_start`, which drops a start that is Settings'
   anyway). An account the status bar knows to be signed out is marked so in
-  the picker (`Vitals::signed_out`). Model, effort and modes open on what the
-  CLI's own files say for the account in that folder, asked of the core
-  (`claude_defaults`, `codex_defaults`, `claude_models`, `codex_models`) and
-  resolved by `choice.rs`. effort follows the model (Claude Code keeps it per
-  model: a full id opens on the level the core gives it, an alias on none; with
-  none chosen no level is lit and the CLI picks; one picked by hand stays on
-  every model), a value changed here is for this chat only and stays through
-  another account or folder, and a line under each says which file it came from, or offers "back to" it once changed. Configured permission modes
-  are left to the CLI, with Codex's displayed as `codex`. With no configured
-  mode, the dialog opens on Claude Auto or Codex Auto-review. If Codex's
-  config is unreadable or unsupported, the dialog shows the closed pair as
-  "Luna's safe choice". A chat created without a mode pick saves the
-  permission flags and source returned by its first successful start
-  (`Chat::resolved_permission`). That write is critical and the next
-  start reuses the saved choice. The worktree box shows only where a worktree can be
+  the picker (`Vitals::signed_out`). What is picked for a chat and what the
+  CLI's own files say for the account in that folder are kept apart
+  (`Draft::picked`, `Draft::said`). The controls show the pick, else the
+  files' value, asked of the core (`claude_defaults`, `codex_defaults`,
+  `claude_models`, `codex_models`), else none; the line under each names the
+  file or says "not set" ("not known" where a file did not read), or offers
+  "back to" what it was once something is picked. A value with no control, such as Codex's `granular`, is said in
+  that line as the file spells it. A pick stays through another account or
+  folder. Only the picks go into the chat, and so to the CLI
+  ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). The effort
+  shown follows the model: a full id's as the core gives it, none for an alias.
+  A file the core could not read, or no answer at all, is named in the dialog
+  and does not keep Create shut. The worktree box shows only where a worktree can be
   made: the dialog asks `chat_folder_check` as the start would ask it, whose
   answer is the folder's refusal and whether it is in git (`inGit`); outside
   git there is no box. It is a flag the CLI is given; Luna makes no worktree.
@@ -2613,8 +2626,9 @@ creating through the one path (the flag the CLI is given, the folder
 remembered, no trust written unasked and written before the chat when
 ticked, Claude Code with a worktree held for it, a refusal keeping Create
 shut, no worktree box where none can be made), effort following the model, a
-changed value surviving another folder while the boxes start afresh, a Codex
-account and auto-review's sandbox; the quick chat made at once, handing
+pick surviving another folder while the boxes start afresh, each Codex
+setting picked and passed by itself, nothing passed that was not picked;
+the quick chat made at once, handing
 over to the dialog for trust or a failure; delete asking first, keeping the
 helpers unless told, each box its own yes; the popover's list, watch, stop,
 delete and open as chat (and a row that could not be made); and the crash

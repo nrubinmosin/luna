@@ -26,7 +26,12 @@ dispatch has no entry for it. The endpoint requires an admitted native
 same pair before asking. An older core can continue to serve This PC
 when its fingerprint matches, but Docker operations require a restart
 into the window's release. This keeps provisioning and Refresh tied to
-the release the guest UI handshake expects.
+the release the guest UI handshake expects. A chat's settings left empty
+([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)) therefore
+never reach an environment core of another build: the window does not attach
+to one, and asks for the environment to be refreshed
+(`corelink/guest.rs`). For the record, by its code a core of 0.30.3 takes an
+empty mode as it took one from its own window: the config's, else Luna's Auto.
 
 Explicit Attach reserves a generation and the recorded container ID for
 one target and one native connection. Prepare and Cancel carry the native

@@ -1226,27 +1226,8 @@ impl Workspace {
 
     /// A start of `id`'s pane has answered, attached or started: an adopted
     /// orphan's next start is any chat's (`Chat::adopt`).
-    pub(crate) fn start_answered(&mut self, id: &str, permission: Option<crate::dto::ResolvedPermission>, cx: &mut Context<Self>) {
-        use crate::dto::PermissionFlags;
-
-        let Some(chat) = self.state.find_mut(id) else { return };
-        let mut changed = chat.adopt.take().is_some();
-        if let Some(permission) = permission.filter(|_| chat.default_mode) {
-            match (chat.provider, &permission.flags) {
-                (Provider::Claude, PermissionFlags::Claude { permission_mode }) => {
-                    chat.perm = perm_label(permission_mode).map(str::to_owned);
-                }
-                (Provider::Codex, PermissionFlags::Codex { approval, sandbox }) => {
-                    chat.approval = Some(approval.clone());
-                    chat.sandbox = Some(sandbox.clone());
-                }
-                _ => return,
-            }
-            chat.default_mode = false;
-            chat.resolved_permission = Some(permission);
-            changed = true;
-        }
-        if changed {
+    pub(crate) fn start_answered(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.find_mut(id).is_some_and(|chat| chat.adopt.take().is_some()) {
             self.changed(cx);
         }
     }
@@ -2606,16 +2587,8 @@ impl Workspace {
         if !self.state.session_paths.is_guest() || spec.provider != Provider::Codex {
             return Err("This choice is for a Codex chat in a Docker environment.".into());
         }
-        let approval = match spec.args["approval"].as_str() {
-            Some("never") => "never",
-            Some("codex" | "granular") => "codex",
-            _ => "on-request",
-        };
         let chat = self.state.find_mut(id).ok_or("This chat is no longer listed.")?;
-        chat.approval = Some(approval.into());
-        chat.sandbox = Some("danger-full-access".into());
-        chat.default_mode = false;
-        chat.resolved_permission = None;
+        (chat.sandbox, chat.network) = (Some("danger-full-access".into()), false);
         self.changed(cx);
         Ok(())
     }
@@ -2644,6 +2617,10 @@ impl Workspace {
         // its id, is not started in its place.
         if let Some(start) = &chat.adopt {
             spec.args["attach"] = json!(start);
+        }
+        // For the CLI's Ctrl+G. The setting names a program of This PC.
+        if self.prefs_taken && !self.state.session_paths.is_guest() {
+            spec.args["editor"] = json!(self.prefs.editor);
         }
         Ok(spec)
     }
@@ -3142,44 +3119,19 @@ pub(crate) fn claude_worktree_folder(paths: crate::SessionPaths, cwd: &str) -> O
     (!root.is_empty() && claude_worktree_name(paths, root, Some(path)).is_some()).then(|| root.to_owned())
 }
 
-/// Luna's label for a Claude Code permission mode as the CLI takes it
-/// (`perm_cli` back); None for one it has no label for.
-pub(crate) fn perm_label(cli: &str) -> Option<&'static str> {
-    match cli {
-        "default" => Some("Ask"),
-        "acceptEdits" => Some("Edits"),
-        "plan" => Some("Plan only"),
-        "auto" => Some("Auto"),
-        "bypassPermissions" => Some("Bypass"),
-        _ => None,
-    }
-}
-
-/// Claude Code's permission mode as the CLI takes it, from Luna's label.
-fn perm_cli(perm: Option<&str>) -> &'static str {
-    match perm.unwrap_or("Ask") {
-        "Edits" => "acceptEdits",
-        "Plan only" => "plan",
-        "Auto" => "auto",
-        "Bypass" => "bypassPermissions",
-        _ => "default",
-    }
-}
-
 /// The session spec of a chat in `folder` on the account at `account`: the
 /// page's `startSession`, without the handoff 0.20 cut.
 pub fn spec(chat: &Chat, folder: &str, account: &str) -> SessionSpec {
     spec_for(crate::SessionPaths::ThisPc, chat, folder, account)
 }
 
+/// A setting not picked goes as empty or null: the core passes no flag for it
+/// (pty/start.rs).
 fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str) -> SessionSpec {
-    use crate::dto::PermissionFlags;
-
     let wt_path = chat.worktree_path.as_deref().filter(|p| !p.is_empty());
-    let mut spec = match chat.provider {
+    match chat.provider {
         Provider::Claude => {
             let name = if chat.worktree { claude_worktree_name(paths, folder, wt_path) } else { None };
-            let model = chat.model.as_deref().unwrap_or("").to_lowercase().split(' ').next().unwrap_or("").to_owned();
             SessionSpec {
                 id: chat.id.clone(),
                 provider: Provider::Claude,
@@ -3188,9 +3140,9 @@ fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str
                     "id": chat.id,
                     "folder": if name.is_some() { folder } else { wt_path.unwrap_or(folder) },
                     "accountPath": account,
-                    "model": model,
+                    "model": chat.model.as_deref().unwrap_or_default(),
                     "effort": chat.effort,
-                    "permissionMode": if chat.default_mode { "" } else { perm_cli(chat.perm.as_deref()) },
+                    "permissionMode": chat.perm.as_deref().unwrap_or_default(),
                     "worktree": chat.worktree && (wt_path.is_none() || name.is_some()),
                     "worktreeName": name,
                     "resume": chat.session_id,
@@ -3211,27 +3163,17 @@ fn spec_for(paths: crate::SessionPaths, chat: &Chat, folder: &str, account: &str
                 "accountPath": account,
                 "model": chat.model,
                 "effort": chat.effort,
-                "approval": if chat.default_mode { "" } else { chat.approval.as_deref().unwrap_or("on-request") },
-                "sandbox": if chat.default_mode { "" } else { chat.sandbox.as_deref().unwrap_or("read-only") },
+                "approval": chat.approval.as_deref().unwrap_or_default(),
+                "approvalsReviewer": chat.reviewer,
+                "sandbox": chat.sandbox.as_deref().unwrap_or_default(),
+                "networkEnabled": chat.network,
                 "resume": chat.session_id,
                 "login": false,
                 "tools": chat.tools,
                 "trustFolder": chat.codex_trust,
             }),
         },
-    };
-    if let Some(permission) = &chat.resolved_permission {
-        match (chat.provider, &permission.flags) {
-            (Provider::Claude, PermissionFlags::Claude { permission_mode }) => spec.args["permissionMode"] = json!(permission_mode),
-            (Provider::Codex, PermissionFlags::Codex { approval, sandbox }) => {
-                spec.args["approval"] = json!(approval);
-                spec.args["sandbox"] = json!(sandbox);
-            }
-            _ => return spec,
-        }
-        spec.args["modeFrom"] = json!(permission.mode_from);
     }
-    spec
 }
 
 #[cfg(test)]

@@ -182,8 +182,8 @@ pass: Claude Code's copy-on-select (below).
   `-c tui.terminal_title=["thread-id"]` so Luna can pick up the thread ID.
   When the local listener and curl 8.3 or later are available, Luna passes `-c hooks.<event>`
   for its status hooks and `-c hooks.state` to trust those hooks for that run.
-- **Codex on Windows:** chats and helpers in `read-only`, `read-only-net`,
-  `workspace-write`, or Codex's own mode get `-c windows.sandbox="unelevated"`
+- **Codex on Windows:** chats and helpers in `read-only` or
+  `workspace-write`, or with no sandbox picked, get `-c windows.sandbox="unelevated"`
   when their account config leaves `windows.sandbox` unset.
 - **Helpers:** Codex's app-server gets the update-check override as well.
   Claude Code helpers have no fullscreen UI. Luna strips any inherited

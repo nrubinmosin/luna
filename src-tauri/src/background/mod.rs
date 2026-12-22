@@ -801,8 +801,8 @@ pub(crate) fn start_held(id: &str, settings: Option<Value>) -> Option<Provider> 
             mode: s.mode.clone(),
             own_mode: s.own_mode,
             approval: s.approval.clone(),
-            auto_review: s.auto_review,
-            asks_person: s.asks_person,
+            reviewer: s.reviewer.clone(),
+            old_reviewer: Default::default(),
             operator_under: s.operator_under.clone(),
             settings,
         })
@@ -815,7 +815,7 @@ pub(crate) fn start_held(id: &str, settings: Option<Value>) -> Option<Provider> 
         Provider::Codex => {
             s.mode = crate::codex::defaults::HELPER_SANDBOX.into();
             s.approval = Some(crate::codex::defaults::HELPER_APPROVAL.into());
-            (s.auto_review, s.asks_person) = (false, true);
+            s.reviewer = Some(crate::codex::defaults::HELPER_REVIEWER.into());
         }
     }
     e.observed.ran_unrestricted = None;
@@ -839,7 +839,7 @@ pub(crate) fn let_again(id: &str) -> Option<Value> {
     let kept = *e.spec.kept.take()?;
     let s = &mut e.spec;
     (s.mode, s.own_mode, s.approval) = (kept.mode, kept.own_mode, kept.approval);
-    (s.auto_review, s.asks_person) = (kept.auto_review, kept.asks_person);
+    s.reviewer = kept.reviewer;
     (s.unrestricted, s.operator_under) = (Some(true), kept.operator_under);
     // The held turns' word is not this mode's.
     e.observed.ran_unrestricted = None;

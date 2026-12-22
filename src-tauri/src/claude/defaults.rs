@@ -1,10 +1,12 @@
-//! Where a new chat's model, effort and permission mode come from when nobody
-//! has said otherwise: Claude Code's own settings files, read in the CLI's own
-//! precedence order.
+//! What Claude Code's own settings files say of a session's model, effort and
+//! permission mode, read in the CLI's own precedence order.
 //!
-//! The new-chat dialog shows the resolved values. A call that leaves its
-//! permission mode to these files passes no flag for a configured or
-//! unreadable mode, and passes Luna's Auto when none is configured.
+//! For a chat that is only for show (`claude_defaults`): each as the highest
+//! file has it, in the file's words, or nothing. Luna passes a chat what the
+//! person named and leaves the rest to Claude Code, which reads the same
+//! files. A helper that names no mode uses the files' own (`helper_mode`,
+//! docs/adr/0046-authority-is-one-bit.md), and Luna's Auto where none names
+//! one.
 //!
 //! Effort is the CLI's per model (2.1.322, `effort_for` below): `/effort`
 //! writes `modelSettings.<model>.effortLevel`, and the account's top-level
@@ -21,14 +23,14 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// One resolved value and the file it came from, so the dialog can say why it
-/// is showing what it is showing.
+/// One value and the file it came from, so the dialog can say why it is
+/// showing what it is showing.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Setting {
     pub value: String,
-    /// `account` | `project` | `project-local` | `managed` | `stock` | `luna`; for an
-    /// effort also `model`, the model's own default in its catalog, or `cli`,
+    /// `account` | `project` | `project-local` | `managed`; for an effort
+    /// also `model`, the model's own default in its catalog, or `cli`,
     /// with an empty value: Luna passes none.
     pub source: String,
     /// The key it was read from where that is not the field's plain one: an
@@ -46,17 +48,20 @@ impl Setting {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Defaults {
-    pub model: Setting,
+    /// This and the mode: None where no file sets it.
+    pub model: Option<Setting>,
     /// The effort of `model`.
     pub effort: Setting,
-    pub permission_mode: Setting,
-    /// The effort each of the account's models starts on, by slug: what the
-    /// dialog moves to when another model is picked.
+    pub permission_mode: Option<Setting>,
+    /// A file Luna could not read, so what it sets is not here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
+    /// The effort each of the account's models starts on, by full id: what
+    /// the dialog shows when another model is picked.
     pub effort_by_model: BTreeMap<String, Setting>,
 }
 
-/// What a chat starts with when no file says anything Luna can use.
-const STOCK_MODEL: &str = "opus";
+/// What a helper runs in where no file names a mode (ADR-0046).
 pub(crate) const LUNA_MODE: &str = "auto";
 
 /// The levels a settings file may name (2.1.322's schema: `effortLevel` is one
@@ -67,10 +72,12 @@ const SETTINGS_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 const PERMISSION_MODES: [&str; 6] = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
 /// The mode Claude Code asks for nothing in.
 pub(crate) const UNRESTRICTED_MODE: &str = "bypassPermissions";
+/// Claude Code's own review, `defaultMode: auto`.
+const AUTO_MODE: &str = "auto";
+/// The mode Claude Code asks in, Manual on its screen.
+const DEFAULT_MODE: &str = "default";
 /// Claude Code's other name for `default` (docs/cli-compatibility.md).
 const MANUAL_MODE: &str = "manual";
-/// The displayed mode when a file names a mode Luna does not recognize.
-const UNKNOWN_PERMISSION_MODE: &str = "default";
 
 /// The models the account's top-level `effortLevel` still speaks for, by their
 /// canonical names (2.1.322's list; any other model it reads as named by none).
@@ -96,60 +103,41 @@ const LEGACY_MODELS: [&str; 19] = [
     "claude-mythos-5-1",
 ];
 
-/// `model` as one of the account's models (claude/models.rs): a slug or full
-/// id it lists is that model, by the slug Luna passes on. Otherwise an alias
-/// (`opus`), a compound one (`opusplan`) or an id the list does not carry
-/// (`claude-sonnet-5[1m]`) names its family plainly enough to match on.
-fn model_in(models: &[crate::claude::models::ClaudeModel], raw: &str) -> Option<String> {
-    let listed =
-        models.iter().find(|m| m.slug.eq_ignore_ascii_case(raw) || m.model_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(raw)));
-    if let Some(m) = listed {
-        return Some(m.slug.clone());
-    }
-    let v = raw.to_lowercase();
-    let families = models.iter().map(|m| m.slug.as_str()).filter(|s| !s.contains('-'));
-    families.chain(crate::claude::models::ALIASES).find(|a| v.contains(*a)).map(str::to_owned)
-}
-
 fn effort_level(raw: &str) -> Option<String> {
     SETTINGS_EFFORTS.iter().find(|e| **e == raw).map(|e| (*e).to_owned())
 }
 
-/// A file's mode as one Claude Code takes; any other said is `default`, so
-/// it is never stock (Some for anything said).
-fn permission_mode(raw: &str) -> &'static str {
-    PERMISSION_MODES.iter().find(|m| **m == raw).copied().unwrap_or(UNKNOWN_PERMISSION_MODE)
+/// A setting's text as a person and an agent are shown it: a project's file
+/// is any folder's, so its word does not come through whole.
+fn word(raw: &str) -> String {
+    raw.trim().chars().filter(|c| c.is_ascii_graphic()).take(WORD_MAX).collect()
 }
 
-fn read_mode(source: &str, cfg: &Value) -> Result<Option<Setting>, ()> {
-    cfg.pointer("/permissions/defaultMode")
-        .map(|raw| raw.as_str().map(|mode| Setting::new(permission_mode(mode.trim()), source)).ok_or(()))
-        .transpose()
+/// What a file's `permissions.defaultMode` says, in its own word. Err: it is
+/// no text, or text that is shown cleaned, and what Claude Code makes of it is
+/// not Luna's to say; with what to show for it.
+fn read_mode(source: &str, cfg: &Value) -> Result<Option<Setting>, Setting> {
+    let Some(raw) = cfg.pointer("/permissions/defaultMode") else { return Ok(None) };
+    let Some(raw) = raw.as_str() else { return Err(Setting::new("a value that is no text", source)) };
+    let mode = Setting::new(word(raw), source);
+    if mode.value == raw {
+        Ok(Some(mode))
+    } else {
+        Err(mode)
+    }
+}
+
+/// Claude Code also takes a `defaultMode` outside `permissions`, in the
+/// account's and the managed files, but only one that says `default`, and only
+/// where no other word is in force (2.1.354, docs/cli-compatibility.md).
+fn read_outer_default(source: &str, cfg: &Value) -> Option<Setting> {
+    let mode = cfg.get("defaultMode")?.as_str()?;
+    (matches!(source, "account" | "managed") && [DEFAULT_MODE, MANUAL_MODE].contains(&mode)).then(|| Setting::new(mode, source))
 }
 
 /// No effort of Luna's to pass: Claude Code picks the level.
 fn own_effort() -> Setting {
     Setting::new("", "cli")
-}
-
-fn luna_mode() -> Setting {
-    Setting::new(LUNA_MODE, "luna")
-}
-
-impl Setting {
-    pub(crate) fn mode_source(&self) -> &'static str {
-        if self.source == "luna" {
-            "luna"
-        } else {
-            "cli"
-        }
-    }
-}
-
-/// The value the files settled on, in the spelling Luna passes on, or the
-/// stock one when they said nothing usable.
-fn settle(said: Option<Setting>, usable: impl Fn(&str) -> Option<String>, stock: &str) -> Setting {
-    said.and_then(|s| usable(&s.value).map(|value| Setting { value, ..s })).unwrap_or_else(|| Setting::new(stock, "stock"))
 }
 
 /// A Claude Code settings file's object (an account's, a project's or the
@@ -288,6 +276,14 @@ impl EffortFile {
         }
         EffortFile { source, top, by_model }
     }
+
+    /// `over` merged into this one, key by key: the managed files are one
+    /// layer to Claude Code.
+    fn merge(&mut self, over: EffortFile) {
+        self.top = over.top.or(self.top.take());
+        self.by_model.retain(|(name, _, _)| !over.by_model.iter().any(|(n, _, _)| n == name));
+        self.by_model.extend(over.by_model);
+    }
 }
 
 /// The effort the settings files give a model, as Claude Code 2.1.322 resolves
@@ -375,62 +371,145 @@ fn managed_dropins(dir: &Path) -> Result<Vec<PathBuf>, ()> {
     Ok(files)
 }
 
-fn read_layers(account_path: &str, folder: &str, managed: &Path, mut read: impl FnMut(&'static str, &Value)) -> Setting {
-    let dropins = managed_dropins(&managed.join("managed-settings.d"));
-    let mut unsure = dropins.is_err();
-    let mut mode = None;
-    for (source, path, other_defaults) in layer_files(account_path, folder, managed, dropins.unwrap_or_default()) {
+/// What the files come to for a permission mode.
+#[derive(Debug, Default, PartialEq)]
+struct Modes {
+    /// The word Claude Code goes by (`in_force`), and its file.
+    said: Option<(Setting, PathBuf)>,
+    /// The first file that will not read.
+    unread: Option<PathBuf>,
+    /// The first whose mode is no word (`read_mode`).
+    odd: Option<PathBuf>,
+}
+
+impl Modes {
+    /// What the mode is, is Claude Code's to say.
+    fn unsure(&self) -> bool {
+        self.unread.is_some() || self.odd.is_some()
+    }
+
+    /// The same for whether a session left to it runs unrestricted. A file
+    /// that will not read leaves the whole unknown: Claude Code may read what
+    /// Luna could not.
+    fn configured(self) -> Configured {
+        if let Some(file) = self.unread {
+            return Configured::Unknown("settings Luna cannot read".into(), file);
+        }
+        if let Some(file) = self.odd {
+            return Configured::Unknown("a permissions.defaultMode that is no mode's name".into(), file);
+        }
+        match self.said {
+            None => Configured::Unset,
+            Some((s, file)) if s.value == MANUAL_MODE || PERMISSION_MODES.contains(&s.value.as_str()) => Configured::Mode(s.value, file),
+            Some((s, file)) => Configured::Unknown(format!("permissionMode {}, which Luna does not know", s.value), file),
+        }
+    }
+}
+
+/// Which of the files' words, lowest first, Claude Code goes by: the highest
+/// file's. But `auto` and `bypassPermissions` it takes from the account's and
+/// the managed settings alone. Where the word that would win is one of them
+/// in the project's own files, it goes by the account's, past any other word
+/// of the project's; and an `auto` it ignores over the account's
+/// `bypassPermissions` leaves it with neither. The project being trusted or
+/// not makes no difference (2.1.354, docs/cli-compatibility.md). None: no
+/// word is in force, and Claude Code starts as with none set, never
+/// unrestricted.
+fn in_force(mut said: Vec<(Setting, PathBuf)>) -> Option<(Setting, PathBuf)> {
+    let won = said.pop()?;
+    let of_project = matches!(won.0.source.as_str(), "project" | "project-local");
+    if !of_project || ![AUTO_MODE, UNRESTRICTED_MODE].contains(&won.0.value.as_str()) {
+        return Some(won);
+    }
+    let account = said.into_iter().find(|(s, _)| s.source == "account")?;
+    (won.0.value != AUTO_MODE || account.0.value != UNRESTRICTED_MODE).then_some(account)
+}
+
+fn read_layers(account_path: &str, folder: &str, managed: &Path, mut read: impl FnMut(&'static str, &Value)) -> Modes {
+    let mut modes = Modes::default();
+    let (mut said, mut outer) = (Vec::new(), None);
+    let cannot_read = |modes: &mut Modes, path: &Path| {
+        modes.unread.get_or_insert_with(|| path.to_owned());
+    };
+    let dropins_dir = managed.join("managed-settings.d");
+    let dropins = managed_dropins(&dropins_dir).unwrap_or_else(|()| {
+        cannot_read(&mut modes, &dropins_dir);
+        Vec::new()
+    });
+    for (source, path) in layer_files(account_path, folder, managed, dropins) {
         match read_settings_checked(&path) {
             Ok(Some(cfg)) => {
-                match read_mode(source, &cfg) {
-                    Ok(Some(value)) => mode = Some(value),
-                    Ok(None) => {}
-                    Err(()) => unsure = true,
+                read(source, &cfg);
+                if let Some(mode) = read_outer_default(source, &cfg) {
+                    outer = Some((mode, path.clone()));
                 }
-                if other_defaults {
-                    read(source, &cfg);
+                match read_mode(source, &cfg) {
+                    Ok(Some(mode)) => said.push((mode, path)),
+                    Ok(None) => {}
+                    Err(shown) => {
+                        modes.odd.get_or_insert_with(|| path.clone());
+                        said.push((shown, path));
+                    }
                 }
             }
             Ok(None) => {}
-            Err(()) => unsure = true,
+            Err(()) => cannot_read(&mut modes, &path),
         }
     }
-    if unsure {
-        Setting::new(OWN_MODE, "cli")
-    } else {
-        mode.unwrap_or_else(luna_mode)
-    }
+    modes.said = in_force(said).or(outer);
+    modes
 }
 
-/// The settings files that may name a mode, lowest precedence first: every one
-/// that has something to say overwrites what the one before it said. The
+/// The settings files, lowest precedence first: every one that has something
+/// to say overwrites what the one before it said (a mode: `in_force`). The
 /// account folder is the CLI's user scope (it is the CLAUDE_CONFIG_DIR its
 /// sessions run with), then the project's own two files, then the managed one
-/// and its drop-ins, read for permission mode only (the `false`).
-fn layer_files(account_path: &str, folder: &str, managed: &Path, dropins: Vec<PathBuf>) -> Vec<(&'static str, PathBuf, bool)> {
+/// and its drop-ins.
+fn layer_files(account_path: &str, folder: &str, managed: &Path, dropins: Vec<PathBuf>) -> Vec<(&'static str, PathBuf)> {
     let mut files = Vec::new();
     if !account_path.is_empty() {
-        files.push(("account", Path::new(account_path).join("settings.json"), true));
+        files.push(("account", Path::new(account_path).join("settings.json")));
     }
     if !folder.is_empty() {
         let dot = Path::new(folder).join(".claude");
-        files.push(("project", dot.join("settings.json"), true));
-        files.push(("project-local", dot.join("settings.local.json"), true));
+        files.push(("project", dot.join("settings.json")));
+        files.push(("project-local", dot.join("settings.local.json")));
     }
-    files.push(("managed", managed.join("managed-settings.json"), true));
-    files.extend(dropins.into_iter().map(|file| ("managed", file, false)));
+    files.push(("managed", managed.join("managed-settings.json")));
+    files.extend(dropins.into_iter().map(|file| ("managed", file)));
     files
 }
 
-pub(crate) fn chat_mode(account_path: &str, folder: &str) -> Setting {
-    read_layers(account_path, folder, &managed_dir(), |_, _| {})
+/// Every settings file Claude Code reads, lowest first; None where Luna cannot
+/// read one of them, which may say anything.
+pub(crate) fn settings_of(account_path: &str, folder: &str, managed: &Path) -> Option<Vec<Value>> {
+    let mut files = Vec::new();
+    let modes = read_layers(account_path, folder, managed, |_, cfg| files.push(cfg.clone()));
+    modes.unread.is_none().then_some(files)
 }
 
-/// The mode the settings files name, for whether a session left to them runs
-/// unrestricted (agents/authority.rs).
+/// The mode of a helper whose spawn names none.
+pub(crate) struct HelperMode {
+    /// `OWN_MODE` where the files name one, or one will not read.
+    pub(crate) value: String,
+    /// It is the files', so no flag goes for it.
+    pub(crate) own: bool,
+}
+
+pub(crate) fn helper_mode(account_path: &str, folder: &str) -> HelperMode {
+    of_helper(&read_layers(account_path, folder, &managed_dir(), |_, _| {}))
+}
+
+fn of_helper(modes: &Modes) -> HelperMode {
+    let own = modes.unsure() || modes.said.is_some();
+    HelperMode { value: if own { OWN_MODE } else { LUNA_MODE }.to_owned(), own }
+}
+
+/// The mode Claude Code takes from the settings files, for whether a session
+/// left to them runs unrestricted (agents/authority.rs).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Configured {
-    /// No file names one.
+    /// No file names one that Claude Code goes by.
     Unset,
     /// The mode in the file's own word, which Claude Code takes, and the file.
     Mode(String, PathBuf),
@@ -454,69 +533,54 @@ impl Configured {
     }
 }
 
-/// The most of a settings file's own word that goes into a message.
-const MODE_WORD_MAX: usize = 64;
+/// The most of a settings file's own word that is shown.
+const WORD_MAX: usize = 64;
 
 pub(crate) fn configured_mode(account_path: &str, folder: &str) -> Configured {
     configured_mode_under(account_path, folder, &managed_dir())
 }
 
-/// `configured_mode`, the machine's managed files under `managed`. A file
-/// that will not read leaves the whole unknown, as in `read_layers`: Claude
-/// Code may read what Luna could not.
+/// `configured_mode`, the machine's managed files under `managed`.
 fn configured_mode_under(account_path: &str, folder: &str, managed: &Path) -> Configured {
-    let dropins = managed.join("managed-settings.d");
-    let Ok(more) = managed_dropins(&dropins) else {
-        return Configured::Unknown("managed settings Luna cannot read".into(), dropins);
-    };
-    let mut said = Configured::Unset;
-    for (_, path, _) in layer_files(account_path, folder, managed, more) {
-        let cfg = match read_settings_checked(&path) {
-            Ok(Some(cfg)) => cfg,
-            Ok(None) => continue,
-            Err(()) => return Configured::Unknown("settings Luna cannot read".into(), path),
-        };
-        let Some(raw) = cfg.pointer("/permissions/defaultMode") else { continue };
-        let Some(raw) = raw.as_str() else { return Configured::Unknown("a permissions.defaultMode that is no text".into(), path) };
-        let mode = raw.trim();
-        said = if mode == MANUAL_MODE || PERMISSION_MODES.contains(&mode) {
-            Configured::Mode(mode.to_owned(), path)
-        } else {
-            let word: String = mode.chars().filter(|c| c.is_ascii_graphic()).take(MODE_WORD_MAX).collect();
-            Configured::Unknown(format!("permissionMode {word}, which Luna does not know"), path)
-        };
-    }
-    said
+    read_layers(account_path, folder, managed, |_, _| {}).configured()
 }
 
 #[cfg(test)]
 pub(crate) fn managed_mode_for_test() -> bool {
-    chat_mode("", "").source != "luna"
+    helper_mode("", "").own
 }
 
 fn resolve(account_path: &str, folder: &str) -> (Defaults, Efforts) {
-    // What the files name is held to the account's list; read off disk only,
-    // the CLI is not asked for it here.
+    resolve_under(account_path, folder, &managed_dir())
+}
+
+/// `resolve`, the machine's managed files under `managed`.
+fn resolve_under(account_path: &str, folder: &str, managed: &Path) -> (Defaults, Efforts) {
+    // Read off disk only: the CLI is not asked for its list here.
     let (listed, catalog) = if account_path.is_empty() {
         Default::default()
     } else {
         (crate::claude::models::models_known(account_path), crate::claude::models::catalog_models(account_path))
     };
     let mut model = None;
-    let mut effort_files = Vec::new();
-    let mode = read_layers(account_path, folder, &managed_dir(), |source, cfg| {
+    let mut effort_files: Vec<EffortFile> = Vec::new();
+    let modes = read_layers(account_path, folder, managed, |source, cfg| {
         if let Some(s) = take(source, cfg.get("model")) {
             model = Some(s);
         }
-        effort_files.push(EffortFile::read(source, cfg));
+        let effort = EffortFile::read(source, cfg);
+        match effort_files.last_mut() {
+            Some(last) if last.source == "managed" && source == "managed" => last.merge(effort),
+            _ => effort_files.push(effort),
+        }
     });
     let efforts = Efforts { files: effort_files, pinned: if account_path.is_empty() { Vec::new() } else { pinned(account_path) }, catalog };
-    let model = settle(model, |raw| model_in(&listed, raw), STOCK_MODEL);
     let defaults = Defaults {
-        effort: efforts.of(&model.value),
-        effort_by_model: listed.iter().map(|m| (m.slug.clone(), efforts.of(&m.slug))).collect(),
+        effort: model.as_ref().map_or_else(own_effort, |m| efforts.of(&m.value)),
+        effort_by_model: listed.iter().map(|m| (m.id().to_owned(), efforts.of(m.id()))).collect(),
         model,
-        permission_mode: mode,
+        permission_mode: modes.said.map(|(mode, _)| mode),
+        unread: modes.unread.map(|file| file.display().to_string()),
     };
     (defaults, efforts)
 }
@@ -525,19 +589,24 @@ pub fn claude_defaults(account_path: String, folder: String) -> Defaults {
     resolve(&account_path, &folder).0
 }
 
-/// The same as the flags a helper would be spawned with, for `luna_account_get`:
-/// `effortByModel` is the effort it gets on each model it may ask for; null,
-/// or a model left out there, is the CLI's to pick, an alias's always.
+/// What a helper that names nothing runs on, for `luna_account_get`: the
+/// files' settings, null for one they do not set, and the mode Luna passes
+/// where they name none (`modeFrom`). `effortByModel` is the effort a helper
+/// gets on each model it may ask for; one left out there is the CLI's to
+/// pick.
 pub fn flags(account_path: &str, folder: &str) -> Value {
     let d = claude_defaults(account_path.to_owned(), folder.to_owned());
+    let helper = helper_mode(account_path, folder);
     let by_model: serde_json::Map<String, Value> =
         d.effort_by_model.into_iter().filter(|(_, s)| !s.value.is_empty()).map(|(m, s)| (m, Value::String(s.value))).collect();
+    // With a file unread, the mode the others name may not be the one.
+    let mode = if helper.own { d.permission_mode.map(|m| m.value).filter(|_| d.unread.is_none()) } else { Some(helper.value) };
     serde_json::json!({
-        "model": d.model.value,
+        "model": d.model.map(|m| m.value).filter(|m| crate::agents::spawn::model_id(m)),
         "effort": Some(d.effort.value).filter(|e| !e.is_empty()),
         "effortByModel": by_model,
-        "permissionMode": d.permission_mode.value,
-        "modeFrom": d.permission_mode.mode_source(),
+        "permissionMode": mode,
+        "modeFrom": if helper.own { "cli" } else { "luna" },
     })
 }
 
@@ -572,13 +641,16 @@ pub(crate) mod tests {
         let catalog = account.join("cache").join("model-catalog").join("org-user-cc.json");
         write(&catalog, include_str!("testdata/model-catalog-2.1.322.json"));
         let d = claude_defaults(account.to_string_lossy().into_owned(), folder.to_string_lossy().into_owned());
-        assert_eq!(d.model.value, "sonnet");
-        assert_eq!(d.model.source, "project");
+        if !managed_mode_for_test() {
+            assert_eq!(d.model, Some(Setting::new("sonnet", "project")), "the file's own word");
+        }
         // Untouched by the project file, so the account still answers for them.
         assert_eq!(d.effort_by_model["claude-opus-4-7"], Setting::new("xhigh", "account"));
-        assert_eq!(d.permission_mode.source, "account");
-        // The main models go by alias: their level is the CLI's.
-        assert_eq!((&d.effort, &d.effort_by_model["opus"]), (&own_effort(), &own_effort()));
+        assert_eq!(d.permission_mode, Some(Setting::new("bypassPermissions", "account")));
+        // An alias's level is the CLI's; the account's top level is no newer model's.
+        assert_eq!(d.effort, own_effort());
+        assert_eq!(d.effort_by_model["claude-opus-5-5"], Setting::new("medium", "model"));
+        assert_eq!(d.unread, None);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -601,9 +673,10 @@ pub(crate) mod tests {
             let _ = tx.send(claude_defaults(a, f));
         });
         let d = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("answered without waiting on a FIFO");
-        if d.model.source != "managed" {
-            assert_eq!((d.model.value.as_str(), d.model.source.as_str()), ("opus", "account"));
+        if !managed_mode_for_test() {
+            assert_eq!(d.model, Some(Setting::new("opus", "account")));
         }
+        assert!(d.unread.is_some_and(|f| f.ends_with("settings.json")), "and Luna says which it could not read");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -620,80 +693,67 @@ pub(crate) mod tests {
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     }
 
+    /// What the files name is shown as it is written, a mode or a model Luna
+    /// has never heard of too; only an effort no file may name says nothing.
     #[test]
-    fn values_come_out_settled_or_stock() {
-        let root = std::env::temp_dir().join(format!("luna-defaults-settled-{}", std::process::id()));
+    fn values_come_out_in_the_files_own_words_or_not_at_all() {
+        if managed_mode_for_test() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("luna-defaults-words-{}", std::process::id()));
         let account = root.join("account");
+        let path = account.to_string_lossy().into_owned();
+        let file = account.join("settings.json");
         write(
-            &account.join("settings.json"),
+            &file,
             r#"{ "model": "claude-Sonnet-5-5[1m]", "effortLevel": "turbo",
                  "modelSettings": { "sonnet": { "effortLevel": "High" } },
                  "permissions": { "defaultMode": "Turbo" } }"#,
         );
-        let d = claude_defaults(account.to_string_lossy().into_owned(), String::new());
-        // A managed file on the machine may have its own say over any of them.
-        if d.model.source != "managed" {
-            assert_eq!((d.model.value.as_str(), d.model.source.as_str()), ("sonnet", "account"), "a full id names its alias");
-        }
-        // Neither is one the CLI takes: nothing was said, and Luna adds none.
-        if d.effort.source != "managed" {
-            assert_eq!(d.effort, own_effort());
-        }
-        // A mode Luna does not know is the least, not the stock bypass.
-        if !matches!(d.permission_mode.source.as_str(), "managed" | "cli") {
-            assert_eq!((d.permission_mode.value.as_str(), d.permission_mode.source.as_str()), ("default", "account"));
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// The CLI's modes are read as written. Without a mode, Luna supplies Auto.
-    #[test]
-    fn a_settings_file_mode_is_displayed_and_missing_mode_uses_auto() {
-        for mode in PERMISSION_MODES {
-            assert_eq!(permission_mode(mode), mode);
-        }
-        for other in ["manual", "BypassPermissions", "yolo"] {
-            assert_eq!(permission_mode(other), "default", "{other}");
-        }
-        let root = std::env::temp_dir().join(format!("luna-defaults-dontask-{}", std::process::id()));
-        let account = root.join("account");
-        write(&account.join("settings.json"), r#"{ "permissions": { "defaultMode": "dontAsk" } }"#);
-        let d = claude_defaults(account.to_string_lossy().into_owned(), String::new());
-        if !matches!(d.permission_mode.source.as_str(), "managed" | "cli") {
-            assert_eq!((d.permission_mode.value.as_str(), d.permission_mode.source.as_str()), ("dontAsk", "account"));
-            assert_eq!(flags(&account.to_string_lossy(), "")["permissionMode"], "dontAsk");
-        }
-        write(&account.join("settings.json"), r#"{ "permissions": {} }"#);
-        let d = claude_defaults(account.to_string_lossy().into_owned(), String::new());
-        if !matches!(d.permission_mode.source.as_str(), "managed" | "cli") {
-            assert_eq!(d.permission_mode, luna_mode());
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Auto can come from settings or Luna, which determines whether to pass it.
-    #[test]
-    fn a_settings_files_auto_mode_is_read_as_auto() {
-        let root = std::env::temp_dir().join(format!("luna-defaults-auto-{}", std::process::id()));
-        let account = root.join("account");
-        write(&account.join("settings.json"), r#"{ "permissions": { "defaultMode": "auto" } }"#);
-        let d = claude_defaults(account.to_string_lossy().into_owned(), String::new());
-        if !matches!(d.permission_mode.source.as_str(), "managed" | "cli") {
-            assert_eq!((d.permission_mode.value.as_str(), d.permission_mode.source.as_str()), ("auto", "account"));
-        }
-        assert_eq!(permission_mode("auto"), "auto");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn no_account_and_no_folder_reads_neither() {
-        // The machine-wide file is still consulted — it is the one scope that
-        // does not depend on either argument — so this asserts on the source
-        // rather than on emptiness, which would fail on a managed machine.
-        let d = claude_defaults(String::new(), String::new());
-        assert!(d.model.source == "managed" || d.model.source == "stock", "{}", d.model.source);
+        let d = claude_defaults(path.clone(), String::new());
+        assert_eq!(d.model, Some(Setting::new("claude-Sonnet-5-5[1m]", "account")));
         assert_eq!(d.effort, own_effort());
-        assert!(matches!(d.permission_mode.source.as_str(), "managed" | "cli") || d.permission_mode == luna_mode());
+        assert_eq!(d.permission_mode, Some(Setting::new("Turbo", "account")));
+        assert!(helper_mode(&path, "").own, "what it means is Claude Code's to say");
+        for mode in PERMISSION_MODES.into_iter().chain([MANUAL_MODE]) {
+            write(&file, &serde_json::json!({ "permissions": { "defaultMode": mode } }).to_string());
+            assert_eq!(claude_defaults(path.clone(), String::new()).permission_mode, Some(Setting::new(mode, "account")));
+            let f = flags(&path, "");
+            assert_eq!((f["permissionMode"].as_str(), f["modeFrom"].as_str()), (Some(mode), Some("cli")));
+        }
+        // Control characters, spaces and length are not passed along.
+        write(
+            &file,
+            &serde_json::json!({ "model": "-x y", "permissions": { "defaultMode": format!("a\u{1b} b{}", "c".repeat(99)) } }).to_string(),
+        );
+        let mode = claude_defaults(path.clone(), String::new()).permission_mode.unwrap().value;
+        assert!(mode.starts_with("abc") && mode.len() == WORD_MAX, "{mode}");
+        assert_eq!(flags(&path, "")["model"], Value::Null, "no model's name");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing set is said as nothing; only a helper gets Luna's Auto then.
+    #[test]
+    fn a_missing_mode_is_not_set_and_a_helpers_is_auto() {
+        if managed_mode_for_test() {
+            return;
+        }
+        for (account, body) in [(None, ""), (Some("luna-defaults-unset"), r#"{ "permissions": {} }"#)] {
+            let root = std::env::temp_dir().join(format!("{}-{}", account.unwrap_or("luna-defaults-none"), std::process::id()));
+            if account.is_some() {
+                write(&root.join("settings.json"), body);
+            }
+            let path = account.map(|_| root.to_string_lossy().into_owned()).unwrap_or_default();
+            let d = claude_defaults(path.clone(), String::new());
+            assert_eq!((d.model, d.permission_mode, d.unread), (None, None, None));
+            assert_eq!(d.effort, own_effort());
+            let mode = helper_mode(&path, "");
+            assert_eq!((mode.value.as_str(), mode.own), (LUNA_MODE, false));
+            let f = flags(&path, "");
+            assert_eq!((f["permissionMode"].as_str(), f["modeFrom"].as_str()), (Some(LUNA_MODE), Some("luna")));
+            assert_eq!(f["model"], Value::Null);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -703,21 +763,166 @@ pub(crate) mod tests {
         let account = root.join("account");
         let account_file = account.join("settings.json");
         let dropins = managed.join("managed-settings.d");
-        let mode = || read_layers(&account.to_string_lossy(), "", &managed, |_, _| {});
-        assert_eq!(mode(), luna_mode());
+        let modes = || read_layers(&account.to_string_lossy(), "", &managed, |_, _| {});
+        assert_eq!(modes(), Modes::default());
+        assert!(!of_helper(&modes()).own);
         write(&managed.join("managed-settings.json"), r#"{ "permissions": { "defaultMode": "acceptEdits" } }"#);
         write(&dropins.join("10-early.json"), r#"{ "permissions": { "defaultMode": "auto" } }"#);
         write(&dropins.join("20-late.json"), r#"{ "permissions": { "defaultMode": "plan" } }"#);
         write(&dropins.join(".ignored.json"), "not json");
-        assert_eq!(mode(), Setting::new("plan", "managed"));
+        let plan = || Some((Setting::new("plan", "managed"), dropins.join("20-late.json")));
+        assert_eq!(modes(), Modes { said: plan(), ..Default::default() });
         write(&account_file, "{broken");
-        assert_eq!(mode(), Setting::new(OWN_MODE, "cli"));
-        write(&account_file, r#"{ "permissions": { "defaultMode": false } }"#);
-        assert_eq!(mode(), Setting::new(OWN_MODE, "cli"));
+        assert_eq!(modes(), Modes { said: plan(), unread: Some(account_file.clone()), odd: None });
+        for odd in ["false", r#"" bypassPermissions""#, r#""auto\u0000""#, r#""""#] {
+            write(&account_file, &format!(r#"{{ "permissions": {{ "defaultMode": {odd} }} }}"#));
+            let said = if odd == r#""""# { None } else { Some(account_file.clone()) };
+            assert_eq!(modes(), Modes { said: plan(), unread: None, odd: said }, "{odd}");
+        }
         std::fs::remove_file(account_file).unwrap();
-        write(&dropins.join("30-invalid.json"), "{broken");
-        assert_eq!(mode(), Setting::new(OWN_MODE, "cli"));
+        let invalid = dropins.join("30-invalid.json");
+        write(&invalid, "{broken");
+        assert_eq!(modes(), Modes { said: plan(), unread: Some(invalid), odd: None });
+        let left = of_helper(&modes());
+        assert_eq!((left.value.as_str(), left.own), (OWN_MODE, true));
+        // Unread alone, with no mode said, is Claude Code's too: not Auto.
+        assert!(of_helper(&Modes { unread: Some("x".into()), ..Default::default() }).own);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What Claude Code 2.1.354 was seen to start in for each set of files
+    /// (docs/cli-compatibility.md): the same answer to the dialog, a helper
+    /// and whether a session left to the files runs unrestricted. A folder's
+    /// own files never make it that.
+    #[test]
+    fn a_projects_own_auto_or_bypass_is_not_in_force() {
+        const BYPASS: &str = UNRESTRICTED_MODE;
+        let root = tempfile::tempdir().unwrap();
+        let (account, folder, managed) = (root.path().join("account"), root.path().join("project"), root.path().join("policy"));
+        let files = [
+            account.join("settings.json"),
+            folder.join(".claude/settings.json"),
+            folder.join(".claude/settings.local.json"),
+            managed.join("managed-settings.json"),
+        ];
+        let (a, f) = (account.to_string_lossy().into_owned(), folder.to_string_lossy().into_owned());
+        for (said, want) in [
+            // The highest file's word goes, whoever's it is.
+            (["acceptEdits", "plan", "", ""], Some(("plan", 1))),
+            (["acceptEdits", "plan", "dontAsk", ""], Some(("dontAsk", 2))),
+            ([BYPASS, "plan", "", ""], Some(("plan", 1))),
+            ([BYPASS, "", "", ""], Some((BYPASS, 0))),
+            (["auto", "", "", ""], Some(("auto", 0))),
+            // The project's own, ignored: nothing, or the account's.
+            (["", "auto", "", ""], None),
+            (["", BYPASS, "", ""], None),
+            (["", "", "auto", ""], None),
+            (["", "", BYPASS, ""], None),
+            (["plan", BYPASS, "", ""], Some(("plan", 0))),
+            (["plan", "", "auto", ""], Some(("plan", 0))),
+            (["auto", BYPASS, "", ""], Some(("auto", 0))),
+            ([BYPASS, BYPASS, "", ""], Some((BYPASS, 0))),
+            ([BYPASS, "", BYPASS, ""], Some((BYPASS, 0))),
+            // An ignored `auto` over the account's bypass leaves neither.
+            ([BYPASS, "auto", "", ""], None),
+            ([BYPASS, "", "auto", ""], None),
+            ([BYPASS, "plan", "auto", ""], None),
+            // Under the word it ignores, the project's other one goes too.
+            (["acceptEdits", "plan", "auto", ""], Some(("acceptEdits", 0))),
+            (["", "plan", BYPASS, ""], None),
+            // Over it, the project's own word goes.
+            (["", BYPASS, "plan", ""], Some(("plan", 2))),
+            ([BYPASS, "auto", "plan", ""], Some(("plan", 2))),
+            // An administrator's file is not the project's.
+            (["plan", BYPASS, "", BYPASS], Some((BYPASS, 3))),
+            ([BYPASS, "auto", "", "auto"], Some(("auto", 3))),
+        ] {
+            for (file, mode) in files.iter().zip(said) {
+                let body = if mode.is_empty() { "{}".into() } else { format!(r#"{{ "permissions": {{ "defaultMode": "{mode}" }} }}"#) };
+                write(file, &body);
+            }
+            let shown = resolve_under(&a, &f, &managed).0.permission_mode;
+            assert_eq!(shown.as_ref().map(|s| s.value.as_str()), want.map(|(mode, _)| mode), "{said:?}");
+            let configured = configured_mode_under(&a, &f, &managed);
+            let expected = want.map_or(Configured::Unset, |(mode, of)| Configured::Mode(mode.into(), files[of].clone()));
+            assert_eq!(configured, expected, "{said:?}");
+            let open = want.is_some_and(|(mode, _)| mode == BYPASS);
+            assert_eq!((configured.is_unrestricted(), configured.may_be_unrestricted()), (open, open), "{said:?}");
+            // None in force: Luna's Auto, passed, not one left to the files.
+            let helper = of_helper(&read_layers(&a, &f, &managed, |_, _| {}));
+            assert_eq!(helper.own, want.is_some(), "{said:?}");
+            assert_eq!(helper.value, if want.is_some() { OWN_MODE } else { LUNA_MODE }, "{said:?}");
+        }
+        // `default` outside `permissions`: the account's, under any word in force.
+        let outer = |file: &Path, mode: &str| write(file, &format!(r#"{{ "defaultMode": "{mode}" }}"#));
+        for (at, mode, project, want) in [
+            (0, "default", "", Some("default")),
+            (0, "manual", "", Some("manual")),
+            (0, "default", BYPASS, Some("default")),
+            (0, "default", "auto", Some("default")),
+            (0, "default", "plan", Some("plan")),
+            (0, BYPASS, "", None),
+            (0, "auto", "", None),
+            (0, "plan", "", None),
+            (1, "default", "", None),
+            (3, "default", "", Some("default")),
+        ] {
+            for file in &files {
+                write(file, "{}");
+            }
+            if !project.is_empty() {
+                write(&files[1], &format!(r#"{{ "permissions": {{ "defaultMode": "{project}" }} }}"#));
+            }
+            outer(&files[at], mode);
+            let shown = resolve_under(&a, &f, &managed).0.permission_mode;
+            assert_eq!(shown.as_ref().map(|s| s.value.as_str()), want, "{mode} outside in {at}, {project} in the project");
+            assert!(!configured_mode_under(&a, &f, &managed).may_be_unrestricted(), "{mode} outside in {at}");
+        }
+        // A word Luna does not know may come to anything.
+        for (at, others) in [(1, [BYPASS, "", "auto"]), (0, ["yolo", "auto", ""])] {
+            let mut said = others;
+            said[at] = "yolo";
+            for (file, mode) in files.iter().zip(said) {
+                write(file, &format!(r#"{{ "permissions": {{ "defaultMode": "{mode}" }} }}"#));
+            }
+            write(&files[3], "{}");
+            assert!(!configured_mode_under(&a, &f, &managed).is_unrestricted(), "{said:?}");
+        }
+    }
+
+    /// Model and effort come from the managed files as the mode does, all of
+    /// them one layer; one that will not read is said, whatever the rest say.
+    #[test]
+    fn managed_dropins_set_the_model_and_the_effort_too() {
+        let root = tempfile::tempdir().unwrap();
+        let (account, managed) = (root.path().join("account"), root.path().join("policy"));
+        let dropins = managed.join("managed-settings.d");
+        let shown = || resolve_under(&account.to_string_lossy(), "", &managed);
+        write(
+            &account.join("settings.json"),
+            r#"{ "model": "claude-opus-5-5", "modelSettings": { "claude-opus-5-5": { "effortLevel": "low" } } }"#,
+        );
+        assert_eq!(shown().0.model, Some(Setting::new("claude-opus-5-5", "account")));
+        write(
+            &managed.join("managed-settings.json"),
+            r#"{ "model": "claude-sonnet-5-5", "modelSettings": { "claude-sonnet-5-5": { "effortLevel": "high" }, "claude-opus-5-5": { "effortLevel": "high" } } }"#,
+        );
+        write(
+            &dropins.join("10.json"),
+            r#"{ "model": "claude-opus-5-5", "modelSettings": { "claude-opus-5-5": { "effortLevel": "xhigh" } } }"#,
+        );
+        write(&dropins.join("20.json"), r#"{ "effortLevel": "medium" }"#);
+        let (d, efforts) = shown();
+        assert_eq!(d.model, Some(Setting::new("claude-opus-5-5", "managed")));
+        assert_eq!((d.effort.value.as_str(), d.effort.source.as_str()), ("xhigh", "managed"), "the later file's own word for the model");
+        assert_eq!(efforts.of("claude-sonnet-5-5").value, "high", "beside the first file's for another");
+        assert_eq!(efforts.of("claude-mythos-6"), Setting::new("medium", "managed"));
+        assert_eq!(d.unread, None);
+        let broken = dropins.join("30.json");
+        write(&broken, "{broken");
+        let (d, _) = shown();
+        assert_eq!(d.unread, Some(broken.display().to_string()));
+        assert_eq!(d.model, Some(Setting::new("claude-opus-5-5", "managed")));
     }
 
     fn model(slug: &str, id: Option<&str>, default_effort: Option<&str>) -> ClaudeModel {

@@ -30,7 +30,7 @@ use crate::agents::registry::{descendants, is_dev, parent_of, reg, stands, Known
 use crate::agents::spawn::background::{asked, CodexModes};
 use crate::agents::spawn::SpawnParams;
 use crate::claude::defaults::{Configured, UNRESTRICTED_MODE};
-use crate::codex::defaults::{FULL_ACCESS, HELPER_APPROVAL, HELPER_SANDBOX, OWN};
+use crate::codex::defaults::{FULL_ACCESS, HELPER_APPROVAL, HELPER_REVIEWER, HELPER_SANDBOX, OWN};
 use crate::provider::Provider;
 use serde_json::Value;
 use std::sync::atomic::Ordering::SeqCst;
@@ -210,7 +210,7 @@ pub(crate) fn not_known_yet(id: &str) -> bool {
 }
 
 /// The registry's words for a helper's mode.
-const MODE_SETTINGS: [&str; 4] = ["permissionMode", "approval", "sandbox", "modeFrom"];
+const MODE_SETTINGS: [&str; 6] = ["permissionMode", "approval", "approvalsReviewer", "sandbox", "networkEnabled", "modeFrom"];
 
 /// As a turn of helper `id` is about to start: one let run unrestricted that
 /// may no longer (`still_allowed`) starts in its CLI's own Auto from here on.
@@ -242,8 +242,11 @@ pub(crate) fn hold_to_parent(id: &str) {
             format!("permissionMode {}", crate::claude::defaults::LUNA_MODE)
         }
         Provider::Codex => {
-            k.settings["approval"] = HELPER_APPROVAL.into();
-            k.settings["sandbox"] = HELPER_SANDBOX.into();
+            let held = crate::codex::defaults::mode_settings(Some(HELPER_APPROVAL), Some(HELPER_REVIEWER), HELPER_SANDBOX);
+            if let (Some(settings), Value::Object(held)) = (k.settings.as_object_mut(), held) {
+                settings.remove("networkEnabled");
+                settings.extend(held);
+            }
             format!("approval {HELPER_APPROVAL}, sandbox {HELPER_SANDBOX}")
         }
     };
@@ -415,11 +418,9 @@ pub(crate) fn resumes_by_settings(transcript: Option<&std::path::Path>) -> bool 
     transcript.and_then(crate::claude::session::last_permission_mode).is_some_and(|mode| mode == UNRESTRICTED_MODE || mode == "default")
 }
 
-/// `claude_chat` for Codex's `approval` and `sandbox`. Auto-review runs in a
-/// sandbox of its own, whatever is named beside it.
+/// `claude_chat` for Codex's `approval` and `sandbox`.
 pub(crate) fn codex_chat(approval: &str, sandbox: &str, account: &str, folder: &str, trust_key: Option<&str>) -> bool {
-    approval != crate::codex::launch::AUTO_REVIEW
-        && crate::codex::defaults::reach(account, folder, trust_key, Some(approval), Some(sandbox)).is_unrestricted()
+    crate::codex::defaults::reach(account, folder, trust_key, Some(approval), Some(sandbox)).is_unrestricted()
 }
 
 /// Whether Codex thread `resume` comes back in a sandbox, whatever its config
@@ -544,7 +545,7 @@ mod tests {
             (Provider::Codex, codex("on-request", FULL_ACCESS)),
         ];
         let held = ["default", "acceptEdits", "auto", "plan", "dontAsk"].map(|mode| (Provider::Claude, claude(mode))).into_iter().chain(
-            [(NEVER, "workspace-write"), (NEVER, "read-only"), ("on-request", "workspace-write"), ("auto-review", "")]
+            [(NEVER, "workspace-write"), (NEVER, "read-only"), ("on-request", "workspace-write"), ("on-request", "")]
                 .map(|(approval, sandbox)| (Provider::Codex, codex(approval, sandbox))),
         );
         let held: Vec<_> = held.collect();
@@ -598,15 +599,29 @@ mod tests {
             assert_eq!(f.spawn("au-cfg-open", &none, provider), (true, None), "its parent runs unrestricted too");
             files.push(file);
         }
+        // A reviewer named by itself leaves the sandbox to the config, and
+        // answers for no sandbox that is not there.
+        let reviewer = SpawnParams { approvals_reviewer: Some("auto_review".into()), ..Default::default() };
+        let (is, need) = f.spawn("au-cfg-held", &reviewer, Provider::Codex);
+        assert!(is);
+        assert_eq!(need.expect("above its parent").child.from, files[1]);
+        let reviewed = SpawnParams { approvals_reviewer: Some("auto_review".into()), ..codex("on-request", "workspace-write") };
+        assert_eq!(f.spawn("au-cfg-held", &reviewed, Provider::Codex), (false, None));
         // A held mode named in the spawn beats the config.
         assert_eq!(f.spawn("au-cfg-held", &claude("default"), Provider::Claude), (false, None));
         assert_eq!(f.spawn("au-cfg-held", &codex("on-request", "workspace-write"), Provider::Codex), (false, None));
         // The project's word is above the account's, either way.
         f.config(Provider::Claude, true, r#"{ "permissions": { "defaultMode": "plan" } }"#);
         assert_eq!(f.spawn("au-cfg-held", &none, Provider::Claude), (false, None));
-        f.config(Provider::Claude, false, r#"{ "permissions": { "defaultMode": "plan" } }"#);
-        let project = f.config(Provider::Claude, true, open_claude);
-        assert_eq!(f.spawn("au-cfg-held", &none, Provider::Claude).1.unwrap().child.from, project);
+        // But a `bypassPermissions` or an `auto` of the project's own is not
+        // in force (claude/defaults.rs `in_force`).
+        let account = f.config(Provider::Claude, false, r#"{ "permissions": { "defaultMode": "plan" } }"#);
+        f.config(Provider::Claude, true, open_claude);
+        assert_eq!(f.spawn("au-cfg-held", &none, Provider::Claude), (false, None));
+        f.config(Provider::Claude, false, open_claude);
+        assert_eq!(f.spawn("au-cfg-held", &none, Provider::Claude).1.expect("the account's still is").child.from, account);
+        f.config(Provider::Claude, true, r#"{ "permissions": { "defaultMode": "auto" } }"#);
+        assert_eq!(f.spawn("au-cfg-held", &none, Provider::Claude), (false, None), "neither is, and Luna passes Auto");
         for id in ["au-cfg-held", "au-cfg-open"] {
             forget(id);
         }
@@ -668,9 +683,14 @@ mod tests {
         f.config(Provider::Claude, false, r#"{ "permissions": { "defaultMode": "bypassPermissions" } }"#);
         assert!(by_claude(own, None));
         assert!(!by_claude(own, Some("checker")), "an agent may name a mode of its own");
+        f.config(Provider::Claude, true, r#"{ "permissions": { "defaultMode": "auto" } }"#);
+        assert!(!by_claude(own, None), "the project's auto puts the account's out of force");
+        f.config(Provider::Claude, false, "{}");
+        f.config(Provider::Claude, true, r#"{ "permissions": { "defaultMode": "bypassPermissions" } }"#);
+        assert!(!by_claude(own, None), "a folder's own files never make a chat unrestricted");
 
         let by_codex = |approval: &str, sandbox: &str| codex_chat(approval, sandbox, &f.account, &f.folder, None);
-        assert!(by_codex(NEVER, FULL_ACCESS) && !by_codex(NEVER, "workspace-write") && !by_codex("auto-review", FULL_ACCESS));
+        assert!(by_codex(NEVER, FULL_ACCESS) && by_codex("on-request", FULL_ACCESS) && !by_codex(NEVER, "workspace-write"));
         assert!(!by_codex(OWN, OWN), "nothing set");
         f.config(Provider::Codex, false, "approval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n");
         assert!(by_codex(OWN, OWN));

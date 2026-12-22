@@ -84,8 +84,8 @@ and live checks remain the oracle for those behaviors.
   exception. Typed settings take precedence over a resumed thread's saved
   settings. The server's answer is checked against them (`settings_differ`); a thread that
   answers with another approval, reviewer or sandbox does not start its turn
-  (fail closed), its error saying which. Luna's own profiles (read-only-net,
-  a core deny) are defined by `-c` and named typed as `permissions`, which
+  (fail closed), its error saying which. Luna's own profiles (`read-only` with
+  the network, a core deny) are defined by `-c` and named typed as `permissions`, which
   the answer's `activePermissionProfile` is checked against (0.169.0, seen
   live, a new name on every start and resume alike).
 - Each message goes with a `clientUserMessageId`: `turn/start` the id of its
@@ -456,8 +456,8 @@ follows the named approval or the config. Where neither approval nor sandbox
 is named and the config sets no mode, Luna starts it in `on-request` and
 `workspace-write` with the reviewer `user`, so its approvals come here. The
 `on-request` and `read-only` fallback still applies to unreadable or
-unsupported config. In Auto-review a reviewer model answers (the three settings
-`--approve-for-me` stands for, as `-c`, `AUTO_REVIEW_OVERRIDES`). Helpers do
+unsupported config. A reviewer the spawn names goes with every turn, as `-c`
+and typed; with `auto_review` a model answers instead. Helpers do
 not run in plan mode, the only one where 0.169.0's model has its question
 tool, so its questions come only should Codex give the tool elsewhere.
 

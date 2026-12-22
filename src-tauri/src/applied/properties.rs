@@ -90,7 +90,6 @@ fn display_args(argv: impl IntoIterator<Item = impl AsRef<OsStr>>, scrub: &Prope
                     word
                 }
                 "--no-daemon"
-                | "--approve-for-me"
                 | "--dangerously-bypass-approvals-and-sandbox"
                 | "--strict-mcp-config"
                 | "--verbose"
@@ -148,6 +147,7 @@ fn safe_value<'a>(kind: &str, value: &'a str) -> Option<&'a str> {
         "permission" => &["default", "acceptEdits", "bypassPermissions", "dontAsk", "plan", "auto"],
         "sandbox" => &["read-only", "workspace-write", "danger-full-access"],
         "approval" => &["never", "on-request", "on-failure", "untrusted"],
+        "reviewer" => &["user", "auto_review", "guardian_subagent"],
         "effort" => &["minimal", "low", "medium", "high", "xhigh", "max"],
         "format" => &["stream-json", "json", "text"],
         "prompt-tool" => &["stdio"],
@@ -293,15 +293,22 @@ impl PropertyScrub {
                         .map(|v| self.clean(v))
                         .unwrap_or(REDACTED),
                     Item::Approval => match item.value.as_str() {
-                        "--approve-for-me" => "auto-review",
                         "--dangerously-bypass-approvals-and-sandbox" => "never",
                         v => v
                             .strip_prefix("--ask-for-approval ")
+                            .or_else(|| v.strip_prefix("-c approval_policy=\"")?.strip_suffix('"'))
                             .or_else(|| v.strip_prefix("approval policy ").and_then(|v| v.strip_suffix(" of the resumed thread")))
                             .and_then(|v| safe_value("approval", v))
                             .map(|v| self.clean(v))
                             .unwrap_or(REDACTED),
                     },
+                    Item::Reviewer => item
+                        .value
+                        .strip_prefix("-c approvals_reviewer=\"")
+                        .and_then(|v| v.strip_suffix('"'))
+                        .and_then(|v| safe_value("reviewer", v))
+                        .map(|v| self.clean(v))
+                        .unwrap_or(REDACTED),
                     Item::Sandbox => item
                         .value
                         .strip_prefix("--sandbox ")
@@ -318,6 +325,8 @@ impl PropertyScrub {
                     Item::LibraryAudience => "Library placement recorded",
                     Item::LibrarySkills => "Library skills supplied",
                     Item::LibraryHidden => "Library skills hidden",
+                    // A path of the person's: which program is in Settings.
+                    Item::Editor => "The editor of Settings, as VISUAL",
                     _ => REDACTED,
                 }
                 .to_owned();
@@ -379,8 +388,12 @@ mod tests {
             ("LUNA_MCP_TOKEN", "hub-token".into()),
             (crate::codex::hooks::HOOK_URL_ENV, "http://127.0.0.1/hook/chat/hook-secret".into()),
         ];
-        let applied = PropertyScrub::new(&env)
-            .settings(&[Item::LunaTools.with("abc-key hub-token hook-secret"), Item::Constraints.with("prompt text")]);
+        let applied = PropertyScrub::new(&env).settings(&[
+            Item::LunaTools.with("abc-key hub-token hook-secret"),
+            Item::Constraints.with("prompt text"),
+            Item::Editor.with(r"VISUAL=C:\Users\person\hub-token.exe"),
+        ]);
+        assert_eq!(applied[2].value, "The editor of Settings, as VISUAL");
         assert_eq!(applied[0].value, "Luna server enabled");
         assert_eq!(applied[1].value, REDACTED);
     }

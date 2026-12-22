@@ -1690,9 +1690,9 @@ impl SettingsPanel {
                 tips,
                 "Editor",
                 if cfg!(windows) {
-                    "Command used by Open in editor. Leave blank to use Notepad."
+                    "Used by Open in editor, and by Ctrl+G in a chat, where it must wait until you close the file: code --wait. Leave blank to use Notepad."
                 } else {
-                    "Command used by Open in editor. Leave blank to hide the action."
+                    "Used by Open in editor, and by Ctrl+G in a chat, where it must wait until you close the file: code --wait. Leave blank for neither."
                 },
                 div()
                     .flex()

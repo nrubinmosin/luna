@@ -4,6 +4,7 @@
 
 pub(crate) mod account;
 pub(super) mod background;
+pub(crate) use background::model_id;
 pub(super) mod folder;
 mod role;
 pub(super) mod settle;
@@ -55,8 +56,15 @@ pub struct SpawnParams {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
+    /// Codex's `approval_policy`, `approvals_reviewer` and `sandbox_mode`.
     pub approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_reviewer: Option<String>,
     pub sandbox: Option<String>,
+    /// Codex's `network.enabled` of a permission profile, on in its read-only
+    /// sandbox, which `sandbox_mode` cannot say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_enabled: Option<bool>,
     pub folder: Option<String>,
     pub prompt: String,
     pub name: Option<String>,

@@ -135,7 +135,9 @@ fn start_pane(provider: Provider, account: &str, cwd: &str, resume: Option<Strin
             None,
             None,
             None,
+            None,
             crate::codex::trust::project_trust(cwd),
+            None,
         ))?,
     };
     show(&chat.0, &format!("LUNA-FAKE-SCROLL {}", chat.0))?;

@@ -154,8 +154,6 @@ pub struct Attached {
     pub alternate: Option<[bool; 2]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<luna_window::dto::BacklogPart>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub permission: Option<luna_window::dto::ResolvedPermission>,
     #[serde(skip_serializing_if = "is_zero")]
     pub skills_unhidden: usize,
 }
@@ -166,7 +164,7 @@ fn is_zero(count: &usize) -> bool {
 
 impl Attached {
     /// A session just started: nothing printed, nothing sent yet.
-    fn fresh(generation: u64, permission: Option<luna_window::dto::ResolvedPermission>, skills_unhidden: usize) -> Attached {
+    fn fresh(generation: u64, skills_unhidden: usize) -> Attached {
         Attached {
             backlog: String::new(),
             generation,
@@ -174,14 +172,9 @@ impl Attached {
             modes: None,
             alternate: None,
             parts: Vec::new(),
-            permission,
             skills_unhidden,
         }
     }
-}
-
-fn resolved_permission(id: &str) -> Option<luna_window::dto::ResolvedPermission> {
-    serde_json::from_value(crate::agents::settings_of(id)).ok()
 }
 
 /// Everything a spawn needs that is not the provider's business to work out.
@@ -444,7 +437,6 @@ pub(super) async fn spawn(
                 modes: Some(snapshot.modes),
                 alternate: Some(snapshot.alternate),
                 parts: snapshot.parts,
-                permission: resolved_permission(&id),
                 skills_unhidden,
             });
         }
@@ -470,13 +462,12 @@ pub(super) async fn spawn(
     // process-local transcript ID below.
     let launch = launch()?.finished();
     let skills_unhidden = launch.skills_unhidden;
-    let permission = resolved_permission(&id);
     #[cfg(test)]
     said::note(&format!("launch {id}"));
     // A test reads what a start would run, and nothing runs (`capture`).
     #[cfg(test)]
     let Some(launch) = capture::keep(&id, launch) else {
-        return Ok(Attached::fresh(generation, permission, skills_unhidden));
+        return Ok(Attached::fresh(generation, skills_unhidden));
     };
     let Launch {
         provider,
@@ -999,6 +990,9 @@ pub(super) async fn spawn(
             draft: Arc::new(AtomicU64::new(0)),
             held_keys: Arc::new(Mutex::new(None)),
             stashing: Arc::new(AtomicBool::new(false)),
+            editing: Arc::default(),
+            ctrl_x: Arc::default(),
+            aways: Arc::default(),
             removing,
         },
     )?;
@@ -1011,7 +1005,7 @@ pub(super) async fn spawn(
     }
     drop(launching);
 
-    Ok(Attached::fresh(generation, permission, skills_unhidden))
+    Ok(Attached::fresh(generation, skills_unhidden))
 }
 
 /// The text an output event carries for `carry`, and how many of its bytes
@@ -1654,6 +1648,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         ))
         .unwrap();
         assert!(manager().alive(id));
@@ -1716,6 +1712,8 @@ mod tests {
                     None,
                     true,
                     Some(false),
+                    None,
+                    None,
                     None,
                     None,
                     None,

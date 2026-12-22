@@ -13,7 +13,6 @@ fn agent_name_ok(name: &str) -> bool {
 /// `readOnly` and `agent` checked, for a helper however it starts: what cannot
 /// hold together is refused, and a read-only Codex gets its sandbox here.
 pub(super) fn settle_role(params: &mut SpawnParams, provider: Provider) -> Result<(), String> {
-    use crate::codex::launch::{AUTO_REVIEW, AUTO_REVIEW_SANDBOX, READ_ONLY_NET};
     params.agent = asked(&params.agent).map(str::to_owned);
     if let Some(agent) = params.agent.as_deref() {
         if provider == Provider::Codex {
@@ -35,15 +34,11 @@ pub(super) fn settle_role(params: &mut SpawnParams, provider: Provider) -> Resul
             }
         }
         Provider::Codex => {
-            if asked(&params.approval) == Some(AUTO_REVIEW) {
-                return Err(format!("{AUTO_REVIEW} runs in {AUTO_REVIEW_SANDBOX}, which is not read-only; leave one out"));
-            }
             match asked(&params.sandbox) {
                 None => params.sandbox = Some("read-only".into()),
-                Some("read-only") | Some(READ_ONLY_NET) => {}
-                Some(s) => {
-                    return Err(format!("readOnly contradicts sandbox \"{s}\"; leave sandbox out, or use read-only or {READ_ONLY_NET}"))
-                }
+                // The spawn's own refusal says what to pass for it.
+                Some("read-only" | crate::codex::launch::READ_ONLY_NET) => {}
+                Some(s) => return Err(format!("readOnly contradicts sandbox \"{s}\"; leave sandbox out, or use read-only")),
             }
         }
     }
@@ -65,9 +60,9 @@ mod tests {
         let mut p = role(true, |_| {});
         settle_role(&mut p, Provider::Codex).unwrap();
         assert_eq!(p.sandbox.as_deref(), Some("read-only"), "no network unless asked for");
-        let mut p = role(true, |p| p.sandbox = Some("read-only-net".into()));
+        let mut p = role(true, |p| (p.network_enabled, p.approvals_reviewer) = (Some(true), Some("auto_review".into())));
         settle_role(&mut p, Provider::Codex).unwrap();
-        assert_eq!(p.sandbox.as_deref(), Some("read-only-net"));
+        assert_eq!((p.sandbox.as_deref(), p.network_enabled), (Some("read-only"), Some(true)), "whoever reviews what it asks");
         let mut p = role(false, |_| {});
         settle_role(&mut p, Provider::Codex).unwrap();
         assert_eq!(p.sandbox, None, "Codex's own");
@@ -79,8 +74,6 @@ mod tests {
             let mut p = role(true, |p| p.sandbox = Some(sandbox.into()));
             assert!(settle_role(&mut p, Provider::Codex).unwrap_err().contains("contradicts"), "{sandbox}");
         }
-        let mut p = role(true, |p| p.approval = Some("auto-review".into()));
-        assert!(settle_role(&mut p, Provider::Codex).unwrap_err().contains("auto-review"));
         let mut p = role(true, |p| p.permission_mode = Some("acceptEdits".into()));
         assert!(settle_role(&mut p, Provider::Claude).unwrap_err().contains("acceptEdits"));
         // A checker with Bash and nobody to ask is the point of it.

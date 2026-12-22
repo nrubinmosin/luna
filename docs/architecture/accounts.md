@@ -295,8 +295,8 @@ passes it, and `Item`s in `applied.rs` name it for the goldens (`golden.rs`
   The URL goes in `LUNA_HOOK_URL`.
 - Codex helper: `background/command.rs` passes
   `-c check_for_update_on_startup=false` to `codex app-server`.
-- Codex on Windows: chats and helpers in `read-only`, `read-only-net`,
-  `workspace-write`, or Codex's own mode get `windows.sandbox="unelevated"`
+- Codex on Windows: chats and helpers in `read-only` or `workspace-write`,
+  or with no sandbox passed, get `windows.sandbox="unelevated"`
   when their account config leaves `windows.sandbox` unset
   (`codex/launch.rs` `codex_windows_sandbox`). Chats use the file mirror
   (`codex/config.rs` `windows_sandbox_set`). Helpers take the user layer

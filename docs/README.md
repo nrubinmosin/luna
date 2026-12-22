@@ -84,7 +84,7 @@
 | [0031](adr/0031-one-lifecycle-record-per-session.md) | Keep one lifecycle record per session, from the CLIs' own signals | Accepted, amended by 0044 |
 | [0032](adr/0032-codex-helpers-on-app-server.md) | Run each Codex helper turn as one `codex app-server`, steered and stopped through it | Accepted |
 | [0033](adr/0033-helper-role-layers-appended.md) | Give leads and helpers their role layers in the system prompt, not as memory | Rejected |
-| [0034](adr/0034-luna-default-permission-mode.md) | Luna supplies a permission mode when the CLI config leaves it unset | Accepted, amended by 0046 |
+| [0034](adr/0034-luna-default-permission-mode.md) | Luna supplies a permission mode when the CLI config leaves it unset | Superseded by 0046 and 0048 |
 | [0035](adr/0035-slices-squashed-waves-merged.md) | Squash a slice into one commit; merge waves and releases | Accepted |
 | [0036](adr/0036-gruvbox-aqua-look.md) | Paint the window in Gruvbox with glossy, rounded chrome and event-driven motion | Accepted |
 | [0038](adr/0038-edit-cli-account-settings-in-luna.md) | Edit CLI account settings in Luna | Accepted |
@@ -92,8 +92,9 @@
 | [0040](adr/0040-one-window-for-all-targets.md) | Connect one window to This PC and all running environments | Proposed |
 | [0044](adr/0044-the-cli-says-what-holds-the-pc.md) | Only what a session's CLI says it runs holds the PC, never its processes | Accepted |
 | [0045](adr/0045-environment-facts-and-library-rules.md) | Luna describes the environment and the library provides rules | Accepted |
-| [0046](adr/0046-authority-is-one-bit.md) | Compare authority by one bit, and let the operator give more | Accepted |
+| [0046](adr/0046-authority-is-one-bit.md) | Compare authority by one bit, and let the operator give more | Accepted, amended by 0048 |
 | [0047](adr/0047-where-library-entries-run.md) | This PC decides where a library entry runs, and every core holds to it | Accepted |
+| [0048](adr/0048-chats-run-on-the-clis-own-settings.md) | Start a chat with the settings a person picked, and nothing else | Accepted |
 
 New decisions start from the [template](adr/0000-template.md).
 

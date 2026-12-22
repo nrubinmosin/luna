@@ -29,7 +29,6 @@ pub mod rows;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use choice::CODEX_OWN;
 pub use crash::Report;
 
 use crate::models::Models;
@@ -887,11 +886,8 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     cx.notify();
                 }
                 "trust" => v.tick_trust(cx),
-                "model" => match v.account.as_ref().map(|a| a.provider) {
-                    Some(crate::term::paste::Provider::Codex) => v.pick_codex_model(Some(arg.to_owned()), cx),
-                    _ => v.pick_claude_model(arg, cx),
-                },
-                "effort" => v.pick_effort(arg, cx),
+                "model" | "effort" | "perm" | "approval" | "reviewer" | "sandbox" => v.pick(what, (!arg.is_empty()).then_some(arg), cx),
+                "network" => v.pick_network(arg != "off", cx),
                 "menu" => {
                     v.menu = ["account", "model"].into_iter().find(|m| *m == arg);
                     cx.notify();

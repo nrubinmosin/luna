@@ -26,13 +26,12 @@ pub struct Spec {
     /// `codex app-server`: `never`, which `codex exec` always ran with.
     #[serde(default = "approval_before")]
     pub approval: Option<String>,
-    /// Codex: auto-review, a reviewer model answering what it would ask.
-    pub auto_review: bool,
-    /// Codex: its approvals go to a person, the reviewer `user`, passed with
-    /// Luna's default for a helper; an approval its parent named leaves the
-    /// reviewer to its config.
-    #[serde(default)]
-    pub asks_person: bool,
+    /// Codex: who answers what it asks, `user` or `auto_review`: as its parent
+    /// named, or `user` with Luna's default for a helper; None: its config's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(flatten)]
+    pub(crate) old_reviewer: OldReviewer,
     /// Whether it may run unrestricted (agents/authority.rs): settled at its
     /// spawn, asked again as each turn starts (`hold_to_parent`). A turn its
     /// CLI says runs so without it is ended. None in a `helpers.json` from
@@ -85,9 +84,7 @@ impl Spec {
         if self.provider != Provider::Codex {
             return Ok(());
         }
-        let sandbox = if self.auto_review {
-            crate::codex::launch::AUTO_REVIEW_SANDBOX
-        } else if self.own_mode && !crate::codex::launch::takes_profile(&self.mode, cfg!(windows)) {
+        let sandbox = if self.own_mode && !crate::codex::launch::takes_profile(&self.mode, cfg!(windows)) {
             crate::codex::defaults::OWN
         } else {
             &self.mode
@@ -100,6 +97,44 @@ impl Spec {
     }
 }
 
+/// How a `helpers.json` from before `Spec::reviewer` says it, carried over as
+/// it is read (`Spec::carry_reviewer`). `autoReview` is written on, always
+/// false: a core from then reads no helper without it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct OldReviewer {
+    /// Codex's `--approve-for-me`: the reviewer `auto_review` with the approval
+    /// `on-request`, in `workspace-write`.
+    auto_review: bool,
+    /// The reviewer `user`.
+    #[serde(skip_serializing)]
+    asks_person: bool,
+}
+
+impl OldReviewer {
+    fn carry(&mut self, mode: &mut String, own_mode: &mut bool, approval: &mut Option<String>, reviewer: &mut Option<String>) {
+        let old = std::mem::take(self);
+        if old.auto_review {
+            (*mode, *own_mode) = ("workspace-write".into(), false);
+            (*approval, *reviewer) = (Some("on-request".into()), Some("auto_review".into()));
+        } else if old.asks_person {
+            reviewer.get_or_insert_with(|| crate::codex::defaults::HELPER_REVIEWER.into());
+        }
+    }
+}
+
+impl Spec {
+    /// A helper of a core from before `reviewer`, with what it ran with in the
+    /// fields of now.
+    pub(super) fn carry_reviewer(&mut self) {
+        self.old_reviewer.carry(&mut self.mode, &mut self.own_mode, &mut self.approval, &mut self.reviewer);
+        if let Some(kept) = &mut self.kept {
+            kept.old_reviewer.carry(&mut kept.mode, &mut kept.own_mode, &mut kept.approval, &mut kept.reviewer);
+            crate::codex::defaults::carry_mode_settings(&mut kept.settings);
+        }
+    }
+}
+
 /// A helper's mode as it was spawned with (`Spec::kept`).
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,8 +142,10 @@ pub(crate) struct KeptMode {
     pub(super) mode: String,
     pub(super) own_mode: bool,
     pub(super) approval: Option<String>,
-    pub(super) auto_review: bool,
-    pub(super) asks_person: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reviewer: Option<String>,
+    #[serde(flatten)]
+    pub(super) old_reviewer: OldReviewer,
     pub(super) operator_under: Option<String>,
     /// The registry's words for it (`Known::settings`).
     pub(super) settings: Value,

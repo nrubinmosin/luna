@@ -200,7 +200,9 @@ and all environments. Zoom shortcuts change the whole window from any board.
   its own per-account folder trust, including the trust choice in New chat.
 - **New chats start with** sets the defaults for a folder with no choices
   of its own. A change in the dialog applies to that chat alone.
-- **Editor** sets the command for **Open in editor** in the file viewer.
+- **Editor** sets the command for **Open in editor** in the file viewer and
+  for **Ctrl+G** in a chat on This PC, which opens the prompt you are writing
+  ([chats](chats.md#terminal-input-and-clipboard)).
   Choose a graphical editor. Luna launches it without a console, so a
   terminal editor has nowhere to draw. Enter a program name on PATH or the
   full path to its executable, followed by any arguments. Put double quotes
@@ -212,6 +214,10 @@ and all environments. Zoom shortcuts change the whole window from any board.
   Press **Save** or Enter to apply the setting. A blank field uses Windows
   Notepad for files on This PC. On macOS and Linux, a blank field hides the
   button. Luna adds the viewed file's path as the final argument.
+  For Ctrl+G the editor must not return before you close the file: Visual
+  Studio Code needs `code --wait`. Without it the prompt comes back as it was,
+  and what you write in the editor is lost to it. A new command counts from a
+  chat's next start.
 - **NVIDIA G-SYNC** shows whether G-SYNC is off for Luna and offers **Turn off**
   when Luna can change the setting. See [the manual steps](window.md#g-sync-and-other-variable-refresh)
   if Luna cannot change it.
@@ -341,27 +347,27 @@ only pins ordinary tool versions can work without a trust step.
 
 Codex's Linux sandbox needs unprivileged user namespaces. Docker's default
 profile blocks them. When an environment cannot create one, Luna refuses
-Codex chats and helpers that use `read-only`, `read-only-net`, or
-`workspace-write`, including Luna's default Auto-review. With Codex's own
-settings, Luna refuses only when it can determine that Codex will use
+Codex chats and helpers that use `read-only` or `workspace-write`. With no
+sandbox picked, Luna refuses only when it can determine that Codex will use
 a sandbox, including Codex's default when no sandbox is configured.
 Known full access and settings Luna cannot resolve are left to Codex.
 This applies to Quick Chat, worktree chats, resumes, and helper turns.
 [Docker's default seccomp profile](https://docs.docker.com/engine/security/seccomp/#significant-syscalls-blocked-by-the-default-profile)
 
 New chat disables sandbox modes the target has confirmed it cannot run.
-It shows whether **Codex's own** resolves to full access, a sandbox, or an
-unknown mode. Quick Chat opens that dialog if its saved choice needs a
-sandbox the target lacks.
+With none picked, it says whether Codex's own settings come to full access, a
+sandbox, or something Luna cannot tell. Quick Chat opens that dialog if they
+need a sandbox the target lacks.
 
 Choose `danger-full-access` explicitly to run within the environment's
 container limits, or start the work on **This PC** with the sandbox you need.
 For a helper, you can pass `sandbox: "danger-full-access"` at spawn. For a
 refused chat or a recognized namespace failure during startup,
 **Retry with danger-full-access** saves that choice for the chat and keeps
-its conversation. The retry uses on-request approvals when the chat used
-Auto-review or has no saved approval setting. Codex policy can still
-require a sandbox.
+its conversation. The chat's other settings stay as they are: beside the
+button Luna says which approval goes with it, for example "approval_policy
+never, from the account's config.toml". Codex policy can
+still require a sandbox.
 
 Claude Code's optional Bash sandbox needs bubblewrap and socat, which the
 environment image does not bundle. Bubblewrap also needs namespaces that
