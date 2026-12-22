@@ -2216,6 +2216,134 @@ fn pull_is_single_tag_and_image_receipts_are_digest_bound() {
 }
 
 #[test]
+fn a_digest_pull_reaches_the_engine_without_a_tag_and_leaves_no_receipt() {
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let clean = "docker.io%2Flibrary%2Ftest";
+    for (query, repo) in [
+        (format!("fromImage=test&tag={digest}"), clean),
+        (format!("fromImage=docker.io%2Flibrary%2Ftest&tag={digest}"), clean),
+        (format!("fromImage=test:latest&tag={digest}"), clean),
+        (format!("fromImage=test@{digest}"), clean),
+        (format!("fromImage=test@{digest}&tag="), clean),
+        (format!("fromImage=test:dev%40{digest}"), clean),
+        (format!("fromImage=test@{digest}&tag=dev"), clean),
+        (format!("fromImage=test:dev@{digest}&tag={digest}"), clean),
+        (format!("fromImage=test:a@{digest}&tag=b"), clean),
+        (format!("fromImage=localhost:5000/a/b&tag={digest}"), "localhost%3A5000%2Fa%2Fb"),
+        (format!("fromImage=cgr.dev/chainguard/minio:latest@{digest}"), "cgr.dev%2Fchainguard%2Fminio"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let p = proxy(root.path());
+        // One reply: nothing is looked up before the pull or after it.
+        let server = fake(root.path(), vec![(200, json!({"status":format!("Digest: {digest}")}))]);
+        let reply = run(&p, "POST", &format!("/images/create?{query}"), &[]);
+        assert!(reply.starts_with("HTTP/1.1 200") && reply.contains(&digest), "{query}: {reply}");
+        let expected = format!("POST /v1.45/images/create?fromImage={repo}&tag=sha256%3A{} HTTP/1.1\r\n", "b".repeat(64));
+        assert!(server.join().unwrap()[0].starts_with(&expected), "{query}");
+        assert!(!root.path().join("images.json").exists(), "{query}");
+    }
+}
+
+#[test]
+fn malformed_and_conflicting_digest_pulls_never_reach_the_engine() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let (hex, digest) = ("b".repeat(64), format!("sha256:{}", "b".repeat(64)));
+    let bad = [
+        "sha256:".into(),
+        "sha256:bb".into(),
+        format!("{digest}b"),
+        format!("sha256:{}", "g".repeat(64)),
+        format!("sha256:{}", "B".repeat(64)),
+        format!("SHA256:{hex}"),
+        format!("sha512:{hex}{hex}"),
+        format!("{digest}@{digest}"),
+        format!("{digest}%20"),
+        format!("{digest}%26all=1"),
+        format!("latest@{digest}"),
+    ];
+    for value in &bad {
+        for query in [format!("fromImage=test&tag={value}"), format!("fromImage=test@{value}"), format!("fromImage=test@{value}&tag=dev")] {
+            let reply = run(&p, "POST", &format!("/images/create?{query}"), &[]);
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("invalid image digest"), "{query}: {reply}");
+            assert!(reply.contains("64 lowercase hex") && !reply.contains("tags are protected"), "{reply}");
+        }
+    }
+    assert!(run(&p, "POST", "/images/create?fromImage=test@&tag=dev", &[]).contains("invalid image digest"));
+    let other = format!("sha256:{}", "c".repeat(64));
+    let reply = run(&p, "POST", &format!("/images/create?fromImage=test@{digest}&tag={other}"), &[]);
+    assert!(reply.contains("conflicting image digests"), "{reply}");
+    // A digest loosens nothing about the name beside it.
+    for name in ["", "Test", "a//b", "../a", "host:x/a", "sha256", "test:", "test:-x", "test:a:b", &hex] {
+        for query in [format!("fromImage={name}&tag={digest}"), format!("fromImage={name}@{digest}")] {
+            let reply = run(&p, "POST", &format!("/images/create?{query}"), &[]);
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("invalid image name"), "{query}: {reply}");
+        }
+    }
+    // The tag beside a digest replaces the name's and is still checked.
+    for query in [format!("fromImage=test:-a@{digest}&tag=b"), format!("fromImage=test:a@{digest}&tag=-b")] {
+        let reply = run(&p, "POST", &format!("/images/create?{query}"), &[]);
+        assert!(reply.contains("invalid image name"), "{query}: {reply}");
+    }
+    // Docker's domain grammar, and a port of digits only.
+    for name in ["a_b.io/x", "a..b.io/x", "-a.io/x", "a.io:+1/x", "a.io:/x", "[::1]:5000/x", "A.io/x"] {
+        assert!(crate::images::Tag::parse(name).is_err(), "{name}");
+    }
+    for name in ["a-b.io/x", "localhost:5000/x", "127.0.0.1:5000/x_y", "registry.io/a__b/c.d"] {
+        assert!(crate::images::Tag::parse(name).is_ok(), "{name}");
+    }
+}
+
+#[test]
+fn a_digest_pull_still_checks_the_platform() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let version = (200, json!({"Arch":"amd64","Os":"linux"}));
+    let server = fake(root.path(), vec![version.clone(), version, (200, json!({"status":"done"}))]);
+    let pull = |platform: &str| run(&p, "POST", &format!("/images/create?fromImage=test&tag={digest}&platform={platform}"), &[]);
+    assert!(pull("linux/arm64").contains("non-native image platform"));
+    assert!(pull("Linux/AMD64").contains("done"));
+    assert!(server.join().unwrap()[2].contains("&platform=linux%2Famd64 "));
+}
+
+#[test]
+fn a_digest_pull_claims_no_tag_and_a_digest_names_none_to_write_or_remove() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let foreign = (200, json!({"Id":digest,"RepoTags":["test:latest"],"RepoDigests":[format!("test@{digest}")]}));
+    let pulled = (200, json!({"status":format!("Digest: {digest}")}));
+    let server = fake(root.path(), vec![pulled, foreign.clone(), foreign.clone(), foreign.clone(), foreign]);
+    assert!(run(&p, "POST", &format!("/images/create?fromImage=test:latest&tag={digest}"), &[]).contains("Digest: "));
+    // This PC's tag of the same image stays out of reach.
+    assert!(run(&p, "POST", "/build?t=test", b"tar").contains("foreign image name"));
+    assert!(run(&p, "POST", "/images/create?fromImage=test", &[]).contains("foreign image name"));
+    assert!(run(&p, "DELETE", "/images/test:latest", &[]).starts_with("HTTP/1.1 404"));
+    assert!(run(&p, "DELETE", &format!("/images/{digest}"), &[]).starts_with("HTTP/1.1 404"));
+    let requests = server.join().unwrap();
+    assert!(requests[1..].iter().all(|r| r.starts_with("GET ")), "{requests:?}");
+    // From here on nothing asks the engine, which is gone.
+    for name in [format!("test@{digest}"), format!("test:latest@{digest}")] {
+        for (method, path) in [("DELETE", format!("/images/{name}")), ("POST", format!("/images/{name}/tag?repo=mine"))] {
+            assert!(run(&p, method, &path, &[]).starts_with("HTTP/1.1 404"), "{method} {path}");
+        }
+        for (path, body) in [
+            (format!("/build?t={name}"), b"tar".to_vec()),
+            (format!("/images/a/tag?repo={name}"), vec![]),
+            (format!("/images/create?fromSrc=-&repo={name}"), b"tar".to_vec()),
+            ("/images/load".into(), crate::archive::fixture(&[("manifest.json", &format!(r#"[{{"RepoTags":["{name}"]}}]"#))])),
+        ] {
+            let reply = run(&p, "POST", &path, &body);
+            assert!(reply.starts_with("HTTP/1.1 403"), "{path}: {reply}");
+        }
+    }
+    assert!(run(&p, "POST", &format!("/images/a/tag?repo=test&tag={digest}"), &[]).contains("invalid image name"));
+    assert!(run(&p, "POST", &format!("/images/create?fromSrc=-&repo=test&tag={digest}"), b"tar").contains("invalid image name"));
+    assert!(!root.path().join("images.json").exists());
+}
+
+#[test]
 fn build_load_and_import_do_not_ask_and_load_rechecks_the_destination() {
     for (route, payload) in [
         ("/build", b"tar".to_vec()),
@@ -2335,6 +2463,45 @@ fn short_image_id_requires_all_digest_repositories_to_be_owned() {
     assert!(run(&p, "DELETE", path, &[]).contains("unowned image digest"));
     assert!(run(&p, "DELETE", path, &[]).starts_with("HTTP/1.1 200"));
     assert!(server.join().unwrap()[5].starts_with(&format!("DELETE /v1.45/images/{id}?noprune=1 ")));
+}
+
+#[test]
+fn no_removal_while_a_pull_without_receipt_pins_the_image_by_digest() {
+    let root = tempfile::tempdir().unwrap();
+    let p = proxy(root.path());
+    let id = format!("sha256:{}", "a".repeat(64));
+    let manifest = format!("sha256:{}", "b".repeat(64));
+    let derived = format!("test@{id}");
+    // The containerd store lists a pin in RepoTags. The graph store lists
+    // one in RepoDigests under the manifest digest. A RepoDigests entry
+    // derived from a tag and the image ID pins nothing.
+    let images = [
+        json!({"Id":id,"RepoTags":["test:tag",format!("test@{id}")],"RepoDigests":[derived]}),
+        json!({"Id":id,"RepoTags":["test:tag",format!("test:old@{id}")],"RepoDigests":[derived]}),
+        json!({"Id":id,"RepoTags":["test:tag",format!("other@{id}")],"RepoDigests":[derived]}),
+        json!({"Id":id,"RepoTags":["test:tag"],"RepoDigests":[format!("test@{manifest}")]}),
+    ];
+    let mut replies = vec![(404, json!({})), (200, json!({"Id":id}))];
+    for image in &images {
+        replies.extend([(200, image.clone()), (200, image.clone()), (200, image.clone())]);
+    }
+    let clean = json!({"Id":id,"RepoTags":["test:tag"],"RepoDigests":[derived]});
+    replies.extend([(200, clean.clone()), (200, clean), (200, json!([]))]);
+    let server = fake(root.path(), replies);
+    p.images.reserve([crate::images::Tag::parse("test:tag").unwrap()].into()).unwrap().record(&id).unwrap();
+    for image in &images {
+        for path in [format!("/images/{id}"), "/images/aaaaaaaaaaaa".into(), "/images/test:tag".into()] {
+            let reply = run(&p, "DELETE", &path, &[]);
+            assert!(reply.starts_with("HTTP/1.1 403") && reply.contains("pinned by digest"), "{image} {path}: {reply}");
+            assert!(reply.contains("Remove the image from This PC"), "{reply}");
+        }
+    }
+    assert!(run(&p, "DELETE", "/images/test:tag", &[]).starts_with("HTTP/1.1 200"));
+    let requests = server.join().unwrap();
+    assert!(requests[..requests.len() - 1].iter().all(|r| r.starts_with("GET ")));
+    assert!(requests.last().unwrap().starts_with("DELETE /v1.45/images/docker.io/library/test:tag?noprune=1 "));
+    let receipts: Value = serde_json::from_slice(&std::fs::read(root.path().join("images.json")).unwrap()).unwrap();
+    assert_eq!(receipts["tags"], json!({}));
 }
 
 #[test]

@@ -107,6 +107,9 @@ print(server.server_address[1], flush=True)
 server.serve_forever()
 '@
     $arch = Invoke-Engine version --format '{{.Server.Arch}}'
+    # The graph store keeps a digest reference from every registry pull,
+    # which the proxy then refuses to remove with the image.
+    $store = if ((Invoke-Engine info --format '{{json .DriverStatus}}') -match 'io\.containerd\.snapshotter') { 'containerd' } else { 'graph' }
     $reg = Invoke-Engine run -d @labels --network host -e "RUN=$run" -e "ARCH=$arch" --entrypoint python3 $toolchain -c $registry
     # Wait for one valid port and format the integer ourselves. Do not
     # interpolate raw log lines into a Docker image reference.
@@ -132,7 +135,54 @@ echo "Pulling $PULL_IMAGE"
 docker pull "$PULL_IMAGE"
 pulled=$(docker image inspect "$PULL_IMAGE" --format '{{.Id}}')
 short=${pulled#sha256:}
+pin=$(docker image inspect "$PULL_IMAGE" --format '{{index .RepoDigests 0}}')
+repo=${pin%@*}
+digest=${pin#*@}
+refused() {
+    expected=$1
+    shift
+    if timeout 20 "$@" >/tmp/error 2>&1; then exit 1; fi
+    cat /tmp/error
+    grep -F "$expected" /tmp/error
+}
+mkdir pinned && cd pinned
+if test "$STORE" = graph; then
+# The pulled image stays, so the digest cases have no clean start.
+refused 'pinned by digest' docker image rm "$(echo "$short" | cut -c1-12)"
+echo 'Graph store: digest pull cases skipped'
+else
 docker image rm "$(echo "$short" | cut -c1-12)"
+# Compose and create pull a pinned image on a miss.
+cat > compose.yaml <<EOF
+services:
+  pinned:
+    image: $PULL_IMAGE@$digest
+    command: [/none]
+EOF
+docker compose -p "$RUN-pinned" create
+docker compose -p "$RUN-pinned" down
+docker create --pull always --name "$RUN-pinned" "$PULL_IMAGE@$digest" /none
+docker rm "$RUN-pinned"
+# A pull pinned by digest, with and without the tag, writes no tag.
+docker pull "$PULL_IMAGE@$digest"
+docker pull "$repo@$digest"
+if docker image inspect "$PULL_IMAGE" >/dev/null 2>&1; then exit 1; fi
+test "$(docker image inspect "$PULL_IMAGE@$digest" --format '{{.Id}}')" = "$pulled"
+refused 'resource not found' docker image rm "$PULL_IMAGE@$digest"
+refused 'resource not found' docker image tag "$repo@$digest" "$RUN-pinned:latest"
+echo pinned >marker
+printf 'FROM %s\nCOPY marker /marker\n' "$PULL_IMAGE@$digest" >Dockerfile
+docker build -t "$RUN-pinned-kit:latest" .
+DOCKER_BUILDKIT=0 docker build -t "$RUN-pinned-classic:latest" .
+docker image rm "$RUN-pinned-kit:latest" "$RUN-pinned-classic:latest"
+# The environment's own tag cannot take the pin with it. The harness
+# removes both from outside the proxy.
+docker pull "$PULL_IMAGE"
+refused 'pinned by digest' docker image rm "$PULL_IMAGE"
+refused 'pinned by digest' docker image rm "$(echo "$short" | cut -c1-12)"
+docker image inspect "$repo@$digest" >/dev/null
+fi
+cd /tmp
 mkdir context && cd context
 echo hello >marker
 cat > Dockerfile <<EOF
@@ -155,19 +205,12 @@ services:
 EOF
 docker compose build
 compose=$(docker image inspect "$RUN-compose:latest" --format '{{.Id}}')
-refused() {
-    expected=$1
-    shift
-    if timeout 20 "$@" >/tmp/error 2>&1; then exit 1; fi
-    cat /tmp/error
-    grep -F "$expected" /tmp/error
-}
 refused 'image name unavailable' docker build -t "$RUN-foreign:latest" .
 refused 'entitlements refused' docker build --network host -t "$RUN-host:latest" .
 refused 'BuildKit method refused' docker buildx history ls
 docker image rm "$compose"
 '@
-    Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" -e "PULL_IMAGE=$source" -e DOCKER_BUILDKIT=1 --entrypoint /bin/sh $client -c 'exec timeout 120 /bin/sh -c "$1"' test $case
+    Invoke-Engine run --rm @labels --network none @connection -e "RUN=$run" -e "PULL_IMAGE=$source" -e "STORE=$store" -e DOCKER_BUILDKIT=1 --entrypoint /bin/sh $client -c 'exec timeout 240 /bin/sh -c "$1"' test $case
     # Both uploads reject a foreign destination immediately, without a
     # question. Neither may install an unlabelled image as a side effect.
     $uploads = ConvertTo-BashScript @'
@@ -218,6 +261,13 @@ else:
     }
     foreach ($id in @(Invoke-Engine image ls @filter --filter dangling=true -q --no-trunc)) {
         Invoke-Engine image rm --no-prune $id | Out-Host
+    }
+    # A failed run can leave the image of the digest pulls behind.
+    if ($source) {
+        $pinRepo = $source -replace ':latest$', ''
+        foreach ($ref in @(docker image ls --digests --format '{{.Repository}}@{{.Digest}}' $pinRepo)) {
+            if ($ref -like "$pinRepo@sha256:*") { docker image rm --no-prune $ref | Out-Host }
+        }
     }
     if ($pulled) { Invoke-Engine image rm $client | Out-Host }
     if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe }

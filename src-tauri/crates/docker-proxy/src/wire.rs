@@ -532,6 +532,9 @@ pub fn explain(reason: &str) -> String {
         "engine and runtime paths are private" | "drive roots are private" | "bind below writable host directory" => {
             "This mount could expose host data or the Docker engine. Use a folder inside this environment's project instead."
         }
+        crate::images::INVALID_DIGEST => "Write a pinned image as name@sha256: followed by 64 lowercase hex digits.",
+        crate::images::PINNED => "A pull this environment does not own keeps the image by digest. Remove the image from This PC.",
+        crate::images::DIGEST_CONFLICT => "The request pins the image to two different digests. Send only one.",
         "invalid image archive" => "Use an uncompressed Docker archive containing manifest.json and no legacy repositories file.",
         "invalid JSON or unsupported fields" | "noncanonical JSON object" => {
             "Use Docker API v1.45 with supported fields, each spelled exactly once."

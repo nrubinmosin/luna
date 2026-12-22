@@ -428,6 +428,17 @@ Docker and Compose explain refusals in their output. Classic builds, image
 loads and uploaded imports skip approval. Choose free output names. A
 classic build can silently replace a shared base tag another client uses.
 
+An image can be pulled by digest, such as `docker pull
+cgr.dev/chainguard/minio:latest@sha256:<digest>` or a Compose `image:`
+pinned that way. Docker stores it under the digest only and leaves the
+tag in the name alone. You can run it, inspect it and build `FROM` it
+with that same name. It is not the environment's own: `docker image rm`
+or `docker tag` of the pinned name answers "not found". While an image is
+pinned by digest, the environment cannot remove it even under a tag of
+its own. Remove it from This PC. A digest must be `sha256:` followed by
+64 lowercase hex digits. Registry names must be lowercase, IPv6 registry
+addresses are not supported, and tags must start with a letter or digit.
+
 `docker volume rm -f` succeeds if the volume is missing or outside the
 environment. Removing an environment volume that is in use still fails.
 On a Swarm manager, the filtered socket refuses to delete owned volumes
