@@ -450,17 +450,6 @@ impl Vitals {
         &self.power
     }
 
-    /// Surface the fullest warning meter even when another target owns
-    /// the bar. Keep equal account names in their own vitals.
-    pub(crate) fn limit_warning(&self) -> Option<String> {
-        self.accounts
-            .iter()
-            .filter_map(|a| Some((a, a.meter_window()?)))
-            .max_by_key(|(_, window)| usage::percent(window))
-            .filter(|(_, window)| usage::percent(window) >= 90)
-            .map(|(a, window)| format!("{} · {} · {} {}%", provider_key(a.provider), a.name, window.short, usage::percent(window)))
-    }
-
     pub fn accounts(&self) -> &[Usage] {
         &self.accounts
     }

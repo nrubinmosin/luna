@@ -1061,7 +1061,7 @@ black text; a count with nothing in it is a plain sunken reading.
 
 | Surface | From the host | Does |
 | --- | --- | --- |
-| Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target, and each connected sidebar group shows its highest usage reading at or above 90%, even when folded. |
+| Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target. |
 | Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |

@@ -339,16 +339,6 @@ impl gpui::EventEmitter<TargetsChanged> for models::Shell {}
 
 fn watch_target(models: &Models, cx: &mut App) {
     let shell = models.shell.clone();
-    let mut warning = None;
-    cx.observe(&models.status, move |status, cx| {
-        let next = status.read(cx).limit_warning();
-        if warning != next {
-            warning = next;
-            shell.update(cx, |_, cx| cx.emit(TargetsChanged));
-        }
-    })
-    .detach();
-    let shell = models.shell.clone();
     cx.observe(&models.core, move |_, cx| {
         diagnostic_counts(cx);
         shell.update(cx, |_, cx| cx.emit(TargetsChanged));

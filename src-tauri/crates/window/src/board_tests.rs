@@ -1035,27 +1035,6 @@ fn a_coalesced_reconnect_to_the_same_process_refreshes_workspace_snapshots(cx: &
 }
 
 #[gpui::test]
-fn sidebar_usage_warnings_stay_with_the_account_on_their_target(cx: &mut TestAppContext) {
-    use crate::term::paste::Provider;
-    let mut w = chats(cx, 1);
-    let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
-    let path = r"C:\accounts\openai\personal";
-    for (models, used) in [(&w.models, 0.30), (&guest, 0.96)] {
-        models.status.update(w.cx, |v, cx| {
-            let limits = json!({
-                "signedIn": true, "plan": "Pro", "haveUsage": true,
-                "windows": [{"id":"primary","label":"5 hours","used":used,"resetsAt":"2026-11-19T12:40:00Z"}],
-                "fetchedAtMs": 1.0, "stale": false, "rateLimited": null
-            });
-            v.took_limits(Provider::Codex, path, v.usage_gen(path), limits, cx);
-        });
-    }
-    assert!(w.models.status.read_with(w.cx, |v, _| v.limit_warning()).is_none());
-    let warning = guest.status.read_with(w.cx, |v, _| v.limit_warning()).unwrap();
-    assert!(warning.contains("personal") && warning.contains("96%"), "{warning}");
-}
-
-#[gpui::test]
 fn guest_open_waits_for_the_shared_board_and_survives_a_restamped_reader(cx: &mut TestAppContext) {
     use crate::desktop::ToastClick;
     let mut w = open_as(cx, json!({}), up(), json!([]), |host| host.defer(cmd::WINDOW_STATE));
