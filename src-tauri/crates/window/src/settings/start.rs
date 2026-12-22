@@ -24,6 +24,9 @@ pub(crate) fn start_environment(guest: Models, cx: &mut App, wanted: impl FnOnce
         return;
     }
     let Some(native) = crate::target_models(&Target::ThisPc, cx) else { return };
+    if native.core.read(cx).environment_pending(id.as_str(), crate::target_name(&target, cx)).is_some() {
+        return;
+    }
     let refusal = if native.core.read(cx).link().state != LinkState::Up || !native.host.attachment_current() {
         Some("Wait for This PC to reconnect.".to_owned())
     } else {

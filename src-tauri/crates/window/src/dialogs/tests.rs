@@ -309,7 +309,298 @@ fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &
     assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Docker refused removal."));
     d.cx.update(|_, cx| {
         let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
-        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, removal: true }) if reason == "Docker refused removal."));
+        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, lifecycle: Some(true) }) if reason == "Docker refused removal."));
+    });
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = removable_environment(cx);
+    d.host.defer(cmd::ENVIRONMENT_CREATE);
+    d.host.defer(cmd::ENVIRONMENT_START);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+    d.settle();
+    d.click("settings-close");
+    d.cx.update(|_, cx| assert!(!panels::settings_open(cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for action in ["create second", "start work", "start work"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
+        d.settle();
+    }
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"fresh"})]);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+    d.click("settings-close");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("Image download failed.".into())));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Image download failed."));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    d.cx.update(|_, cx| {
+        assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::settings::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
+    });
+}
+
+#[gpui::test]
+fn a_reopened_window_reads_create_and_update_work_from_the_core(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let create = json!({"serial":1,"id":null,"name":"fresh","phase":"pullingImage","result":null});
+    let update = json!({"serial":2,"id":"env","name":"work","phase":"replacing","result":null});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":3,"available":true,"canCreate":true,"environments":[
+                {"id":"env","name":"work","volume":"work-luna","status":"Stopped","fingerprint":"shown"}
+            ]}),
+        );
+        host.answer(cmd::ENVIRONMENT_WORK, json!([create, update]));
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for action in ["create second", "start work"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
+    }
+    d.settle();
+    assert!(d.calls(cmd::ENVIRONMENT_CREATE).is_empty());
+    assert!(d.calls(cmd::ENVIRONMENT_START).is_empty());
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "close", window, cx)));
+    let mut finished = create;
+    finished["result"] = json!({"Ok":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([finished, update]));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Environment created"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = json!({"revision":73,"available":true,"canCreate":true,"environments":[]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.reconnect(73);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_CREATE);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+    d.settle();
+    let mut pull = json!({"serial":19,"id":null,"name":"fresh","phase":"pullingImage","result":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    d.settle();
+    d.click("environment-cancel-create");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CANCEL_CREATE), [json!({"serial":19,"expectedRevision":73})]);
+    d.click("settings-close");
+    let mut canceled = rows;
+    canceled["canceledDownload"] = true.into();
+    pull["result"] = json!({"Err":"The environment image download was canceled."});
+    pull["canceledDownload"] = true.into();
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(canceled)));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
+    d.settle();
+    assert!(d.host.desktop.notices.lock().unwrap().is_empty());
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    assert!(!d.drawn("environment-create-result"));
+    assert!(d.drawn("environment-create"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_late_cancel_hides_the_button_and_a_create_settlement_clears_cancel_errors(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    use std::time::Duration;
+    let rows = json!({"revision":73,"available":true,"canCreate":true,"environments":[]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.reconnect(73);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_CANCEL_CREATE);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    let mut pull = json!({"serial":19,"id":null,"name":"fresh","phase":"pullingImage","result":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(Duration::from_secs(2));
+    d.settle();
+    d.click("environment-cancel-create");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CANCEL_CREATE, Ok(json!({"accepted":false}))));
+    d.settle();
+    assert!(!d.drawn("environment-cancel-create"));
+    assert!(!d.drawn("environment-cancel-error"));
+    assert!(!d.drawn("environment-create"));
+
+    pull["serial"] = 20.into();
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(Duration::from_secs(2));
+    d.settle();
+    d.click("environment-cancel-create");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CANCEL_CREATE, Err("fixture cancel transport failed".into())));
+    d.settle();
+    assert!(d.drawn("environment-cancel-error"));
+    pull["result"] = json!({"Ok":null});
+    d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
+    d.cx.executor().advance_clock(Duration::from_secs(2));
+    d.settle();
+    assert!(!d.drawn("environment-cancel-error"));
+    assert!(d.drawn("environment-create"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_completed_snapshot_and_the_original_create_reply_share_one_notice(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    use std::time::Duration;
+    let rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.reconnect(3);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_CREATE);
+    });
+    for (serial, snapshot_first, reconnect) in [(7, false, false), (8, true, false), (9, true, true)] {
+        let work = json!({"serial":serial,"id":null,"name":"fresh","phase":"starting","result":{"Ok":null}});
+        let mut reply = rows.clone();
+        reply["work"] = work.clone();
+        d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+        d.settle();
+        d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+        d.settle();
+        assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE).len(), serial - 6);
+        d.click("settings-close");
+        if !snapshot_first {
+            assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(reply.clone())));
+            d.settle();
+        }
+        d.host.answer(cmd::ENVIRONMENT_WORK, json!([work]));
+        if reconnect {
+            d.host.reconnect(4);
+            d.cx.update(|_, cx| {
+                d.models.core.update(cx, |core, cx| {
+                    core.take(CoreState { state: LinkState::Up, core: Some(crate::demo::core()), error: None, revision: 2 }, cx);
+                });
+            });
+        }
+        d.cx.executor().advance_clock(Duration::from_secs(2));
+        d.settle();
+        let notices = || d.host.desktop.notices.lock().unwrap().iter().filter(|n| n.body.contains("Environment created")).count();
+        assert_eq!(notices(), serial - 6);
+        if snapshot_first {
+            assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(reply)));
+            d.settle();
+        }
+        assert_eq!(d.calls(cmd::ENVIRONMENT_WORK).iter().filter(|a| a["reportedSerial"] == serial).count(), 1);
+        assert_eq!(d.host.desktop.notices.lock().unwrap().iter().filter(|n| n.body.contains("Environment created")).count(), serial - 6);
+    }
+}
+
+#[gpui::test]
+fn a_completed_first_snapshot_notifies_once_and_ignores_canceled_downloads(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, json!({"revision":3,"available":true,"canCreate":true,"environments":[]}));
+        host.answer(
+            cmd::ENVIRONMENT_WORK,
+            json!([
+                {"serial":1,"id":null,"name":"fresh","phase":"starting","result":{"Ok":null}},
+                {"serial":2,"id":"env","name":"work","phase":"replacing","result":{"Err":"fixture update failed"}},
+                {"serial":4,"id":"reported","name":"reported","phase":"replacing","result":{"Err":"already shown"},"reported":true}
+            ]),
+        );
+    });
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    d.settle();
+    d.host.answer(
+        cmd::ENVIRONMENT_WORK,
+        json!([
+            {"serial":3,"id":null,"name":"canceled","phase":"cancelingPull","result":{"Err":"fixture canceled"},"canceledDownload":true},
+            {"serial":2,"id":"env","name":"work","phase":"replacing","result":{"Err":"fixture update failed"}}
+        ]),
+    );
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    d.settle();
+    let notices = d.host.desktop.notices.lock().unwrap();
+    assert_eq!(notices.iter().filter(|n| n.body == "Environment created").count(), 1);
+    assert_eq!(notices.iter().filter(|n| n.body == "fixture update failed").count(), 1);
+    assert!(!notices.iter().any(|n| n.body == "fixture canceled"));
+    assert!(!notices.iter().any(|n| n.body == "already shown"));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let mut rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[
+        {"id":"env","name":"work","status":"Checking","volume":"work-luna","fingerprint":"shown"}
+    ]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_LIST);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows.clone())));
+    d.settle();
+    assert!(d.calls(cmd::ENVIRONMENT_LIST).iter().any(|args| args["checkStatus"] == true));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(46));
+    d.settle();
+    assert!(!d.drawn("environment-status-retry"));
+    assert!(!d.drawn("environment-alert"));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Err("fixture registry read failed".into())));
+    d.settle();
+    assert!(d.drawn("environment-status-read-error"));
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    d.settle();
+    rows["environments"][0]["status"] = "Stopped".into();
+    // The failed status read can also start an offer check. Answer the
+    // retried status read, which was queued after that offer check.
+    assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkStatus"], true);
+    assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows)));
+    d.settle();
+    assert!(!d.drawn("environment-status-read-error"));
+    d.host.defer(cmd::ENVIRONMENT_START);
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
+    d.settle();
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
+}
+
+#[gpui::test]
+fn settings_submits_work_for_two_registered_environments_at_once(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[
+        {"id":"a","name":"work","volume":"work-luna","status":"Stopped","fingerprint":"work"},
+        {"id":"b","name":"staging","volume":"staging-luna","status":"Stopped","fingerprint":"staging"}
+    ]});
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        host.defer(cmd::ENVIRONMENT_START);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.settle();
+    for action in ["start work", "start staging", "start staging"] {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
+        d.settle();
+    }
+    let calls = d.calls(cmd::ENVIRONMENT_START);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["id"], "a");
+    assert_eq!(calls[1]["id"], "b");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_START, Ok(rows)));
+    d.settle();
+    d.cx.update(|_, cx| {
+        let core = d.models.core.read(cx);
+        assert!(core.environment_pending("b", Some("staging")).is_some());
+        assert!(core.environment_pending("a", Some("work")).is_none());
     });
 }
 

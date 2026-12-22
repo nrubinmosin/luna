@@ -1,8 +1,8 @@
 //! The settings window's view, and what each of its rows asks of the host.
 
 use super::{
-    COPY_ON_SELECT, CliState, CliStatus, CliVersions, EnvironmentGrantsChanged, EnvironmentSettled, EnvironmentWork, Environments,
-    HelperSettings, Page, RolledBack, UpdateProgress,
+    COPY_ON_SELECT, CREATE, CliState, CliStatus, CliVersions, CoordinatorWork, EnvironmentGrantsChanged, EnvironmentSettled,
+    EnvironmentWork, Environments, HelperSettings, Page, RolledBack, UpdateProgress,
 };
 use crate::desktop::{GsyncStatus, Pick, PickKind, cmd as desktop_cmd};
 use crate::dto::LinkState;
@@ -54,19 +54,18 @@ pub struct SettingsPanel {
     gsync: GsyncStatus,
     gsync_busy: bool,
     environment_name: Entity<InputState>,
+    cancel_download: Option<(u64, Option<String>)>,
     environments: Option<Environments>,
     // An event can arrive while a slower Docker status read is in flight.
     delivery: HashMap<String, DeliveryChanged>,
-    changing_environment: bool,
     environment_epoch: u64,
     environment_check: Option<gpui::Task<()>>,
-    environment_status_checks: Vec<gpui::Task<()>>,
+    environment_status_checks: HashMap<Option<String>, gpui::Task<()>>,
     environment_offers_requested: bool,
     /// The guest link revision an offer was last asked for, by environment:
     /// a mismatch that arrives later asks once more, never in a loop.
     offers_asked: HashMap<String, u64>,
     guest_links: HashMap<String, (gpui::EntityId, Subscription)>,
-    image_update: Option<(String, Option<UpdateProgress>)>,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
     pub helpers: Option<HelperSettings>,
@@ -92,6 +91,7 @@ struct Jump {
 
 const JUMP_TIME: Duration = Duration::from_millis(350);
 const COMPACT_BELOW: f32 = 900.;
+const HOST_READ_DESCRIPTION: &str = "Containers started from this environment can mount these folders read-only without asking. Writes need approval each time. Your profile, drive roots, Luna data, and account folders are always refused.";
 
 fn group(p: &Palette, title: &'static str) -> Div {
     div().flex().items_center().gap(u(8.)).px(u(10.)).pt(u(8.)).text_color(p.settings_text()).font_weight(FontWeight::BOLD).child(title)
@@ -108,6 +108,87 @@ fn slot(p: Provider) -> usize {
     }
 }
 
+fn begin_environment(models: &Models, key: &str, work: EnvironmentWork, cx: &mut App) {
+    models.core.update(cx, |core, cx| {
+        core.environment_work.insert(key.to_owned(), work);
+        cx.notify();
+    });
+}
+
+fn finish_environment(
+    models: &Models,
+    scope: &Attachment,
+    id: String,
+    name: String,
+    command: &str,
+    mut reply: Result<Environments, String>,
+    cx: &mut App,
+) {
+    let current = scope.ensure_current().is_ok();
+    let recorded = reply.as_mut().ok().and_then(|rows| rows.work.take());
+    if let Some(recorded) = &recorded
+        && !recorded.canceled_download
+        && let Some(Err(why)) = &recorded.result
+    {
+        reply = Err(why.clone());
+    }
+    let (outcome, rows) = match reply {
+        Ok(rows) if command == cmd::ENVIRONMENT_CREATE && rows.canceled_download => (EnvironmentWork::Canceled, None),
+        Ok(mut rows) => {
+            let message = rows.cleanup_notice.take().unwrap_or_else(|| {
+                match command {
+                    cmd::ENVIRONMENT_CREATE => "Environment created",
+                    cmd::ENVIRONMENT_ATTACH => "Connection requested",
+                    cmd::ENVIRONMENT_START => "Environment started",
+                    cmd::ENVIRONMENT_STOP => "Environment stopped",
+                    cmd::ENVIRONMENT_REMOVE => "Environment removed",
+                    cmd::ENVIRONMENT_FORGET => "Environment forgotten",
+                    cmd::ENVIRONMENT_HOST_READ => "Folder access changed",
+                    cmd::ENVIRONMENT_REVOKE_NETWORK => "Network access revoked",
+                    _ => "Environment maintenance finished",
+                }
+                .into()
+            });
+            let message = if id == CREATE { format!("{name} · {message}") } else { message };
+            (EnvironmentWork::Done(message), rows.registry_error.is_none().then_some(rows))
+        }
+        Err(reason) => {
+            let lifecycle = match command {
+                cmd::ENVIRONMENT_REMOVE => Some(true),
+                cmd::ENVIRONMENT_STOP => Some(false),
+                _ => None,
+            };
+            (EnvironmentWork::Failed { reason, lifecycle }, None)
+        }
+    };
+    if recorded.is_none()
+        && current
+        && !matches!(outcome, EnvironmentWork::Canceled)
+        && (!crate::panels::settings_open(cx)
+            || matches!(outcome, EnvironmentWork::Failed { .. })
+            || matches!(command, cmd::ENVIRONMENT_REMOVE | cmd::ENVIRONMENT_FORGET))
+    {
+        let body = match &outcome {
+            EnvironmentWork::Done(message) => message,
+            EnvironmentWork::Failed { reason, .. } => reason,
+            EnvironmentWork::Pending(_) | EnvironmentWork::Creating(_) | EnvironmentWork::Canceled => unreachable!(),
+        };
+        models.workspace.update(cx, |w, cx| w.on_notice(name, body.clone(), None, cx));
+    }
+    models.core.update(cx, |core, cx| {
+        if current {
+            if let Some(recorded) = &recorded {
+                super::work::report_environment_work(core, &models.workspace.downgrade(), scope, recorded, cx);
+            }
+            core.environment_work.insert(id.clone(), outcome);
+        } else {
+            core.environment_work.remove(&id);
+        }
+        cx.emit(EnvironmentSettled { id, rows: rows.filter(|_| current) });
+        cx.notify();
+    });
+}
+
 impl SettingsPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
         let editor =
@@ -121,6 +202,9 @@ impl SettingsPanel {
             cx.observe(&models.shell, |_, _, cx| cx.notify()),
             cx.observe(&models.core, |_, _, cx| cx.notify()),
             cx.subscribe(&models.core, |v, _, settled: &EnvironmentSettled, cx| {
+                if settled.id == CREATE {
+                    v.cancel_download = None;
+                }
                 v.delivery.remove(&settled.id);
                 if let Some(rows) = &settled.rows
                     && let Some(local) = v.environments.as_mut().filter(|local| local.revision == rows.revision)
@@ -132,20 +216,17 @@ impl SettingsPanel {
                         local.environments.retain(|r| r.id != settled.id);
                     }
                 }
-                if !v.changing_environment {
-                    v.refresh_environments(cx);
-                }
+                v.refresh_environments(cx);
             }),
             cx.subscribe(&models.core, |v, _, change: &DeliveryChanged, cx| {
                 v.delivery.insert(change.id.clone(), change.clone());
                 cx.notify();
             }),
             cx.subscribe(&models.core, |v, _, _: &EnvironmentGrantsChanged, cx| {
-                if !v.changing_environment {
-                    v.refresh_environments(cx);
-                }
+                v.refresh_environments(cx);
             }),
             cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| {
+                v.cancel_download = None;
                 v.delivery.clear();
                 if v.version.is_none() || v.models.workspace.read(cx).settled_prefs().is_none() {
                     v.load_host(cx);
@@ -183,16 +264,15 @@ impl SettingsPanel {
             gsync: GsyncStatus::NoNvidia,
             gsync_busy: false,
             environment_name,
+            cancel_download: None,
             environments: None,
             delivery: Default::default(),
-            changing_environment: false,
             environment_epoch: 0,
             environment_check: None,
-            environment_status_checks: Vec::new(),
+            environment_status_checks: HashMap::new(),
             environment_offers_requested: false,
             offers_asked: HashMap::new(),
             guest_links: HashMap::new(),
-            image_update: None,
             version: None,
             helpers: None,
             trusted: None,
@@ -312,7 +392,7 @@ impl SettingsPanel {
             loop {
                 let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await;
                 let next = this.update(cx, |v, cx| {
-                    if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                    if scope.ensure_current().is_err() || epoch != v.environment_epoch {
                         return false;
                     }
                     match result {
@@ -324,9 +404,7 @@ impl SettingsPanel {
                                     if let Some(old) =
                                         local.environments.iter().find(|old| old.id == row.id && old.fingerprint == row.fingerprint)
                                     {
-                                        let failure = row.lifecycle_failure.take();
-                                        *row = old.clone();
-                                        row.lifecycle_failure = failure;
+                                        row.keep_check_from(old);
                                     }
                                 }
                             }
@@ -364,80 +442,96 @@ impl SettingsPanel {
     }
 
     fn check_environment_status(&mut self, id: Option<String>, scope: Attachment, epoch: u64, cx: &mut Context<Self>) {
-        self.environment_status_checks.push(cx.spawn(async move |this, cx| {
-            let mut delay = Duration::from_secs(3);
-            loop {
-                let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true,"id":id})).await;
-                let retry = this.update(cx, |v, cx| {
-                    if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
-                        return false;
-                    }
-                    let Some(local) = v.environments.as_mut() else { return false };
-                    let (status, problem) = match result {
-                        Ok(rows) if rows.registry_error.is_none() && rows.revision == local.revision => (Some(rows), None),
-                        Ok(rows) => (None, rows.registry_error),
-                        Err(why) => (None, Some(why)),
-                    };
-                    if let Some(rows) = &status {
-                        local.available |= rows.available;
-                        local.can_create |= rows.can_create;
-                    }
-                    let retry = if let Some(id) = &id {
-                        let Some(index) = local.environments.iter().position(|row| &row.id == id) else { return false };
-                        if let Some(rows) = status {
-                            let mut persisted = false;
-                            let mut stopped = false;
-                            if let Some(mut checked) = rows.environments.into_iter().find(|row| &row.id == id) {
-                                persisted = checked.lifecycle_failure.is_some();
-                                stopped = checked.status == "Stopped";
-                                let row = &mut local.environments[index];
-                                if checked.fingerprint == row.fingerprint {
-                                    checked.offered_digest = row.offered_digest.take();
-                                    checked.refresh_error = row.refresh_error.take();
+        self.environment_status_checks.insert(
+            id.clone(),
+            cx.spawn(async move |this, cx| {
+                let mut delay = Duration::from_secs(3);
+                loop {
+                    let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkStatus":true,"id":id})).await;
+                    let retry = this.update(cx, |v, cx| {
+                        if scope.ensure_current().is_err() || epoch != v.environment_epoch {
+                            return false;
+                        }
+                        let Some(local) = v.environments.as_mut() else { return false };
+                        let (status, mut problem) = match result {
+                            Ok(rows) if rows.registry_error.is_none() && rows.revision == local.revision => (Some(rows), None),
+                            Ok(rows) if rows.registry_error.is_none() => return true,
+                            Ok(rows) => (None, rows.registry_error),
+                            Err(why) => (None, Some(why)),
+                        };
+                        if let Some(rows) = &status {
+                            local.available = rows.available;
+                            local.can_create = rows.can_create;
+                        }
+                        let engine_problem = status.as_ref().and_then(|rows| rows.status_error.clone());
+                        let retry = if let Some(id) = &id {
+                            let Some(index) = local.environments.iter().position(|row| &row.id == id) else { return false };
+                            if let Some(rows) = status {
+                                let mut persisted = false;
+                                let mut stopped = false;
+                                if let Some(mut checked) = rows.environments.into_iter().find(|row| &row.id == id) {
+                                    persisted = checked.lifecycle_failure.is_some();
+                                    stopped = checked.status == "Stopped";
+                                    let row = &mut local.environments[index];
+                                    if checked.fingerprint == row.fingerprint {
+                                        checked.offered_digest = row.offered_digest.take();
+                                        checked.refresh_error = row.refresh_error.take();
+                                    }
+                                    // The latest catalog owns grants. A joined status read
+                                    // may have started before a grant changed.
+                                    checked.host_read.clone_from(&row.host_read);
+                                    checked.network_joins.clone_from(&row.network_joins);
+                                    *row = checked;
+                                } else {
+                                    local.environments.remove(index);
                                 }
-                                *row = checked;
-                            } else {
-                                local.environments.remove(index);
-                            }
-                            let gone = local.environments.get(index).is_none_or(|row| &row.id != id);
-                            v.models.core.update(cx, |core, _| {
-                                if matches!(core.environment_work.get(id), Some(EnvironmentWork::Failed { removal, .. })
+                                let gone = local.environments.get(index).is_none_or(|row| &row.id != id);
+                                v.models.core.update(cx, |core, _| {
+                                if matches!(core.environment_work.get(id), Some(EnvironmentWork::Failed { lifecycle: Some(removal), .. })
                                     if persisted || gone || (stopped && !removal))
                                 {
                                     core.environment_work.remove(id);
                                 }
                             });
+                            } else {
+                                let row = &mut local.environments[index];
+                                row.status_read_error = problem.take();
+                                row.status_retry = true;
+                            }
+                            local.environments.get(index).is_some_and(|row| &row.id == id && row.retry_status())
                         } else {
-                            let row = &mut local.environments[index];
-                            row.status = problem.map_or_else(|| "Status unavailable".into(), |why| format!("Status unavailable. {why}"));
-                            row.status_retry = true;
+                            local.available = status.is_some_and(|rows| rows.available);
+                            local.can_create = local.available;
+                            !local.available
+                        };
+                        local.status_error = if id.is_none() {
+                            problem.or(engine_problem)
+                        } else {
+                            local
+                                .environments
+                                .iter()
+                                .any(|row| !row.checking() && row.retry_status())
+                                .then(|| "Waiting for Docker status. Luna will retry.".into())
+                        };
+                        if local.available && !local.environments.is_empty() && !v.environment_offers_requested {
+                            v.environment_offers_requested = true;
+                            v.refresh_environment_offers(scope.clone(), epoch, cx);
                         }
-                        local.environments.get(index).is_some_and(|row| &row.id == id && row.retry_status())
-                    } else {
-                        local.available = status.is_some_and(|rows| rows.available);
-                        local.can_create = local.available;
-                        !local.available
-                    };
-                    local.status_error = (retry || local.environments.iter().any(|row| row.status != "Checking" && row.retry_status()))
-                        .then(|| "Waiting for Docker status. Luna will retry.".into());
-                    if local.available && !local.environments.is_empty() && !v.environment_offers_requested {
-                        v.environment_offers_requested = true;
-                        v.refresh_environment_offers(scope.clone(), epoch, cx);
+                        v.refresh_guest_trust(cx);
+                        cx.notify();
+                        retry
+                    });
+                    if !matches!(retry, Ok(true)) {
+                        return;
                     }
-                    v.refresh_guest_trust(cx);
-                    cx.notify();
-                    retry
-                });
-                if !matches!(retry, Ok(true)) {
-                    return;
+                    cx.background_executor().timer(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(30));
+                    if !matches!(this.update(cx, |v, _| epoch == v.environment_epoch), Ok(true)) {
+                        return;
+                    }
                 }
-                cx.background_executor().timer(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(30));
-                if !matches!(this.update(cx, |v, _| epoch == v.environment_epoch && !v.changing_environment), Ok(true)) {
-                    return;
-                }
-            }
-        }));
+            }),
+        );
     }
 
     fn refresh_environment_offers(&mut self, scope: Attachment, epoch: u64, cx: &mut Context<Self>) {
@@ -449,7 +543,7 @@ impl SettingsPanel {
         cx.spawn(async move |this, cx| {
             let result = ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({"checkUpdates":true})).await;
             let _ = this.update(cx, |v, cx| {
-                if scope.ensure_current().is_err() || epoch != v.environment_epoch || v.changing_environment {
+                if scope.ensure_current().is_err() || epoch != v.environment_epoch {
                     return;
                 }
                 if let Some(rows) = v.environments.as_mut() {
@@ -469,7 +563,7 @@ impl SettingsPanel {
     /// when the offers are asked. One that turns into a mismatch later, or
     /// was one before the offers came back, asks again, once per link state.
     fn ask_missing_offers(&mut self, cx: &mut Context<Self>) {
-        if self.changing_environment || !self.environment_offers_requested {
+        if !self.environment_offers_requested {
             return;
         }
         let missing = self.mismatches(cx).into_iter().any(|(id, revision)| {
@@ -509,7 +603,17 @@ impl SettingsPanel {
             .collect();
         self.guest_links.retain(|id, (entity, _)| guests.get(id).is_some_and(|core| core.entity_id() == *entity));
         for (id, core) in guests {
-            self.guest_links.entry(id).or_insert_with(|| (core.entity_id(), cx.observe(&core, |v, _, cx| v.ask_missing_offers(cx))));
+            self.guest_links.entry(id.clone()).or_insert_with(|| {
+                (
+                    core.entity_id(),
+                    cx.observe(&core, move |v, _, cx| {
+                        let scope = Attachment::capture(&v.models.host);
+                        v.check_environment_status(Some(id.clone()), scope, v.environment_epoch, cx);
+                        v.ask_missing_offers(cx);
+                        cx.notify();
+                    }),
+                )
+            });
         }
     }
 
@@ -526,7 +630,7 @@ impl SettingsPanel {
     /// Do not bind initial reads to the missing connection before hello.
     /// Re-read on each new epoch; writes and confirmations keep their own scope.
     fn load_core(&mut self, cx: &mut Context<Self>) {
-        if self.models.host.offers_environments() && !self.changing_environment {
+        if self.models.host.offers_environments() {
             self.environments = None;
             self.refresh_environments(cx);
         }
@@ -546,52 +650,49 @@ impl SettingsPanel {
     }
 
     fn change_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        if self.changing_environment {
+        let key = args["id"].as_str().unwrap_or(CREATE).to_owned();
+        if self.environment_pending(&key, cx).is_some() {
             return;
         }
-        self.environment_epoch += 1;
-        self.changing_environment = true;
-        self.ask_environment(command, args, cx);
-    }
-
-    fn ask_environment(&mut self, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        self.error = None;
-        let answer = ask::<Environments>(&self.models.host, command, args);
-        let scope = Attachment::for_target(&self.models.host);
-        cx.spawn(async move |this, cx| {
-            let reply = answer.await;
-            let refreshed = if command == cmd::ENVIRONMENT_CREATE && reply.is_err() {
-                ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok()
-            } else {
-                None
-            };
-            let _ = this.update(cx, |v, cx| {
-                v.changing_environment = false;
-                v.refresh_environments(cx);
-                match reply {
-                    Ok(rows) => v.environments = Some(rows),
-                    Err(why) => {
-                        if let Some(rows) = refreshed {
-                            v.environments = Some(rows);
-                        }
-                        v.error = Some((Page::General, why));
-                    }
-                }
-                cx.notify();
-            });
+        let name = args["name"].as_str().map_or_else(|| self.environment_title(&key), str::to_owned);
+        let scope = Attachment::capture(&self.models.host);
+        let work = match command {
+            cmd::ENVIRONMENT_CREATE => EnvironmentWork::Creating(name.clone()),
+            cmd::ENVIRONMENT_ATTACH => EnvironmentWork::Pending("Attaching…"),
+            cmd::ENVIRONMENT_HOST_READ => EnvironmentWork::Pending("Changing folder access…"),
+            cmd::ENVIRONMENT_REVOKE_NETWORK => EnvironmentWork::Pending("Revoking network access…"),
+            _ => unreachable!("environment change command"),
+        };
+        let native = self.models.clone();
+        begin_environment(&native, &key, work, cx);
+        cx.spawn(async move |_, cx| {
+            let reply = ask::<Environments>(&scope, command, args).await;
+            cx.update(|cx| finish_environment(&native, &scope, key, name, command, reply, cx));
         })
         .detach();
-        cx.notify();
+    }
+
+    fn environment_title(&self, id: &str) -> String {
+        self.environments
+            .as_ref()
+            .and_then(|rows| rows.environments.iter().find(|row| row.id == id))
+            .map_or_else(|| id.to_owned(), |row| row.name.clone())
     }
 
     fn create_environment(&mut self, cx: &mut Context<Self>) {
         let name = self.environment_name.read(cx).value().trim().to_owned();
-        if !name.is_empty() && self.environments.as_ref().is_some_and(|rows| rows.can_create) {
+        if !name.is_empty()
+            && self.models.core.read(cx).coordinator_work.is_some()
+            && self.environments.as_ref().is_some_and(|rows| rows.can_create)
+        {
             self.change_environment(cmd::ENVIRONMENT_CREATE, json!({"name":name}), cx);
         }
     }
 
     fn pick_host_read(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.environment_pending(&id, cx).is_some() {
+            return;
+        }
         let scope = Attachment::capture(&self.models.host);
         let pick =
             Pick { kind: PickKind::Folder, title: Some("Grant read access to a Windows folder".into()), start: None, filters: Vec::new() };
@@ -627,9 +728,9 @@ impl SettingsPanel {
         let mut rows = div().flex().flex_col().child(ui::setting_row(
             &format!("environment-host-read-{index}"),
             p,
-            tips,
+            false,
             "Host-read folders",
-            if folders.is_empty() { "No folders granted" } else { "Read-only access without approval" },
+            HOST_READ_DESCRIPTION,
             ui::button(
                 &format!("environment-host-read-add-{index}"),
                 p,
@@ -637,7 +738,10 @@ impl SettingsPanel {
                 enabled,
                 self.act(cx, move |v, window, cx| v.pick_host_read(add_id.clone(), window, cx)),
             ),
-        ));
+        )
+        .tip(tips, p, vec![
+            "The folders are not mounted into the environment. Paste or drop files into a chat to copy them in. If Docker Desktop limits file sharing, allow the folders there too.".into(),
+        ]));
         for (i, folder) in folders.iter().enumerate() {
             let id = row.id.clone();
             let path = folder.clone();
@@ -713,8 +817,8 @@ impl SettingsPanel {
         })))
     }
 
-    fn update_environment(&mut self, id: &str, revision: u64, command: &'static str, args: Value, cx: &mut Context<Self>) {
-        if self.changing_environment || self.environment_pending(id, cx).is_some() {
+    fn update_environment(&mut self, id: &str, command: &'static str, args: Value, cx: &mut Context<Self>) {
+        if self.environment_pending(id, cx).is_some() {
             return;
         }
         let shutdown = match command {
@@ -729,7 +833,7 @@ impl SettingsPanel {
             cmd::ENVIRONMENT_RECOVER => Some("Recovering…"),
             _ => None,
         };
-        let scope = Attachment::for_target(&self.models.host);
+        let scope = Attachment::capture(&self.models.host);
         let workspace = EnvironmentId::try_from(id.to_owned()).ok().and_then(|id| crate::target_models(&Target::Docker(id), cx));
         let workspace_frozen = workspace.as_ref().is_some_and(|guest| guest.workspace.read(cx).frozen());
         if let Some(guest) = &workspace
@@ -738,18 +842,14 @@ impl SettingsPanel {
         {
             return;
         }
-        let name = self
-            .environments
-            .as_ref()
-            .and_then(|rows| rows.environments.iter().find(|row| row.id == id))
-            .map_or_else(|| id.to_owned(), |row| row.name.clone());
+        let name = self.environment_title(id);
         let native = self.models.clone();
-        native.core.update(cx, |core, cx| {
-            if let Some(label) = shutdown {
-                core.environment_work.insert(id.to_owned(), EnvironmentWork::Pending(label));
-            }
-            cx.notify();
+        let label = shutdown.or(replacing).unwrap_or(match command {
+            cmd::ENVIRONMENT_START => "Starting the guest…",
+            cmd::ENVIRONMENT_FORGET => "Forgetting the environment…",
+            _ => "Working…",
         });
+        begin_environment(&native, id, EnvironmentWork::Pending(label), cx);
         let (ready, saved) = futures::channel::oneshot::channel();
         let workspace = workspace.filter(|_| !workspace_frozen);
         if workspace_frozen {
@@ -773,15 +873,8 @@ impl SettingsPanel {
         } else {
             let _ = ready.send(Ok(()));
         }
-        self.error = None;
-        if shutdown.is_none() {
-            self.environment_epoch += 1;
-            self.changing_environment = true;
-            self.image_update = Some((id.into(), None));
-            self.poll_environment_progress(id.to_owned(), revision, cx);
-        }
         let id = id.to_owned();
-        cx.spawn(async move |this, cx| {
+        cx.spawn(async move |_, cx| {
             let saved = saved.await.unwrap_or_else(|_| Err("The environment workspace closed.".into()));
             let reply = match saved {
                 Ok(()) => ask::<Environments>(&scope, command, args).await,
@@ -836,90 +929,42 @@ impl SettingsPanel {
             if reply.is_ok() && matches!(command, cmd::ENVIRONMENT_START | cmd::ENVIRONMENT_STOP | cmd::ENVIRONMENT_REMOVE) {
                 log::warn!("drive: {command} succeeded");
             }
-            if let Some(label) = shutdown {
-                let failure = reply.as_ref().err().cloned();
-                let mut rows = reply.ok().filter(|rows| rows.registry_error.is_none());
-                if let Some(why) = &failure {
-                    let title = format!("{name}: {}", if label == "Stopping..." { "Stop failed" } else { "Removal failed" });
-                    native.workspace.update(cx, |w, cx| w.on_notice(title, why.clone(), None, cx));
-                } else if let Some(notice) = rows.as_mut().and_then(|rows| rows.cleanup_notice.take()) {
-                    native.workspace.update(cx, |w, cx| w.on_notice(name, notice, None, cx));
-                }
-                native.core.update(cx, |core, cx| {
-                    core.environment_work.remove(&id);
-                    if let Some(why) = failure {
-                        core.environment_work
-                            .insert(id.clone(), EnvironmentWork::Failed { reason: why, removal: command == cmd::ENVIRONMENT_REMOVE });
-                    }
-                    cx.emit(EnvironmentSettled { id, rows });
-                    cx.notify();
-                });
-                return;
-            }
-            let fallback = if reply.is_err() { ask::<Environments>(&scope, cmd::ENVIRONMENT_LIST, json!({})).await.ok() } else { None };
+            cx.update(|cx| finish_environment(&native, &scope, id, name, command, reply, cx));
+        })
+        .detach();
+    }
+
+    fn coordinator_work<'a>(&self, key: &str, cx: &'a App) -> Option<&'a CoordinatorWork> {
+        self.models.core.read(cx).coordinator_work.as_ref()?.iter().find(|entry| entry.key() == key)
+    }
+
+    fn environment_pending(&self, id: &str, cx: &App) -> Option<&'static str> {
+        let name =
+            self.environments.as_ref().and_then(|rows| rows.environments.iter().find(|row| row.id == id)).map(|row| row.name.as_str());
+        self.models.core.read(cx).environment_pending(id, name)
+    }
+
+    fn cancel_create(&mut self, serial: u64, cx: &mut Context<Self>) {
+        let scope = Attachment::capture(&self.models.host);
+        let Some(revision) = scope.binding().revision else { return };
+        self.cancel_download = Some((serial, None));
+        let answer = ask::<Value>(&scope, cmd::ENVIRONMENT_CANCEL_CREATE, json!({"serial":serial,"expectedRevision":revision}));
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
             let _ = this.update(cx, |v, cx| {
-                v.changing_environment = false;
-                v.image_update = None;
-                v.refresh_environments(cx);
-                match reply {
-                    Ok(mut rows) => {
-                        // This warning belongs to the completed Forget.
-                        // A fresh listing no longer contains its row.
-                        if let Some(notice) = rows.cleanup_notice.take() {
-                            v.error = Some((Page::General, notice));
-                        }
-                        v.environments = Some(rows);
-                    }
-                    Err(error) => {
-                        if let Some(rows) = fallback {
-                            v.environments = Some(rows);
-                        }
-                        v.error = Some((Page::General, error));
-                    }
+                if scope.ensure_current().is_ok() && v.cancel_download.as_ref().is_some_and(|(asked, _)| *asked == serial) {
+                    // A finished pull answers normally, just like an accepted cancel.
+                    v.cancel_download = Some((serial, result.err()));
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
         cx.notify();
     }
 
-    fn environment_pending(&self, id: &str, cx: &App) -> Option<&'static str> {
-        match self.models.core.read(cx).environment_work.get(id) {
-            Some(EnvironmentWork::Pending(label)) => Some(*label),
-            _ => None,
-        }
-    }
-
-    fn poll_environment_progress(&self, id: String, revision: u64, cx: &Context<Self>) {
-        let epoch = self.environment_epoch;
-        let progress = Attachment::for_target(&self.models.host);
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(350)).await;
-                let active = this
-                    .update(cx, |v, _| v.environment_epoch == epoch && v.image_update.as_ref().is_some_and(|(active, _)| active == &id));
-                if !matches!(active, Ok(true)) {
-                    break;
-                }
-                let args = json!({"id":id,"expectedRevision":revision});
-                let Ok(phase) = ask::<Option<UpdateProgress>>(&progress, cmd::ENVIRONMENT_UPDATE_PROGRESS, args).await else { break };
-                let _ = this.update(cx, |v, cx| {
-                    if v.environment_epoch != epoch {
-                        return;
-                    }
-                    if let (Some((_, shown)), Some(phase)) = (v.image_update.as_mut().filter(|(active, _)| active == &id), phase) {
-                        *shown = Some(phase);
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
     fn lifecycle(&mut self, row: &super::Environment, revision: u64, command: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_environment || self.environments.is_none() || self.environment_pending(&row.id, cx).is_some() {
+        if self.environments.is_none() || self.environment_pending(&row.id, cx).is_some() {
             return;
         }
         let Some(args) = row.lifecycle(revision, command) else { return };
@@ -949,13 +994,13 @@ impl SettingsPanel {
                     if discard {
                         args["discardLibrary"] = true.into();
                     }
-                    let _ = this.update(cx, |v, cx| v.update_environment(&id, revision, command, args, cx));
+                    let _ = this.update(cx, |v, cx| v.update_environment(&id, command, args, cx));
                 },
                 window,
                 cx,
             );
         } else {
-            self.update_environment(&row.id, revision, command, args, cx);
+            self.update_environment(&row.id, command, args, cx);
         }
     }
 
@@ -972,7 +1017,7 @@ impl SettingsPanel {
     fn offer_maintenance(&mut self, row: &super::Environment, revision: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some((command, args)) = row.intent(revision) else { return };
         if command == cmd::ENVIRONMENT_RECOVER {
-            self.update_environment(&row.id, revision, command, args, cx);
+            self.update_environment(&row.id, command, args, cx);
             return;
         }
         use crate::dialogs::environment_remove::{self, Action};
@@ -984,7 +1029,7 @@ impl SettingsPanel {
             row.volume.clone(),
             Action::Update { refresh },
             move |_, cx| {
-                let _ = this.update(cx, |v, cx| v.update_environment(&id, revision, command, args, cx));
+                let _ = this.update(cx, |v, cx| v.update_environment(&id, command, args, cx));
             },
             window,
             cx,
@@ -1093,9 +1138,6 @@ impl SettingsPanel {
     }
 
     pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.changing_environment {
-            return false;
-        }
         if self.ask.take().is_some() {
             cx.notify();
             return false;
@@ -1744,6 +1786,24 @@ impl SettingsPanel {
                         .selector(|| "environment-update-error".into()),
                 );
             }
+            if rows.update_busy {
+                group_rows = group_rows.child(ui::setting_row(
+                    "environment-update-busy",
+                    p,
+                    tips,
+                    "Image updates",
+                    "Image selection is busy. Check again after the other environment operation finishes.",
+                    ui::button(
+                        "environment-update-retry",
+                        p,
+                        "Check again",
+                        true,
+                        self.act(cx, |v, _, cx| {
+                            v.refresh_environment_offers(Attachment::capture(&v.models.host), v.environment_epoch, cx);
+                        }),
+                    ),
+                ));
+            }
             if let Some(error) = &rows.status_error {
                 group_rows = group_rows.child(ui::setting_row(
                     "environment-status-retry-row",
@@ -1760,11 +1820,9 @@ impl SettingsPanel {
                 let id = row.id.clone();
                 let update_row = row.clone();
                 let revision = rows.revision;
-                let pending = self.environment_pending(&id, cx);
+                let pending = self.models.core.read(cx).environment_pending(&id, Some(&row.name));
                 let disabled = pending.or_else(|| {
-                    if self.changing_environment {
-                        Some("Wait for the Settings operation to finish.")
-                    } else if row.status == "Checking" {
+                    if row.checking() {
                         Some("Luna is checking this environment.")
                     } else if row.retry_status() {
                         Some("The status check failed. Luna will retry.")
@@ -1777,10 +1835,7 @@ impl SettingsPanel {
                 let offered = row.offered_digest.as_ref();
                 let recovering = row.recovery.is_some();
                 let refresh = offered.is_some() && offered == row.digest.as_ref();
-                let progress = self.image_update.as_ref().filter(|(id, _)| *id == row.id);
-                let detail = if let Some((_, phase)) = progress {
-                    phase.map_or("Working…", UpdateProgress::label)
-                } else if row.other_engine() {
+                let detail = if row.other_engine() {
                     "The recorded engine ID differs from the current one."
                 } else if row.removing {
                     "Removal incomplete"
@@ -1798,10 +1853,9 @@ impl SettingsPanel {
                     ""
                 };
                 let legacy = matches!(row.provisioning, Some(super::Provisioning::LegacyLayout));
-                let replacing = progress.and_then(|_| guest.as_ref()?.core.read(cx).expected_shutdown);
-                let attachment = if let Some(label) = replacing {
-                    label
-                } else if row.status == "Stopped" || legacy {
+                let attaching =
+                    row.status != "Stopped" && guest.as_ref().is_some_and(|g| g.core.read(cx).link().state == LinkState::Starting);
+                let attachment = if row.status == "Stopped" || legacy {
                     ""
                 } else {
                     guest.as_ref().map_or("Not attached", |g| match g.core.read(cx).link().state {
@@ -1814,16 +1868,30 @@ impl SettingsPanel {
                 let volume = if legacy { row.volume.as_str() } else { "" };
                 let detail = if let Some(label) = pending {
                     label.to_owned()
+                } else if let Some(label) = row.check_label() {
+                    label.into()
+                } else if attaching && row.status_detail.is_none() {
+                    "Connecting…".into()
                 } else {
-                    [row.status.as_str(), volume, attachment, detail, summary.as_deref().unwrap_or_default()]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
+                    [
+                        row.status.as_str(),
+                        row.status_detail.as_deref().unwrap_or_default(),
+                        volume,
+                        attachment,
+                        detail,
+                        summary.as_deref().unwrap_or_default(),
+                    ]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
                 };
                 let tooltip = |reason: Option<&str>| reason.map(|why| vec![SharedString::from(why.to_owned())]).unwrap_or_default();
                 let lifecycle = |command, label: &'static str| {
                     let captured = row.clone();
+                    let disabled = disabled.filter(|_| {
+                        !(command == cmd::ENVIRONMENT_FORGET && row.status == "Engine unavailable" && row.can_forget() && pending.is_none())
+                    });
                     let reason = disabled.or_else(|| {
                         row.lifecycle(revision, command).is_none().then_some(match command {
                             cmd::ENVIRONMENT_START => "The environment must be verified and stopped.",
@@ -1940,19 +2008,28 @@ impl SettingsPanel {
                     group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
                 group_rows = group_rows.children(self.host_read_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 group_rows = group_rows.children(self.network_join_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
+                if pending.is_none()
+                    && let Some(error) = &row.status_read_error
+                {
+                    group_rows = group_rows.child(
+                        ui::alert(p, Tone::Trouble, format!("{} · Could not read status. {error}", row.name))
+                            .selector(|| "environment-status-read-error".into()),
+                    );
+                }
                 // A replacement breaks the link and its control on purpose.
-                if pending.is_some() || progress.is_some() {
+                if pending.is_some() || row.checking() {
                     continue;
                 }
                 let alert =
                     |error: String| ui::alert(p, Tone::Trouble, format!("{} · {error}", row.name)).selector(|| "environment-alert".into());
-                let core = self.models.core.read(cx);
-                let failure = match core.environment_work.get(&row.id) {
-                    Some(EnvironmentWork::Failed { reason, .. }) => Some(reason),
-                    _ => row.lifecycle_failure.as_ref(),
-                };
-                if let Some(error) = failure {
+                if let Some((message, tone)) = self.environment_outcome(&row.id, cx) {
+                    group_rows =
+                        group_rows.child(ui::alert(p, tone, format!("{} · {message}", row.name)).selector(|| "environment-alert".into()));
+                } else if !attaching && let Some(error) = &row.lifecycle_failure {
                     group_rows = group_rows.child(alert(error.clone()));
+                }
+                if attaching {
+                    continue;
                 }
                 if let Some(error) = &row.refresh_error {
                     group_rows = group_rows.child(alert(format!("Refresh check failed: {error}")));
@@ -1969,8 +2046,10 @@ impl SettingsPanel {
                 }
             }
         }
-        let create_reason = if self.changing_environment {
-            Some("Wait for the Settings operation to finish.")
+        let create = self.coordinator_work(CREATE, cx);
+        let pending = self.environment_pending(CREATE, cx);
+        let create_reason = if self.models.core.read(cx).coordinator_work.is_none() {
+            Some("Checking environment work…")
         } else if !ready.is_some_and(|rows| rows.can_create) {
             Some("Docker Desktop must be available and the registry readable.")
         } else if self.environment_name.read(cx).value().trim().is_empty() {
@@ -1978,28 +2057,85 @@ impl SettingsPanel {
         } else {
             None
         };
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap(u(6.))
-            .child(
-                ui::field(p, Input::new(&self.environment_name).appearance(false).disabled(self.changing_environment))
-                    .w(u(if width < 720. { 124. } else { 190. }))
-                    .relative()
-                    .selector(|| "environment-name".into()),
-            )
-            .child(
-                ui::primary("environment-create", p, "Create", create_reason.is_none(), self.act(cx, |v, _, cx| v.create_environment(cx)))
-                    .tip(tips && create_reason.is_some(), p, create_reason.map(|why| vec![why.into()]).unwrap_or_default()),
-            );
-        group_rows.child(ui::setting_row(
+        let mut controls = div().flex().items_center().gap(u(6.));
+        let cancel_error = create.and_then(|entry| {
+            let (serial, error) = self.cancel_download.as_ref()?;
+            (*serial == entry.serial && entry.result.is_none()).then_some(error.as_deref()).flatten()
+        });
+        if let Some(entry) = create.filter(|entry| {
+            entry.result.is_none()
+                && entry.phase == UpdateProgress::PullingImage
+                && self.cancel_download.as_ref().is_none_or(|(serial, error)| *serial != entry.serial || error.is_some())
+        }) {
+            let serial = entry.serial;
+            controls = controls.child(ui::button(
+                "environment-cancel-create",
+                p,
+                "Cancel download",
+                true,
+                self.act(cx, move |v, _, cx| v.cancel_create(serial, cx)),
+            ));
+        } else if pending.is_none() {
+            controls = controls
+                .child(
+                    ui::field(p, Input::new(&self.environment_name).appearance(false))
+                        .w(u(if width < 720. { 124. } else { 190. }))
+                        .relative()
+                        .selector(|| "environment-name".into()),
+                )
+                .child(
+                    ui::primary(
+                        "environment-create",
+                        p,
+                        "Create",
+                        create_reason.is_none(),
+                        self.act(cx, |v, _, cx| v.create_environment(cx)),
+                    )
+                    .tip(
+                        tips && create_reason.is_some(),
+                        p,
+                        create_reason.map(|why| vec![why.into()]).unwrap_or_default(),
+                    ),
+                );
+        }
+        let title = create.filter(|entry| entry.result.is_none()).map_or_else(|| "New environment".into(), |entry| entry.name.clone());
+        group_rows = group_rows.child(ui::setting_row(
             "environment-create-row",
             p,
             tips,
-            "New environment",
-            if self.changing_environment { "Working..." } else { "Create a Docker environment with its own accounts and projects." },
+            title,
+            pending.unwrap_or("The first image download is large and may take several minutes."),
             controls,
-        ))
+        ));
+        if let Some(error) = cancel_error {
+            group_rows = group_rows.child(ui::alert(p, Tone::Trouble, error.to_owned()).selector(|| "environment-cancel-error".into()));
+        }
+        if pending.is_none()
+            && let Some((message, tone)) = self.environment_outcome(CREATE, cx)
+        {
+            group_rows = group_rows.child(ui::alert(p, tone, message).selector(|| "environment-create-result".into()));
+        }
+        group_rows
+    }
+
+    fn environment_outcome(&self, key: &str, cx: &App) -> Option<(String, Tone)> {
+        match self.models.core.read(cx).environment_work.get(key) {
+            Some(EnvironmentWork::Canceled) => None,
+            Some(EnvironmentWork::Failed { reason, .. }) => Some((reason.clone(), Tone::Trouble)),
+            Some(EnvironmentWork::Done(message)) => Some((message.clone(), Tone::Done)),
+            _ => {
+                let entry = self.coordinator_work(key, cx)?;
+                if entry.canceled_download {
+                    return None;
+                }
+                Some(match entry.result.as_ref()? {
+                    Ok(()) if key == CREATE => (format!("{} · {}", entry.name, entry.finished_label()), Tone::Done),
+                    Ok(()) => (entry.finished_label().into(), Tone::Done),
+                    Err(why) if key == CREATE => (format!("{} · {why}", entry.name), Tone::Trouble),
+                    Err(why) => (why.clone(), Tone::Trouble),
+                })
+            }
+        }
     }
 
     fn chats(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
@@ -2141,9 +2277,13 @@ impl SettingsPanel {
             Target::ThisPc => (String::new(), self.trusted.as_ref(), Some(Attachment::capture(&self.models.host))),
             Target::Docker(id) => (format!("-{}", id.as_str()), guest.and_then(|g| g.roots.as_ref()), guest.map(|g| g.scope.clone())),
         };
-        let reason = unavailable
-            .as_ref()
-            .map(|why| format!("Unavailable: {why}"))
+        let progress = row.and_then(|row| self.environment_pending(&row.id, cx).or_else(|| row.check_label())).or_else(|| {
+            let guest = crate::target_models(&target, cx)?;
+            (row.is_some() && guest.core.read(cx).link().state == LinkState::Starting).then_some("Connecting…")
+        });
+        let reason = progress
+            .map(str::to_owned)
+            .or_else(|| unavailable.as_ref().map(|why| format!("Unavailable: {why}")))
             .or_else(|| guest.and_then(|g| g.error.clone()))
             .or_else(|| {
                 self.trust_writes

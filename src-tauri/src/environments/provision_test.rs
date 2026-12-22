@@ -152,14 +152,14 @@ fn run(args: Vec<String>) -> Result<serde_json::Value, String> {
                 _ => return Err("expected create-signed <name> <version> <port> or create-signed <name> offered".into()),
             };
             let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
-            let record = Driver::new()?.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
+            let record = Driver::new()?.create(EnvironmentName::try_from(name.clone())?, &image, &core, None)?;
             serde_json::to_value(record).map_err(|e| e.to_string())
         }
         [op, name, image] if op == "create" => {
             let d = Driver::new()?;
             let image = ImageDescriptor::local_test_image(image)?;
             let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
-            let record = d.create(EnvironmentName::try_from(name.clone())?, &image, &core)?;
+            let record = d.create(EnvironmentName::try_from(name.clone())?, &image, &core, None)?;
             let found = d.list()?.into_iter().filter(|e| e.name == record.name).collect::<Vec<_>>();
             if found.as_slice() != std::slice::from_ref(&record) {
                 return Err("the registry did not keep one matching Docker environment".into());

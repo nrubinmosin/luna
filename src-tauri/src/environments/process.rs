@@ -1,6 +1,7 @@
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -59,8 +60,9 @@ pub(super) struct Docker {
 #[cfg(test)]
 type Script = dyn Fn(&[&str]) -> Result<Vec<u8>, String> + Send + Sync;
 
-pub(super) enum Input {
+pub(super) enum Input<'a> {
     None,
+    Pull(Option<&'a AtomicBool>),
     Library(Vec<u8>),
     Copy(Vec<u8>),
     Hello(Vec<u8>),
@@ -157,14 +159,14 @@ impl Docker {
         self.script.is_some()
     }
 
-    pub fn run(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
+    pub fn run(&self, args: &[&str], input: Input<'_>, within: Duration) -> Result<Vec<u8>, String> {
         self.run_admitted(args, input, within, || Ok(()))
     }
 
     pub fn run_admitted<G>(
         &self,
         args: &[&str],
-        input: Input,
+        input: Input<'_>,
         within: Duration,
         admit: impl FnOnce() -> Result<G, String>,
     ) -> Result<Vec<u8>, String> {
@@ -347,25 +349,39 @@ fn first_response(mut pipe: impl Read, consumed: mpsc::Sender<()>) -> io::Result
 /// Drain both pipes concurrently. A short write, oversized output or
 /// deadline aborts and reaps this CLI child, never a guest/core PID.
 #[cfg(any(test, all(luna_test, windows)))]
-pub(super) fn capture(cmd: &mut Command, input: Input, within: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+pub(super) fn capture(cmd: &mut Command, input: Input<'_>, within: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     capture_admitted(cmd, input, within, || Ok(()))
 }
 
 fn capture_admitted<G>(
     cmd: &mut Command,
-    input: Input,
+    input: Input<'_>,
     within: Duration,
     admit: impl FnOnce() -> Result<G, String>,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     let start = Instant::now();
+    let cancellation = match input {
+        Input::Pull(token) => token,
+        _ => None,
+    };
+    let check_canceled = || {
+        if cancellation.is_some_and(|token| token.load(Ordering::Acquire)) {
+            Err("Docker command canceled")
+        } else {
+            Ok(())
+        }
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
     }
-    cmd.stdin(if matches!(input, Input::None) { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if matches!(input, Input::None | Input::Pull(_)) { Stdio::null() } else { Stdio::piped() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // Hold admission through spawn, never while waiting on Docker.
     let admission = admit()?;
+    check_canceled()?;
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     #[cfg(windows)]
     let job = {
@@ -415,8 +431,16 @@ fn capture_admitted<G>(
         let mut pipes = [Vec::new(), Vec::new()];
         let mut write_error = None;
         for _ in 0..left {
-            let remaining = within.saturating_sub(start.elapsed());
-            let (idx, data) = rx.recv_timeout(remaining).map_err(|_| "Docker command did not finish in time".to_string())?;
+            let (idx, data) = loop {
+                check_canceled()?;
+                let remaining = within.saturating_sub(start.elapsed());
+                let wait = if cancellation.is_some() { remaining.min(Duration::from_millis(100)) } else { remaining };
+                match rx.recv_timeout(wait) {
+                    Ok(data) => break data,
+                    Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => {}
+                    Err(_) => return Err("Docker command did not finish in time".to_string()),
+                }
+            };
             if idx == 2 {
                 write_error = data.err();
             } else {
@@ -424,6 +448,7 @@ fn capture_admitted<G>(
             }
         }
         let status = loop {
+            check_canceled()?;
             if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                 break status;
             }
@@ -508,6 +533,27 @@ mod tests {
             }
             _ => panic!("unknown subprocess case"),
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancel_create_reaps_the_pull_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pull-pid");
+        let token = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(5);
+                while std::fs::read_to_string(&pid_file).ok().and_then(|pid| pid.parse::<u32>().ok()).is_none() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                token.store(true, Ordering::Release);
+            });
+            let error = capture(&mut fixture_child("sleep", &pid_file), Input::Pull(Some(&token)), Duration::from_secs(10)).unwrap_err();
+            assert!(error.contains("canceled"), "{error}");
+        });
+        let pid = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+        assert!(!crate::procs::alive(pid));
     }
 
     #[cfg(windows)]

@@ -431,6 +431,14 @@ pub(super) fn hushed(id: &EnvironmentId) -> bool {
     }
 }
 
+pub(super) fn settling_for(id: &EnvironmentId) -> Option<Duration> {
+    let hushed = HUSHED.lock().unwrap_or_else(|e| e.into_inner());
+    match hushed.get(id) {
+        Some(Hush::Until(end)) => end.checked_duration_since(Instant::now()),
+        _ => None,
+    }
+}
+
 /// An operation the guest comes back from by itself (Update, Refresh,
 /// Recover, Start) begins. Its control error is not shown until `returned`
 /// and the settling time pass.

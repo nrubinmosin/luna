@@ -34,6 +34,7 @@ fn settings_row(e: Entry, image_usable: bool) -> Row {
         fingerprint,
         removing: e.removal.is_some(),
         status: "Checking",
+        probe_error: None,
         removable: false,
         forget_resources: None,
     }
@@ -92,11 +93,12 @@ impl Driver {
             .filter(|e| if checking { only == Some(&e.record.id) } else { only.is_none_or(|id| id == &e.record.id) })
             .map(|e| {
                 let image_usable = cfg!(luna_test) || resume.as_ref().is_some_and(|images| images.recorded(&e.record).is_ok());
-                let (status, removable, forgettable) = lifecycle::status(&engine, &e, checking);
+                let ((status, removable, forgettable), probe_error) = lifecycle::status_with_probe_error(&engine, &e, checking);
                 let pinned = pinned.contains(&e.record.id);
                 let status = if pinned { "Archived source in use" } else { status };
                 Row {
                     status,
+                    probe_error,
                     removable: removable && !pinned,
                     forget_resources: (forgettable && !pinned).then(|| lifecycle::resource_names(&e)),
                     ..settings_row(e, image_usable)
@@ -170,7 +172,7 @@ impl Driver {
             return Err("There is no newer environment image or Linux executable to install.".into());
         }
         progress(Progress::Downloading);
-        let image_id = engine.select_image(image)?;
+        let image_id = engine.select_image(image, None)?;
         if old.layout3() {
             engine.layout_image(&image_id, image.image_version)?;
         }

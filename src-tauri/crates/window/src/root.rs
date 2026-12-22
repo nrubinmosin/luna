@@ -270,6 +270,11 @@ impl Render for LunaWindow {
         }
         self.reported_notices = reported;
         let unavailable = crate::focused_models(cx).is_none();
+        let checking_target = unavailable
+            && self.primary.host.offers_environments()
+            && self.primary.workspace.read(cx).state.focus_target().is_some_and(|target| {
+                matches!(target, Target::Docker(id) if cx.try_global::<crate::Registry>().is_none_or(|registry| registry.0.contains(&id)))
+            });
         // GPUI paints a div's border after its children. Finish the frame
         // together with the main content, then paint overlays above both.
         let body = div()
@@ -291,9 +296,13 @@ impl Render for LunaWindow {
                         .selector(|| "target-unavailable".into())
                         .px(u(6.))
                         .py(u(3.))
-                        .bg(crate::kit::bar(p.attention))
+                        .bg(crate::kit::bar(if checking_target { p.info } else { p.attention }))
                         .text_color(p.on_status)
-                        .child("Focused environment unavailable. Select a connected pane to use New chat or Accounts."),
+                        .child(if checking_target {
+                            "Checking the focused environment…"
+                        } else {
+                            "Focused environment unavailable. Select a connected pane to use New chat or Accounts."
+                        }),
                 )
             })
             .children(notices)

@@ -8,7 +8,7 @@ use super::{
     },
     image,
     store::{Store, Target, BUSY},
-    update as maintenance, EnvironmentId, EnvironmentName, ImageDescriptor,
+    update as maintenance, work, EnvironmentId, EnvironmentName, ImageDescriptor,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -86,9 +86,12 @@ pub(crate) enum Operation {
     SettingsDelivery {
         id: EnvironmentId,
     },
-    Progress {
-        id: EnvironmentId,
-        revision: u64,
+    Work,
+    ReportWork {
+        serial: u64,
+    },
+    CancelCreate {
+        serial: u64,
     },
 }
 
@@ -103,7 +106,6 @@ struct State {
     generation: u64,
     reservation: Option<Reservation>,
     busy: bool,
-    progress: Option<(u64, maintenance::Progress)>,
 }
 
 static TARGETS: LazyLock<Mutex<HashMap<EnvironmentId, State>>> = LazyLock::new(Default::default);
@@ -430,11 +432,12 @@ impl Connection {
                 super::monitor::wind_down(&id)?;
                 Ok(Value::Null)
             }
-            Operation::Progress { id, revision } => {
-                let targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-                let progress = targets.get(&id).and_then(|s| s.progress).filter(|(rev, _)| *rev == revision);
-                Ok(json!(progress.map(|(_, p)| p)))
+            Operation::Work => Ok(work::snapshot()),
+            Operation::ReportWork { serial } => {
+                work::report(serial);
+                Ok(Value::Null)
             }
+            Operation::CancelCreate { serial } => Ok(json!({"accepted": work::cancel_create(serial)})),
             Operation::Attach { id } => {
                 let _work = admit(&WORK, false)?.target(&id);
                 #[cfg(not(luna_test))]
@@ -458,43 +461,50 @@ impl Connection {
             }
             Operation::Create { name } => {
                 let _work = admit(&WORK, false)?.named(name.as_str());
-                let result = create(name);
+                let result = work::Operation::run(None, name.clone(), maintenance::Progress::CheckingImage, |work| create(name, work));
                 super::monitor::refresh();
-                result?;
-                Ok(Value::Null)
+                result
             }
             Operation::Lifecycle { action, request } => {
-                let notice =
-                    maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, Kind::of(action), |target, progress| {
-                        // A queued request cannot begin after its window has
-                        // disconnected. Once begun, List sees the busy target.
-                        if self.closed.load(Ordering::Acquire) {
-                            return Err(CHANGED.into());
-                        }
-                        let result = lifecycle::run(target, action, &request, progress);
-                        if result.is_ok() && matches!(action, Action::Start | Action::Stop) {
-                            super::monitor::expect_running(&request.id, action == Action::Start);
-                        }
-                        result
-                    })?;
+                let notice = maintain(&crate::paths::data_dir(), &request.id, Kind::of(action), |target| {
+                    // A queued request cannot begin after its window has
+                    // disconnected. Once begun, List sees the busy target.
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(CHANGED.into());
+                    }
+                    let result = lifecycle::run(target, action, &request, &|_| {});
+                    if result.is_ok() && matches!(action, Action::Start | Action::Stop) {
+                        super::monitor::expect_running(&request.id, action == Action::Start);
+                    }
+                    result
+                })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
+                    work::forget(&request.id);
+                    STARTUP.lock().unwrap_or_else(|e| e.into_inner()).restarting.remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
             }
             Operation::Update { request } => {
                 let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.gone() };
-                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
-                    Driver::new()?.update(target, &request, progress)
+                let phase = if request.offered_digest == request.expected_digest {
+                    maintenance::Progress::Refreshing
+                } else {
+                    maintenance::Progress::Updating
+                };
+                work::Operation::run(Some(request.id.clone()), registered(&request.id)?.name, phase, |work| {
+                    maintain(&crate::paths::data_dir(), &request.id, kind, |target| {
+                        Driver::new()?.update(target, &request, |phase| work.phase(phase))
+                    })
                 })
-                .map(|_| Value::Null)
             }
             Operation::Recover { request } => {
                 let kind = Kind::Replacement { wait: BUSY_WAIT, abandoned: &|| self.gone() };
-                maintain(&crate::paths::data_dir(), &request.id, request.expected_revision, kind, |target, progress| {
-                    Driver::new()?.recover_update(target, &request, progress)
+                work::Operation::run(Some(request.id.clone()), registered(&request.id)?.name, maintenance::Progress::Restoring, |work| {
+                    maintain(&crate::paths::data_dir(), &request.id, kind, |target| {
+                        Driver::new()?.recover_update(target, &request, |phase| work.phase(phase))
+                    })
                 })
-                .map(|_| Value::Null)
             }
         }
     }
@@ -571,13 +581,7 @@ fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Resul
     }
 }
 
-fn maintain<T>(
-    root: &std::path::Path,
-    id: &EnvironmentId,
-    revision: u64,
-    kind: Kind,
-    run: impl FnOnce(Target, &dyn Fn(maintenance::Progress)) -> Result<T, String>,
-) -> Result<T, String> {
+fn maintain<T>(root: &std::path::Path, id: &EnvironmentId, kind: Kind, run: impl FnOnce(Target) -> Result<T, String>) -> Result<T, String> {
     let _work = admit(&WORK, false)?.target(id);
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
@@ -603,7 +607,6 @@ fn maintain<T>(
             super::monitor::invalidate(self.id);
             if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(self.id) {
                 state.busy = false;
-                state.progress = None;
             }
             // A failure also ends the quiet an earlier operation left.
             if self.returning || !self.succeeded.get() {
@@ -616,11 +619,7 @@ fn maintain<T>(
         super::monitor::returning(id);
     }
     super::monitor::begin_maintenance(id);
-    let result = run(target, &|phase| {
-        if let Some(state) = TARGETS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(id) {
-            state.progress = Some((revision, phase));
-        }
-    });
+    let result = run(target);
     clear.succeeded.set(result.is_ok());
     result
 }
@@ -738,6 +737,117 @@ fn overlapping_status_calls_share_the_in_flight_answer() {
     });
 }
 
+const DOCKER_STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Default)]
+struct StartupGrace {
+    engine_unavailable: Option<std::time::Instant>,
+    restarting: HashMap<EnvironmentId, GuestStartup>,
+}
+
+static STARTUP: LazyLock<Mutex<StartupGrace>> = LazyLock::new(Default::default);
+
+struct GuestStartup {
+    first_restart: std::time::Instant,
+    running_since: Option<std::time::Instant>,
+}
+
+impl StartupGrace {
+    fn engine_status(&mut self, now: std::time::Instant, probe_error: Option<&str>, row_error: Option<&str>) -> Option<String> {
+        let Some(error) = probe_error.or(row_error) else {
+            self.engine_unavailable = None;
+            return None;
+        };
+        Some(if now.duration_since(*self.engine_unavailable.get_or_insert(now)) < DOCKER_STARTUP_GRACE {
+            "Waiting for Docker Desktop…".into()
+        } else {
+            format!("Docker Desktop is unavailable. Start it and retry. {error}")
+        })
+    }
+
+    fn show_row(&mut self, now: std::time::Instant, id: &EnvironmentId, row: &mut Value, engine_problem: Option<&str>) {
+        match row["status"].as_str() {
+            Some("Engine unavailable") => match engine_problem {
+                Some("Waiting for Docker Desktop…") => row["status"] = "Waiting for Docker Desktop".into(),
+                Some(problem) => row["statusDetail"] = problem.into(),
+                None if row["statusDetail"].is_null() => row["statusDetail"] = "Check Docker Desktop and retry.".into(),
+                None => {}
+            },
+            Some("Restarting") => {
+                let guest = self.restarting.entry(id.clone()).or_insert(GuestStartup { first_restart: now, running_since: None });
+                guest.running_since = None;
+                if now.duration_since(guest.first_restart) < DOCKER_STARTUP_GRACE {
+                    row["status"] = "Guest starting".into();
+                } else {
+                    row["statusDetail"] = "The container keeps restarting. Check Docker Desktop and retry.".into();
+                }
+            }
+            Some("Running") => {
+                // A crash loop can briefly be running between restarts.
+                if self
+                    .restarting
+                    .get_mut(id)
+                    .is_some_and(|guest| now.duration_since(*guest.running_since.get_or_insert(now)) >= DOCKER_STARTUP_GRACE)
+                {
+                    self.restarting.remove(id);
+                }
+            }
+            Some("Checking" | "Inspection in progress") | None => {}
+            _ => {
+                self.restarting.remove(id);
+            }
+        }
+    }
+}
+
+#[test]
+fn docker_startup_grace_ends_with_the_probe_error_or_restart_guidance() {
+    let mut grace = StartupGrace::default();
+    let id = EnvironmentId::try_from("5".repeat(32)).unwrap();
+    let now = std::time::Instant::now();
+    let end = now + DOCKER_STARTUP_GRACE;
+    let engine_error = "fixture Docker CLI is unavailable";
+    let pending = grace.engine_status(now, Some(engine_error), None);
+    let mut engine = json!({"status":"Engine unavailable"});
+    grace.show_row(now, &id, &mut engine, pending.as_deref());
+    assert_eq!(engine["status"], "Waiting for Docker Desktop");
+    // The global probe can succeed just before the row loses the engine.
+    let failed = grace.engine_status(end, None, Some("fixture row probe failed"));
+    let mut engine = json!({"status":"Engine unavailable"});
+    grace.show_row(end, &id, &mut engine, failed.as_deref());
+    assert_eq!(engine["status"], "Engine unavailable");
+    assert!(engine["statusDetail"].as_str().unwrap().contains("fixture row probe failed"));
+    assert_eq!(grace.engine_status(end, None, None), None);
+    assert_eq!(grace.engine_status(end, None, Some(engine_error)), pending);
+    grace.show_row(end, &id, &mut engine, pending.as_deref());
+    assert_eq!(engine["status"], "Waiting for Docker Desktop");
+
+    let mut guest = json!({"status":"Restarting"});
+    grace.show_row(now, &id, &mut guest, None);
+    assert_eq!(guest["status"], "Guest starting");
+    for when in [end, end + DOCKER_STARTUP_GRACE] {
+        grace.show_row(when, &id, &mut json!({"status":"Running"}), None);
+        let mut guest = json!({"status":"Restarting"});
+        grace.show_row(when, &id, &mut guest, None);
+        assert_eq!(guest["status"], "Restarting");
+        assert!(guest["statusDetail"].as_str().unwrap().contains("keeps restarting"));
+    }
+    let mut stopped = json!({"status":"Stopped"});
+    grace.show_row(end, &id, &mut stopped, None);
+    assert_eq!(stopped["status"], "Stopped");
+    assert!(!grace.restarting.contains_key(&id));
+}
+
+#[test]
+fn an_image_floor_conflict_is_a_busy_offer_instead_of_a_failed_check() {
+    let busy = list_with_offer(None, true, Ok(Vec::new()), Err(BUSY));
+    assert_eq!(busy["updateBusy"], true);
+    assert!(busy["updateError"].is_null());
+    let failed = list_with_offer(None, true, Ok(Vec::new()), Err("fixture channel failure"));
+    assert_eq!(failed["updateBusy"], false);
+    assert_eq!(failed["updateError"], "fixture channel failure");
+}
+
 fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Option<&EnvironmentId>) -> Result<Value, String> {
     // A snapshot, an engine check and the image channel have separate
     // deadlines. The window publishes each local result before asking for the offer.
@@ -746,12 +856,11 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Op
     let sampled = only.filter(|_| checking).map(|id| (id, admission(id)));
     let root = crate::paths::data_dir();
     let before = sampled.and_then(|_| Store::lifecycle_failures(&root).ok());
-    let probe = checking.then(Driver::probe).and_then(Result::ok);
-    let available = probe.is_some() || (!checking && cfg!(luna_test));
+    let probe = checking.then(Driver::probe);
     // Sample before the registry. A removal may finish between reading
     // the row and replying to the reconnected window.
-    let pending = pending_maintenance();
-    let mut rows = Driver::update_rows(probe.as_ref(), checking, only);
+    let mut pending = pending_maintenance();
+    let mut rows = Driver::update_rows(probe.as_ref().and_then(|result| result.as_ref().ok()), checking, only);
     let offer = (updates && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.supported && row.provisioning.is_none())))
         .then(image::update_offer);
     if offer.is_some() && rows.as_ref().is_ok_and(|rows| rows.iter().any(|row| row.provisioning.is_some())) {
@@ -775,10 +884,29 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Op
             }
         }
     }
+    let row_error = rows.as_ref().ok().and_then(|rows| rows.iter().find_map(|row| row.probe_error.clone()));
+    let available = (probe.as_ref().is_some_and(Result::is_ok) && row_error.is_none()) || (!checking && cfg!(luna_test));
     let mut result = list_with_offer(refresh, available, rows, offer.as_ref().map(Result::as_ref).transpose().map_err(String::as_str));
+    let now = std::time::Instant::now();
+    let mut startup = STARTUP.lock().unwrap_or_else(|e| e.into_inner());
+    let engine_problem =
+        probe.as_ref().and_then(|result| startup.engine_status(now, result.as_ref().err().map(String::as_str), row_error.as_deref()));
     if let Some(rows) = result["environments"].as_array_mut() {
         let grants = Store::grants(&root)?;
         for row in rows {
+            let id: EnvironmentId = serde_json::from_value(row["id"].clone()).expect("registry row ID");
+            let name: EnvironmentName = serde_json::from_value(row["name"].clone()).expect("registry row name");
+            if pending.contains(&id) || work::active(&id, &name) {
+                if !pending.contains(&id) {
+                    pending.push(id.clone());
+                }
+                quiet_row(row);
+            } else if let Some(grace) = super::monitor::settling_for(&id) {
+                row["settlingMs"] = json!(grace.as_millis());
+            }
+            if checking {
+                startup.show_row(now, &id, row, engine_problem.as_deref());
+            }
             let grant = row["id"].as_str().and_then(|id| grants.get(id));
             #[cfg(windows)]
             {
@@ -793,9 +921,12 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Op
             row["networkJoins"] = json!(networks);
         }
     }
+    drop(startup);
+    result["statusError"] = json!(engine_problem);
     if let (Ok(failures), Some(rows)) = (Store::lifecycle_failures(&root), result["environments"].as_array_mut()) {
         for row in rows {
-            if let Some(failure) = row["id"].as_str().and_then(|id| failures.get(id)) {
+            let failure = row["id"].as_str().and_then(|id| failures.get(id)).filter(|_| row["status"] != "Inspection in progress");
+            if let Some(failure) = failure {
                 row["lifecycleFailure"] = json!(match (&failure.stop, &failure.remove) {
                     (Some(stop), Some(remove)) => Some(format!("Stop failed. {stop}\nRemoval failed. {remove}")),
                     (stop, remove) => stop.clone().or_else(|| remove.clone()),
@@ -805,6 +936,17 @@ fn list(checking: bool, updates: bool, refresh: Option<&EnvironmentId>, only: Op
     }
     result["pendingMaintenance"] = json!(pending);
     Ok(result)
+}
+
+fn quiet_row(row: &mut Value) {
+    row["status"] = "Inspection in progress".into();
+    row["statusRetry"] = true.into();
+    row["removable"] = false.into();
+    row["removing"] = false.into();
+    row["recreate"] = false.into();
+    for field in ["recovery", "provisioning", "controlError", "settingsDelivery", "forgetResources", "offeredDigest"] {
+        row[field] = Value::Null;
+    }
 }
 
 fn list_with_offer(
@@ -817,7 +959,8 @@ fn list_with_offer(
     json!({
         "available": available, "canCreate": available && rows.is_ok(),
         "registryError": rows.as_ref().err(),
-        "updateError": offer.err(),
+        "updateBusy": matches!(offer, Err(BUSY)),
+        "updateError": offer.err().filter(|error| *error != BUSY),
         "environments": rows.unwrap_or_default().iter().map(|row| {
             let rec = &row.record;
             // Old receipts cannot start even to produce a UI mismatch.
@@ -828,13 +971,19 @@ fn list_with_offer(
             json!({
                 "id":rec.id,"name":rec.name.as_str(),"generation":targets.get(&rec.id).map_or(0, |state| state.generation),"containerId":rec.container_id,"digest":rec.image_digest,"offeredDigest":offered,
                 "settingsDelivery":delivery,
-                "controlError":control_error,"status":row.status,"fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
+                "controlError":control_error,"status":row.status,"statusDetail":row.probe_error.as_ref().map(|why| format!("Check Docker Desktop and retry. {why}")),
+                "fingerprint":row.fingerprint,"volume":rec.volume,"removing":row.removing,"removable":row.removable,
                 "statusRetry":lifecycle::retry_status(row.status, row.forget_resources.is_some()),
                 "forgetResources":row.forget_resources,
                 "recovery":row.recovery,"recreate":!row.supported,"provisioning":row.provisioning,
             })
         }).collect::<Vec<_>>(),
     })
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_environment_rows() -> Value {
+    list_with_offer(None, true, Ok(Vec::new()), Ok(None))
 }
 
 fn offered_update<'a>(row: &maintenance::Row, offer: Option<&'a ImageDescriptor>, refresh: bool) -> Option<&'a str> {
@@ -878,6 +1027,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
             fingerprint: String::new(),
             removing: false,
             status: "Checking",
+            probe_error: None,
             removable: false,
             forget_resources: None,
         }];
@@ -895,6 +1045,7 @@ fn settings_distinguishes_an_unsupported_installation_from_an_unsupported_offer(
         fingerprint: String::new(),
         removing: false,
         status: "Checking",
+        probe_error: None,
         removable: false,
         forget_resources: None,
     }];
@@ -972,16 +1123,45 @@ pub(super) fn select(_name: &EnvironmentName) -> Result<ImageDescriptor, String>
     }
 }
 
-fn create(name: EnvironmentName) -> Result<super::EnvironmentRecord, String> {
+fn create(name: EnvironmentName, work: &work::Operation) -> Result<super::EnvironmentRecord, String> {
     create_with(name, select, |name, image| {
         let core = artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?;
-        Driver::new()?.create(name, image, &core)
+        Driver::new()?.create(name, image, &core, Some(work))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_keeps_its_progress_and_result_for_the_next_window() {
+        let id = EnvironmentId::try_from("e".repeat(32)).unwrap();
+        let name = EnvironmentName::try_from("replace-test".to_owned()).unwrap();
+        let original = Connection::default();
+        let successor = Connection::default();
+        let result = work::Operation::run(Some(id.clone()), name, maintenance::Progress::Updating, |operation| {
+            original.disconnect();
+            operation.phase(maintenance::Progress::Replacing);
+            let snapshot = successor.run(Operation::Work)?;
+            let progress = snapshot.as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap();
+            assert_eq!(progress["phase"], "replacing");
+            assert!(progress["result"].is_null());
+            Err::<(), _>("replacement refused".into())
+        });
+        let result = result.unwrap();
+        assert_eq!(result["work"]["result"]["Err"], "replacement refused");
+        let snapshot = successor.run(Operation::Work).unwrap();
+        let outcome = snapshot.as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap();
+        assert_eq!(outcome["result"]["Err"], "replacement refused");
+        assert_eq!(outcome["serial"], result["work"]["serial"]);
+        assert_eq!(outcome["reported"], false);
+        successor.run(Operation::ReportWork { serial: outcome["serial"].as_u64().unwrap() }).unwrap();
+        let reopened = Connection::default().run(Operation::Work).unwrap();
+        let outcome = reopened.as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap();
+        assert_eq!(outcome["reported"], true);
+        work::forget(&id);
+    }
 
     #[test]
     fn library_review_is_native_only_and_works_without_docker() {
@@ -1072,7 +1252,7 @@ mod tests {
         let owner = Connection::default();
         let pending = owner.reserve(&id, "pending".into()).unwrap();
         let run = || {
-            maintain(root.path(), &id, 1, Kind::Immediate, |_, _| {
+            maintain(root.path(), &id, Kind::Immediate, |_| {
                 assert!(pending_maintenance().contains(&id));
                 assert!(owner.reserve(&id, "busy".into()).is_err());
                 Ok(())
@@ -1095,7 +1275,7 @@ mod tests {
         let id = entry.record.id.clone();
         let held = Target::insert(root.path(), entry).unwrap();
         let wait = |wait: std::time::Duration, abandoned: &dyn Fn() -> bool| {
-            maintain(root.path(), &id, 1, Kind::Replacement { wait, abandoned }, |target, _| Ok(target.entry.record.id.clone()))
+            maintain(root.path(), &id, Kind::Replacement { wait, abandoned }, |target| Ok(target.entry.record.id.clone()))
         };
         // Never freed: refused with the same words as without a wait.
         let started = std::time::Instant::now();
@@ -1125,7 +1305,7 @@ mod tests {
         let held = Target::open(root.path(), &id).unwrap();
         for kind in [Kind::Immediate, Kind::Start] {
             let started = std::time::Instant::now();
-            assert_eq!(maintain(root.path(), &id, 1, kind, |_, _| Ok(())).unwrap_err(), BUSY);
+            assert_eq!(maintain(root.path(), &id, kind, |_| Ok(())).unwrap_err(), BUSY);
             assert!(started.elapsed() < std::time::Duration::from_secs(5));
         }
         assert!(!super::super::monitor::hushed(&id), "a refused Start hides nothing");
@@ -1142,7 +1322,7 @@ mod tests {
         let replacement = || Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
         for kind in [replacement as fn() -> Kind<'static>, || Kind::of(Action::Start)] {
             let run = |outcome: Result<(), String>| {
-                maintain(root.path(), &id, 1, kind(), |_, _| {
+                maintain(root.path(), &id, kind(), |_| {
                     assert!(super::super::monitor::hushed(&id));
                     outcome
                 })
@@ -1152,10 +1332,10 @@ mod tests {
             run(Ok(())).unwrap();
             assert!(super::super::monitor::hushed(&id));
             // A Stop that fails in that minute leaves nothing hidden.
-            maintain(root.path(), &id, 1, Kind::of(Action::Stop), |_, _| Err::<(), _>("failed".into())).unwrap_err();
+            maintain(root.path(), &id, Kind::of(Action::Stop), |_| Err::<(), _>("failed".into())).unwrap_err();
             assert!(!super::super::monitor::hushed(&id));
         }
-        maintain(root.path(), &id, 1, Kind::Immediate, |_, _| {
+        maintain(root.path(), &id, Kind::Immediate, |_| {
             assert!(!super::super::monitor::hushed(&id));
             Ok(())
         })

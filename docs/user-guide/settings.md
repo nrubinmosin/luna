@@ -43,14 +43,28 @@ guest's work and choose **Update** or **Refresh**, whichever the row
 offers. Attach never upgrades a core. Settings can list saved environments even with Docker Desktop down.
 Control errors and recovery steps appear under the affected environment.
 
-After you confirm **Stop** or **Remove**, Settings shows **Stopping...**
-or **Removing...**. You can close Settings or use another environment
-while Luna works. A failure stays on the affected row after reopening
-Settings or restarting Luna and sends a notice. A successful check clears
-the failure once the environment is stopped or gone, as requested.
-A new Remove attempt clears the previous Remove failure for that
-environment. Rows receive their status independently. If a check takes
-too long or fails, Luna shows the reason and retries that row.
+You can close Settings, use another environment, or change other settings
+while Luna works. The affected row shows progress and the result. Luna
+sends a notice when the operation finishes while Settings is closed.
+Reopening the window reconnects to the core and shows the latest Create,
+Update, Refresh, or Recover it accepted. Stop and Remove failures also
+stay in the registry. A verified stopped container clears a Stop failure.
+A new Remove attempt or successful removal clears a Remove failure.
+
+The first image download is large and may take several minutes. During
+Create, the row shows when Luna is downloading the image, creating the
+environment, or starting the guest. Choose **Cancel download** while the
+image is downloading. Create becomes available again when cancellation
+finishes. A Create pull has up to an hour. Update, Refresh, and Recover
+pulls have a five-minute limit.
+
+Rows receive their status independently. While Docker Desktop starts or
+Luna checks or connects to an environment, the row shows progress. A
+Docker check that still finds an unavailable engine or restarting
+container after the 30-second startup grace shows the problem and how to
+retry. A verified stopped environment shows **Stopped** and offers **Start** when
+its configuration supports it. An interrupted create can still ask you to
+retry with the same name after Luna checks its receipts.
 
 On Windows x64, **Open in Terminal** opens a login shell as `agent` in
 `~/projects` in the running environment. Luna verifies the recorded
@@ -375,11 +389,24 @@ can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
 Under **Settings → Environments**, each environment starts with an empty
-**Host-read folders** list. Add or remove folders there. An environment
-can mount an existing file or folder beneath a listed folder without
-approval when it requests read-only access. Other verified Windows binds
-open **Review held Docker request** with the real path. Use **Remember
-for this environment** to allow the request and add the listed folders.
+**Host-read folders** list. Containers started from that environment can
+mount a listed folder or its contents read-only without asking you to
+approve the mount. The grant creates no mount in the environment itself,
+so a chat there cannot open the Windows path. If your Docker Desktop
+setup limits file sharing, allow the folder in Docker Desktop too.
+[Docker Desktop file sharing](https://docs.docker.com/desktop/settings-and-maintenance/settings/#file-sharing)
+
+To give a chat a file, copy it in Explorer and paste it into the chat, or
+drop it onto the chat's terminal. Luna copies the file into the environment
+and pastes its Linux path. See [The terminal](window.md#the-terminal) for
+transfer limits. You can also run `docker cp` from This PC. For example,
+`docker cp .\notes.txt work-luna:/home/agent/projects/` copies a file into
+the projects folder. Substitute your environment's container name or ID
+from Docker Desktop. [Docker copy reference](https://docs.docker.com/reference/cli/docker/container/cp/)
+
+Other verified Windows binds open **Review held Docker request** with
+the real path. Use **Remember for this environment** to allow the request
+and add the listed folders.
 For a file the dialog shows its containing folder before you approve.
 Read-write binds require a one-time approval each time.
 

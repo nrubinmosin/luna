@@ -142,7 +142,8 @@ pub mod cmd {
     pub const ENVIRONMENT_FORGET: &str = "environment_forget";
     pub const ENVIRONMENT_UPDATE: &str = "environment_update";
     pub const ENVIRONMENT_RECOVER: &str = "environment_recover";
-    pub const ENVIRONMENT_UPDATE_PROGRESS: &str = "environment_update_progress";
+    pub const ENVIRONMENT_WORK: &str = "environment_work";
+    pub const ENVIRONMENT_CANCEL_CREATE: &str = "environment_cancel_create";
     pub const ENVIRONMENT_HOST_READ: &str = "environment_host_read";
     pub const ENVIRONMENT_REVOKE_NETWORK: &str = "environment_revoke_network";
 
@@ -157,7 +158,8 @@ pub mod cmd {
         ENVIRONMENT_FORGET,
         ENVIRONMENT_UPDATE,
         ENVIRONMENT_RECOVER,
-        ENVIRONMENT_UPDATE_PROGRESS,
+        ENVIRONMENT_WORK,
+        ENVIRONMENT_CANCEL_CREATE,
         ENVIRONMENT_HOST_READ,
         LIBRARY_INBOX,
         LIBRARY_REVIEW,
@@ -580,6 +582,12 @@ pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open(panel, window, cx));
     }
+}
+
+pub(crate) fn settings_open(cx: &App) -> bool {
+    cx.try_global::<Layer>()
+        .and_then(|layer| layer.0.upgrade())
+        .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Settings(_))))
 }
 
 pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window, cx: &mut App) {

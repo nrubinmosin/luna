@@ -30,6 +30,7 @@ impl Stage {
     pub(super) fn of(models: &Models, cx: &App) -> Self {
         if models.host.attachment_current()
             && models.core.read(cx).link().state == LinkState::Up
+            && models.core.read(cx).expected_shutdown.is_none()
             && !models.workspace.read(cx).environment_start.pending()
         {
             Self::Ready
@@ -120,13 +121,16 @@ impl NewChat {
         for (i, (name, models)) in targets.iter().enumerate() {
             let selected = models.workspace == self.models.workspace;
             let pending = models.workspace.read(cx).environment_start.pending();
-            let link = models.core.read(cx).link().state;
+            let core = models.core.read(cx);
+            let link = core.link().state;
             let label = div()
                 .flex()
                 .items_center()
                 .gap(u(6.))
                 .child(div().max_w(u(260.)).truncate().opacity(if link == LinkState::Up { 1. } else { 0.6 }).child(name.clone()))
-                .children(if pending {
+                .children(if let Some(status) = core.expected_shutdown {
+                    Some(status)
+                } else if pending {
                     Some("Starting…")
                 } else if link == LinkState::Stopped {
                     Some("Start")
@@ -157,11 +161,15 @@ impl NewChat {
         let Some(name) = crate::target_name(self.origin.target(), cx) else {
             return ui::alert(p, Tone::Trouble, "This environment was removed. Choose another target.");
         };
-        let link = self.models.core.read(cx).link();
+        let core = self.models.core.read(cx);
+        let link = core.link();
+        if let Some(status) = core.expected_shutdown {
+            return ui::note(p, format!("{name} · {status}"));
+        }
         let status = match &self.models.workspace.read(cx).environment_start {
             EnvironmentStart::Starting => format!("Starting {name}…"),
             EnvironmentStart::Attaching { .. } => format!("Connecting to {name}…"),
-            EnvironmentStart::Failed(why) => {
+            EnvironmentStart::Failed(why) if link.state != LinkState::Starting => {
                 return ui::alert(
                     p,
                     Tone::Trouble,

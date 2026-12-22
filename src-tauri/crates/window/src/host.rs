@@ -45,6 +45,10 @@ impl Attachment {
         Self { target_only: true, ..Self::capture(host) }
     }
 
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
     pub(crate) fn ensure_current(&self) -> Result<(), String> {
         if self.host.attachment_current()
             && (if self.target_only { self.host.binding().same_target(&self.binding) } else { self.host.binding() == self.binding })

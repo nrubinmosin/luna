@@ -306,6 +306,9 @@ impl Scene {
         if matches!(
             self.name,
             "settings-environments"
+                | "settings-environments-empty-grants"
+                | "settings-environments-downloading"
+                | "settings-environments-replacing"
                 | "settings-environments-remove"
                 | "settings-environments-stop"
                 | "settings-environments-update"
@@ -319,10 +322,26 @@ impl Scene {
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
                         "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
                         "networkJoins": (self.name == "settings-environments").then_some([json!({"id":"d".repeat(64),"name":"dev-dependencies"})]),
-                        "hostRead": (self.name == "settings-environments").then_some([r"E:\Projects\Work"]),
+                        "hostRead": match self.name {
+                            "settings-environments" => Some(vec![r"E:\Projects\Work"]),
+                            "settings-environments-empty-grants" => Some(Vec::new()),
+                            _ => None,
+                        },
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
                     }],
                 }),
+            );
+        }
+        if self.name == "settings-environments-downloading" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_WORK,
+                json!([{"serial":1,"id":null,"name":"research","phase":"pullingImage","result":null}]),
+            );
+        }
+        if self.name == "settings-environments-replacing" {
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_WORK,
+                json!([{"serial":1,"id":"0123456789abcdef0123456789abcdef","name":"work","phase":"replacing","result":null}]),
             );
         }
         if matches!(self.name, "settings-agents" | "settings-agents-browser") {

@@ -73,6 +73,7 @@ pub fn accounts() -> Value {
 
 /// Every command of the panels' answered as a person's Luna might.
 pub fn answer_all(host: &FakeHost) {
+    host.answer(cmd::ENVIRONMENT_WORK, json!([]));
     host.respond(crate::cmd::SESSION_PROPERTIES, |args| match args["id"].as_str() {
         Some("c-parser") => json!({
             "title": "Mockups for UI polish", "provider": "claude", "account": "team-claude",
@@ -307,6 +308,9 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-source-missing", vec!["panel library"]),
         ("settings", vec!["panel settings"]),
         ("settings-environments", vec!["panel settings"]),
+        ("settings-environments-empty-grants", vec!["panel settings"]),
+        ("settings-environments-downloading", vec!["panel settings"]),
+        ("settings-environments-replacing", vec!["panel settings"]),
         ("settings-environments-legacy", vec!["panel settings"]),
         ("settings-environments-remove-legacy", vec!["panel settings", "environment remove work"]),
         ("settings-environments-remove", vec!["panel settings", "environment remove work"]),

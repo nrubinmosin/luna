@@ -1730,6 +1730,20 @@ their code.
 
 ## Panels
 
+Settings submits environment operations through the native host. The
+window's This PC core model keeps each operation's result and tracks work
+from the coordinator while the Settings view is closed. Work on one
+environment does not hold another environment's workspace. The current
+create occupies one slot until provisioning finishes. A new window reads
+the coordinator's active phases and latest outcomes before enabling Create.
+A command reply and a work snapshot carry the same operation serial. The
+window reports it once and acknowledges it to the core. A window that
+reopens reports completions the core has yet to see acknowledged.
+Core and native commands use the captured attachment serial for Cancel.
+A canceled download settles without an error notice.
+See [Docker environments](docker-environments.md) for registry and recovery
+behavior.
+
 Library and shared Settings use the This PC model even when a guest pane
 has focus. Accounts opens on the focused target. Paste from captures
 the source and destination links independently. The trusted-folders

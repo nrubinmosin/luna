@@ -32,6 +32,9 @@ pub struct CoreLink {
     /// A state other than `up` was taken since that one.
     left: bool,
     pub(crate) environment_work: std::collections::HashMap<String, crate::settings::EnvironmentWork>,
+    pub(crate) coordinator_work: Option<Vec<crate::settings::CoordinatorWork>>,
+    pub(crate) environment_outcomes: crate::settings::EnvironmentOutcomes,
+    pub(crate) environment_watch: Option<gpui::Task<()>>,
     pub(crate) expected_shutdown: Option<&'static str>,
 }
 
@@ -95,6 +98,8 @@ impl CoreLink {
             cx.notify();
         }
         if epoch != self.epoch {
+            self.coordinator_work = None;
+            self.environment_watch = None;
             cx.emit(NewEpoch);
         }
     }
@@ -215,6 +220,9 @@ impl Models {
             last_up: None,
             left: false,
             environment_work: Default::default(),
+            coordinator_work: None,
+            environment_outcomes: Default::default(),
+            environment_watch: None,
             expected_shutdown: None,
         });
         let workspace = cx.new(|cx| Workspace::new(host.clone(), core.clone(), cx));
@@ -223,7 +231,11 @@ impl Models {
         let viewer = cx.new(|cx| crate::viewer::Viewer::new(host.clone(), shell.clone(), workspace.clone(), home.clone(), cx));
         let to = shell.clone();
         cx.subscribe(&workspace, move |_, ThemeTaken(theme), cx| to.update(cx, |s, cx| s.take_imported(*theme, cx))).detach();
-        Models { host, core, shell, workspace, status, viewer, home, panes }
+        let models = Models { host, core, shell, workspace, status, viewer, home, panes };
+        if models.host.offers_environments() {
+            crate::settings::watch_environment_work(&models, cx);
+        }
+        models
     }
 
     /// The panes showing `session`, the ones gone let go of.

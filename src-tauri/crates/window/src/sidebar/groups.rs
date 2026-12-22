@@ -65,7 +65,7 @@ impl Sidebar {
         let pending = start.pending();
         let status = core.expected_shutdown.unwrap_or_else(|| if pending { "Starting…" } else { crate::link_label(models, cx) });
         let reason = match start {
-            _ if core.expected_shutdown.is_some() => None,
+            _ if core.expected_shutdown.is_some() || link.state == LinkState::Starting => None,
             crate::workspace::EnvironmentStart::Failed(why) => Some(format!("Start failed. {why}")),
             _ if !pending && !matches!(link.state, LinkState::Up | LinkState::Stopped | LinkState::Starting) => link.error.clone(),
             _ => None,

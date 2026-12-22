@@ -22,6 +22,7 @@ pub(crate) mod provision_test;
 pub(crate) mod seed;
 mod store;
 pub(crate) mod update;
+mod work;
 pub(crate) const PROXY_MARKER: &str = "LUNA_DOCKER_PROXY";
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;

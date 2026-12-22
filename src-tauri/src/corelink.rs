@@ -303,22 +303,37 @@ fn check_connection(conn: Option<&Conn>) -> Result<(), String> {
 
 /// The native UI link alone carries coordinator operations.
 pub(crate) fn coordinate(op: crate::environments::coordinator::Operation) -> Result<Value, String> {
-    use crate::environments::coordinator::{Operation, COMMAND};
+    use crate::environments::coordinator::COMMAND;
     let conn = current_by(std::time::Instant::now() + LINK_WAIT)?;
     check_connection(Some(&conn))?;
     if !conn.same_release {
         return Err("Docker environments need this version of the native core. Finish your sessions, quit Luna and reopen it.".into());
     }
-    let within = match &op {
-        Operation::Cancel { .. } => Some(Duration::from_secs(2)),
-        Operation::List { status: true, .. } => Some(Duration::from_secs(45)),
-        _ => None,
-    };
+    let within = coordinator_reply_timeout(&op);
     let args = serde_json::to_value(op).map_err(|e| e.to_string())?;
     // Cancel names a single-use target reservation. A late reply is
     // forgotten without disconnecting the other users of this link.
     let asked = submit_native(&conn, COMMAND.into(), args)?;
     answer_to(&conn, asked, within)
+}
+
+fn coordinator_reply_timeout(op: &crate::environments::coordinator::Operation) -> Option<Duration> {
+    use crate::environments::coordinator::Operation;
+    match op {
+        Operation::Cancel { .. } | Operation::CancelCreate { .. } | Operation::Work | Operation::ReportWork { .. } => {
+            Some(Duration::from_secs(2))
+        }
+        // A status inspection can make several individually bounded Docker
+        // calls. A live connection delivers its eventual result.
+        _ => None,
+    }
+}
+
+#[test]
+fn status_inspection_waits_for_the_coordinator_result() {
+    use crate::environments::coordinator::Operation;
+    assert_eq!(coordinator_reply_timeout(&Operation::List { status: true, updates: false, refresh: None, only: None }), None);
+    assert_eq!(coordinator_reply_timeout(&Operation::Work), Some(Duration::from_secs(2)));
 }
 
 fn same_release(core: &Welcome) -> bool {
@@ -1646,6 +1661,24 @@ pub(crate) mod test_link {
         pub(crate) fn connect_coordinator(&self) {
             let conn = Conn::on_target(io::sink(), OUT_MAX, None, Default::default(), Some("a".repeat(32)), true);
             assert!(make_current(&conn, false));
+        }
+
+        pub(crate) fn answer_next(&self, answer: Result<Value, String>) {
+            let conn = CURRENT.lock().unwrap().clone().expect("a coordinator connection");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let sender = {
+                    let mut pending = conn.pending.lock().unwrap();
+                    let pending = pending.as_mut().expect("the coordinator is open");
+                    pending.keys().next().cloned().and_then(|key| pending.remove(&key))
+                };
+                if let Some(sender) = sender {
+                    sender.send(answer).unwrap();
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "nothing was asked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
 
         /// A way back to `core` (`rejoin`), as `connect` makes it current:

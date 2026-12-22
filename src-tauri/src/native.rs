@@ -1282,7 +1282,7 @@ mod tests {
         // One name, one answer.
         let mut names: Vec<&str> =
             OWN.iter().chain(OWN_SENT).chain(panels::OWN).chain(panels::OWN_SENT).chain(dialogs::OWN).map(|(c, _)| *c).collect();
-        for (cmd, _) in environments::COMMANDS {
+        for (cmd, _) in environments::COMMANDS.iter().chain(environments::ROW_COMMANDS) {
             assert!(corecmd::lane(cmd).is_none(), "{cmd} is the core's");
             names.push(cmd);
         }

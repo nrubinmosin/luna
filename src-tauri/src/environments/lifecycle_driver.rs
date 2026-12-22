@@ -32,18 +32,37 @@ pub(in crate::environments) fn fingerprint(e: &Entry) -> String {
 }
 
 pub(super) fn status(engine: &Option<Engine<'_>>, e: &Entry, checking: bool) -> (&'static str, bool, bool) {
+    status_with_probe_error(engine, e, checking).0
+}
+
+pub(super) fn status_with_probe_error(
+    engine: &Option<Engine<'_>>,
+    e: &Entry,
+    checking: bool,
+) -> ((&'static str, bool, bool), Option<String>) {
     if !checking {
-        return (if e.layout2() || e.layout3() { "Checking" } else { "Older environment layout" }, false, false);
+        return ((if e.layout2() || e.layout3() { "Checking" } else { "Older environment layout" }, false, false), None);
     }
-    let Some(probe) = engine.as_ref().filter(|probe| probe.check_current().is_ok()) else {
-        return ("Engine unavailable", false, offline_forget(e));
+    let unavailable = ("Engine unavailable", false, offline_forget(e));
+    let Some(probe) = engine.as_ref() else {
+        return (unavailable, None);
     };
+    match probe.check_current() {
+        Ok(()) => (checked_status(probe, e), None),
+        Err(why) => (unavailable, Some(why)),
+    }
+}
+
+fn checked_status(probe: &Engine<'_>, e: &Entry) -> (&'static str, bool, bool) {
     if probe.id != e.record.engine_id {
         // The current engine has conclusively changed. Forgetting the
         // registration carries no authority on either engine.
         return ("Different Docker engine", false, true);
     }
     let result = preflight(probe, e);
+    if result.as_ref().is_err_and(|error| error.reason == RESTARTING) {
+        return ("Restarting", false, false);
+    }
     let recoverable_create = e.missing_receipt()
         && e.volume_created.is_some()
         && matches!(e.recovery_reason, Some(RecoveryReason::MissingContainerReceipt | RecoveryReason::MissingSeedReceipt));
@@ -117,6 +136,7 @@ pub(in crate::environments) fn retry_status(status: &str, can_forget: bool) -> b
             "Checking"
                 | "Inspection in progress"
                 | "Engine unavailable"
+                | "Restarting"
                 | "Docker guest state could not be verified as stopped. Retry."
                 | "Docker resources could not be verified. Retry."
                 | "Docker guest is running. Check Docker Desktop and retry."

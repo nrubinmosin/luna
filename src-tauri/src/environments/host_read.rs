@@ -19,8 +19,8 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FILE_TRAVERSE,
 };
 
-const PRIVATE: &str = "The bind would expose a private Windows folder.";
 const UNVERIFIED: &str = "Luna could not verify the Windows path.";
+const DRIVE_ROOT: &str = "Luna refuses a whole Windows drive because it can contain private files and credentials.";
 const TOO_LARGE: &str = "Luna could not check all entries in the Windows folder.";
 
 static ADMISSION: Mutex<()> = Mutex::new(());
@@ -59,7 +59,7 @@ pub(super) fn probe(entry: &Entry, probe: &Probe) -> Result<Vec<Resolved>, Probe
         folder_ids(&grants.remove(entry.record.id.as_str()).unwrap_or_default().host_read)
     };
     let mut policy = Policy::current()?;
-    let result = probe.binds.iter().map(|bind| policy.resolve(bind, &identities)).collect::<Result<Vec<_>, _>>()?;
+    let result = policy.resolve_probe_binds(&probe.binds, &identities)?;
     if probe.action == Action::Reserve {
         let _admission = ADMISSION.lock().unwrap();
         let inventory = bind_inventory(entry)?;
@@ -241,18 +241,47 @@ pub(super) fn add_folders(grants: &mut Grants, folders: impl IntoIterator<Item =
 }
 
 pub(super) struct Policy {
-    protected: Vec<PathBuf>,
+    protected: Vec<(PathBuf, ProtectedFolder)>,
     deadline: Instant,
     entries_left: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ProtectedFolder {
+    Profile,
+    LunaData,
+    Accounts,
+    TestAccounts,
+}
+
+impl ProtectedFolder {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Profile => "Luna protects the Windows user profile because it can contain personal files and credentials.",
+            Self::LunaData => "Luna protects its data folder because it holds private settings and session data.",
+            Self::Accounts => "Luna protects CLI account folders because they can contain sign-in credentials.",
+            Self::TestAccounts => "Luna protects the test build's account folders because they can contain sign-in credentials.",
+        }
+    }
+}
+
 impl Policy {
+    // The guest gets a single refusal for path-policy errors. The local
+    // folder picker can explain the category through grant_folder.
+    fn resolve_probe_binds(&mut self, binds: &[Bind], identities: &[String]) -> Result<Vec<Resolved>, ProbeFailure> {
+        binds.iter().map(|bind| self.resolve(bind, identities).map_err(ProbeFailure::from)).collect()
+    }
+
     pub fn current() -> Result<Self, String> {
         let mut policy = Self::new(Vec::new());
         let data = crate::paths::data_dir();
         let account_root = crate::accounts::accounts_root()?;
         let default_root = crate::accounts::default_accounts_root()?;
-        let mut protected = vec![dirs::home_dir().ok_or("The Windows user profile is unavailable.")?, data.clone(), data.join("accounts")];
+        let mut protected = vec![
+            (dirs::home_dir().ok_or("The Windows user profile is unavailable.")?, ProtectedFolder::Profile),
+            (data.clone(), ProtectedFolder::LunaData),
+            (data.join("accounts"), ProtectedFolder::Accounts),
+        ];
         for root in [account_root, default_root] {
             for provider in crate::provider::Provider::ALL {
                 let path = root.join(provider.accounts_dir());
@@ -269,7 +298,7 @@ impl Policy {
                             let entry = entry.map_err(|_| UNVERIFIED)?;
                             let meta = entry.metadata().map_err(|_| UNVERIFIED)?;
                             if meta.is_dir() || reparse(&meta) {
-                                protected.push(path.join(entry.file_name()));
+                                protected.push((path.join(entry.file_name()), ProtectedFolder::Accounts));
                             }
                         }
                     }
@@ -277,21 +306,26 @@ impl Policy {
                     Err(_) => return Err(UNVERIFIED.into()),
                 }
             }
-            protected.push(root);
+            protected.push((root, ProtectedFolder::Accounts));
         }
-        protected.extend(crate::pty::manager().known_account_paths());
-        protected.extend(crate::background::known_account_paths());
-        protected.extend(crate::agents::known_account_paths());
+        protected.extend(
+            crate::pty::manager()
+                .known_account_paths()
+                .into_iter()
+                .chain(crate::background::known_account_paths())
+                .chain(crate::agents::known_account_paths())
+                .map(|path| (path, ProtectedFolder::Accounts)),
+        );
         protected.sort_unstable();
-        protected.dedup();
-        for path in protected {
+        protected.dedup_by(|a, b| a.0 == b.0);
+        for (path, folder) in protected {
             policy.step()?;
-            policy.protected.push(protection_path(&path)?);
+            policy.protected.push((protection_path(&path)?, folder));
         }
         Ok(policy)
     }
 
-    fn new(protected: Vec<PathBuf>) -> Self {
+    fn new(protected: Vec<(PathBuf, ProtectedFolder)>) -> Self {
         // The sidecar drops a stalled check. Bound walks before exhausting its
         // heartbeat so an oversized directory cannot take approvals offline.
         Self { protected, deadline: Instant::now() + Duration::from_secs(4), entries_left: 150_000 }
@@ -323,13 +357,16 @@ impl Policy {
     }
 
     fn source(&self, source: &str) -> Result<(PathBuf, OpenPath), String> {
-        let source = host_bind::windows_source(source).ok_or(UNVERIFIED)?;
+        let source =
+            host_bind::windows_source(source).ok_or_else(|| if drive_root(Path::new(source)) { DRIVE_ROOT } else { UNVERIFIED })?;
         let source = Path::new(&source);
         self.check_private(source, false)?;
         let file = open(source).map_err(|_| UNVERIFIED)?;
         let path = final_path(&file.file)?;
         if host_bind::windows_source(path.to_str().ok_or(UNVERIFIED)?).is_none() {
-            return Err(PRIVATE.into());
+            return Err(
+                if drive_root(&path) { DRIVE_ROOT } else { "The folder resolves to a Windows path Docker cannot share safely." }.into()
+            );
         }
         self.check_private(&path, false)?;
         Ok((path, file))
@@ -340,10 +377,17 @@ impl Policy {
             .iter()
             .zip(path.iter().skip(1))
             .any(|(a, b)| a.eq_ignore_ascii_case(OsStr::new("test-build")) && b.eq_ignore_ascii_case(OsStr::new("accounts")));
-        if test_accounts || self.protected.iter().any(|root| below(path, root) || (include_ancestors && below(root, path))) {
-            Err(PRIVATE.into())
-        } else {
-            Ok(())
+        if test_accounts {
+            return Err(ProtectedFolder::TestAccounts.reason().into());
+        }
+        let protected = self
+            .protected
+            .iter()
+            .filter(|(root, _)| below(path, root) || (include_ancestors && below(root, path)))
+            .max_by_key(|(root, _)| root.components().count());
+        match protected {
+            Some((_, folder)) => Err(folder.reason().into()),
+            None => Ok(()),
         }
     }
 
@@ -393,6 +437,12 @@ impl Policy {
         }
         Ok(())
     }
+}
+
+fn drive_root(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_none()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
 }
 
 struct OpenPath {
@@ -547,6 +597,24 @@ fn below(path: &Path, root: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn host_read_refusals_name_only_the_protected_folder_category() {
+        let mut policy = Policy::new(vec![
+            (PathBuf::from(r"E:\fixture\profile"), ProtectedFolder::Profile),
+            (PathBuf::from(r"E:\fixture\profile\luna"), ProtectedFolder::LunaData),
+        ]);
+        for (picked, folder) in [
+            (r"E:\fixture\profile\pictures", ProtectedFolder::Profile),
+            (r"E:\fixture\profile\luna\settings", ProtectedFolder::LunaData),
+            (r"E:\fixture\test-build\accounts", ProtectedFolder::TestAccounts),
+        ] {
+            assert_eq!(policy.grant_folder(picked).unwrap_err(), folder.reason());
+            assert!(policy.resolve_probe_binds(&[bind(Path::new(picked), true)], &[]).unwrap_err().blocked_by.is_none());
+        }
+        assert_eq!(policy.grant_folder(r"E:\").unwrap_err(), DRIVE_ROOT);
+        assert!(policy.resolve_probe_binds(&[bind(Path::new(r"E:\"), true)], &[]).unwrap_err().blocked_by.is_none());
+    }
+
     fn bind(path: &Path, read_only: bool) -> Bind {
         Bind { source: path.to_str().unwrap().into(), read_only }
     }
@@ -589,7 +657,7 @@ mod tests {
         let work = protection_path(&work).unwrap();
         let saved = folder_ids(&[work.to_str().unwrap().to_ascii_uppercase()]);
         assert_eq!(saved.len(), 1);
-        let mut policy = Policy::new(vec![private.clone()]);
+        let mut policy = Policy::new(vec![(private.clone(), ProtectedFolder::Accounts)]);
 
         let alias = base.join("alias");
         junction(&alias, &work);
@@ -607,6 +675,9 @@ mod tests {
 
         fs::remove_dir(&alias).unwrap();
         junction(&alias, &private);
+        let reason = policy.grant_folder(alias.to_str().unwrap()).unwrap_err();
+        assert_eq!(reason, ProtectedFolder::Accounts.reason());
+        assert!(!reason.contains(private.to_str().unwrap()));
         assert!(policy.resolve(&bind(&alias, true), &saved).is_err());
         fs::remove_dir(&alias).unwrap();
         assert!(policy.resolve(&bind(&private, false), &saved).is_err());

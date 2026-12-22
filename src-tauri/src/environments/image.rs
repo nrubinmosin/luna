@@ -439,6 +439,17 @@ mod tests {
         authenticate(&body, &key)
     }
 
+    #[test]
+    fn a_create_pin_reports_a_busy_offer_without_advancing_the_floor() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let _pin = store.image_lock(true).unwrap();
+        let (body, key) = signed(&claims(907, 'a'));
+        let error = accept(&store, &body, &key, 907).unwrap_err();
+        assert_eq!(error, super::super::store::BUSY);
+        assert!(read_accepted(&store.dir).unwrap().is_none());
+    }
+
     fn accept(store: &Store, bytes: &[u8], key: &str, version: u32) -> Result<ImageDescriptor, String> {
         accept_candidate(store, bytes, key, version, None)
     }

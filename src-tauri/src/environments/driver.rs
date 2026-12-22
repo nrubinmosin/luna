@@ -34,6 +34,16 @@ const GUARD: &str = "no-new-privileges=true";
 const ENTRYPOINT: [&str; 3] = ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"];
 const TRANSFER: Duration = Duration::from_secs(120);
 
+fn image_pull_limit(cancelable_create: bool) -> Duration {
+    Duration::from_secs(if cancelable_create { 3600 } else { 300 })
+}
+
+#[test]
+fn only_cancelable_creates_get_the_long_pull_limit() {
+    assert_eq!(image_pull_limit(true).as_secs(), 3600);
+    assert_eq!(image_pull_limit(false).as_secs(), 300);
+}
+
 pub(crate) struct Driver {
     root: PathBuf,
     docker: Docker,
@@ -239,17 +249,23 @@ impl Driver {
         Ok(Store::snapshot(&crate::paths::data_dir())?.into_iter().map(|e| e.record.id.as_str().to_owned()).collect())
     }
 
-    pub(crate) fn create(&self, name: EnvironmentName, image: &ImageDescriptor, core: &VerifiedCore) -> Result<EnvironmentRecord, String> {
-        self.provision(name, image, || core.bytes_for_copy())
+    pub(super) fn create(
+        &self,
+        name: EnvironmentName,
+        image: &ImageDescriptor,
+        core: &VerifiedCore,
+        work: Option<&super::work::Operation>,
+    ) -> Result<EnvironmentRecord, String> {
+        self.provision(name, image, work, || core.bytes_for_copy())
     }
 
     fn provision(
         &self,
         name: EnvironmentName,
         image: &ImageDescriptor,
+        work: Option<&super::work::Operation>,
         bytes_for_copy: impl FnOnce() -> Result<Vec<u8>, String>,
     ) -> Result<EnvironmentRecord, String> {
-        let _floor = image::pin(&self.root, image)?;
         let engine = Engine::new(&self.docker)?;
         let mut found = Store::snapshot(&self.root)?
             .into_iter()
@@ -267,6 +283,7 @@ impl Driver {
                 return Err("this environment already has a different image; creation does not update it".into());
             }
             if e.ready {
+                let _floor = image::pin(&self.root, image)?;
                 engine.existing(e)?;
                 return Ok(e.record.clone());
             }
@@ -274,22 +291,44 @@ impl Driver {
         sidecar::preflight(found.as_ref().is_none_or(|t| t.entry.sidecar.is_some()))?;
         let bytes = bytes_for_copy()?;
         let core_hash = format!("{:x}", Sha256::digest(&bytes));
-        let store = match found {
+        // A slow pull does not hold up an authenticated offer for another
+        // environment. Recheck the floor before creating any resources.
+        let (store, _floor) = match found {
             Some(target) => {
+                let floor = image::pin(&self.root, image)?;
                 if target.entry.core_hash != core_hash {
                     return Err(
                         "The Linux executable differs from the interrupted creation. Create a new environment with a different name."
                             .into(),
                     );
                 }
-                target
+                (target, floor)
             }
-            None => Target::insert(&self.root, Self::new_entry(&engine, name, image, core_hash)?)?,
+            None => {
+                let entry = Self::new_entry(&engine, name, image, core_hash, work)?;
+                let floor = image::pin(&self.root, image)?;
+                (Target::insert(&self.root, entry)?, floor)
+            }
         };
-        Self::complete(&engine, store, image, bytes)
+        let id = store.entry.record.id.clone();
+        if let Some(work) = work {
+            work.phase(super::update::Progress::Creating);
+            super::monitor::returning(&id);
+        }
+        let result = Self::complete(&engine, store, image, bytes, work);
+        if work.is_some() {
+            super::monitor::returned(&id, result.is_ok());
+        }
+        result
     }
 
-    fn new_entry(engine: &Engine<'_>, name: EnvironmentName, image: &ImageDescriptor, core_hash: String) -> Result<Entry, String> {
+    fn new_entry(
+        engine: &Engine<'_>,
+        name: EnvironmentName,
+        image: &ImageDescriptor,
+        core_hash: String,
+        work: Option<&super::work::Operation>,
+    ) -> Result<Entry, String> {
         let volume = name.volume();
         if engine.volume(&name.projects())?.is_some() {
             return Err("Docker projects volume already exists".into());
@@ -297,7 +336,7 @@ impl Driver {
         if engine.volume(&volume)?.is_some() || engine.container_named(&volume)?.is_some() {
             return Err(format!("Docker name {volume} is already in use"));
         }
-        let image_id = engine.select_image(image)?;
+        let image_id = engine.select_image(image, work)?;
         engine.layout_image(&image_id, image.image_version)?;
         let record = EnvironmentRecord {
             extra: Default::default(),
@@ -333,7 +372,13 @@ impl Driver {
         })
     }
 
-    fn complete(engine: &Engine<'_>, mut store: Target, image: &ImageDescriptor, bytes: Vec<u8>) -> Result<EnvironmentRecord, String> {
+    fn complete(
+        engine: &Engine<'_>,
+        mut store: Target,
+        image: &ImageDescriptor,
+        bytes: Vec<u8>,
+        work: Option<&super::work::Operation>,
+    ) -> Result<EnvironmentRecord, String> {
         let mut e = store.entry.clone();
         if e.volume_created.is_none() {
             // Docker's create can return an existing volume's name. If the
@@ -427,6 +472,9 @@ impl Driver {
             interrupt("after-seed-removal")?;
             e.seed_removed = true;
             checkpoint(&mut store, &e)?;
+        }
+        if let Some(work) = work {
+            work.phase(super::update::Progress::Starting);
         }
         sidecar::start(engine, &mut store, &e)?;
         e.sidecar.clone_from(&store.entry.sidecar);
@@ -792,7 +840,7 @@ impl<'a> Engine<'a> {
         same_engine(&Self::identify(self.docker)?, &self.id)
     }
 
-    fn call(&self, args: &[&str], input: Input, within: Duration) -> Result<Vec<u8>, String> {
+    fn call(&self, args: &[&str], input: Input<'_>, within: Duration) -> Result<Vec<u8>, String> {
         self.check_current()?;
         self.docker.run(args, input, within)
     }
@@ -805,7 +853,7 @@ impl<'a> Engine<'a> {
         parse(&self.run(&[kind, "inspect", "--format", "{{json .}}", id])?)
     }
 
-    fn select_image(&self, image: &ImageDescriptor) -> Result<String, String> {
+    fn select_image(&self, image: &ImageDescriptor, work: Option<&super::work::Operation>) -> Result<String, String> {
         let reference = image.reference();
         #[cfg(luna_test)]
         let local = image.local;
@@ -814,8 +862,17 @@ impl<'a> Engine<'a> {
         let found = self.inspect("image", &reference);
         let info = match found {
             Err(_) if !local => {
-                self.call(&["image", "pull", "--platform", image.platform, &reference], Input::None, Duration::from_secs(300))
-                    .map_err(|error| format!("could not pull the authenticated environment image {reference}: {error}"))?;
+                // Docker's CLI has no structured byte-progress option.
+                // Bound the quiet pull without interpreting its display output.
+                let pull = |cancel: Option<&std::sync::atomic::AtomicBool>| {
+                    self.call(
+                        &["image", "pull", "--quiet", "--platform", image.platform, &reference],
+                        Input::Pull(cancel),
+                        image_pull_limit(work.is_some()),
+                    )
+                    .map_err(|error| format!("could not pull the authenticated environment image {reference}: {error}"))
+                };
+                if let Some(work) = work { work.pull(|cancel| pull(Some(cancel))) } else { pull(None) }?;
                 self.inspect("image", &reference)?
             }
             other => other?,
@@ -1441,9 +1498,14 @@ fn verify_container(e: &Entry, id: &str, seed: bool, c: &Value) -> Result<State,
     }
     container_state(c)
 }
+const RESTARTING: &str = "The Docker container is restarting.";
+
 fn container_state(c: &Value) -> Result<State, String> {
     let state = &c["State"];
-    if state["Paused"] == true || state["Restarting"] == true {
+    if state["Restarting"] == true {
+        return Err(RESTARTING.into());
+    }
+    if state["Paused"] == true {
         return Err("The Docker container is paused or restarting.".into());
     }
     match (state["Status"].as_str(), state["Running"].as_bool()) {
@@ -1752,9 +1814,10 @@ mod tests {
             let image = ImageDescriptor::local_test_image(&e.image_id).unwrap();
             let target = Target::insert(tmp.path(), e).unwrap();
             update::tests::interrupt_at(point);
-            let crash =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Driver::complete(&engine, target, &image, b"core".to_vec())))
-                    .unwrap_err();
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Driver::complete(&engine, target, &image, b"core".to_vec(), None)
+            }))
+            .unwrap_err();
             assert!(crash.downcast_ref::<String>().unwrap().contains(point));
             let target = Target::open(tmp.path(), &id).unwrap();
             assert_eq!(target.entry.sidecar.as_ref().unwrap().work_created.is_some(), point == "after-work-volume");
@@ -1762,7 +1825,7 @@ mod tests {
             if point == "after-work-volume" {
                 state.lock().unwrap().replace_projects(&target.entry);
             }
-            assert_eq!(Driver::complete(&engine, target, &image, b"core".to_vec()).unwrap_err(), RECOVERY);
+            assert_eq!(Driver::complete(&engine, target, &image, b"core".to_vec(), None).unwrap_err(), RECOVERY);
             assert!(state.lock().unwrap().has_projects(&Store::snapshot(tmp.path()).unwrap()[0]));
         }
     }
@@ -1925,7 +1988,7 @@ mod tests {
             _ => panic!("unexpected Docker call, replacement must not be changed: {args:?}"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(d.provision(e.record.name.clone(), &image, None, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
         assert_eq!(Store::snapshot(tmp.path()).unwrap()[0].recovery_reason, Some(RecoveryReason::ReplacedVolume));
         assert_eq!(probes.load(Ordering::Relaxed), 2);
         assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
@@ -1961,7 +2024,7 @@ mod tests {
                 _ => panic!("lookalike must not be inspected, started or removed: {args:?}"),
             });
             let d = Driver { root: tmp.path().to_owned(), docker };
-            assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+            assert_eq!(d.provision(e.record.name.clone(), &image, None, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
             assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
             let store = Store::open(tmp.path()).unwrap();
             assert_eq!(store.entries[0].recovery_reason, Some(RecoveryReason::NameConflict));
@@ -2001,7 +2064,10 @@ mod tests {
             _ => panic!("unexpected Docker call: {args:?}"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(d.provision(e.record.name, &image, || Ok(b"core".to_vec())).unwrap_err(), "stop after verifying the checkpoint order");
+        assert_eq!(
+            d.provision(e.record.name, &image, None, || Ok(b"core".to_vec())).unwrap_err(),
+            "stop after verifying the checkpoint order"
+        );
         assert_eq!(Store::open(tmp.path()).unwrap().entries[0].record.container_id.as_deref(), Some(new_id.as_str()));
     }
 
@@ -2031,7 +2097,7 @@ mod tests {
             _ => panic!("a volume without a receipt must not be used: {args:?}"),
         });
         let d = Driver { root: tmp.path().to_owned(), docker };
-        assert_eq!(d.provision(e.record.name.clone(), &image, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
+        assert_eq!(d.provision(e.record.name.clone(), &image, None, || Ok(b"core".to_vec())).unwrap_err(), RECOVERY);
         assert!(Store::snapshot(tmp.path()).unwrap()[0].missing_receipt());
         assert_eq!(d.inspect(&e.record.id).unwrap().state, State::Recovery);
     }
@@ -2133,7 +2199,7 @@ mod tests {
             .unwrap()),
             _ => panic!("unexpected Docker command {argv:?}"),
         });
-        assert!(Engine::new(&docker).unwrap().select_image(&image).unwrap_err().contains("expected Linux environment image"));
+        assert!(Engine::new(&docker).unwrap().select_image(&image, None).unwrap_err().contains("expected Linux environment image"));
     }
 
     #[test]
