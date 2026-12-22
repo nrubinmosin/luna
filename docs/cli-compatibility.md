@@ -562,6 +562,43 @@ worked with `danger-full-access`. [Luna issue #205](https://github.com/nrubinmos
 | 0.172.0 | skills a curated plugin brings stay hidden by `[[skills.config]]` `name = "<plugin>:<skill>"`, `enabled = false` in the account's `config.toml`: a helper on an account that turns off `pages:*`, `sites:*`, `work-pets:*` and `openai-templates:*` listed none of them, only the system skills (`imagegen`, `openai-docs`, `skill-creator`, `skill-installer`), the folder's and the library's. Seen live, 2026-12-01, checking whether Claude Code's renamed browser skill (2.1.333) had a Codex counterpart | nothing |
 | 0.177.4 | `codex login --device-auth` is accepted by the managed Windows CLI's login help and listed in the 0.167.0 help fixture. Binary strings show a browser link, a one-time code marked "expires in 15 minutes" and the error "device code login is not enabled for this Codex server. Use the browser login or verify the server URL." This is a server error, not proof of an account policy. No live sign-in was attempted. | Only a core in an environment volume passes the flag. On that error the sign-in pane points to [ChatGPT security settings or workspace permissions](https://developers.openai.com/codex/auth/#login-on-headless-devices). The version canary treats this error as a sign-in issue and excludes it from rollback decisions. Native sign-in keeps `codex login`. |
 
+### CLI sandboxes in Docker environments (Linux)
+
+Codex 0.179.0 reported a bubblewrap namespace denial while loading
+AGENTS.md at thread open under Docker's default profile
+([issue #205](https://github.com/nrubinmosin/luna/issues/205)). An offline
+`codex sandbox linux -- /usr/bin/true` in the pinned environment image
+reproduced the namespace denial. The same binary lists
+`--sandbox danger-full-access` in `codex resume --help`. In the 0.179.0
+source, the app server prefixes the error with `error creating thread:` or
+`error resuming thread:`. The TUI wraps it in its matching `thread/start` or
+`thread/resume` bootstrap error. Luna excludes the failure from the canary
+when the retained diagnostic includes both the bootstrap or thread-open
+error and the namespace denial. The 0.179.0 rollout lookup can use a state
+database path. Its filesystem fallback chooses the newest timestamp and
+rollout UUID, including new files from `thread/revert`.
+[Thread handler](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_processor.rs),
+[TUI start](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/app_server_session.rs),
+[TUI resume](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/app_server_session/rollout_history.rs),
+[Rollout lookup](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/rollout/src/list.rs)
+
+Luna's resume classification follows the Codex 0.179.0 persisted-settings
+selection. An owned checkpoint survives an aborted turn. Unattributed
+history restores an unnamed profile only for canonical read-only
+permissions, so an unnamed workspace-write context leaves today's
+configuration in effect.
+[Persisted resume settings](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/persisted_resume_settings.rs#L16-L122)
+
+Claude Code 2.1.352 in the same image, with `sandbox.enabled` and
+`sandbox.failIfUnavailable` both set, exited before login and named
+bubblewrap and socat as missing. Running Debian bubblewrap 0.12.0 from
+a temporary unpack in that image produced a namespace denial as well.
+A Claude Code Bash invocation with both dependencies functioning was not
+tested. Anthropic documents unsandboxed Bash as the default fallback and
+`sandbox.failIfUnavailable` as the way to require the sandbox. Claude Code
+2.1.327 and later can report its availability in `/status`. Luna passes
+Claude Code's own sandbox settings through as before. [Claude Code's Bash sandbox setup](https://code.claude.com/docs/en/sandbox-setup)
+
 ### Docker clients on the filtered socket (Linux)
 
 Docker 26.1.5+dfsg1 and Compose 5.8.1 printed the proxy's error message,

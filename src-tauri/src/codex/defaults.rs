@@ -8,8 +8,8 @@
 //! what Codex itself would pick (`source: codex`): the first model of its
 //! catalog (codex/models.rs) at that model's default level.
 //!
-//! The approval and the sandbox Luna does not resolve: what Codex makes of its
-//! layers (which it trusts, which key wins, its own defaults) is Codex's. A
+//! Luna leaves Codex-owned settings to the CLI. The Docker preflight also
+//! reads these layers to establish whether Codex explicitly selects full access. A
 //! chat or helper that names neither uses Codex's own mode if a layer names
 //! one, and Luna's auto-review otherwise. A layer that will not read or
 //! parse, or one naming a mode Luna does not know (Codex's retired `untrusted`
@@ -20,6 +20,7 @@
 //! (`refuses_untrusted`).
 
 use super::config;
+use super::environment::Sandbox;
 use super::launch::{AUTO_REVIEW, AUTO_REVIEW_SANDBOX};
 use super::models::CodexModel;
 use serde::Serialize;
@@ -44,6 +45,7 @@ pub struct CodexDefaults {
     pub effort: Setting,
     pub approval: Setting,
     pub sandbox: Setting,
+    pub own_sandbox: Sandbox,
 }
 
 /// The effort a chat starts with when neither the files nor a model list say one.
@@ -152,6 +154,8 @@ struct Said {
     effort: Option<Setting>,
     closed: bool,
     mode_set: bool,
+    sandbox: Sandbox,
+    sandbox_uncertain: bool,
 }
 
 impl Said {
@@ -178,11 +182,25 @@ fn take(source: &str, doc: &toml_edit::DocumentMut, key: &str) -> Option<Setting
 /// (boundary.rs). Either may be empty: no account gives Luna's own defaults
 /// without reading or running anything, and no folder leaves the project's
 /// files out.
-pub async fn codex_defaults(account_path: OrEmpty<AccountPath>, folder: OrEmpty<AbsPath>) -> CodexDefaults {
+pub async fn codex_defaults(
+    account_path: OrEmpty<AccountPath>,
+    folder: OrEmpty<AbsPath>,
+    trust_folder: Option<luna_window::dto::ProjectTrust>,
+) -> CodexDefaults {
     let (account_path, folder) = (account_path.into_string(), folder.into_string());
     crate::runtime::spawn_blocking(move || {
         let models = if account_path.is_empty() { vec![] } else { super::models::models_for(&account_path) };
-        resolve(&account_path, &folder, &models)
+        if super::environment::needs_preflight() && !account_path.is_empty() {
+            let key = trust_folder
+                .as_ref()
+                .and_then(|grant| super::trust::granted_key(grant, &folder))
+                .or_else(|| super::trust::trusted_root_key(&folder));
+            let mut defaults = settle(read(&account_path, &folder, key.as_deref()), &models);
+            defaults.own_sandbox = configured_sandbox(&account_path, &folder, key.as_deref());
+            defaults
+        } else {
+            resolve(&account_path, &folder, &models)
+        }
     })
     .await
     // Nothing read is not nothing said: closed, not Codex's own.
@@ -214,6 +232,7 @@ fn settle(said: Said, models: &[CodexModel]) -> CodexDefaults {
         model,
         approval: Setting { value: approval.to_owned(), source: source.to_owned() },
         sandbox: Setting { value: sandbox.to_owned(), source: source.to_owned() },
+        own_sandbox: Sandbox::Unknown,
     }
 }
 
@@ -227,12 +246,12 @@ fn read(account_path: &str, folder: &str, trust_key: Option<&str>) -> Said {
 }
 
 fn read_with_managed(account_path: &str, folder: &str, trust_key: Option<&str>, managed: Vec<std::path::PathBuf>) -> Said {
-    let mut out = Said::default();
+    let mut out = Said { sandbox: Sandbox::Sandboxed, ..Default::default() };
     if account_path.is_empty() {
         return out;
     }
     let Ok(account_file) = config::account_file(account_path) else { return out };
-    let mut files = vec![("system", config::system_layer(), true), ("account", account_file, true)];
+    let mut files = vec![("system", config::system_layer(), Some(true)), ("account", account_file, Some(true))];
     if !folder.is_empty() {
         match config::project_root_and_layers(account_path, folder) {
             Ok((root, layers)) => {
@@ -240,7 +259,7 @@ fn read_with_managed(account_path: &str, folder: &str, trust_key: Option<&str>, 
                 let root = root.to_string_lossy().into_owned();
                 for file in layers {
                     let dir = config::layer_dir(&file);
-                    let trusted = trust.layer_trusted(&dir, &root, folder);
+                    let trusted = trust.layer_decision(&dir, &root, folder);
                     files.push(("project", file, trusted));
                 }
             }
@@ -249,7 +268,7 @@ fn read_with_managed(account_path: &str, folder: &str, trust_key: Option<&str>, 
     }
     // Managed layers rank above -c. A managed approval policy alone must
     // keep Luna from supplying a reviewer the administrator did not name.
-    files.extend(managed.into_iter().map(|path| ("managed", path, false)));
+    files.extend(managed.into_iter().map(|path| ("managed", path, Some(true))));
     for (source, file, trusted) in files {
         match config::read(&file) {
             Ok(doc) => {
@@ -257,7 +276,43 @@ fn read_with_managed(account_path: &str, folder: &str, trust_key: Option<&str>, 
                 out.mode_set |= ["approval_policy", "sandbox_mode", "approvals_reviewer", "default_permissions"]
                     .iter()
                     .any(|key| doc.contains_key(key));
-                if trusted {
+                let sandbox = doc
+                    .get("default_permissions")
+                    .map(|v| match v.as_str() {
+                        Some(":danger-full-access") => Sandbox::FullAccess,
+                        Some(":read-only" | ":workspace") => Sandbox::Sandboxed,
+                        _ => Sandbox::Unknown,
+                    })
+                    .or_else(|| {
+                        doc.get("sandbox_mode").map(|v| match v.as_str() {
+                            Some("danger-full-access") => Sandbox::FullAccess,
+                            Some("read-only" | "workspace-write") => Sandbox::Sandboxed,
+                            _ => Sandbox::Unknown,
+                        })
+                    });
+                // A higher layer can switch selectors. In one layer the
+                // named permission profile wins (Codex 0.179).
+                if let Some(sandbox) = sandbox {
+                    if trusted == Some(true) {
+                        out.sandbox = sandbox;
+                    } else if trusted.is_none() {
+                        // The TUI may ask to trust this project before opening.
+                        out.sandbox_uncertain = true;
+                    }
+                }
+                if trusted != Some(false) {
+                    out.sandbox_uncertain |= doc.get("profile").is_some()
+                        || doc.get("config_server").is_some()
+                        || doc.get("cli_auth_credentials_store").is_some_and(|v| v.as_str() != Some("file"));
+                }
+                // Codex also turns the legacy managed sandbox mode into
+                // a requirement, even if a named profile wins selection.
+                if source == "managed"
+                    && doc.get("sandbox_mode").is_some_and(|v| matches!(v.as_str(), Some("read-only" | "workspace-write")))
+                {
+                    out.sandbox = Sandbox::Sandboxed;
+                }
+                if trusted == Some(true) && source != "managed" {
                     if let Some(s) = take(source, &doc, "model") {
                         out.model = Some(s);
                     }
@@ -274,6 +329,25 @@ fn read_with_managed(account_path: &str, folder: &str, trust_key: Option<&str>, 
 
 pub(crate) fn chat_mode(account_path: &str, folder: &str, trust_key: Option<&str>) -> Mode {
     read(account_path, folder, trust_key).mode()
+}
+
+/// Codex defaults to a sandbox where its readable layers select no mode.
+/// A layer Luna cannot resolve leaves the decision to Codex.
+pub(super) fn configured_sandbox(account: &str, folder: &str, trust_key: Option<&str>) -> Sandbox {
+    let canonical;
+    let folder = if cfg!(target_os = "linux") && !folder.is_empty() {
+        let Ok(path) = std::fs::canonicalize(folder) else { return Sandbox::Unknown };
+        canonical = path;
+        let Some(folder) = canonical.to_str() else { return Sandbox::Unknown };
+        folder
+    } else {
+        folder
+    };
+    let said = read(account, folder, trust_key);
+    if said.closed || said.sandbox_uncertain || !config::cloud_config_is_absent(std::path::Path::new(account)) {
+        return Sandbox::Unknown;
+    }
+    config::sandbox_requirement().unwrap_or(said.sandbox)
 }
 
 /// Keep the prompt unless Luna names `never` and admin policy cannot
@@ -384,6 +458,74 @@ fn model_id(m: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_access_follows_permission_profiles_and_trusted_project_precedence() {
+        config::use_empty_machine_layers_for_test();
+        let root = std::env::temp_dir().join(format!("luna-defaults-guest-{}", std::process::id()));
+        let account = root.join("account");
+        let project = root.join("project");
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let account_file = account.join("config.toml");
+        let project_file = project.join(".codex/config.toml");
+        let managed = root.join("managed.toml");
+        let (account, folder) = (account.to_str().unwrap(), project.to_str().unwrap());
+        let trust = super::super::trust::override_key(folder);
+        let full = "sandbox_mode = \"danger-full-access\"\n";
+        let sandboxed = "sandbox_mode = \"workspace-write\"\n";
+        let full_profile = "default_permissions = \":danger-full-access\"\n";
+        let sandboxed_profile = "default_permissions = \":read-only\"\n";
+        let selects = || configured_sandbox(account, folder, Some(&trust));
+        for (base, project_config, expected) in [
+            (full, "", Sandbox::FullAccess),
+            (sandboxed, "", Sandbox::Sandboxed),
+            (full, sandboxed_profile, Sandbox::Sandboxed),
+            (sandboxed, full_profile, Sandbox::FullAccess),
+            (full_profile, sandboxed, Sandbox::Sandboxed),
+            (sandboxed_profile, full, Sandbox::FullAccess),
+        ] {
+            std::fs::write(&account_file, base).unwrap();
+            std::fs::write(&project_file, project_config).unwrap();
+            assert_eq!(selects(), expected, "account {base:?}, project {project_config:?}");
+        }
+        std::fs::write(&project_file, "").unwrap();
+        std::fs::write(&account_file, format!("{full}{sandboxed_profile}")).unwrap();
+        assert_eq!(selects(), Sandbox::Sandboxed);
+        std::fs::write(&account_file, format!("{sandboxed}{full_profile}")).unwrap();
+        assert_eq!(selects(), Sandbox::FullAccess);
+
+        let untrusted = format!("{full}\n[projects.{}]\ntrust_level = \"untrusted\"\n", toml_edit::Value::from(trust.as_str()));
+        std::fs::write(&account_file, untrusted).unwrap();
+        std::fs::write(&project_file, sandboxed_profile).unwrap();
+        assert_eq!(
+            configured_sandbox(account, folder, None),
+            Sandbox::FullAccess,
+            "an explicitly untrusted project cannot select the sandbox"
+        );
+        assert_eq!(selects(), Sandbox::Sandboxed, "a launch trust override includes the project");
+        std::fs::write(&account_file, full).unwrap();
+        assert_eq!(configured_sandbox(account, folder, None), Sandbox::Unknown, "Codex could ask to trust this project");
+
+        config::MANAGED_FOR_TEST.with(|layer| *layer.borrow_mut() = Some(managed.clone()));
+        std::fs::write(&managed, full_profile).unwrap();
+        assert_eq!(selects(), Sandbox::FullAccess);
+        std::fs::write(&managed, sandboxed).unwrap();
+        assert_eq!(selects(), Sandbox::Sandboxed);
+        std::fs::write(&managed, format!("{sandboxed}{full_profile}")).unwrap();
+        assert_eq!(selects(), Sandbox::Sandboxed, "a legacy managed mode also constrains the profile");
+        config::MANAGED_FOR_TEST.with(|layer| *layer.borrow_mut() = None);
+
+        std::fs::write(&project_file, "").unwrap();
+        for uncertain in ["sandbox_mode = [broken", "default_permissions = \"custom\"", "profile = \"legacy\""] {
+            std::fs::write(&account_file, format!("{full}{uncertain}\n")).unwrap();
+            assert_eq!(selects(), Sandbox::Unknown, "{uncertain}");
+        }
+        std::fs::write(&account_file, full).unwrap();
+        std::fs::write(root.join("account/cloud-config-bundle-cache.json"), "{}").unwrap();
+        assert_eq!(selects(), Sandbox::Unknown);
+        let _ = std::fs::remove_dir_all(root);
+    }
     use std::path::Path;
 
     fn write(path: &Path, body: &str) {

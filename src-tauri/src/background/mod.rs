@@ -271,6 +271,17 @@ impl Entry {
 }
 
 impl Entry {
+    fn sandbox_history_interrupted(&self) -> bool {
+        self.cut_short || self.observed.stopped.as_ref().is_some_and(|(turn, why)| *turn == self.turns_ended && why == INTERRUPTED)
+    }
+
+    fn codex_turn_folder(&self) -> &str {
+        self.cwd
+            .as_deref()
+            .filter(|cwd| !crate::pty::same_dir(cwd, &self.spec.folder) && std::path::Path::new(cwd).is_dir())
+            .unwrap_or(&self.spec.folder)
+    }
+
     /// A desktop app may be idle for power yet still be affected by
     /// stopping, deleting or giving away the job.
     fn occupied(&self) -> bool {

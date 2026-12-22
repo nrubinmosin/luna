@@ -319,6 +319,39 @@ an error saying the config is untrusted. Review the file, then run
 `mise trust mise.toml` in the project and retry the command. A file that
 only pins ordinary tool versions can work without a trust step.
 
+## CLI sandboxes in an environment
+
+Codex's Linux sandbox needs unprivileged user namespaces. Docker's default
+profile blocks them. When an environment cannot create one, Luna refuses
+Codex chats and helpers that use `read-only`, `read-only-net`, or
+`workspace-write`, including Luna's default Auto-review. With Codex's own
+settings, Luna refuses only when it can determine that Codex will use
+a sandbox, including Codex's default when no sandbox is configured.
+Known full access and settings Luna cannot resolve are left to Codex.
+This applies to Quick Chat, worktree chats, resumes, and helper turns.
+[Docker's default seccomp profile](https://docs.docker.com/engine/security/seccomp/#significant-syscalls-blocked-by-the-default-profile)
+
+New chat disables sandbox modes the target has confirmed it cannot run.
+It shows whether **Codex's own** resolves to full access, a sandbox, or an
+unknown mode. Quick Chat opens that dialog if its saved choice needs a
+sandbox the target lacks.
+
+Choose `danger-full-access` explicitly to run within the environment's
+container limits, or start the work on **This PC** with the sandbox you need.
+For a helper, you can pass `sandbox: "danger-full-access"` at spawn. For a
+refused chat or a recognized namespace failure during startup,
+**Retry with danger-full-access** saves that choice for the chat and keeps
+its conversation. The retry uses on-request approvals when the chat used
+Auto-review or has no saved approval setting. Codex policy can still
+require a sandbox.
+
+Claude Code's optional Bash sandbox needs bubblewrap and socat, which the
+environment image does not bundle. Bubblewrap also needs namespaces that
+Docker's default profile blocks. Claude Code ordinarily falls back to running
+Bash outside its own sandbox if that sandbox is unavailable. Set
+`sandbox.failIfUnavailable` in Claude Code's settings to require a working
+sandbox. See [Claude Code's Bash sandbox setup](https://code.claude.com/docs/en/sandbox-setup).
+
 ## Docker commands in an environment
 
 Use `LUNA_DOCKER_ENVIRONMENT_ID` in a script or project instructions to

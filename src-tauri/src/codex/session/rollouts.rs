@@ -187,6 +187,73 @@ pub fn rollout_of_thread(account_path: &str, id: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Codex 0.179's file lookup after thread/revert orders by filename time
+/// and then rollout UUID. The state database can select a path directly.
+/// For preflight, a scan we cannot complete leaves the result unknown.
+pub(super) fn newest_rollout_of_thread(account: &str, id: &str) -> Option<PathBuf> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+    let mut dirs = vec![(sessions_dir(account), 0)];
+    let mut seen = 0;
+    let mut newest = None;
+    while let Some((dir, depth)) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).ok()? {
+            seen += 1;
+            if seen > 16_384 || std::time::Instant::now() >= deadline {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if depth < 3 {
+                if entry.file_type().ok()?.is_dir() {
+                    dirs.push((path, depth + 1));
+                }
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let plain = name.strip_suffix(".zst").unwrap_or(name);
+            let Some((at, thread)) = parse_name(plain) else { continue };
+            if thread != id {
+                continue;
+            }
+            let stem = plain.strip_suffix(".jsonl")?;
+            let rollout = stem.rsplit_once('_').map_or(id, |(_, suffix)| suffix);
+            if rollout.len() != 36
+                || !rollout.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+            {
+                return None;
+            }
+            let rollout = rollout.to_ascii_lowercase();
+            let order = (at, rollout);
+            if newest.as_ref().is_none_or(|(prev, _, _)| order > *prev) {
+                newest = Some((order, path, name != plain));
+            } else if newest.as_ref().is_some_and(|(prev, _, _)| order == *prev) {
+                return None;
+            }
+        }
+    }
+    newest.and_then(|(_, path, compressed)| (!compressed).then_some(path))
+}
+
+#[test]
+fn preflight_uses_the_newest_rollout_even_if_the_original_was_cached() {
+    let root = std::env::temp_dir().join(format!("luna-preflight-revert-{}", std::process::id()));
+    let day = root.join("sessions/2026/12/22");
+    std::fs::create_dir_all(&day).unwrap();
+    let account = root.to_str().unwrap();
+    let id = "019b0000-0000-7000-8000-000000000001";
+    let before = day.join(format!("rollout-2026-12-22T00-00-00-{id}.jsonl"));
+    let after = day.join(format!("rollout-2026-12-22T00-00-00-{id}_019b0000-0000-7000-8000-000000000002.jsonl"));
+    std::fs::write(&before, "").unwrap();
+    assert_eq!(rollout_of_thread(account, id), Some(before));
+    std::fs::write(&after, "").unwrap();
+    assert_eq!(newest_rollout_of_thread(account, id), Some(after.clone()));
+    let compressed = after.with_extension("jsonl.zst");
+    std::fs::rename(after, compressed).unwrap();
+    assert_eq!(newest_rollout_of_thread(account, id), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// How many threads' rollouts, found or looked for in vain, a lookup keeps at
 /// most before it starts over: the threads asked about over a core's life are
 /// not bounded, and one let go of costs only a walk of the account's folders

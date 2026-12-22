@@ -433,7 +433,7 @@ pub(super) fn approval_is_unmanaged(account: &str, folder: &str) -> bool {
     let uses_file_credentials = config_files
         .map(|f| read(&f))
         .all(|doc| doc.is_ok_and(|doc| doc.get("cli_auth_credentials_store").is_none_or(|v| v.as_str() == Some("file"))));
-    uses_file_credentials && cloud_approval_is_absent(Path::new(account))
+    uses_file_credentials && cloud_config_is_absent(Path::new(account))
 }
 
 pub(super) fn requirements_clear() -> bool {
@@ -455,7 +455,41 @@ fn approval_layers_clear(files: impl IntoIterator<Item = PathBuf>) -> bool {
     })
 }
 
-pub(super) fn cloud_approval_is_absent(account: &Path) -> bool {
+pub(super) fn sandbox_requirement() -> Option<super::environment::Sandbox> {
+    use super::environment::Sandbox;
+
+    #[cfg(test)]
+    if EMPTY_MACHINE_LAYERS.get() {
+        return None;
+    }
+    let Some(doc) = system_requirements().and_then(|file| read(&file).ok()) else { return Some(Sandbox::Unknown) };
+    sandbox_requirement_in(&doc)
+}
+
+fn sandbox_requirement_in(doc: &DocumentMut) -> Option<super::environment::Sandbox> {
+    use super::environment::Sandbox;
+
+    if doc.is_empty() {
+        return None;
+    }
+    let restricted_to = |key: &str, modes: &[&str]| {
+        doc.get(key)
+            .and_then(toml_edit::Item::as_array)
+            .is_some_and(|values| !values.is_empty() && values.iter().all(|v| v.as_str().is_some_and(|s| modes.contains(&s))))
+    };
+    Some(
+        if doc.len() == 1
+            && (restricted_to("allowed_sandbox_modes", &["read-only", "workspace-write"])
+                || restricted_to("allowed_permission_profiles", &[":read-only", ":workspace"]))
+        {
+            Sandbox::Sandboxed
+        } else {
+            Sandbox::Unknown
+        },
+    )
+}
+
+pub(super) fn cloud_config_is_absent(account: &Path) -> bool {
     let read = |name| crate::boundary::read_settings_file(&account.join(name), crate::boundary::SETTINGS_MAX);
     if !matches!(read("cloud-config-bundle-cache.json"), Ok(None)) {
         return false;
@@ -719,10 +753,27 @@ mod tests {
             std::fs::write(&requirements, body).unwrap();
             assert_eq!(approval_layers_clear([requirements.clone()]), clear, "{body}");
         }
-        assert!(cloud_approval_is_absent(&root));
+        assert!(cloud_config_is_absent(&root));
         std::fs::write(root.join("cloud-config-bundle-cache.json"), "{}").unwrap();
-        assert!(!cloud_approval_is_absent(&root));
+        assert!(!cloud_config_is_absent(&root));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_clear_sandbox_requirement_overrides_the_configured_result() {
+        use super::super::environment::Sandbox;
+
+        for (body, expected) in [
+            ("", None),
+            ("allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]", Some(Sandbox::Sandboxed)),
+            ("allowed_permission_profiles = [\":workspace\"]", Some(Sandbox::Sandboxed)),
+            ("allowed_sandbox_modes = [\"read-only\", \"danger-full-access\"]", Some(Sandbox::Unknown)),
+            ("allowed_permission_profiles = [\"custom\"]", Some(Sandbox::Unknown)),
+            ("allowed_sandbox_modes = []", Some(Sandbox::Unknown)),
+            ("allowed_sandbox_modes = [\"read-only\"]\nother = true", Some(Sandbox::Unknown)),
+        ] {
+            assert_eq!(sandbox_requirement_in(&body.parse().unwrap()), expected, "{body}");
+        }
     }
 
     /// A repository's root as Codex 0.169.0 knows one: a `.git` folder with

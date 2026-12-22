@@ -483,9 +483,10 @@ pub fn dispatch_as(
             struct A {
                 account_path: OrEmpty<AccountPath>,
                 folder: OrEmpty<AbsPath>,
+                trust_folder: Option<luna_window::dto::ProjectTrust>,
             }
-            let A { account_path, folder } = parse(args)?;
-            answer(crate::runtime::block_on(crate::codex::defaults::codex_defaults(account_path, folder)))
+            let A { account_path, folder, trust_folder } = parse(args)?;
+            answer(crate::runtime::block_on(crate::codex::defaults::codex_defaults(account_path, folder, trust_folder)))
         }
         "codex_models" => {
             #[derive(Deserialize)]

@@ -739,8 +739,12 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // it, and goes off if it is stopped or the gate closes meanwhile; a
     // download that fails, or is still under way past `FIRST_INSTALL_WAIT`,
     // is said to whoever asked.
-    let (provider, account_path, role) =
-        lock().entries.get(id).map(|e| (e.spec.provider, e.spec.account_path.clone(), role_of(&e.spec))).ok_or("no such helper")?;
+    let (spec, resume, interrupted) = {
+        let r = lock();
+        let e = r.entries.get(id).ok_or("no such helper")?;
+        (e.spec.clone(), e.session.clone(), e.sandbox_history_interrupted())
+    };
+    let (provider, account_path, role) = (spec.provider, spec.account_path.clone(), role_of(&spec));
     #[cfg(luna_test)]
     let fake = crate::fake_cli::prefix(provider, &account_path)?.is_some();
     #[cfg(not(luna_test))]
@@ -822,6 +826,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                 }
             }
         }
+        spec.check_environment_sandbox(&dir, resume.as_deref(), interrupted)?;
         args.extend(crate::codex::hooks::args_with_guard(
             None,
             cfg!(windows),
@@ -946,6 +951,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
                         said: stderr.text(None),
                         failure: lock().entries.get(&id).and_then(|e| e.error.clone()),
                         account_diagnostics: received.map(|(_, at)| stderr.text(Some(at))),
+                        namespace_bootstrap: false,
                     }
                 });
                 turn_over(&id, code);

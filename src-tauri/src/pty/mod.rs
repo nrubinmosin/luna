@@ -434,7 +434,7 @@ impl PtyManager {
     fn retire(&self, id: &str, generation: u64, code: Option<u32>) {
         let mut generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
         if generations.get(id) == Some(&generation) {
-            spawn::say_exit(&mut generations, id, generation, code);
+            spawn::say_exit(&mut generations, id, generation, code, false);
             crate::library::exchange::save_point();
         }
     }

@@ -625,7 +625,7 @@ async fn promote_admitted(models: &Models, host: &Attachment, id: &str, cx: &mut
             })
             .ok_or_else(|| format!("no {} account at {}", p.provider, p.account_path))?;
         let defaults =
-            bounded_until(&clock, made_by, async { Ok::<_, String>(super::new_chat::defaults_of(host, &account, &p.folder).await) })
+            bounded_until(&clock, made_by, async { Ok::<_, String>(super::new_chat::defaults_of(host, &account, &p.folder).await.0) })
                 .await?;
         let settings = promoted_settings(provider, &p.settings, defaults);
         let mut make = Make::new(&p.folder, account, settings);

@@ -59,6 +59,26 @@ pub struct Spec {
     pub token: Option<String>,
 }
 
+impl Spec {
+    pub(crate) fn check_environment_sandbox(&self, cwd: &str, resume: Option<&str>, history_pending: bool) -> Result<(), String> {
+        if self.provider != Provider::Codex {
+            return Ok(());
+        }
+        let sandbox = if self.auto_review {
+            crate::codex::launch::AUTO_REVIEW_SANDBOX
+        } else if self.own_mode && !crate::codex::launch::takes_profile(&self.mode, cfg!(windows)) {
+            crate::codex::defaults::OWN
+        } else {
+            &self.mode
+        };
+        use crate::codex::environment::{needs_preflight, own_sandbox, require};
+        require(sandbox, needs_preflight(), || {
+            let key = crate::codex::trust::override_key(&self.folder);
+            own_sandbox(&self.account_path, cwd, Some(&key), resume, history_pending)
+        })
+    }
+}
+
 fn approval_before() -> Option<String> {
     Some("never".into())
 }

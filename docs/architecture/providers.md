@@ -348,6 +348,12 @@ watched. Counting only exits after the CLI's own startup was weighed and
 left: a version that dies as it starts is what the canary is for, and a pane
 gives no sign of a finished startup both CLIs share.
 
+In a Docker environment, preflight refusals take no watch. The canary
+returns the watch for a Codex create or resume failure that names both
+the thread-open error and bubblewrap's namespace denial. For PTYs it
+looks for the matching TUI bootstrap diagnostic in retained output.
+A clipped failure without that evidence still counts.
+
 The sweep and the cleanup delete nothing through a link or junction: each
 entry is checked with `symlink_metadata` on every component from the CLI root
 down to the path (`link_free_below`), and a folder with one on the way goes by

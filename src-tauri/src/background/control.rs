@@ -548,6 +548,7 @@ const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// whole, so nobody's text hangs on how the stop goes: what would not stop
 /// still has it all behind it.
 pub fn interrupt(id: &str, q: Queued) -> Result<Interrupted, String> {
+    check_send_sandbox(id)?;
     let qid = q.id.clone();
     let text = q.text.clone();
     let (free, waits) = {
@@ -948,6 +949,31 @@ mod tests {
         assert_eq!(a.join().unwrap()["behavior"], "deny");
         assert_eq!(b.join().unwrap()["behavior"], "deny");
         lock().entries.remove("kill-asks");
+    }
+
+    #[test]
+    fn an_interrupt_checks_the_sandbox_before_touching_the_running_turn() {
+        let id = "int-guest-sandbox";
+        in_claimed_turn(id);
+        {
+            let mut r = lock();
+            let e = r.entries.get_mut(id).unwrap();
+            e.spec.provider = Provider::Codex;
+            e.spec.mode = "read-only".into();
+        }
+        crate::codex::environment::DENIED_FOR_TEST.set(true);
+        assert_eq!(interrupt(id, "denied".into()).err().unwrap(), luna_window::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE);
+        {
+            let mut r = lock();
+            let e = r.entries.get_mut(id).unwrap();
+            assert!(e.queue.is_empty());
+            assert!(!e.run.as_ref().unwrap().stopped);
+            e.spec.mode = crate::codex::defaults::OWN.into();
+            e.spec.own_mode = true;
+        }
+        assert!(interrupt(id, "pending first turn".into()).unwrap().queued);
+        crate::codex::environment::DENIED_FOR_TEST.set(false);
+        lock().entries.remove(id);
     }
 
     #[test]

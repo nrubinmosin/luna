@@ -20,7 +20,7 @@ use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
 use crate::SessionPaths;
 use crate::desktop::{Pick, PickKind};
-use crate::dto::{CodexFolderTrust, ProjectTrust};
+use crate::dto::{CodexFolderTrust, CodexOwnSandbox, ProjectTrust};
 use crate::host::Attachment;
 use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tipped, Tone};
 use crate::models::Models;
@@ -65,13 +65,13 @@ impl<S: Clone> Draft<S> {
 /// What the files said for an account in a folder, and the account's models.
 struct Resolved {
     claude: Option<(ClaudeSettings, Origins, HashMap<String, Setting>)>,
-    codex: Option<(CodexSettings, Origins)>,
+    codex: Option<(CodexSettings, Origins, CodexOwnSandbox)>,
 }
 
 /// The settings `account` opens on in `folder`, as a start that cannot wait
 /// on the CLI takes them: from the models as far as they are known, without
 /// asking the CLI (the quick chat's, a helper's).
-pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &str) -> Settings {
+pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &str) -> (Settings, CodexOwnSandbox) {
     let args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
@@ -79,11 +79,11 @@ pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &s
             let models = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": false }))
                 .await
                 .unwrap_or_default();
-            Settings::Claude(choice::claude_settings(dto.as_ref(), &models).0)
+            (Settings::Claude(choice::claude_settings(dto.as_ref(), &models).0), CodexOwnSandbox::Unknown)
         }
         Provider::Codex => {
             let dto = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, args).await.ok();
-            Settings::Codex(choice::codex_settings(dto.as_ref()).0)
+            (Settings::Codex(choice::codex_settings(dto.as_ref()).0), dto.map(|d| d.own_sandbox).unwrap_or_default())
         }
     }
 }
@@ -121,6 +121,8 @@ pub struct NewChat {
     pub tools: bool,
     pub claude: Draft<ClaudeSettings>,
     pub codex: Draft<CodexSettings>,
+    codex_sandbox_unavailable: bool,
+    codex_own_sandbox: CodexOwnSandbox,
     /// The sandbox `auto-review` took over, to go back to when another
     /// approval is picked: the one picked by hand, or None for the files'.
     sandbox_before_auto: Option<Option<String>>,
@@ -156,6 +158,13 @@ impl NewChat {
             cx.observe(&models.workspace, |this, _, cx| this.accounts_came(cx)),
             // Which accounts are signed out, as the status bar learns it.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
+            cx.observe(&models.core, |v, _, cx| {
+                let unavailable = create::codex_sandbox_unavailable(&v.models, cx);
+                if v.codex_sandbox_unavailable != unavailable {
+                    v.codex_sandbox_unavailable = unavailable;
+                    v.refresh(cx);
+                }
+            }),
         ];
         let board = crate::workspace::preferences(&models.workspace, cx);
         if board != models.workspace {
@@ -168,6 +177,7 @@ impl NewChat {
         };
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
         let account = models.workspace.read(cx).new_chat_account(last.as_ref());
+        let codex_sandbox_unavailable = create::codex_sandbox_unavailable(&models, cx);
         let mut dialog = NewChat {
             stage: Stage::of(&models, cx),
             origin: Attachment::capture(&models.host),
@@ -181,6 +191,8 @@ impl NewChat {
             tools,
             claude: Draft::new(choice::claude_stock()),
             codex: Draft::new(choice::codex_stock()),
+            codex_sandbox_unavailable,
+            codex_own_sandbox: CodexOwnSandbox::Unknown,
             sandbox_before_auto: None,
             claude_models: None,
             codex_models: None,
@@ -266,7 +278,11 @@ impl NewChat {
     }
 
     fn draft_key(&self) -> String {
-        format!("{}\0{}", self.account.as_ref().map_or("", |a| a.path.as_str()), self.folder)
+        format!("{}\0{}\0{}", self.account.as_ref().map_or("", |a| a.path.as_str()), self.folder, self.preview_trust().is_some())
+    }
+
+    fn preview_trust(&self) -> Option<&ProjectTrust> {
+        (self.codex_sandbox_unavailable && self.provider() == Provider::Codex && self.trust_it()).then(|| self.trust_project()).flatten()
     }
 
     /// Asks again for everything that depends on the account and the folder.
@@ -286,7 +302,6 @@ impl NewChat {
         }
         let host = self.origin.clone();
         let key = self.key();
-        let draft = self.draft_key();
         let models_asked = self.models_for != account.path;
         if models_asked {
             self.models_for = account.path.clone();
@@ -294,16 +309,7 @@ impl NewChat {
             self.codex_models = None;
         }
         // The settings the files give, and the account's models.
-        {
-            let (host, account, folder, draft) = (host.clone(), account.clone(), folder.clone(), draft.clone());
-            cx.spawn(async move |this, cx| {
-                let got = resolve(&host, &account, &folder).await;
-                if host.ensure_current().is_ok() {
-                    let _ = this.update(cx, |v, cx| v.resolved(draft, got, cx));
-                }
-            })
-            .detach();
-        }
+        self.refresh_defaults(cx);
         if models_asked {
             let (host, account) = (host.clone(), account.clone());
             cx.spawn(async move |this, cx| {
@@ -361,6 +367,23 @@ impl NewChat {
         cx.notify();
     }
 
+    fn refresh_defaults(&mut self, cx: &mut Context<Self>) {
+        let Some(account) = self.account.clone() else { return };
+        let (host, folder, draft) = (self.origin.clone(), self.folder.clone(), self.draft_key());
+        let trust = self.preview_trust().cloned();
+        cx.spawn(async move |this, cx| {
+            let got = resolve(&host, &account, &folder, trust.as_ref()).await;
+            if host.ensure_current().is_ok() {
+                let _ = this.update(cx, |v, cx| {
+                    if v.preview_trust() == trust.as_ref() {
+                        v.resolved(draft, got, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// The files' answer for `draft`'s account and folder is in.
     fn resolved(&mut self, draft: String, got: Resolved, cx: &mut Context<Self>) {
         if self.draft_key() == draft {
@@ -377,7 +400,8 @@ impl NewChat {
                 d.ready_for = Some(draft.clone());
                 self.by_model = by_model;
             }
-            if let Some((values, origins)) = got.codex {
+            if let Some((values, origins, own_sandbox)) = got.codex {
+                self.codex_own_sandbox = own_sandbox;
                 let d = &mut self.codex;
                 let before = d.settings.clone();
                 d.resolved = values.clone();
@@ -525,6 +549,9 @@ impl NewChat {
     }
 
     pub fn pick_approval(&mut self, approval: &str, cx: &mut Context<Self>) {
+        if self.codex_sandbox_unavailable && approval == "auto-review" {
+            return;
+        }
         let d = &mut self.codex;
         let was_auto = d.settings.approval == "auto-review";
         d.settings.approval = approval.to_owned();
@@ -549,6 +576,14 @@ impl NewChat {
     }
 
     pub fn pick_sandbox(&mut self, sandbox: &str, cx: &mut Context<Self>) {
+        if self.codex_sandbox_unavailable {
+            if choice::sandboxed_choice(sandbox) {
+                return;
+            }
+            if self.codex.settings.approval == "auto-review" {
+                self.pick_approval("on-request", cx);
+            }
+        }
         if self.codex.settings.approval != "auto-review" {
             self.codex.settings.sandbox = sandbox.to_owned();
             self.codex.touched.insert("sandbox");
@@ -625,6 +660,10 @@ impl NewChat {
 
     pub fn tick_trust(&mut self, cx: &mut Context<Self>) {
         self.ticked = (!self.trust_it()).then(|| (self.key(), self.trust_project().cloned(), self.origin.clone()));
+        if self.codex_sandbox_unavailable && self.provider() == Provider::Codex {
+            self.codex.ready_for = None;
+            self.refresh_defaults(cx);
+        }
         cx.notify();
     }
 
@@ -756,6 +795,9 @@ impl NewChat {
             && !self.trust_needed()
             && self.check().is_some_and(|c| c.refusal.is_none())
             && self.settings_ready()
+            && !(self.codex_sandbox_unavailable
+                && self.provider() == Provider::Codex
+                && choice::codex_sandbox_blocked(&self.codex.settings, self.codex_own_sandbox))
             && !self.creating
             && self.list_wait.is_none()
     }
@@ -840,8 +882,8 @@ impl NewChat {
 }
 
 /// The files' answer for an account in a folder, and the account's models.
-async fn resolve(host: &Attachment, account: &Account, folder: &str) -> Resolved {
-    let args = json!({ "accountPath": account.path, "folder": folder });
+async fn resolve(host: &Attachment, account: &Account, folder: &str, trust: Option<&ProjectTrust>) -> Resolved {
+    let mut args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
             let dto = ask::<ClaudeDefaults>(host, cmd::CLAUDE_DEFAULTS, args).await.ok();
@@ -850,9 +892,12 @@ async fn resolve(host: &Attachment, account: &Account, folder: &str) -> Resolved
             Resolved { claude: Some((values, origins, by_model)), codex: None }
         }
         Provider::Codex => {
+            if let Some(trust) = trust {
+                args["trustFolder"] = json!(trust);
+            }
             let dto = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, args).await.ok();
             let (values, origins) = choice::codex_settings(dto.as_ref());
-            Resolved { claude: None, codex: Some((values, origins)) }
+            Resolved { claude: None, codex: Some((values, origins, dto.map(|d| d.own_sandbox).unwrap_or_default())) }
         }
     }
 }
@@ -890,6 +935,9 @@ impl Render for NewChat {
                     &p,
                     match provider {
                         Provider::Claude => "Opens on this account's Claude Code settings; anything changed here applies to this chat only",
+                        Provider::Codex if self.codex_sandbox_unavailable => {
+                            "Docker blocks Codex sandboxes here. Only danger-full-access can run."
+                        }
                         Provider::Codex => "Opens on this account's Codex config.toml; anything changed here applies to this chat only",
                     },
                 ));
@@ -1380,6 +1428,7 @@ impl NewChat {
             efforts.push(s.effort.clone());
         }
         let auto = s.approval == "auto-review";
+        let unavailable = self.codex_sandbox_unavailable;
         let mut approvals = div().flex().flex_col().gap(u(3.));
         for a in CODEX_APPROVALS {
             approvals = approvals.child(ui::radio(
@@ -1387,18 +1436,28 @@ impl NewChat {
                 p,
                 codex_mode_label(a),
                 s.approval == a,
-                true,
+                !(unavailable && a == "auto-review"),
                 self.act(cx, move |v, _, cx| v.pick_approval(a, cx)),
             ));
         }
         let mut sandboxes = div().flex().flex_col().gap(u(3.));
         for sb in CODEX_SANDBOXES {
+            let label = if unavailable && sb == choice::CODEX_OWN {
+                let outcome = if self.settings_ready() { self.codex_own_sandbox } else { CodexOwnSandbox::Unknown };
+                match outcome {
+                    CodexOwnSandbox::FullAccess => "Codex's own (full access)",
+                    CodexOwnSandbox::Sandboxed => "Codex's own (sandboxed)",
+                    CodexOwnSandbox::Unknown => "Codex's own (unknown)",
+                }
+            } else {
+                codex_mode_label(sb)
+            };
             sandboxes = sandboxes.child(ui::radio(
                 &format!("newchat-sandbox-{sb}"),
                 p,
-                codex_mode_label(sb),
+                label,
                 s.sandbox == sb,
-                !auto,
+                if unavailable { !choice::sandboxed_choice(sb) } else { !auto },
                 self.act(cx, move |v, _, cx| v.pick_sandbox(sb, cx)),
             ));
         }
@@ -1407,7 +1466,7 @@ impl NewChat {
             .flex_col()
             .gap(u(4.))
             .child(div().flex().gap(u(24.)).child(approvals).child(sandboxes))
-            .child(ui::note(p, choice::codex_mode_hint(&s.approval, &s.sandbox)));
+            .when(!unavailable, |modes| modes.child(ui::note(p, choice::codex_mode_hint(&s.approval, &s.sandbox))));
         div()
             .flex()
             .flex_col()

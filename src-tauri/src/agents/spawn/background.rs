@@ -283,6 +283,7 @@ pub(in crate::agents) fn spawn_background(
     // Outside the registry and helper locks: a fresh Codex account may have
     // to wait for the CLI's bundled catalog before the helper can start.
     let mut spec = background_spec(&params, provider, &account_path, &run_in)?;
+    spec.check_environment_sandbox(&run_in, None, false)?;
     spec.parent = Some(caller.to_string());
     let id = crate::background::mint_id();
     let mut settings = match provider {
@@ -371,6 +372,47 @@ pub(in crate::agents) fn spawn_background(
 mod tests {
     use super::*;
     use crate::agents::spawn::SpawnParams;
+
+    #[test]
+    fn a_guest_that_denies_namespaces_honors_full_access_in_codex_settings() {
+        use crate::codex::environment::{own_sandbox, require, Sandbox};
+        crate::codex::config::use_empty_machine_layers_for_test();
+        let root = std::env::temp_dir().join(format!("luna-spawn-guest-sandbox-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let account = root.to_str().unwrap();
+        let spec = |sandbox: Option<&str>| {
+            let p = SpawnParams { sandbox: sandbox.map(str::to_owned), ..Default::default() };
+            background_spec(&p, Provider::Codex, account, "").unwrap()
+        };
+        let configured = || own_sandbox(account, "", None, None, false);
+        for sandbox in ["read-only", "read-only-net", "workspace-write"] {
+            assert_eq!(
+                require(&spec(Some(sandbox)).mode, true, configured).unwrap_err(),
+                luna_window::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE
+            );
+            assert!(require(&spec(Some(sandbox)).mode, false, configured).is_ok());
+        }
+        assert!(require(&spec(Some("danger-full-access")).mode, true, configured).is_ok());
+        let default = spec(None);
+        assert!(default.auto_review);
+        assert!(require(&default.mode, true, configured).is_err());
+        for (config, full) in [
+            ("approval_policy = \"never\"", false),
+            ("sandbox_mode = \"read-only\"", false),
+            ("sandbox_mode = \"danger-full-access\"", true),
+            ("sandbox_mode = \"workspace-write\"", false),
+        ] {
+            std::fs::write(root.join("config.toml"), config).unwrap();
+            let inherited = spec(None);
+            assert!(inherited.own_mode);
+            assert_eq!(require(&inherited.mode, true, configured).is_ok(), full);
+            assert!(require(&default.mode, true, configured).is_err(), "saved Auto-review still needs its sandbox");
+        }
+        let inherited = spec(None);
+        assert!(require(&inherited.mode, true, || Sandbox::Unknown).is_ok());
+        assert_eq!(inherited.mode, crate::codex::defaults::OWN);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_spawn_result_echoes_the_mode_that_reaches_launch() {

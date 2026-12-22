@@ -104,6 +104,17 @@ pub struct CodexDefaults {
     pub effort: Option<Setting>,
     pub approval: Option<Setting>,
     pub sandbox: Option<Setting>,
+    pub own_sandbox: crate::dto::CodexOwnSandbox,
+}
+
+pub(super) fn sandboxed_choice(sandbox: &str) -> bool {
+    matches!(sandbox, "read-only" | "read-only-net" | "workspace-write")
+}
+
+pub(super) fn codex_sandbox_blocked(settings: &CodexSettings, own: crate::dto::CodexOwnSandbox) -> bool {
+    settings.approval == "auto-review"
+        || sandboxed_choice(&settings.sandbox)
+        || (settings.sandbox == CODEX_OWN && own == crate::dto::CodexOwnSandbox::Sandboxed)
 }
 
 /// One of the models Claude Code lists for an account.

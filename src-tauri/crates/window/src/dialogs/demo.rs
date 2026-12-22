@@ -170,6 +170,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-new-chat-guest-folder", vec!["dialog new-chat ~/projects", "newchat browse"]),
         ("dialog-new-chat-guest-folder-create", vec!["dialog new-chat ~/projects", "newchat browse", "newchat new-folder"]),
         ("dialog-new-chat-codex", vec!["dialog new-chat", "newchat account 3"]),
+        ("dialog-new-chat-codex-environment", vec!["dialog new-chat ~/projects", "newchat account 2"]),
         ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat menu account"]),
         ("dialog-new-chat-models", vec!["dialog new-chat", "newchat menu model"]),
         ("dialog-new-chat-codex-models", vec!["dialog new-chat", "newchat account 3", "newchat menu model"]),

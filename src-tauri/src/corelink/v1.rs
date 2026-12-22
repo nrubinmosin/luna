@@ -84,6 +84,7 @@ pub(super) mod tests {
                                 stopped_for_update: false,
                                 refused: None,
                                 guest: None,
+                                codex_sandbox_available: None,
                                 maintenance: 0,
                                 environment_work: false,
                             };

@@ -39,6 +39,21 @@ pub struct CodexFolderTrust {
 /// Claude Code reads the mode from its own settings on each start.
 pub const CLAUDE_OWN_MODE: &str = "claude";
 
+/// A guest core's refusal that lets a Codex pane offer an explicit retry.
+pub const CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE: &str = "This Docker environment cannot provide the Codex sandbox. Codex needs \
+    unprivileged user namespaces, which Docker's default profile does not allow. Choose danger-full-access to run within the \
+    container's limits, or run the session on This PC.";
+
+/// What the account and project select when Luna leaves the sandbox to Codex.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CodexOwnSandbox {
+    FullAccess,
+    Sandboxed,
+    #[default]
+    Unknown,
+}
+
 /// The source and flags resolved by a chat's first successful start.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +135,8 @@ pub struct Core {
     /// Why it starts no session: it runs as administrator.
     #[serde(default)]
     pub refused: Option<String>,
+    #[serde(default)]
+    pub codex_sandbox_available: Option<bool>,
 }
 
 /// The theme the person chose (`ThemePref` in src/app/shell.store.ts).

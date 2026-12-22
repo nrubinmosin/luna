@@ -329,6 +329,8 @@ pub(crate) struct PtyExit {
     /// The CLI's exit code; none when the host could not read it.
     #[serde(default)]
     code: Option<u32>,
+    #[serde(default)]
+    sandbox_unavailable: bool,
 }
 
 /// `window://state-saved`'s.
@@ -392,7 +394,7 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
                 // workspace (term/ `TermPane::exited`): an older one's, come
                 // late, rests nothing.
                 for pane in panes {
-                    pane.update(cx, |p, cx| p.on_exit(exit.generation, exit.code, cx));
+                    pane.update(cx, |p, cx| p.on_exit(exit.generation, exit.code, exit.sandbox_unavailable, cx));
                 }
             }
             Err(e) => log::warn!("{name}: {e}"),

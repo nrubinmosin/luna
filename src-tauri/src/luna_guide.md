@@ -100,6 +100,10 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - Codex commits need `danger-full-access`. `readOnly` still allows Claude
   Bash writes and conflicts with write modes and auto-review. `agent` must name an existing Claude agent.
 - Codex `read-only-net` allows reads and network; Windows schannel TLS fails.
+- When Docker blocks user namespaces, Luna refuses Codex's sandboxed
+  modes, including Auto-review. An unresolved Codex-owned mode is left
+  to Codex. Choose `danger-full-access` explicitly to work within the
+  container's limits, or use **This PC** for a sandboxed helper.
 - Codex sandboxing does not prevent data egress; Windows proxies leave some traffic open.
 - Codex loads project config and runs trusted hooks only. `connectors: true` retains account
   integrations. Otherwise unreadable Codex config or managed integrations block the spawn.

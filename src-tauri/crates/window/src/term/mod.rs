@@ -310,13 +310,14 @@ pub struct TermPane {
     /// refusing with no version while the status bar has one (a copy
     /// damaged since) ends the pane after `CLI_RESTARTS` rather than loop.
     cli_restarts: u8,
+    sandbox_refused: bool,
     /// An adopted orphan's first start was refused, its session gone: this
     /// pane starts nothing again by itself (a core come up or replaced, a
     /// start-over, a CLI's download), as each would launch a CLI nobody
     /// asked for. The pane that shows the chat next is a new one.
     adopt_gone: bool,
     /// Exits heard while the start was in flight, by spawn number.
-    heard: Vec<u64>,
+    heard: Vec<(u64, bool)>,
     /// The code of the last exit heard, for the one `exited` tells of.
     exit_code: Option<u32>,
     /// The start (`asked`) whose backlog and modes are on their way to the
@@ -436,6 +437,7 @@ impl TermPane {
             cli_absent: false,
             cli_installed,
             cli_restarts: 0,
+            sandbox_refused: false,
             adopt_gone: false,
             heard: Vec::new(),
             exit_code: None,
@@ -640,6 +642,7 @@ impl TermPane {
         self.queue.retain(|entry| matches!(entry, Queued::Attachment(_)));
         self.attaching = None;
         self.phase = Phase::Starting;
+        self.sandbox_refused = false;
         self.heard.clear();
         if self.ran {
             // What the session before showed goes, as the page's new terminal
@@ -718,10 +721,10 @@ impl TermPane {
         self.skills_unhidden = skills_unhidden;
         // It ended before its start had answered: what it printed, then that;
         // what came meanwhile only where there is no backlog to have it.
-        if self.heard.contains(&generation) {
+        if let Some((_, sandbox_unavailable)) = self.heard.iter().find(|(g, _)| *g == generation).copied() {
             let fresh = backlog.is_empty();
             self.parser.attach(backlog.into_bytes(), fresh);
-            self.exited(cx);
+            self.exited(sandbox_unavailable, cx);
             return;
         }
         if backlog.is_empty() && backlog_end.unwrap_or(0) == 0 {
@@ -773,6 +776,14 @@ impl TermPane {
     /// starts it again; otherwise, or with no status to go by, the start
     /// failed and the pane says why.
     fn refused(&mut self, asked: u64, why: String, cx: &mut Context<Self>) {
+        if self.scope.session_paths().is_guest()
+            && self.spec.provider == Provider::Codex
+            && why == crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE
+        {
+            self.sandbox_refused = true;
+            self.start_failed(&why, cx);
+            return;
+        }
         let status = self.scope.call(crate::status::cmd::CLI_STATUS, json!({ "provider": provider_key(self.spec.provider) }));
         cx.spawn(async move |this, cx| {
             let status = status.await.ok().and_then(|v| serde_json::from_value::<CliStatus>(v).ok());
@@ -801,14 +812,29 @@ impl TermPane {
                         return;
                     }
                 }
-                this.parser.attach(Vec::new(), true);
-                this.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
-                this.cancel_attachment("start-failed");
-                this.phase = Phase::Ended;
-                cx.notify();
+                this.start_failed(&why, cx);
             });
         })
         .detach();
+    }
+
+    fn start_failed(&mut self, why: &str, cx: &mut Context<Self>) {
+        self.parser.attach(Vec::new(), true);
+        self.parser.notice(&format!("\r\n\x1b[31m[failed to start session: {why}]\x1b[0m\r\n"));
+        self.cancel_attachment("start-failed");
+        self.phase = Phase::Ended;
+        cx.notify();
+    }
+
+    fn retry_full_access(&mut self, cx: &mut Context<Self>) {
+        if !self.sandbox_refused || self.phase != Phase::Ended || self.scope.ensure_current().is_err() {
+            return;
+        }
+        let id = &self.spec.id;
+        match self.models.workspace.update(cx, |w, cx| w.choose_codex_full_access(id, cx)) {
+            Ok(()) => self.start_over(cx),
+            Err(why) => self.parser.notice(&format!("\r\n[{why}]\r\n")),
+        }
     }
 
     /// The CLI's status, as the status bar keeps it, of this pane's provider.
@@ -1025,25 +1051,29 @@ impl TermPane {
     }
 
     /// `pty://exit` for this session.
-    pub(crate) fn on_exit(&mut self, generation: u64, code: Option<u32>, cx: &mut Context<Self>) {
+    pub(crate) fn on_exit(&mut self, generation: u64, code: Option<u32>, sandbox_unavailable: bool, cx: &mut Context<Self>) {
         self.attachment_ended(generation, cx);
         self.exit_code = code;
         match self.phase {
-            Phase::Starting => self.heard.push(generation),
-            Phase::Live(g) if g == generation => self.exited(cx),
+            Phase::Starting => self.heard.push((generation, sandbox_unavailable)),
+            Phase::Live(g) if g == generation => self.exited(sandbox_unavailable, cx),
             _ => {}
         }
     }
 
     /// Its own spawn exited: said in the pane, and the chat rests
     /// (`Workspace::on_exit`).
-    fn exited(&mut self, cx: &mut Context<Self>) {
+    fn exited(&mut self, sandbox_unavailable: bool, cx: &mut Context<Self>) {
         self.cancel_osc_copy();
         self.cancel_attachment("session-ended");
         self.io.set_live(false);
         self.attaching = None;
         self.queue.clear();
         self.phase = Phase::Ended;
+        if sandbox_unavailable && self.scope.session_paths().is_guest() && self.spec.provider == Provider::Codex {
+            self.sandbox_refused = true;
+            self.parser.notice(&format!("\r\n{}\r\n", crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
+        }
         if self.exit_code.is_some_and(|code| code != 0)
             && self.spec.provider == Provider::Codex
             && self.spec.args["login"] == true
@@ -2119,7 +2149,20 @@ impl Render for TermPane {
                 bench: self.bench.clone(),
             })
             .children(strip)
-            .children(for_cli);
+            .children(for_cli)
+            .when(self.sandbox_refused && self.phase == Phase::Ended, |term| {
+                term.child(
+                    div()
+                        .id("term-sandbox-retry")
+                        .selector(|| "term-sandbox-retry".into())
+                        .absolute()
+                        .bottom_0()
+                        .right_0()
+                        .p(u(8.))
+                        .on_click(cx.listener(|this, _, _, cx| this.retry_full_access(cx)))
+                        .child(crate::kit::face(&shell, "Retry with danger-full-access")),
+                )
+            });
         // The transfer buttons sit over the terminal without sending
         // mouse presses into the CLI beneath them.
         let terminal = if let Some(attachment) = attachment {

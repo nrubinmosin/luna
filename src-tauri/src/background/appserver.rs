@@ -320,7 +320,11 @@ fn close(e: &mut Entry, heard: &mut Heard) {
 /// The turn cannot go on for `why`, a break of the protocol: its error, and
 /// a failure of its CLI's version for the canary (`went_wrong`).
 fn broke(e: &mut Entry, why: String, heard: &mut Heard) {
-    let why = crate::codex::snapshot::without_excerpts(&why);
+    let mut why = crate::codex::snapshot::without_excerpts(&why);
+    if crate::core_volume::root().is_some() && crate::cli::guest_sandbox_thread_open(&why) {
+        why.push('\n');
+        why.push_str(luna_window::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE);
+    }
     note(e, &format!("error: {}", one_line(&why)));
     if let Some(rpc) = rpc_mut(e) {
         rpc.broken = Some(why.clone());

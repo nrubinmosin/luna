@@ -113,7 +113,7 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
                 "effort": string,
                 "permissionMode": { "type": "string", "description": "claude: default|acceptEdits|plan|auto|dontAsk|bypassPermissions" },
                 "approval": { "type": "string", "description": "codex: never|on-request|auto-review; what it asks comes to you" },
-                "sandbox": { "type": "string", "description": "codex: read-only|read-only-net|workspace-write|danger-full-access" },
+                "sandbox": { "type": "string", "description": "codex: read-only|read-only-net|workspace-write|danger-full-access. Docker mode limits: see the spawn guide." },
                 "readOnly": { "type": "boolean", "description": "claude: no edit tools, Bash still writes; codex: read-only sandbox" },
                 "agent": { "type": "string", "description": "claude: its --agent" },
                 "folder": { "type": "string", "description": "default: yours" },

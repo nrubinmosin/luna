@@ -6,7 +6,7 @@
 //! Luna creates no worktree, the CLI makes its own from the flag the chat
 //! keeps.
 
-use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_stock, model_label_of};
+use super::choice::{ClaudeSettings, CodexSettings, Settings, claude_stock, codex_sandbox_blocked, codex_stock, model_label_of};
 use super::cmd;
 use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Attachment;
@@ -500,7 +500,21 @@ pub fn quick_chat(window: &mut gpui::Window, cx: &mut App) {
             && host.ensure_current().is_ok()
         {
             log::info!("quick chat: the dialog takes it from here: {why}");
-            let _ = handle.update(cx, |_, window, cx| super::new_chat_for(models, use_start.then_some(start.folder), window, cx));
+            let QuickStart { folder, account, worktree, tools } = start;
+            let account = account.filter(|_| why == crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE);
+            let _ = handle.update(cx, |_, window, cx| {
+                let dialog = super::new_chat_draft(models, use_start.then_some(folder), window, cx);
+                if let (Some(dialog), Some(account)) = (dialog, account) {
+                    dialog.update(cx, |v, cx| {
+                        if v.account.as_ref() != Some(&account) {
+                            v.choose_account(account, cx);
+                        }
+                        v.worktree = worktree;
+                        v.tools = tools;
+                        cx.notify();
+                    });
+                }
+            });
         }
     })
     .detach();
@@ -521,10 +535,20 @@ async fn quick(models: &Models, host: &Attachment, start: &QuickStart, cx: &mut 
     // The saved start says worktree for every folder, but the dialog shows
     // that box only in git; a chat made without the dialog asks the same
     // question, and a folder outside git gets no worktree flag.
-    let settings = super::new_chat::defaults_of(host, &account, folder).await;
+    let (settings, own_sandbox) = super::new_chat::defaults_of(host, &account, folder).await;
+    if matches!(&settings, Settings::Codex(codex) if codex_sandbox_blocked(codex, own_sandbox))
+        && cx.update(|cx| codex_sandbox_unavailable(models, cx))
+    {
+        return Err(QuickError::Refused(crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE.into()));
+    }
     let mut make = Make::new(folder, account, settings);
     make.default_mode = true;
     make.worktree = start.worktree && check.in_git;
     make.tools = start.tools;
     create(models, host, make, cx).await.map_err(QuickError::Refused)
+}
+
+pub(super) fn codex_sandbox_unavailable(models: &Models, cx: &App) -> bool {
+    models.host.session_paths().is_guest()
+        && models.core.read(cx).link().core.as_ref().is_some_and(|core| core.codex_sandbox_available == Some(false))
 }

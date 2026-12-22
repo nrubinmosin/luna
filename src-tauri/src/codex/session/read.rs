@@ -3,6 +3,7 @@
 //! live session's status and meta.
 
 use super::*;
+use crate::codex::environment::Sandbox;
 
 /// The opening prompt never changes, but session_meta asks every few seconds
 /// per pane — so read it once and remember the answer.
@@ -203,6 +204,297 @@ pub(crate) fn rollout_limit(path: &Path) -> Option<(&'static str, Option<String>
     type Limit = Option<(&'static str, Option<String>)>;
     static SEEN: std::sync::LazyLock<crate::stamped::ByStamp<Limit>> = std::sync::LazyLock::new(|| crate::stamped::ByStamp::new(256));
     SEEN.get(path, |path| tail(path, 256 * 1024).map(|text| limit_at_in(&text))).flatten()
+}
+
+/// Check the metadata and a bounded tail of the newest rollout. If the
+/// tail lacks an attributed checkpoint, older settings could still win.
+/// None means Codex leaves the sandbox to the current configuration.
+pub(crate) fn saved_sandbox(account: &str, thread: &str, folder: &str, history_pending: bool) -> Option<Sandbox> {
+    let read = || -> Option<Option<Sandbox>> {
+        use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+        const TAIL: u64 = 12 * 1024 * 1024;
+        let path = newest_rollout_of_thread(account, thread)?;
+        let mut file = crate::boundary::open_settings_file(&path).ok()??;
+        let end = file.metadata().ok()?.len();
+        let mut head = String::new();
+        BufReader::new((&mut file).take(1024 * 1024)).read_line(&mut head).ok()?;
+        let head: Value = serde_json::from_str(&head).ok()?;
+        if head["type"] != "session_meta" || head["payload"]["id"] != thread || !same_saved_folder(&head["payload"], folder) {
+            return None;
+        }
+        let start = end.saturating_sub(TAIL);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(end - start).read_to_end(&mut bytes).ok()?;
+        let mut lines = bytes.split_inclusive(|&byte| byte == b'\n');
+        if start > 0 {
+            lines.next();
+        }
+        Some(saved_sandbox_in(lines, thread, folder, start == 0, history_pending))
+    };
+    read().unwrap_or(Some(Sandbox::Unknown))
+}
+
+fn saved_sandbox_in<'a>(
+    lines: impl Iterator<Item = &'a [u8]>,
+    thread: &str,
+    folder: &str,
+    whole: bool,
+    history_pending: bool,
+) -> Option<Sandbox> {
+    let mut matching_turn_folder = true;
+    let mut saw_settings = false;
+    let mut latest = Some(Sandbox::Unknown);
+    let mut checkpoint = None;
+    let mut checkpoint_is_ours = false;
+    for line in lines {
+        if line.last() != Some(&b'\n') {
+            return Some(Sandbox::Unknown);
+        }
+        if line.len() as u64 > crate::boundary::SETTINGS_MAX {
+            if oversized_settings_record(line) {
+                return Some(Sandbox::Unknown);
+            }
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(line) else { return Some(Sandbox::Unknown) };
+        if !["turn_context", "thread_settings_applied", "turn_aborted"].iter().any(|key| text.contains(key)) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(text) else { return Some(Sandbox::Unknown) };
+        let payload = &record["payload"];
+        match record["type"].as_str() {
+            Some("turn_context") => {
+                saw_settings = true;
+                latest = unattributed_sandbox(payload);
+                matching_turn_folder = same_saved_folder(payload, folder);
+            }
+            Some("event_msg") if payload["type"] == "turn_aborted" => saw_settings = false,
+            Some("event_msg") if payload["type"] == "thread_settings_applied" => {
+                saw_settings = true;
+                let settings = &payload["thread_settings"];
+                // Codex prefers a settings checkpoint owned by this thread
+                // over turn context, including a later unattributed update.
+                match payload["thread_id"].as_str() {
+                    Some(owner) => {
+                        checkpoint_is_ours = owner == thread;
+                        if checkpoint_is_ours {
+                            checkpoint = Some(sandbox_in(settings));
+                        }
+                        // A named profile can survive even in a foreign snapshot.
+                        latest = if settings["active_permission_profile"].is_null() { None } else { Some(sandbox_in(settings)) };
+                    }
+                    None if payload["thread_id"].is_null() => {
+                        if checkpoint_is_ours {
+                            checkpoint = Some(sandbox_in(settings));
+                        }
+                        latest = unattributed_sandbox(settings);
+                    }
+                    None => return Some(Sandbox::Unknown),
+                }
+            }
+            _ => {}
+        }
+    }
+    if matching_turn_folder {
+        // Codex still restores its own checkpoint after an aborted turn.
+        if let Some(checkpoint) = checkpoint {
+            return Some(checkpoint);
+        }
+        if whole && saw_settings && !history_pending {
+            return latest;
+        }
+    }
+    Some(Sandbox::Unknown)
+}
+
+fn same_saved_folder(payload: &Value, folder: &str) -> bool {
+    payload["cwd"].as_str().is_some_and(|cwd| Path::new(cwd) == Path::new(folder))
+}
+
+/// Read the tags in Codex's compact JSON prefix without decoding large
+/// images, compacted history or other records unrelated to settings.
+fn oversized_settings_record(line: &[u8]) -> bool {
+    let prefix = String::from_utf8_lossy(&line[..line.len().min(1024)]);
+    let mut tags = prefix.split("\"type\":\"").skip(1).filter_map(|s| s.split_once('"').map(|(tag, _)| tag));
+    match (tags.next(), tags.next()) {
+        (
+            Some(
+                "response_item"
+                | "compacted"
+                | "dynamic_tools_updated"
+                | "inter_agent_communication"
+                | "inter_agent_communication_metadata"
+                | "token_usage_record"
+                | "realtime_item"
+                | "world_state"
+                | "security_risk_score"
+                | "retained_context",
+            ),
+            _,
+        ) => false,
+        (Some("event_msg"), Some(tag)) => matches!(tag, "thread_settings_applied" | "turn_aborted"),
+        _ => true,
+    }
+}
+
+fn sandbox_in(settings: &Value) -> Sandbox {
+    let profile = &settings["permission_profile"];
+    let runtime = match profile["type"].as_str() {
+        Some("disabled") => Sandbox::FullAccess,
+        Some("managed") => Sandbox::Sandboxed,
+        _ if profile.is_null() => match settings["sandbox_policy"]["type"].as_str() {
+            Some("danger-full-access") => Sandbox::FullAccess,
+            Some("workspace-write" | "read-only") => Sandbox::Sandboxed,
+            _ => Sandbox::Unknown,
+        },
+        _ => Sandbox::Unknown,
+    };
+    let named = &settings["active_permission_profile"];
+    match (named["id"].as_str(), runtime) {
+        _ if named.is_null() => runtime,
+        (Some(":danger-full-access"), Sandbox::FullAccess) | (Some(":workspace" | ":read-only"), Sandbox::Sandboxed) => runtime,
+        _ => Sandbox::Unknown,
+    }
+}
+
+/// Codex 0.179 restores an unnamed profile from unattributed history only
+/// when it is the built-in read-only policy, including restricted networking.
+fn unattributed_sandbox(settings: &Value) -> Option<Sandbox> {
+    if !settings["active_permission_profile"].is_null() {
+        return Some(sandbox_in(settings));
+    }
+    static READ_ONLY: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
+        serde_json::json!({
+            "type": "managed", "network": "restricted", "file_system": {
+                "type": "restricted", "entries": [{"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"}]
+            }
+        })
+    });
+    let profile = &settings["permission_profile"];
+    if profile == &*READ_ONLY {
+        return Some(Sandbox::Sandboxed);
+    }
+    let legacy = &settings["sandbox_policy"];
+    if profile.is_null() && legacy["type"] == "read-only" && (legacy["network_access"].is_null() || legacy["network_access"] == false) {
+        return Some(Sandbox::Sandboxed);
+    }
+    match (profile["type"].as_str(), legacy["type"].as_str()) {
+        (Some("managed"), _) if profile["file_system"].is_object() && profile["network"].is_string() => None,
+        (Some("disabled" | "external"), _) => None,
+        (None, Some("workspace-write" | "danger-full-access" | "external-sandbox")) if profile.is_null() => None,
+        (None, Some("read-only")) if profile.is_null() && legacy["network_access"] == true => None,
+        _ => Some(Sandbox::Unknown),
+    }
+}
+
+#[test]
+fn resume_uses_current_config_for_unnamed_workspace_and_restores_owned_read_only_after_abort() {
+    use crate::codex::{config, environment};
+
+    config::use_empty_machine_layers_for_test();
+    let root = std::env::temp_dir().join(format!("luna-preflight-resume-selection-{}", std::process::id()));
+    let day = root.join("sessions/2026/12/22");
+    std::fs::create_dir_all(&day).unwrap();
+    let account = root.to_str().unwrap();
+    let id = "019b0000-0000-7000-8000-000000000033";
+    let rollout = day.join(format!("rollout-2026-12-22T00-00-00-{id}.jsonl"));
+    let meta = serde_json::json!({"type": "session_meta", "payload": {"id": id, "cwd": root}});
+    let context = |entry| {
+        serde_json::json!({"type": "turn_context", "payload": {
+            "cwd": root, "permission_profile": {"type": "managed", "network": "restricted", "file_system": {
+                "type": "restricted", "entries": [entry]
+            }}
+        }})
+    };
+    let workspace = context(serde_json::json!({"path": {"type": "special", "value": {"kind": "project_roots"}}, "access": "write"}));
+    let read_only = context(serde_json::json!({"path": {"type": "special", "value": {"kind": "root"}}, "access": "read"}));
+    let checkpoint = serde_json::json!({"type": "event_msg", "payload": {"type": "thread_settings_applied",
+        "thread_id": id, "thread_settings": {"permission_profile": read_only["payload"]["permission_profile"]}
+    }});
+    let aborted = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
+    let choose = |pending| environment::own_sandbox(account, account, None, Some(id), pending);
+
+    std::fs::write(&rollout, format!("{meta}\n{workspace}\n")).unwrap();
+    std::fs::write(root.join("config.toml"), "sandbox_mode = \"workspace-write\"\n").unwrap();
+    assert_eq!(choose(false), Sandbox::Sandboxed);
+    std::fs::write(root.join("config.toml"), "sandbox_mode = \"danger-full-access\"\n").unwrap();
+    assert_eq!(choose(false), Sandbox::FullAccess);
+
+    std::fs::write(&rollout, format!("{meta}\n{read_only}\n")).unwrap();
+    assert_eq!(choose(false), Sandbox::Sandboxed);
+    std::fs::write(&rollout, format!("{meta}\n{checkpoint}\n{workspace}\n{aborted}\n")).unwrap();
+    assert_eq!(choose(false), Sandbox::Sandboxed);
+    assert_eq!(choose(true), Sandbox::Sandboxed);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_sandbox_uses_the_checkpoint_and_leaves_incomplete_history_unknown() {
+    let head = r#"{"type":"session_meta","payload":{"cwd":"/work"}}"#;
+    let current = r#"{"type":"turn_context","payload":{"cwd":"/work","permission_profile":{"type":"disabled"}}}"#;
+    let saved = r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"thread","thread_settings":{"active_permission_profile":{"id":":read-only"},"permission_profile":{"type":"managed"}}}}"#;
+    let restored = r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":"thread","thread_settings":{"active_permission_profile":{"id":":danger-full-access"},"permission_profile":{"type":"disabled"}}}}"#;
+    let aborted = r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#;
+    let read = |s: String, folder| saved_sandbox_in(s.as_bytes().split_inclusive(|&b| b == b'\n'), "thread", folder, true, false);
+    assert_eq!(read(format!("{head}\n{saved}\n{current}\n"), "/work"), Some(Sandbox::Sandboxed));
+    assert_eq!(read(format!("{head}\n{saved}\n{current}\n{restored}\n"), "/work"), Some(Sandbox::FullAccess));
+    assert_eq!(read(format!("{head}\n{current}\n"), "/work"), None);
+    assert_eq!(read(format!("{head}\n{saved}\n{current}\n"), "/different"), Some(Sandbox::Unknown));
+    assert_eq!(read(format!("{head}\n{saved}\n{current}\n{aborted}\n"), "/work"), Some(Sandbox::Sandboxed));
+    assert_eq!(read(format!("{head}\n{current}\n{aborted}\n"), "/work"), Some(Sandbox::Unknown));
+    assert_eq!(read(format!("{head}\n{saved}\n"), "/work"), Some(Sandbox::Sandboxed));
+    assert_eq!(read(format!("{head}\n{current}\n{{"), "/work"), Some(Sandbox::Unknown));
+    let image = "a".repeat(crate::boundary::SETTINGS_MAX as usize);
+    assert_eq!(
+        read(format!("{head}\n{saved}\n{current}\n{{\"type\":\"response_item\",\"payload\":\"{image}\"}}\n"), "/work"),
+        Some(Sandbox::Sandboxed)
+    );
+    assert_eq!(
+        read(format!("{head}\n{restored}\n{current}\n{{\"type\":\"compacted\",\"payload\":\"{image}\"}}\n"), "/work"),
+        Some(Sandbox::FullAccess)
+    );
+    assert_eq!(
+        read(format!("{head}\n{saved}\n{current}\n{{\"type\":\"turn_context\",\"payload\":\"{image}\"}}\n"), "/work"),
+        Some(Sandbox::Unknown)
+    );
+    assert_eq!(
+        sandbox_in(&serde_json::json!({
+            "active_permission_profile": {"id": ":workspace"}, "permission_profile": {"type": "disabled"}
+        })),
+        Sandbox::Unknown
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_saved_worktree_sandbox_is_unknown_from_the_main_checkout_or_its_symlink() {
+    let root = std::env::temp_dir().join(format!("luna-preflight-saved-worktree-{}", std::process::id()));
+    let date = root.join("sessions/2026/12/22");
+    let main = root.join("main");
+    let worktree = root.join("worktree");
+    let alias = root.join("alias");
+    for path in [&date, &main, &worktree] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    std::os::unix::fs::symlink(&worktree, &alias).unwrap();
+    let id = "019b0000-0000-7000-8000-000000000022";
+    let rollout = date.join(format!("rollout-2026-12-22T00-00-00-{id}.jsonl"));
+    let meta = serde_json::json!({"type": "session_meta", "payload": {"id": id, "cwd": worktree}});
+    let context = |name: &str, mode: &str| {
+        serde_json::json!({
+            "type": "turn_context", "payload": {"cwd": worktree, "active_permission_profile": {"id": name}, "sandbox_policy": {"type": mode}}
+        })
+    };
+    let saved = |cwd: &Path| saved_sandbox(root.to_str().unwrap(), id, cwd.to_str().unwrap(), false);
+    std::fs::write(&rollout, format!("{meta}\n{}\n", context(":workspace", "workspace-write"))).unwrap();
+    assert_eq!(saved(&worktree), Some(Sandbox::Sandboxed));
+    assert_eq!(saved(&main), Some(Sandbox::Unknown));
+    assert_eq!(saved(&alias), Some(Sandbox::Unknown));
+    std::fs::write(&rollout, format!("{meta}\n{}\n", context(":danger-full-access", "danger-full-access"))).unwrap();
+    assert_eq!(saved(&worktree), Some(Sandbox::FullAccess));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// A Codex limit's name as Luna words it, if it is one that stops a turn.

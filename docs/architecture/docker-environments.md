@@ -705,6 +705,36 @@ transfers can use extra space. The window can cancel a published batch
 before sending the paste. If the window is gone, the batch remains subject
 to the quota. Chat deletion removes the chat's copies.
 
+## Codex sandbox preflight
+
+Only a core with a validated environment volume probes namespaces. It
+runs `/usr/bin/unshare` from the Debian base image under the core's
+container profile. Success and a confirmed permission denial are cached
+for that core. A missing, timed-out, or inconclusive probe leaves
+launches to Codex and can be retried on the next start.
+[Debian's util-linux file list](https://packages.debian.org/trixie/amd64/util-linux/filelist)
+
+The guest reports a definite result in its core state. New chat uses it
+to disable unavailable choices and uses the defaults response to show
+the Codex-owned outcome. Quick Chat opens that dialog before creating a
+chat when its saved settings require an unavailable sandbox.
+
+When namespaces are denied, Luna refuses a known sandbox. The defaults
+reader classifies Codex-owned modes as full access, sandboxed, or unknown
+using the system, account, trusted project, and managed layers. New
+worktrees are checked using the main checkout and launch trust. An
+unknown result leaves Codex's launch arguments alone.
+
+On resume, a bounded scan picks the newest rollout by timestamp and
+rollout UUID, matching Codex's filesystem lookup. Codex can also use its
+state database. Luna reads the metadata and a bounded tail, skipping
+large image records. A mismatched directory or incomplete history leaves
+the result unknown. An owned settings checkpoint can survive an interrupted
+turn. Sends check before queueing or interrupting.
+The common PTY start covers Quick Chat. Recognized Codex namespace
+failures during thread open return the canary watch. The helper error
+explains the retry options, and the window offers its existing retry.
+
 ## Limits
 
 The legacy socket grants the guest real authority over Docker Desktop, including

@@ -2587,6 +2587,28 @@ impl Workspace {
 
     // ------------------------------------------------------------- sessions
 
+    /// The person chose full access after a guest core refused this chat's
+    /// sandbox. Keep the saved thread and account for the retry.
+    pub(crate) fn choose_codex_full_access(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), Why> {
+        self.unfrozen()?;
+        let spec = self.spec_of(id)?;
+        if !self.state.session_paths.is_guest() || spec.provider != Provider::Codex {
+            return Err("This choice is for a Codex chat in a Docker environment.".into());
+        }
+        let approval = match spec.args["approval"].as_str() {
+            Some("never") => "never",
+            Some("codex" | "granular") => "codex",
+            _ => "on-request",
+        };
+        let chat = self.state.find_mut(id).ok_or("This chat is no longer listed.")?;
+        chat.approval = Some(approval.into());
+        chat.sandbox = Some("danger-full-access".into());
+        chat.default_mode = false;
+        chat.resolved_permission = None;
+        self.changed(cx);
+        Ok(())
+    }
+
     /// The session a chat's pane starts or reattaches to, as the page's
     /// `startSession` asked for it; the reason when it cannot yet.
     pub fn spec_of(&self, id: &str) -> Result<SessionSpec, Why> {

@@ -1221,6 +1221,71 @@ fn a_quick_codex_chat_starts_on_codexs_own(cx: &mut TestAppContext) {
     assert_eq!((chat.approval.as_deref(), chat.sandbox.as_deref()), (Some("codex"), Some("codex")));
 }
 
+#[gpui::test]
+fn a_guest_without_a_codex_sandbox_opens_the_dialog_before_quick_chat_creates_anything(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.answer(
+            crate::cmd::LIST_ACCOUNTS,
+            json!([
+                {"provider":"codex","name":"personal","path":"/home/agent/.luna/accounts/openai/personal"}
+            ]),
+        );
+        let mut defaults = demo::codex_defaults();
+        defaults["ownSandbox"] = json!("sandboxed");
+        host.answer(cmd::CODEX_DEFAULTS, defaults);
+    });
+    d.models.workspace.update(d.cx, |w, cx| {
+        w.state.peek = Some(crate::state::Peek::Chat("c-codex".into()));
+        let folder = w.state.folder_of("c-codex").expect("the focused Codex chat's folder").path.clone();
+        w.keep_start(&folder, crate::state::FolderStart { worktree: true, tools: true }, cx);
+    });
+    let before = chat_ids(&d.state());
+    core_up_as(&mut d, crate::dto::Core { codex_sandbox_available: Some(false), ..crate::demo::core() }, 2);
+    d.cx.dispatch_action(crate::keys::QuickChat);
+    d.settle();
+    assert_eq!(chat_ids(&d.state()), before);
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("Quick Chat needs the sandbox choices") };
+    v.update(d.cx, |v, cx| {
+        assert!(v.worktree, "keep the saved worktree option");
+        assert!(v.tools, "keep the saved tools option");
+        assert_eq!(v.codex.settings.sandbox, "codex");
+        assert!(!v.can_create(), "Codex's own is known to be sandboxed");
+        v.pick_approval("auto-review", cx);
+        v.pick_sandbox("read-only-net", cx);
+        assert_eq!(v.codex.settings.approval, "codex");
+        assert_eq!(v.codex.settings.sandbox, "codex");
+        v.pick_sandbox("danger-full-access", cx);
+        assert!(v.can_create());
+    });
+}
+
+#[gpui::test]
+fn an_unknown_guest_probe_keeps_the_codex_sandbox_choices_enabled(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.answer(
+            crate::cmd::LIST_ACCOUNTS,
+            json!([
+                {"provider":"codex","name":"personal","path":"/home/agent/.luna/accounts/openai/personal"}
+            ]),
+        );
+        let mut defaults = demo::codex_defaults();
+        defaults["ownSandbox"] = json!("sandboxed");
+        host.answer(cmd::CODEX_DEFAULTS, defaults);
+    });
+    d.drive("dialog", "new-chat ~/projects");
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("New chat needs the sandbox choices") };
+    v.update(d.cx, |v, cx| {
+        assert!(v.can_create());
+        v.pick_sandbox("read-only-net", cx);
+        assert_eq!(v.codex.settings.sandbox, "read-only-net");
+        v.pick_approval("auto-review", cx);
+        assert_eq!(v.codex.settings.approval, "auto-review");
+        assert!(v.can_create());
+    });
+}
+
 /// "back to …" under a control changed here puts back what the files said.
 #[cfg(debug_assertions)]
 #[gpui::test]

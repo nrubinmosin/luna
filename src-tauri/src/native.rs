@@ -1515,6 +1515,7 @@ mod tests {
             stopped_for_update: false,
             refused: Some("elevated".into()),
             guest: None,
+            codex_sandbox_available: Some(false),
             maintenance: 0,
             environment_work: false,
         };
@@ -1536,6 +1537,7 @@ mod tests {
                     continue;
                 };
                 let got = got.core.unwrap();
+                assert_eq!(got.codex_sandbox_available, core.codex_sandbox_available);
                 assert_eq!(
                     (got.pid, got.version, got.build, got.fingerprint, got.started, got.sessions, got.refused),
                     (core.pid, core.version, core.build, core.fingerprint, core.started, core.sessions, core.refused)

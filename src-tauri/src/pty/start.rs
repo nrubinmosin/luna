@@ -1038,6 +1038,8 @@ pub async fn ensure_codex_session(
             pinned.as_ref(),
         );
         settings[crate::agents::CODEX_PROJECT_HOOKS] = serde_json::json!(pinned.as_ref().unwrap_or(&project_hooks.grants));
+        let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
+        crate::codex::environment::check(sandbox, &account_path, launch_folder, trust_key, resume.as_deref())?;
         // The person's own chat: no parent, and its account's servers and apps.
         // Its tools are recorded as given only with the hub's address to give
         // them by (`delivered`).
@@ -1058,7 +1060,6 @@ pub async fn ensure_codex_session(
             crate::log::warn("codex-launch", &format!("copy on select as before, never: Luna's settings do not read: {e}"));
         }
         let copy_on_select = codex_launch::copy_on_select_as_read(read);
-        let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
         let guard = crate::environments::guard::Launch::for_session(&id, crate::environments::guard::Mode::Codex)?;
         let (args, envs, mut applied) = codex_launch::chat_args_with_guard(
             &codex_launch::ChatStart {

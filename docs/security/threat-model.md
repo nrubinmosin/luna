@@ -530,6 +530,11 @@ the guest volume marker from the merged profile environment.
 Only the process that holds the core singleton lock starts CLI refresh and
 account settings sync. Relaying or reattaching cannot start another pass.
 
+The Codex preflight uses a fixed image command to check namespace availability.
+Where namespaces are denied it refuses known sandboxed modes. Unknown
+Codex-owned modes proceed with the original launch arguments. The window's
+explicit retry changes the saved chat through the existing start path.
+
 Guest core startup from `relay.rs` uses the running executable and fixed
 arguments, with no shell or privilege change. It strips inherited session
 variables and separates the core process group. A seeded launch uses
@@ -1242,6 +1247,11 @@ cover ambiguous targets, replays and IDs outside the caller's reach.
 `pty/control.rs` covers the
 intervals before a new thread's rollout exists and before the Claude Code
 registry confirms a resume.
+
+In an environment where namespace creation is denied, Codex spawn and
+follow-up calls reject a known sandboxed launch before starting or
+interrupting a turn. Codex applies its own policy when Luna's result is
+unknown. Caller, subtree, and folder checks still apply.
 
 | Tool | May target | Check | Tested |
 | --- | --- | --- | --- |

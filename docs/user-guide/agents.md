@@ -538,6 +538,11 @@ that does not read as a model id (up to 256 letters, digits and `-._:/@+`) is gi
 What a sandbox holds is Codex's own, not Luna's; these are what was seen of
 it (Codex 0.169.0, [CLI compatibility](../cli-compatibility.md)).
 
+- In Docker environments that block user namespaces, `luna_session_spawn`
+  refuses Codex's sandboxed modes and Auto-review. If Luna cannot resolve
+  Codex's own setting, Codex applies it at startup. Choose
+  `danger-full-access` explicitly to run within the container's limits,
+  or use **This PC** for a sandboxed helper.
 - Codex under `read-only`, `read-only-net` or `workspace-write` (so also
   `auto-review`) runs commands in its Windows sandbox, without the Store's app
   aliases on its PATH. Where the account names no `windows.sandbox`, Luna

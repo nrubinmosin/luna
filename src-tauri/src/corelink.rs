@@ -2146,6 +2146,7 @@ mod tests {
             stopped_for_update: false,
             refused: refused.map(String::from),
             guest: None,
+            codex_sandbox_available: None,
             maintenance: 0,
             environment_work: false,
         }

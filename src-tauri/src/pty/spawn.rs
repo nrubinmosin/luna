@@ -129,6 +129,8 @@ struct PtyExit<'a> {
     id: &'a str,
     code: Option<u32>,
     generation: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sandbox_unavailable: bool,
 }
 
 /// What a start answers: what the session has printed so far (empty for one
@@ -896,17 +898,33 @@ pub(super) async fn spawn(
             // For the canary over a new CLI version's first sessions, with the
             // screen it left for what it said as it went. An exit whose code
             // cannot be read counts as one with an error.
-            crate::cli::session_ended(&id, code != Some(0), || {
+            let last_words = || {
                 let (rows, cols) = *size.lock().unwrap_or_else(|e| e.into_inner());
                 crate::cli::LastWords::of_screen(last_screen(
                     &scrollback.lock().unwrap_or_else(|e| e.into_inner()).last(LAST_SCREEN),
                     rows,
                     cols,
                 ))
-            });
+            };
+            let guest_words = (provider == Provider::Codex && !account_sign_in && crate::core_volume::root().is_some() && code != Some(0))
+                .then(|| {
+                    // Raw output preserves diagnostics across terminal soft wraps.
+                    let raw = scrollback.lock().unwrap_or_else(|e| e.into_inner()).last(LAST_SCREEN);
+                    let raw = String::from_utf8_lossy(&raw);
+                    let mut words = last_words();
+                    words.namespace_bootstrap =
+                        crate::cli::guest_sandbox_bootstrap(&raw) || crate::cli::guest_sandbox_bootstrap(&words.said);
+                    words
+                });
+            let sandbox_unavailable = guest_words.as_ref().is_some_and(|words| words.namespace_bootstrap);
+            crate::cli::session_ended(&id, code != Some(0), || guest_words.unwrap_or_else(last_words));
             crate::log::info("pty", &format!("session {} exited, code {code:?}", crate::agents::label(&id)));
             let pm = manager();
-            reader_exited(&id, generation, code, &reader_end);
+            if sandbox_unavailable {
+                reader_end.finish(|| exit_word_with_sandbox(&id, generation, code, true));
+            } else {
+                reader_exited(&id, generation, code, &reader_end);
+            }
             if removing.load(Ordering::SeqCst) {
                 pm.publish_removals();
             }
@@ -1082,21 +1100,31 @@ pub(super) fn reader_exited(id: &str, generation: u64, code: Option<u32>, end: &
 /// The reader's word itself, under the spawn numbers' lock: said only while
 /// `generation` is still `id`'s.
 pub(super) fn exit_word(id: &str, generation: u64, code: Option<u32>) {
+    exit_word_with_sandbox(id, generation, code, false);
+}
+
+fn exit_word_with_sandbox(id: &str, generation: u64, code: Option<u32>, sandbox_unavailable: bool) {
     let mut generations = manager().generations.lock().unwrap_or_else(|e| e.into_inner());
     if generations.get(id) == Some(&generation) {
-        say_exit(&mut generations, id, generation, code);
+        say_exit(&mut generations, id, generation, code, sandbox_unavailable);
     }
 }
 
 /// Says that `id`'s session of spawn `generation`, still the one in
 /// `generations`, exited with `code`: to the registry and to the window,
 /// and once, its number taken away under the same lock.
-pub(super) fn say_exit(generations: &mut std::collections::HashMap<String, u64>, id: &str, generation: u64, code: Option<u32>) {
+pub(super) fn say_exit(
+    generations: &mut std::collections::HashMap<String, u64>,
+    id: &str,
+    generation: u64,
+    code: Option<u32>,
+    sandbox_unavailable: bool,
+) {
     generations.remove(id);
     crate::agents::session_exited(id, code);
     #[cfg(all(luna_test, target_os = "linux"))]
     crate::environments::acceptance_test::exit(id, code);
-    crate::emit::to_ui("pty://exit", PtyExit { id, code, generation });
+    crate::emit::to_ui("pty://exit", PtyExit { id, code, generation, sandbox_unavailable });
     #[cfg(test)]
     said::note(&format!("exit {id}"));
 }

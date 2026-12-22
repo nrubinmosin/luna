@@ -17,7 +17,7 @@ use super::{Phase, SessionSpec, TermPane};
 use crate::demo::{self, FakeHost};
 use crate::desktop::Clip;
 use crate::dto::{CoreState, LinkState, ThemePref};
-use crate::host::{Mailbox, cmd, event, mailbox};
+use crate::host::{Host, Mailbox, cmd, event, mailbox};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::TermMode;
@@ -70,6 +70,9 @@ fn open_on(cx: &mut TestAppContext, host: Arc<FakeHost>, provider: Provider, fir
     host.answer(cmd::CORE_STATE, link(first, 1));
     host.answer(spec(provider).start, attached);
     let mut state = demo::term_state();
+    if host.session_paths().is_guest() {
+        state.folders[0].path = "/home/agent/projects/parser".into();
+    }
     let chat = &mut state.folders[0].chats[0];
     chat.id = "s1".into();
     chat.provider = provider;
@@ -1688,7 +1691,7 @@ fn an_exit_heard_before_the_start_answered_ends_it_after_its_backlog(cx: &mut Te
     let mut p = open_with(cx, Provider::Codex, LinkState::Starting, demo::attached("bye\r\n", 2));
     p.view.update(p.cx, |v, cx| {
         v.start(cx);
-        v.on_exit(2, Some(0), cx);
+        v.on_exit(2, Some(0), false, cx);
     });
     p.cx.run_until_parked();
     p.settle();
@@ -1790,6 +1793,53 @@ fn a_refusal_with_the_cli_there_fails_as_any_other(cx: &mut TestAppContext) {
     p.settle();
     assert_eq!(p.phase(), Phase::Ended);
     assert!(p.screen().iter().any(|l| l.starts_with("[failed to start session: not started")), "{:?}", p.screen());
+}
+
+#[gpui::test]
+fn a_guest_codex_sandbox_refusal_leaves_the_chat_available_for_an_explicit_retry(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(cmd::LIST_ACCOUNTS, json!([{ "provider": "codex", "name": "work", "path": "/home/agent/.luna/accounts/openai/work" }]));
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Starting, demo::attached("", 2));
+    p.host.fail(cmd::ENSURE_CODEX_SESSION, Some(crate::dto::CODEX_ENVIRONMENT_SANDBOX_UNAVAILABLE));
+    p.core(LinkState::Up);
+    assert_eq!(p.phase(), Phase::Ended);
+    let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
+    assert_eq!(starts.len(), 1);
+    assert_eq!(starts[0]["sandbox"], "read-only");
+    assert!(starts[0]["resume"].is_string());
+    p.host.fail(cmd::ENSURE_CODEX_SESSION, None);
+    p.view.update(p.cx, |v, cx| v.retry_full_access(cx));
+    p.cx.run_until_parked();
+    let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["sandbox"], "danger-full-access");
+    assert_eq!(starts[1]["approval"], "on-request");
+    assert_eq!(starts[1]["resume"], starts[0]["resume"]);
+    assert_eq!(starts[1]["accountPath"], starts[0]["accountPath"]);
+    assert_eq!(p.phase(), Phase::Live(2));
+}
+
+#[gpui::test]
+fn a_guest_codex_namespace_bootstrap_exit_offers_the_same_retry(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    host.answer(cmd::LIST_ACCOUNTS, json!([{ "provider": "codex", "name": "work", "path": "/home/agent/.luna/accounts/openai/work" }]));
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Starting, demo::attached("", 2));
+    p.core(LinkState::Up);
+    assert_eq!(p.phase(), Phase::Live(2));
+    p.view.update(p.cx, |view, cx| view.on_exit(1, Some(1), true, cx));
+    assert_eq!(p.phase(), Phase::Live(2));
+    p.view.update(p.cx, |view, cx| view.on_exit(2, Some(1), true, cx));
+    assert_eq!(p.phase(), Phase::Ended);
+    p.view.update(p.cx, |view, cx| view.retry_full_access(cx));
+    p.cx.run_until_parked();
+    let starts = p.host.calls_of(cmd::ENSURE_CODEX_SESSION);
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["sandbox"], "danger-full-access");
+    assert_eq!(starts[1]["resume"], starts[0]["resume"]);
 }
 
 #[gpui::test]

@@ -388,6 +388,12 @@ impl Scene {
                 }),
             );
         }
+        if self.name == "dialog-new-chat-codex-environment" {
+            host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            let mut defaults = crate::dialogs::demo::codex_defaults();
+            defaults["ownSandbox"] = json!("sandboxed");
+            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, defaults);
+        }
         crate::viewer::demo::answer(&host, self.name);
         if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
             host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));
@@ -449,7 +455,7 @@ impl Scene {
             // The panels' scenes list the panels' accounts.
             host.answer(cmd::LIST_ACCOUNTS, crate::panels::demo::accounts());
         }
-        if self.name.starts_with("dialog-new-chat-guest-folder") {
+        if self.name.starts_with("dialog-new-chat-guest-folder") || self.name == "dialog-new-chat-codex-environment" {
             host.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
         }
         if matches!(self.name, "accounts" | "accounts-shared-single") {
@@ -852,6 +858,7 @@ pub fn core() -> Core {
         started: 1_763_500_000_000,
         sessions: 2,
         refused: None,
+        codex_sandbox_available: None,
     }
 }
 
@@ -1113,6 +1120,10 @@ pub fn scenes() -> Vec<Scene> {
                 "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
                 n if n.starts_with("dialog-new-chat-environment-") => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
+                "dialog-new-chat-codex-environment" => {
+                    scene.kept = kept(&guest_catalog(2));
+                    scene.core.core.as_mut().unwrap().codex_sandbox_available = Some(false);
+                }
                 n if n.starts_with("dialog-new-chat-guest-folder") => scene.kept = kept(&guest_catalog(2)),
                 n if n.starts_with("dialog-") => scene.kept = kept(&chats_state(2, true)),
                 "accounts-signin" => scene.output = Some((Qualified(Target::ThisPc, "login:codex:main"), login_output())),

@@ -256,10 +256,17 @@ impl DialogLayer {
         self.open_new_chat_for(models, folder, window, cx);
     }
 
-    fn open_new_chat_for(&mut self, models: Models, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_new_chat_for(
+        &mut self,
+        models: Models,
+        folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<NewChat> {
         let layer = cx.weak_entity();
         let dialog = cx.new(|cx| NewChat::new(models, layer, folder, cx));
-        self.show(Dialog::NewChat(dialog), window, cx);
+        self.show(Dialog::NewChat(dialog.clone()), window, cx);
+        dialog
     }
 
     /// The question before a chat is deleted; nothing for a chat that is not
@@ -534,9 +541,12 @@ pub(crate) fn opener_bounds(name: &str) -> Option<Bounds<Pixels>> {
 /// The folder and its catalog travel together, even if a trust check
 /// outlives a change of focus.
 pub(crate) fn new_chat_for(models: Models, folder: Option<String>, window: &mut Window, cx: &mut App) {
-    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
-        layer.update(cx, |l, cx| l.open_new_chat_for(models, folder, window, cx));
-    }
+    let _ = new_chat_draft(models, folder, window, cx);
+}
+
+fn new_chat_draft(models: Models, folder: Option<String>, window: &mut Window, cx: &mut App) -> Option<Entity<NewChat>> {
+    let layer = cx.try_global::<Layer>().and_then(|l| l.0.upgrade())?;
+    Some(layer.update(cx, |l, cx| l.open_new_chat_for(models, folder, window, cx)))
 }
 
 impl Render for DialogLayer {

@@ -110,10 +110,10 @@ pub(super) fn build_command(
     ];
     // Where the CLI said it works when it is not the folder it was sent to, while
     // it is there: a conversation is found by its folder.
-    let made = e.cwd.clone().filter(|c| !crate::pty::same_dir(c, &s.folder));
     let mut dir = s.folder.clone();
     match s.provider {
         Provider::Claude => {
+            let made = e.cwd.clone().filter(|c| !crate::pty::same_dir(c, &s.folder));
             args.extend(
                 ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages"]
                     .map(String::from),
@@ -277,9 +277,7 @@ pub(super) fn build_command(
             }
             // A conversation resumes, and one not begun starts, where an
             // earlier turn worked if that is still there.
-            if let Some(wt) = made.filter(|w| std::path::Path::new(w).is_dir()) {
-                dir = wt;
-            }
+            dir = e.codex_turn_folder().to_owned();
             let mut resume = None;
             match &e.session {
                 // By its id only, any form of a UUID as the plain one: never
