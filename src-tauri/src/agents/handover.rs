@@ -147,7 +147,7 @@ fn change_hands(id: &str) -> Option<TakenOver> {
     // Its token goes with it: from here on it would pass for a person's chat,
     // in the hands of whatever kept it (a shell its turns left, a copy of its
     // environment). The pane that resumes it is registered with a new one.
-    r.tokens.retain(|_, s| s != id);
+    crate::agents::registry::revoke(&mut r, id);
     if let Some(known) = r.known.get_mut(id) {
         known.tools_seen_ms = None;
     }

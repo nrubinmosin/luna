@@ -25,12 +25,15 @@
 pub(crate) mod admission;
 mod answer;
 mod ask;
+pub(crate) mod authority;
 mod delivery;
+pub(crate) mod escalate;
 mod handover;
 mod held;
 mod list;
 mod lost;
 mod notifier;
+pub(crate) mod operator;
 mod owed;
 mod persist;
 mod read;
@@ -51,7 +54,11 @@ pub(crate) use test_support::sweep_includes;
 mod wait;
 
 pub(crate) use admission::{command_prefix, command_reach_now};
+#[cfg(test)]
 pub use answer::answer;
+pub use answer::{answer_asking, Given};
+#[cfg(test)]
+pub(crate) use ask::DETAIL_MAX;
 pub use ask::{on_hook, resolve_option, state_of, Ask, AskQuestion, AskSource};
 pub use delivery::{notes_dir, send};
 pub use handover::{carried_into, opening_lapsed, started_in, take_over};
@@ -83,7 +90,7 @@ pub use read::{read, report_get, Message};
 pub use registry::set_task_for_test;
 #[cfg(test)]
 pub use registry::DEV_CALLER;
-pub(crate) use registry::{authenticated_mcp, mint, record_chat_launch};
+pub(crate) use registry::{authenticated_mcp, mint, record_chat_launch, turn_exited, turn_starts, Standing};
 pub use registry::{
     caller_of, chat_name, chat_names, has_tools, in_scope, is_known, is_persons_chat, label, own_or_self, parent_of, presented, presenting,
     register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,
@@ -93,7 +100,9 @@ pub(crate) use registry::{
 };
 pub use registry::{helpers_owing, key_generation, ownership_of};
 pub use spawn::account::account_usage;
-pub use spawn::{spawn, Constraint, SpawnParams};
+#[cfg(any(test, luna_test))]
+pub use spawn::spawn;
+pub use spawn::{spawn_asking, Constraint, SpawnParams};
 #[cfg(test)]
 pub use teardown::news_for;
 pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_folder_skills, AtStake};

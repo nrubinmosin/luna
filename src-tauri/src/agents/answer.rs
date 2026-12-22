@@ -4,10 +4,13 @@
 
 use crate::agents::admission::{command_reach_now, owns, plain_text};
 use crate::agents::ask::{ask_of, live, resolve_option, state_of, Ask};
+use crate::agents::authority;
 use crate::agents::delivery::{as_sent, screen_of, type_in, TypingInto, ENTER_GAP, SEND_TYPING_MS, TYPING_WAIT};
+use crate::agents::escalate;
+use crate::agents::operator::Verdict;
 use crate::agents::owed::{owe_from, seen};
 use crate::agents::read::transcript_end;
-use crate::agents::registry::{authorize_send, reg};
+use crate::agents::registry::{authorize_send, reg, stands, Standing};
 use crate::provider::Provider;
 use crate::throttle::now_ms;
 use serde::Serialize;
@@ -129,9 +132,9 @@ fn drain_lets_answer(id: &str, ask: Option<&Ask>, ask_id: Option<&str>, answers:
 /// hook trust read as one, `codex_list_on`), are its owner's and the user's to
 /// settle — they decide what the session may do.
 ///
-/// On its own helper, directly or through one, a caller answers anything: a
-/// permission, a CLI's own list, whatever mode either side runs in. What the
-/// helper may do is what its spawn asked for; Luna does not weigh the answer.
+/// On its own helper, directly or through one, a caller answers a question, a
+/// CLI's own list and a permission it refuses. Allowing one takes more
+/// (`may_allow`).
 pub(super) fn answer_reach(own: bool, ask: Option<&Ask>, allow: Option<bool>) -> Result<(), String> {
     if own {
         return Ok(());
@@ -147,6 +150,20 @@ pub(super) fn answer_reach(own: bool, ask: Option<&Ask>, allow: Option<bool>) ->
         "{what} only to sessions you spawned, directly or through a helper; this one is not yours. Its own chat or \
          the user answers it; you may answer a question its model asked"
     ))
+}
+
+/// Whether `allow` may land on `ask`. A permission a helper asks for goes past
+/// what it was started with, which only a session that runs unrestricted
+/// itself may give (`lets`, asked here, at the last), or the operator, whose
+/// yes does not come this way (escalate.rs).
+fn may_allow(lets: Option<&Standing>, ask: &Ask, allow: Option<bool>) -> Result<(), String> {
+    let lets = || lets.is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst));
+    if allow != Some(true) || ask.kind != "permission" || lets() {
+        return Ok(());
+    }
+    Err("allowing this permission is not yours alone: you do not run unrestricted, so it is the operator's to allow. You may still \
+         deny it"
+        .into())
 }
 
 /// Answers go into a terminal's dialog as keys (`presses_for`): a line break
@@ -179,6 +196,62 @@ fn answer_message(caller: &str, id: &str, ask: &Ask, answers: &[String]) -> Resu
     Ok(as_sent(caller, id, &async_answers(ask, answers)?))
 }
 
+/// What a `luna_session_answer` gives.
+#[derive(Clone, Copy, Default)]
+pub struct Given<'a> {
+    pub ask_id: Option<&'a str>,
+    pub answers: &'a [String],
+    pub allow: Option<bool>,
+    pub note: Option<&'a str>,
+}
+
+/// `luna_session_answer`. An `allow` its caller may not give alone is the
+/// operator's (escalate.rs), waited for here with nothing held and before a
+/// power-off counts the call as at work. `canceled`: whether the call has been
+/// given up on.
+pub fn answer_asking(caller: &str, id: &str, given: Given, canceled: &dyn Fn() -> bool) -> Result<Answered, String> {
+    // As they stand before the helper has the answer and goes on.
+    let baseline = crate::activity::turn_state(id).map(|t| t.turns_ended).unwrap_or(0);
+    let cursor = transcript_end(id);
+    if operator_allows(caller, id, given, canceled)? {
+        return Ok(settled(caller, id, baseline, cursor));
+    }
+    let entered = crate::power::enter();
+    if let Some(why) = entered.shut() {
+        return Err(why);
+    }
+    answer_with(caller, id, given, entered.draining())
+}
+
+/// Whether the operator has allowed, and the helper `id` been told, what
+/// `caller`'s allow was for; false where it is not theirs to say and
+/// `answer_with` settles it. Anything but a yes is an error for the caller.
+fn operator_allows(caller: &str, id: &str, given: Given, canceled: &dyn Fn() -> bool) -> Result<bool, String> {
+    if given.allow != Some(true) || !crate::background::has(id) || !owns(caller, id) || authority::lets_itself(caller).is_some() {
+        return Ok(false);
+    }
+    authorize_send(caller, id)?;
+    if let Some(why) = crate::power::enter().shut() {
+        return Err(why);
+    }
+    let (ask, _) = crate::background::open_ask(id, given.ask_id)?;
+    let Some(ask_id) = ask.id.clone().filter(|_| ask.kind == "permission") else { return Ok(false) };
+    let still =
+        || !canceled() && crate::background::holds_ask(id, &ask_id) && stands(&reg().lock().unwrap_or_else(|e| e.into_inner()), caller);
+    let (verdict, told) = escalate::put_up(caller, id, &ask_id, &still);
+    let why = verdict.why();
+    match (verdict, told) {
+        (Verdict::Allowed, Ok(())) => Ok(true),
+        (Verdict::Withdrawn | Verdict::Full, _) => {
+            Err(format!("the permission was not allowed: {why}. If it is still held, you may deny it or ask again"))
+        }
+        (_, Err(e)) => Err(format!("{why}, and the helper could not be told: {e}")),
+        (_, Ok(())) => Err(format!("the permission was not allowed: {why}. The helper was told so, and goes on without it")),
+    }
+}
+
+/// `answer_with` for a caller the operator was not asked for.
+#[cfg(test)]
 pub fn answer(
     caller: &str,
     id: &str,
@@ -188,6 +261,11 @@ pub fn answer(
     note: Option<&str>,
     draining: bool,
 ) -> Result<Answered, String> {
+    answer_with(caller, id, Given { ask_id, answers, allow, note }, draining)
+}
+
+fn answer_with(caller: &str, id: &str, given: Given, draining: bool) -> Result<Answered, String> {
+    let Given { ask_id, answers, allow, note } = given;
     let known = authorize_send(caller, id)?;
     // Typed in as keys: what is not plain text would be keys of its own.
     for t in answers.iter().map(String::as_str).chain(note) {
@@ -236,7 +314,8 @@ pub fn answer(
     let cursor = transcript_end(id);
     if background {
         // Checked against the ask it lands on, as it is recorded.
-        let may = |a: &Ask| answer_reach(own, Some(a), allow);
+        let lets = authority::lets_itself(caller);
+        let may = |a: &Ask| answer_reach(own, Some(a), allow).and_then(|()| may_allow(lets.as_ref(), a, allow));
         crate::background::answer(id, ask_id, answers, allow, note, may)?;
     } else {
         // A person's keys between Luna's would land in the dialog or the answer.
@@ -264,12 +343,18 @@ pub fn answer(
         reg().lock().unwrap_or_else(|e| e.into_inner()).answered.insert((caller.to_string(), id.to_string()), now_ms());
     }
     drop(terminal);
+    let settled = settled(caller, id, baseline, cursor);
+    let screen = (!background).then(|| screen_of(pty, id)).flatten();
+    Ok(Answered { screen, ..settled })
+}
+
+/// What `caller` hears once its answer is in, and is owed from then on.
+fn settled(caller: &str, id: &str, baseline: u32, cursor: u64) -> Answered {
     std::thread::sleep(ANSWER_SETTLE);
     seen(caller, id, baseline);
     owe_from(caller, id, baseline, cursor);
     let (state, ask) = state_of(id);
-    let screen = (!background).then(|| screen_of(pty, id)).flatten();
-    Ok(Answered { ok: true, state, ask, turns_ended: baseline, screen })
+    Answered { ok: true, state, ask, turns_ended: baseline, screen: None }
 }
 
 #[cfg(test)]

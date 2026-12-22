@@ -232,20 +232,25 @@ can type into it and answer its model's questions with `scope: "all"`
   named: the helper works where its caller does, which is refused in Luna's folder too.
 - The spawn's `sameFolder` counts other live sessions in reach that share the
   directory, files and git state. Get diagnostics for the model that answered.
-- A helper runs in the mode its spawn names, whatever mode the chat spawning
-  it runs in, and never in or above Luna's data folder. What a mode or a
-  sandbox lets through is the CLI's own: Luna does not rank or compare them.
+- A helper runs in the mode its spawn names, never in or above Luna's data
+  folder. What a mode or a sandbox lets through is the CLI's own, and Luna
+  ranks none of them, with one exception: a helper runs **unrestricted** only
+  if the session starting it does, or you allow it
+  ([Unrestricted helpers](#unrestricted-helpers)).
 - When a spawn omits `permissionMode` for Claude Code or both `approval`
   and `sandbox` for Codex, Luna leaves a configured mode to the CLI
-  (`settings.modeFrom: "cli"`). If no config sets a mode, Luna passes
-  **Auto** for Claude Code or **Auto-review** in `workspace-write` for Codex
-  (`modeFrom: "luna"`). If Luna cannot read a Codex config layer or it
+  (`settings.modeFrom: "cli"`). If no config sets a mode, Luna passes the
+  CLI's own **Auto**: `auto` for Claude Code, `on-request` in
+  `workspace-write` for Codex, whose approvals then come to the session above
+  the helper (`modeFrom: "luna"`). A helper never takes over the mode of the
+  chat that starts it. If Luna cannot read a Codex config layer or it
   names an unsupported mode, Luna passes `on-request` with `read-only`
   (`modeFrom: "closed"`). See the effective defaults in `luna_account_get`
   and the mode source in session get settings.
   Managed settings count as configured modes. If Claude Code's settings
   cannot be read or its `defaultMode` is not a string, the mode stays
-  with Claude Code (`modeFrom: "cli"`).
+  with Claude Code (`modeFrom: "cli"`), and the helper counts as one that may
+  run unrestricted.
 - A Codex helper's approval is `never`, `on-request` (`on-failure` is read as
   it) or `auto-review`. An `on-request` helper's parent receives a permission
   ask and answers a spawn with `allow` and the current `askId`
@@ -344,8 +349,9 @@ questions and approvals. `luna_session_answer` answers: an option's number or la
 words, or `allow` true or false.
 
 A Claude Code helper puts its questions and permission prompts to Luna instead
-of a screen, over its own input and output, so its agent answers them, any of them, whatever mode either runs
-in. Text that a CLI reads as a command (opening with `/` or `!`) an agent sends
+of a screen, over its own input and output, so its agent answers them. Allowing a
+permission is the exception: it takes a session that runs unrestricted itself, or you
+([Unrestricted helpers](#unrestricted-helpers)). Text that a CLI reads as a command (opening with `/` or `!`) an agent sends
 only into its own helpers. Each has an `id` in `ask`, which
 `luna_session_answer` takes as `askId`, so an answer cannot land on the next prompt; an
 id it never had is refused as unknown, and without one an answer is taken only
@@ -363,6 +369,86 @@ In
 one of your own chats an agent may answer only a question its model asked
 (`scope: "all"`); a permission there is yours.
 
+### Unrestricted helpers
+
+A session runs **unrestricted** when nothing contains it: Claude Code in
+`bypassPermissions`, or Codex in the sandbox `danger-full-access`, whatever
+its approval. Without a sandbox, Codex runs most commands without asking even
+in `on-request`. Every other mode counts as held, and Luna does not compare
+held modes with each other. For your own chat, what counts is the mode it was
+started in. If you move an unrestricted Claude Code chat to another mode, it
+counts as held until you start it again. Luna does not see such a change
+in Codex, so start a Codex chat again to narrow it.
+
+A session that does not run unrestricted cannot give a helper more than it has.
+Two things come to you instead:
+
+- **Starting an unrestricted helper**, because the spawn names such a mode, the
+  account's or project's CLI settings set one, or Luna cannot read those
+  settings.
+- **Allowing a helper's permission**, at every level. If no session above the
+  helper runs unrestricted, Luna asks you as soon as the prompt comes up. If
+  one does and has been told of the prompt, it answers, and Luna asks you once
+  it has been idle for 30 seconds, has not answered for two minutes, or is
+  gone. Any session above the helper can still deny.
+
+Luna opens a dialog. At its top is all that your answer covers: the command with
+its folder and arguments, or the patch. Below it are the session and the helper
+it is for. Line breaks and hidden characters are spelled out, and long names are
+cut. Choose **Deny** or allow within two minutes. The button to allow says how
+far your yes goes:
+
+| Button | Covers |
+| --- | --- |
+| **Allow once** | This one request |
+| **Allow for this turn** | The extra permissions a Codex helper asks for, for all it does until its turn ends |
+| **Allow leaving plan mode** | A Claude Code helper goes on to carry out its plan |
+| **Start it unrestricted** | The new helper, in every turn it takes under the session that asked |
+
+The button becomes available after half a second, and only when you have
+scrolled to the end of a long request. The dialog counts the time down, and
+closing it, or no answer, denies the request. A request too long to show whole
+is denied without asking you, and so is a Codex file change that asks for a
+whole folder with it.
+
+The dialog comes up over the helpers popover, which is back after your answer.
+If you are in the middle of something else, such as a new chat, a yellow line
+over that dialog says that a request waits and how long it still does. Choose
+**Show it** to answer; what you had begun stays as it was.
+
+The session that asked is told why: a spawn is refused with both modes, where
+each came from and how to start the helper in a held mode. A permission is
+denied to the helper, which goes on without it.
+
+Luna also sends a desktop notification. For sessions on This PC it comes even
+if Luna's window is closed: open Luna to answer. For a Docker environment it
+needs Luna running, in the tray at least, and connected to that environment,
+and comes at most once in 30 seconds for each environment. Otherwise the
+request is denied after two minutes.
+
+If you move an unrestricted chat to another mode, the helpers under it that run
+unrestricted finish their turn but allow nothing more for their own helpers.
+
+After Luna's core restarts, a chat counts as unrestricted once it is started
+again in that mode. A Claude Code chat whose mode comes from Claude Code's own
+settings counts by what they say then. If you had moved it to another mode, it
+comes back in that one: move it back before its next prompt, and it counts once
+that prompt is sent. Until then its unrestricted helpers run in their CLI's
+Auto, turn by turn, and get their own mode back by themselves. A helper that
+goes on by itself after the restart waits up to a minute for its chat first.
+
+Luna checks an unrestricted helper again at each turn. If the session above it
+no longer runs unrestricted, for example because you moved it to another mode or
+the helper passed to another session, the helper runs in its CLI's Auto from then
+on and that session is told. A helper you allowed yourself keeps its mode under the session
+you allowed it for. If a helper's CLI says it runs unrestricted without that
+leave, because its settings changed, for example, Luna ends the turn and says
+so.
+
+If your leads ask too often, start your chat in a mode that asks less, or give
+their helpers one, such as Claude Code's `auto`. A chat started unrestricted
+settles its helpers' prompts itself.
+
 ### Approving a helper spawn
 
 When your CLI asks to run `luna_session_spawn`, its approval box appears in
@@ -378,7 +464,9 @@ limit and a visible cut marker. The parent answers with
 `luna_session_answer {id, askId, allow, note}`. The spawn answer requires
 the current `askId`. Set `allow` to `true` to let the call proceed or
 `false` to decline. Claude Code can receive the optional reason in
-`note`. Codex's spawn approval form takes the decision alone.
+`note`. Codex's spawn approval form takes the decision alone. Allowing it is
+yours unless the parent runs unrestricted
+([Unrestricted helpers](#unrestricted-helpers)).
 
 - **Claude Code** in `default` asks. In `auto`, the classifier checks the call.
   In `bypassPermissions`, the mode allows the call. Settings rules still apply.

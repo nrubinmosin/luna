@@ -27,6 +27,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
+/// How much of a face that takes no click is painted.
+pub(crate) const OFF: f32 = 0.45;
+
 /// What the face is.
 #[derive(Clone, Debug)]
 pub enum Look {
@@ -239,7 +242,7 @@ impl Element for Face {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let alpha = if self.enabled { 1. } else { 0.45 };
+        let alpha = if self.enabled { 1. } else { OFF };
         let Some(id) = id else {
             let rest = Eased { lit: 0., held: 0., pos: 0., pop: 1., raw_lit: 0. };
             paint(window, bounds, &self.look, self.radius, self.hr, self.inset, self.swell, alpha, rest);

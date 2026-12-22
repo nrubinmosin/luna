@@ -74,6 +74,62 @@ fn codex_spawn_models(
     Ok(models)
 }
 
+/// A Codex helper's approval and sandbox: what its spawn names, over its
+/// account's and project's config.
+pub(in crate::agents) struct CodexModes {
+    /// None: auto-review, or left to the config.
+    approval: Option<String>,
+    auto_review: bool,
+    sandbox: String,
+    /// The sandbox is the config's.
+    own_mode: bool,
+    /// The reviewer `user` is passed too (`Spec::asks_person`).
+    asks_person: bool,
+}
+
+impl CodexModes {
+    pub(in crate::agents) fn of(params: &SpawnParams, mode: crate::codex::defaults::Mode) -> Result<CodexModes, String> {
+        use crate::codex::defaults::{Mode, CLOSED_APPROVAL, CLOSED_SANDBOX, HELPER_APPROVAL, HELPER_SANDBOX, OWN};
+        use crate::codex::launch::{AUTO_REVIEW, AUTO_REVIEW_SANDBOX};
+        if asked(&params.permission_mode).is_some() {
+            return Err("permissionMode is a Claude setting; Codex takes approval and sandbox".into());
+        }
+        let (approval_asked, sandbox_asked) = (asked(&params.approval), asked(&params.sandbox));
+        // Luna defaults the pair only when the spawn leaves both unset.
+        let asks_person = mode == Mode::AutoReview && approval_asked.is_none() && sandbox_asked.is_none();
+        let (approval, auto_review) = match approval_asked {
+            Some(AUTO_REVIEW) => (None, true),
+            Some("never") => (Some("never".to_string()), false),
+            Some("on-request" | "on-failure") => (Some("on-request".to_string()), false),
+            Some(a) => return Err(format!("unknown approval \"{a}\"; use never, on-request or {AUTO_REVIEW}")),
+            None if asks_person => (Some(HELPER_APPROVAL.to_string()), false),
+            None if mode == Mode::Closed => (Some(CLOSED_APPROVAL.to_string()), false),
+            None => (None, false),
+        };
+        let (sandbox, own_mode) = match sandbox_asked {
+            Some(s) if auto_review && s != AUTO_REVIEW_SANDBOX => {
+                return Err(format!("{AUTO_REVIEW} runs in {AUTO_REVIEW_SANDBOX} only; leave sandbox out"))
+            }
+            Some(s) if ["read-only", crate::codex::launch::READ_ONLY_NET, "workspace-write", "danger-full-access"].contains(&s) => {
+                (s.to_string(), false)
+            }
+            Some(s) => return Err(format!("unknown sandbox \"{s}\"; use read-only, read-only-net, workspace-write, danger-full-access")),
+            None if auto_review => (AUTO_REVIEW_SANDBOX.to_string(), false),
+            None if asks_person => (HELPER_SANDBOX.to_string(), false),
+            None if mode == Mode::Closed => (CLOSED_SANDBOX.to_string(), false),
+            None => (OWN.to_string(), true),
+        };
+        Ok(CodexModes { approval, auto_review, sandbox, own_mode, asks_person })
+    }
+
+    /// What it comes to over the config's own layers.
+    pub(in crate::agents) fn reach(&self, account_path: &str, folder: &str) -> crate::codex::defaults::Reach {
+        let approval = if self.auto_review { Some(crate::codex::launch::AUTO_REVIEW) } else { self.approval.as_deref() };
+        let trust_key = crate::codex::trust::override_key(folder);
+        crate::codex::defaults::reach(account_path, folder, Some(&trust_key), approval, Some(&self.sandbox))
+    }
+}
+
 /// The settings a helper runs with: what the request asks for over the
 /// account's defaults, refused in the words the new-chat dialog would use.
 fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str, folder: &str) -> Result<crate::background::Spec, String> {
@@ -109,6 +165,10 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
                 own_mode,
                 approval: None,
                 auto_review: false,
+                asks_person: false,
+                unrestricted: None,
+                operator_under: None,
+                kept: None,
                 tools,
                 read_only: params.read_only.unwrap_or(false),
                 agent: params.agent.clone(),
@@ -120,41 +180,8 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
             })
         }
         Provider::Codex => {
-            use crate::codex::defaults::Mode;
-            use crate::codex::launch::{AUTO_REVIEW, AUTO_REVIEW_SANDBOX};
-            if asked(&params.permission_mode).is_some() {
-                return Err("permissionMode is a Claude setting; Codex takes approval and sandbox".into());
-            }
             let (d, mode) = crate::codex::defaults::helper_defaults(account_path, folder);
-            let (approval_asked, sandbox_asked) = (asked(&params.approval), asked(&params.sandbox));
-            // Luna defaults the pair only when the spawn leaves both unset.
-            let (approval, auto_review) = match approval_asked {
-                Some(AUTO_REVIEW) => (None, true),
-                Some("never") => (Some("never".to_string()), false),
-                Some("on-request" | "on-failure") => (Some("on-request".to_string()), false),
-                Some(a) => return Err(format!("unknown approval \"{a}\"; use never, on-request or {AUTO_REVIEW}")),
-                None => match mode {
-                    Mode::AutoReview if sandbox_asked.is_none() => (None, true),
-                    Mode::Closed => (Some(crate::codex::defaults::CLOSED_APPROVAL.to_string()), false),
-                    _ => (None, false),
-                },
-            };
-            let (sandbox, own_mode) = match sandbox_asked {
-                Some(s) if auto_review && s != AUTO_REVIEW_SANDBOX => {
-                    return Err(format!("{AUTO_REVIEW} runs in {AUTO_REVIEW_SANDBOX} only; leave sandbox out"))
-                }
-                Some(s) if ["read-only", crate::codex::launch::READ_ONLY_NET, "workspace-write", "danger-full-access"].contains(&s) => {
-                    (s.to_string(), false)
-                }
-                Some(s) => {
-                    return Err(format!("unknown sandbox \"{s}\"; use read-only, read-only-net, workspace-write, danger-full-access"))
-                }
-                None if auto_review => (AUTO_REVIEW_SANDBOX.to_string(), false),
-                None => match mode {
-                    Mode::Closed => (crate::codex::defaults::CLOSED_SANDBOX.to_string(), false),
-                    _ => (crate::codex::defaults::OWN.to_string(), true),
-                },
-            };
+            let CodexModes { approval, auto_review, sandbox, own_mode, asks_person } = CodexModes::of(params, mode)?;
             let requested = asked(&params.model);
             let models = codex_spawn_models(crate::codex::models::models_known(account_path), requested, || {
                 if crate::codex::config::uses_openai_catalog(account_path, folder) {
@@ -183,6 +210,10 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
                 own_mode,
                 approval,
                 auto_review,
+                asks_person,
+                unrestricted: None,
+                operator_under: None,
+                kept: None,
                 tools,
                 read_only: false,
                 agent: None,
@@ -219,11 +250,24 @@ fn mode_source(params: &SpawnParams, spec: &crate::background::Spec) -> Option<&
         None
     } else if spec.own_mode {
         Some("cli")
-    } else if spec.provider == Provider::Claude || spec.auto_review {
+    } else if spec.provider == Provider::Claude || spec.asks_person {
         Some("luna")
     } else {
         Some("closed")
     }
+}
+
+/// What `spawn_with` settled of a helper beyond what was asked for.
+pub(in crate::agents) struct Settled {
+    pub(in crate::agents) in_worktree: Option<String>,
+    /// The record of its spawn (`SpawnUnderWay`).
+    pub(in crate::agents) request: u64,
+    pub(in crate::agents) constraints: Vec<crate::agents::Constraint>,
+    /// It runs unrestricted, or may, and somebody who can let it has
+    /// (agents/authority.rs).
+    pub(in crate::agents) unrestricted: bool,
+    /// That was the operator.
+    pub(in crate::agents) by_operator: bool,
 }
 
 /// `spawn` for a helper with no row: started here, in the core, on the
@@ -232,11 +276,10 @@ pub(in crate::agents) fn spawn_background(
     caller: &str,
     params: SpawnParams,
     account_path: String,
-    in_worktree: Option<String>,
-    request: u64,
-    constraints: Vec<crate::agents::Constraint>,
+    settled: Settled,
     start: impl FnOnce(&str, crate::background::Spec, &str, Option<u64>) -> Result<Vec<crate::codex::project_hooks::SkippedHook>, String>,
 ) -> Result<Spawned, String> {
+    let Settled { in_worktree, request, constraints, unrestricted, by_operator } = settled;
     let provider = if params.provider.as_deref() == Some("codex") { Provider::Codex } else { Provider::Claude };
     let project = params.folder.clone().unwrap_or_default();
     // A helper handed its caller's worktree works in it.
@@ -246,6 +289,8 @@ pub(in crate::agents) fn spawn_background(
     let mut spec = background_spec(&params, provider, &account_path, &run_in)?;
     spec.check_environment_sandbox(&run_in, None, false)?;
     spec.parent = Some(caller.to_string());
+    spec.unrestricted = Some(unrestricted);
+    spec.operator_under = by_operator.then(|| caller.to_string());
     let id = crate::background::mint_id();
     let mut settings = match provider {
         Provider::Claude => crate::claude::launch::with_role(
@@ -361,7 +406,7 @@ mod tests {
         }
         assert!(require(&spec(Some("danger-full-access")).mode, true, configured).is_ok());
         let default = spec(None);
-        assert!(default.auto_review);
+        assert!(!default.auto_review, "its approvals come to the session above it");
         assert!(require(&default.mode, true, configured).is_err());
         for (config, full) in [
             ("approval_policy = \"never\"", false),
@@ -373,7 +418,7 @@ mod tests {
             let inherited = spec(None);
             assert!(inherited.own_mode);
             assert_eq!(require(&inherited.mode, true, configured).is_ok(), full);
-            assert!(require(&default.mode, true, configured).is_err(), "saved Auto-review still needs its sandbox");
+            assert!(require(&default.mode, true, configured).is_err(), "the default still needs its sandbox");
         }
         let inherited = spec(None);
         assert!(require(&inherited.mode, true, || Sandbox::Unknown).is_ok());
@@ -400,10 +445,9 @@ mod tests {
                 caller,
                 params,
                 root.to_string_lossy().into_owned(),
-                None,
-                request,
-                Vec::new(),
+                Settled { in_worktree: None, request, constraints: Vec::new(), unrestricted: false, by_operator: false },
                 |id, spec, prompt, promise| {
+                    assert_eq!(spec.unrestricted, Some(false), "a later turn is held to it");
                     assert_eq!((spec.mode.as_str(), prompt, promise), (mode, "review", Some(request)));
                     assert_eq!(reg().lock().unwrap().known[id].settings["modeFrom"], echo);
                     Ok(Vec::new())
@@ -441,7 +485,8 @@ mod tests {
                 effort: effort.map(str::to_owned),
                 ..Default::default()
             };
-            let spawned = spawn_background(caller, params, account.clone(), None, request, Vec::new(), |_, spec, _, _| {
+            let settled = Settled { in_worktree: None, request, constraints: Vec::new(), unrestricted: false, by_operator: false };
+            let spawned = spawn_background(caller, params, account.clone(), settled, |_, spec, _, _| {
                 assert_eq!((spec.model.as_deref(), spec.effort.as_str()), (Some("opus"), want));
                 assert!(crate::claude::models::REFRESHED.with_borrow(Vec::is_empty), "asked only once it has started");
                 Ok(Vec::new())
@@ -549,7 +594,9 @@ mod tests {
         let omitted = SpawnParams::default();
         let spec = || background_spec(&omitted, Provider::Codex, &acc, &dir).unwrap();
         let s = spec();
-        assert_eq!((s.mode.as_str(), s.own_mode, s.approval, s.auto_review), ("workspace-write", false, None, true));
+        // Codex's own Auto, its approvals to a person: not Luna's auto-review.
+        assert_eq!((s.mode.as_str(), s.own_mode, s.approval.as_deref()), ("workspace-write", false, Some("on-request")));
+        assert_eq!((s.auto_review, s.asks_person), (false, true));
         assert_eq!(mode_source(&omitted, &spec()), Some("luna"));
         for config in
             ["sandbox_mode = \"danger-full-access\"\n", "default_permissions = \"mine\"\n", "approvals_reviewer = \"auto_review\"\n"]
@@ -576,7 +623,7 @@ mod tests {
         assert_eq!(mode_source(&p, &s), None);
         std::fs::remove_file(repo.join(".codex").join("config.toml")).unwrap();
         let s = background_spec(&p, Provider::Codex, &acc, &dir).unwrap();
-        assert_eq!((s.mode.as_str(), s.approval, s.auto_review), ("workspace-write", None, false));
+        assert_eq!((s.mode.as_str(), s.approval, s.auto_review, s.asks_person), ("workspace-write", None, false, false));
         let _ = std::fs::remove_dir_all(&root);
     }
 

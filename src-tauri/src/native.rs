@@ -1337,6 +1337,7 @@ mod tests {
             include_str!("environments/guard/runtime.rs"),
             include_str!("environments/monitor.rs"),
             include_str!("library/exchange/host.rs"),
+            include_str!("agents/operator.rs"),
         ];
         for event in luna_window::event::ALL.iter().filter(|e| **e != luna_window::event::STATE_SAVED) {
             assert!(

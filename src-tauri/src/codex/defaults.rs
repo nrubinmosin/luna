@@ -12,13 +12,17 @@
 //! Luna leaves Codex-owned settings to the CLI. The Docker preflight also
 //! reads these layers to establish whether Codex explicitly selects full access. A
 //! chat or helper that names neither uses Codex's own mode if a layer names
-//! one, and Luna's auto-review otherwise. A layer that will not read or
+//! one. Otherwise a chat gets Luna's auto-review, and a helper Codex's own
+//! Auto (`HELPER_APPROVAL`, `HELPER_SANDBOX`). A layer that will not read or
 //! parse, or one naming a mode Luna does not know (Codex's retired `untrusted`
 //! among them), in any layer Codex might read, trusted or not, makes them
 //! `on-request` and `read-only` (`source: closed`), passed explicitly. A
 //! session is also not started where the account's own `approval_policy` is
 //! `untrusted`, which Codex refuses whatever flag Luna passes
 //! (`refuses_untrusted`).
+//!
+//! One thing is read out of the layers' modes: whether a session on them would
+//! run unrestricted (`reach`, agents/authority.rs).
 
 use super::config;
 use super::environment::Sandbox;
@@ -59,6 +63,20 @@ pub(crate) const OWN: &str = "codex";
 /// nothing. Passed explicitly.
 pub(crate) const CLOSED_APPROVAL: &str = "on-request";
 pub(crate) const CLOSED_SANDBOX: &str = "read-only";
+
+/// What a helper starts in where neither its spawn nor a layer names a mode:
+/// Codex's own Auto, its approvals put to a person (`HELPER_REVIEWER`) and so
+/// to its caller, all passed explicitly.
+pub(crate) const HELPER_APPROVAL: &str = "on-request";
+pub(crate) const HELPER_SANDBOX: &str = "workspace-write";
+pub(crate) const HELPER_REVIEWER: &str = "user";
+
+/// What a session runs in when nothing holds it: no sandbox is around it.
+/// The approval beside it changes little: under `on-request` Codex runs any
+/// command it does not take for dangerous without asking there (0.171.0,
+/// core/src/exec_policy.rs).
+pub(crate) const NEVER: &str = "never";
+pub(crate) const FULL_ACCESS: &str = "danger-full-access";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -142,6 +160,168 @@ fn says_unknown(doc: &toml_edit::DocumentMut) -> bool {
         || doc.get("sandbox_mode").is_some_and(|i| !sandbox_known(i))
         || doc.get("approvals_reviewer").is_some_and(|i| !reviewer_known(i))
         || doc.get("default_permissions").is_some_and(|i| !permissions_known(i))
+}
+
+/// How one key bears on whether a session runs unrestricted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bears {
+    /// `never`, or `danger-full-access`.
+    Open,
+    Held,
+    /// A file that will not read, or a value Luna does not know.
+    Unknown,
+}
+
+/// One key as said somewhere: in Codex's words, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Word {
+    bears: Bears,
+    said: String,
+    from: String,
+}
+
+/// The most of a config's own word that goes into a message: a project's
+/// config is any folder's file.
+const WORD_MAX: usize = 64;
+
+impl Word {
+    fn named(key: &str, value: &str, from: &str) -> Word {
+        let bears = if value == NEVER || value == FULL_ACCESS { Bears::Open } else { Bears::Held };
+        Word { bears, said: format!("{key} {value}"), from: from.to_owned() }
+    }
+
+    fn unread(file: &std::path::Path) -> Word {
+        Word { bears: Bears::Unknown, said: "a config Luna cannot read".into(), from: file.display().to_string() }
+    }
+
+    fn of(key: &str, item: &toml_edit::Item, known: bool, file: &std::path::Path) -> Word {
+        let from = file.display().to_string();
+        let value = item.as_str().map(|v| v.trim().to_lowercase());
+        let bears = match value.as_deref() {
+            Some(NEVER | FULL_ACCESS | ":danger-full-access") => Bears::Open,
+            // A profile of the config's own may allow anything.
+            Some(name) if key == "default_permissions" && !BUILT_IN_PROFILES.contains(&name) => Bears::Unknown,
+            _ if known => Bears::Held,
+            _ => Bears::Unknown,
+        };
+        let value = value.unwrap_or_else(|| "of a form of its own".into());
+        let value: String = value.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(WORD_MAX).collect();
+        Word { bears, said: format!("{key} {value}"), from }
+    }
+}
+
+/// What a session's approval and sandbox may come to, each as every place that
+/// may have the last word on it says: more than one where Luna cannot tell
+/// which Codex goes by.
+#[derive(Debug)]
+pub(crate) struct Reach {
+    approval: Vec<Word>,
+    sandbox: Vec<Word>,
+}
+
+impl Reach {
+    /// It may run unrestricted: nothing Luna read puts it in a sandbox. The
+    /// approval has no say (`FULL_ACCESS`).
+    pub(crate) fn may_be_unrestricted(&self) -> bool {
+        self.sandbox.iter().any(|w| w.bears != Bears::Held)
+    }
+
+    /// It does: whatever has the last word says so.
+    pub(crate) fn is_unrestricted(&self) -> bool {
+        self.sandbox.iter().all(|w| w.bears == Bears::Open)
+    }
+
+    /// The approval and the sandbox in Codex's own words, and where each came
+    /// from: the word that bears most on it, where there are several.
+    pub(crate) fn words(&self) -> (String, String) {
+        let one = |words: &[Word]| {
+            let rank = |w: &&Word| match w.bears {
+                Bears::Held => 0,
+                Bears::Unknown => 1,
+                Bears::Open => 2,
+            };
+            words.iter().max_by_key(rank).cloned().unwrap_or_else(|| Word::named("approval_policy", HELPER_APPROVAL, "Codex's default"))
+        };
+        let (approval, sandbox) = (one(&self.approval), one(&self.sandbox));
+        let from = if approval.from == sandbox.from {
+            approval.from
+        } else {
+            format!("{} from {}; {} from {}", approval.said, approval.from, sandbox.said, sandbox.from)
+        };
+        (format!("{}, {}", approval.said, sandbox.said), from)
+    }
+}
+
+/// What a session of this account in this folder may run as, with `approval`
+/// and `sandbox` as Luna passes them (None or `OWN`: left to the config).
+/// The layers rank as Codex has them: the last it trusts wins, a layer Luna
+/// takes for untrusted may be read all the same, what Luna passes beats them,
+/// and a managed layer beats that. Of `sandbox_mode` and `default_permissions`
+/// in one layer the second wins (0.169.0).
+pub(crate) fn reach(account_path: &str, folder: &str, trust_key: Option<&str>, approval: Option<&str>, sandbox: Option<&str>) -> Reach {
+    const BY_DEFAULT: &str = "Codex's own default";
+    const PASSED: &str = "named in the spawn";
+    let mut out = Reach {
+        approval: vec![Word::named("approval_policy", "on-request", BY_DEFAULT)],
+        sandbox: vec![Word::named("sandbox_mode", "read-only", BY_DEFAULT)],
+    };
+    let take = |out: &mut Reach, file: &std::path::Path, certain: bool| {
+        let (approval, sandbox) = match config::read(file) {
+            Ok(doc) => {
+                let word = |key: &str, known: fn(&toml_edit::Item) -> bool| doc.get(key).map(|i| Word::of(key, i, known(i), file));
+                (
+                    word("approval_policy", approval_known),
+                    word("default_permissions", permissions_known).or_else(|| word("sandbox_mode", sandbox_known)),
+                )
+            }
+            Err(_) => (Some(Word::unread(file)), Some(Word::unread(file))),
+        };
+        for (words, said) in [(&mut out.approval, approval), (&mut out.sandbox, sandbox)] {
+            let Some(said) = said else { continue };
+            if certain && said.bears != Bears::Unknown {
+                words.clear();
+            }
+            words.push(said);
+        }
+    };
+    if !account_path.is_empty() {
+        take(&mut out, &config::system_layer(), true);
+        match config::account_file(account_path) {
+            Ok(file) => take(&mut out, &file, true),
+            Err(_) => {
+                out.approval.push(Word::unread(std::path::Path::new(account_path)));
+                out.sandbox.push(Word::unread(std::path::Path::new(account_path)));
+            }
+        }
+        if !folder.is_empty() {
+            match config::project_root_and_layers(account_path, folder) {
+                Ok((root, layers)) => {
+                    let trust = super::trust::Decisions::of(account_path, folder, trust_key);
+                    let root = root.to_string_lossy().into_owned();
+                    for file in layers {
+                        let trusted = trust.layer_trusted(&config::layer_dir(&file), &root, folder);
+                        take(&mut out, &file, trusted);
+                    }
+                }
+                Err(_) => {
+                    out.approval.push(Word::unread(std::path::Path::new(folder)));
+                    out.sandbox.push(Word::unread(std::path::Path::new(folder)));
+                }
+            }
+        }
+    }
+    if let Some(approval) = approval.filter(|a| *a != OWN) {
+        out.approval = vec![Word::named("approval_policy", approval, PASSED)];
+    }
+    if let Some(sandbox) = sandbox.filter(|s| *s != OWN) {
+        out.sandbox = vec![Word::named("sandbox_mode", sandbox, PASSED)];
+    }
+    if !account_path.is_empty() {
+        for file in config::managed_layers() {
+            take(&mut out, &file, true);
+        }
+    }
+    out
 }
 
 /// What the files say: the model and effort of the layers Codex trusts, and
@@ -328,6 +508,11 @@ pub(crate) fn chat_mode(account_path: &str, folder: &str, trust_key: Option<&str
     read(account_path, folder, trust_key).mode()
 }
 
+/// `chat_mode` for a helper, whose folder is trusted for its run.
+pub(crate) fn helper_mode(account_path: &str, folder: &str) -> Mode {
+    chat_mode(account_path, folder, Some(&super::trust::override_key(folder)))
+}
+
 /// Codex defaults to a sandbox where its readable layers select no mode.
 /// A layer Luna cannot resolve leaves the decision to Codex.
 pub(super) fn configured_sandbox(account: &str, folder: &str, trust_key: Option<&str>) -> Sandbox {
@@ -426,14 +611,19 @@ pub(crate) fn helper_defaults(account_path: &str, folder: &str) -> (serde_json::
     let said = read(account_path, folder, Some(&super::trust::override_key(folder)));
     let mode = said.mode();
     let d = settle(said, &super::models::models_known(account_path));
+    // Only a chat's default is Luna's auto-review.
+    let (approval, sandbox) = match mode {
+        Mode::AutoReview => (HELPER_APPROVAL.to_owned(), HELPER_SANDBOX.to_owned()),
+        _ => (d.approval.value, d.sandbox.value),
+    };
     (
         serde_json::json!({
             "model": d.model.map(|m| m.value).filter(|m| model_id(m)),
             "effort": Some(d.effort.value).filter(|e| !e.is_empty()),
             "effortFrom": d.effort.source,
-            "approval": d.approval.value,
+            "approval": approval,
             "approvalFrom": d.approval.source,
-            "sandbox": d.sandbox.value,
+            "sandbox": sandbox,
             "sandboxFrom": d.sandbox.source,
             "modeFrom": mode.source(),
         }),

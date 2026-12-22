@@ -12,6 +12,7 @@
 //! The layer starts below the title bar, as the panels' does, so the window's
 //! own buttons stay in reach.
 
+pub(crate) mod approval;
 pub(crate) mod choice;
 mod crash;
 pub(crate) mod create;
@@ -72,6 +73,8 @@ pub mod cmd {
     pub const BACKGROUND_TRANSCRIPT: &str = "background_transcript";
     pub const HELD_ANSWER: &str = "environment_held_answer";
     pub const DOCKER_GUARD_ANSWER: &str = "docker_guard_answer";
+    /// `{ id, allow }`: the person's answer to a core's request about a helper.
+    pub const HELPER_APPROVAL_ANSWER: &str = "helper_approval_answer";
     /// `{}`: what the record of the run before says of how it ended, or null
     /// when it ended by itself: `{ reason, at, log }`.
     pub const CRASH_REPORT: &str = "crash_report";
@@ -97,6 +100,7 @@ pub mod cmd {
         BACKGROUND_PROMOTED,
         BACKGROUND_TRANSCRIPT,
         DOCKER_GUARD_ANSWER,
+        HELPER_APPROVAL_ANSWER,
         HELD_ANSWER,
         CRASH_REPORT,
         RESTART_WINDOW,
@@ -124,6 +128,7 @@ pub(crate) enum Dialog {
     EnvironmentRemove(Entity<environment_remove::View>),
     Held(Entity<held::View>),
     DockerGuard(Entity<docker_guard::View>),
+    HelperApproval(Entity<approval::View>),
 }
 
 impl Dialog {
@@ -136,6 +141,7 @@ impl Dialog {
             Dialog::EnvironmentRemove(v) => v.clone().into(),
             Dialog::Held(v) => v.clone().into(),
             Dialog::DockerGuard(v) => v.clone().into(),
+            Dialog::HelperApproval(v) => v.clone().into(),
         }
     }
 
@@ -148,9 +154,29 @@ impl Dialog {
             Dialog::EnvironmentRemove(_) => "environment-remove",
             Dialog::Held(_) => "docker-held",
             Dialog::DockerGuard(_) => "docker-guard",
+            Dialog::HelperApproval(_) => "helper-approval",
         }
     }
+
+    fn is(&self, id: gpui::EntityId) -> bool {
+        self.view().entity_id() == id
+    }
+
+    /// Whether a helper's request comes up over it at once: it holds nothing
+    /// the person has begun. Over another, a banner says that one waits.
+    fn gives_way(&self) -> bool {
+        matches!(self, Dialog::Helpers(_) | Dialog::Crash(_))
+    }
+
+    /// Whether the person may answer a helper's request first and come back to
+    /// it. Not so a question with a time limit of its own.
+    fn may_wait(&self) -> bool {
+        !matches!(self, Dialog::Held(_) | Dialog::DockerGuard(_) | Dialog::HelperApproval(_))
+    }
 }
+
+/// The chat a Delete asks about.
+type Deleting = Option<(Entity<crate::workspace::Workspace>, String)>;
 
 /// The layer the dialogs sit on, over the whole window (root.rs): nothing at
 /// all while none is up.
@@ -161,10 +187,12 @@ pub struct DialogLayer {
     /// What had the keyboard before the dialog came up: a Delete let go of
     /// gives it back (a peek's frame, where Esc still closes the peek).
     before: Option<WeakFocusHandle>,
-    /// The chat the Delete up asks about.
-    deleting: Option<(Entity<crate::workspace::Workspace>, String)>,
+    deleting: Deleting,
+    /// The dialog a helper's request was put over, up again after it.
+    under: Option<(Dialog, Deleting)>,
     window: gpui::AnyWindowHandle,
     held: std::collections::VecDeque<held::Pending>,
+    approvals: std::collections::VecDeque<approval::Pending>,
     docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask, crate::host::Attachment)>,
 }
 
@@ -194,8 +222,10 @@ impl DialogLayer {
             focus: cx.focus_handle(),
             before: None,
             deleting: None,
+            under: None,
             window: window.window_handle(),
             held: Default::default(),
+            approvals: Default::default(),
             docker_asks: Default::default(),
         }
     }
@@ -241,13 +271,59 @@ impl DialogLayer {
     }
 
     fn show(&mut self, dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.is_none() {
-            self.before = window.focused(cx).map(|f| f.downgrade());
+        self.show_for(dialog, None, window, cx);
+    }
+
+    /// Puts `dialog` up in place of the one that is. A helper's request is not
+    /// lost to it: it stays over one that gives way, or comes up over it, and
+    /// waits again, with the time it has left, behind any other.
+    fn show_for(&mut self, dialog: Dialog, deleting: Deleting, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.open {
+            None => self.before = window.focused(cx).map(|f| f.downgrade()),
+            Some(Dialog::HelperApproval(v)) => match v.read(cx).unanswered().filter(|_| !dialog.gives_way()) {
+                Some(ask) => self.approvals.push_front(ask),
+                None => {
+                    self.under = Some((dialog, deleting));
+                    return;
+                }
+            },
+            Some(_) => {}
         }
-        self.deleting = None;
+        self.under = None;
+        let gives_way = dialog.gives_way();
+        self.put_up(dialog, deleting, window, cx);
+        // One that waited behind the dialog before comes up over this one,
+        // which shows no banner for it.
+        if gives_way {
+            self.raise_approval(window, cx);
+        }
+    }
+
+    fn put_up(&mut self, dialog: Dialog, deleting: Deleting, window: &mut Window, cx: &mut Context<Self>) {
+        self.deleting = deleting;
         self.open = Some(dialog);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// The next of the helpers' requests, over the dialog that is up.
+    fn raise_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(approval) = self.next_approval(cx) else { return false };
+        match self.open.take() {
+            Some(open) => {
+                self.under = Some((open, self.deleting.take()));
+                self.put_up(approval, None, window, cx);
+            }
+            None => self.show(approval, window, cx),
+        }
+        true
+    }
+
+    /// The person answers the request a banner tells of.
+    fn answer_waiting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_some_and(Dialog::may_wait) {
+            self.raise_approval(window, cx);
+        }
     }
 
     /// The new-chat dialog, on `folder` where it was asked for one.
@@ -276,8 +352,7 @@ impl DialogLayer {
         let layer = cx.weak_entity();
         let workspace = models.workspace.clone();
         let dialog = cx.new(|cx| DeleteChat::new(models, layer, chat, cx));
-        self.show(Dialog::Delete(dialog), window, cx);
-        self.deleting = Some((workspace, id.to_owned()));
+        self.show_for(Dialog::Delete(dialog), Some((workspace, id.to_owned())), window, cx);
     }
 
     /// The helpers popover: `chat`'s helpers (its helpers' helpers with them),
@@ -308,8 +383,15 @@ impl DialogLayer {
         self.show(Dialog::Crash(dialog), window, cx);
     }
 
+    /// The next question that waits for the person: those with the least time
+    /// to answer first.
     fn next_docker_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_none_or(Dialog::gives_way) && self.raise_approval(window, cx) {
+            return;
+        }
         if self.open.is_some() {
+            // For the banner of a request that waits behind it.
+            cx.notify();
             return;
         }
         if self.next_held(window, cx) {
@@ -334,7 +416,15 @@ impl DialogLayer {
         if let Some(Dialog::Held(v)) = &self.open {
             v.update(cx, |v, cx| v.answer(false, cx));
         }
+        if let Some(Dialog::HelperApproval(v)) = &self.open {
+            v.update(cx, |v, cx| v.deny(cx));
+        }
         if self.open.take().is_none() {
+            return;
+        }
+        if let Some((dialog, deleting)) = self.under.take() {
+            self.put_up(dialog, deleting, window, cx);
+            self.next_docker_ask(window, cx);
             return;
         }
         let before = self.before.take().and_then(|f| f.upgrade());
@@ -355,12 +445,47 @@ impl DialogLayer {
         self.next_docker_ask(window, cx);
     }
 
+    /// Takes down the dialog `id`, which is done, and none that has come over
+    /// it.
+    fn close_done(&mut self, id: gpui::EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_some_and(|d| d.is(id)) {
+            self.close(window, cx);
+        } else if self.keeps(id) {
+            self.under = None;
+        }
+    }
+
+    /// Whether the dialog `id` is up, or comes up again after the request over
+    /// it.
+    fn keeps(&self, id: gpui::EntityId) -> bool {
+        self.open.iter().chain(self.under.iter().map(|(d, _)| d)).any(|d| d.is(id))
+    }
+
+    /// Puts `next` where the dialog `id` is kept, if it still is.
+    fn hand_over(&mut self, id: gpui::EntityId, next: impl FnOnce(&mut Context<Self>) -> Dialog, cx: &mut Context<Self>) {
+        if !self.keeps(id) {
+            return;
+        }
+        let next = next(cx);
+        if let Some(kept) = self.open.iter_mut().chain(self.under.iter_mut().map(|(d, _)| d)).find(|d| d.is(id)) {
+            *kept = next;
+            cx.notify();
+        }
+    }
+
     /// Esc: the dialog says whether it may go (a list open, a chat being made).
     fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let go = match &self.open {
             Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-            Some(Dialog::Delete(_) | Dialog::Crash(_) | Dialog::DockerGuard(_) | Dialog::Held(_) | Dialog::EnvironmentRemove(_)) => true,
+            Some(
+                Dialog::Delete(_)
+                | Dialog::Crash(_)
+                | Dialog::DockerGuard(_)
+                | Dialog::Held(_)
+                | Dialog::HelperApproval(_)
+                | Dialog::EnvironmentRemove(_),
+            ) => true,
             None => false,
         };
         if go {
@@ -577,10 +702,15 @@ impl Render for DialogLayer {
         // chats, and Docker guard questions appear right away.
         let layer = if popover {
             layer.items_end().justify_end().bg(crate::kit::scrim(&p).opacity(0.2)).child(open.view())
+        } else if let Some(banner) = self.waiting_banner(&p, open.may_wait(), cx) {
+            layer.flex_col().gap(u(8.)).bg(crate::kit::scrim(&p)).child(div().flex().flex_none().justify_center().child(banner)).child(
+                // As tall as what the banner leaves, which the dialog scrolls in.
+                div().flex().flex_1().min_h_0().items_center().justify_center().child(open.view()),
+            )
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::DockerGuard(_)) {
+        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::DockerGuard(_) | Dialog::HelperApproval(_)) {
             layer.into_any_element()
         } else {
             crate::motion::fade_in(open.name(), layer)
@@ -673,6 +803,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                     l.held.push_back(held::network_example(crate::host::Attachment::capture(&l.models.host)));
                     l.next_docker_ask(window, cx);
                 }),
+                "helper-approval" => layer.update(cx, |l, cx| {
+                    l.approvals.push_back(approval::example(arg, crate::host::Attachment::capture(&l.models.host)));
+                    l.next_docker_ask(window, cx);
+                }),
                 "docker-guard" => layer.update(cx, |l, cx| {
                     l.docker_asks.push_back((
                         std::time::Instant::now(),
@@ -688,6 +822,17 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         #[cfg(any(test, luna_test))]
         ("guard-deny", Some(Dialog::DockerGuard(v))) => {
             v.update(cx, |v, cx| v.deny_probe(rest, cx));
+            true
+        }
+        ("approval-show", Some(_)) => {
+            layer.update(cx, |l, cx| l.answer_waiting(window, cx));
+            true
+        }
+        ("approval-answer", Some(Dialog::HelperApproval(v))) if matches!(rest, "yes" | "no") => {
+            match rest {
+                "yes" => v.update(cx, |v, cx| v.allow(window, cx)),
+                _ => layer.update(cx, |l, cx| l.close(window, cx)),
+            }
             true
         }
         ("held-answer", Some(Dialog::Held(_))) if matches!(rest, "yes" | "no") => {

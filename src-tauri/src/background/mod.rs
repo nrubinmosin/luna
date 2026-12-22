@@ -136,6 +136,9 @@ struct Entry {
     cut_short: bool,
     /// The interrupted turn has already been reported as staying stopped.
     interruption_warned: bool,
+    /// Its turn goes on by itself once Luna can tell whether it still may run
+    /// unrestricted, or has waited long enough (`resume_each`).
+    resume_waits: bool,
     /// Text that was queued behind a turn the core's going stopped: it never
     /// reached the CLI. Kept, across cores too, until a caller has been told
     /// (agents/ `undelivered_shown`) or a turn of `resume` has taken it.
@@ -749,6 +752,107 @@ fn stop(e: &mut Entry) -> Option<u32> {
         run.stopped = true;
     }
     run.pid
+}
+
+/// What a helper is let to do and has done with it (agents/authority.rs).
+pub(crate) struct Leave {
+    /// It was let run unrestricted, by its parent's running so or by the
+    /// operator.
+    pub(crate) may_run_unrestricted: bool,
+    /// The parent under which the operator let it.
+    pub(crate) operator_under: Option<String>,
+    /// Its turns run held only until Luna can tell whether it still may.
+    pub(crate) held_for_now: bool,
+    /// What its CLI last said of it: whether it runs so.
+    pub(crate) ran_unrestricted: Option<bool>,
+    /// It was spawned before Luna asked for leave: held to none.
+    pub(crate) from_before: bool,
+}
+
+/// The helpers let run unrestricted, those held for now with them.
+pub(crate) fn let_unrestricted() -> Vec<String> {
+    let may = |e: &Entry| e.spec.unrestricted == Some(true) || e.spec.kept.is_some();
+    lock().entries.iter().filter(|(_, e)| may(e)).map(|(id, _)| id.clone()).collect()
+}
+
+/// None for what is no background helper.
+pub(crate) fn leave_of(id: &str) -> Option<Leave> {
+    let r = lock();
+    let e = r.entries.get(id)?;
+    Some(Leave {
+        may_run_unrestricted: e.spec.unrestricted == Some(true) || e.spec.kept.is_some(),
+        operator_under: e.spec.kept.as_ref().map_or(&e.spec.operator_under, |kept| &kept.operator_under).clone(),
+        held_for_now: e.spec.kept.is_some(),
+        ran_unrestricted: e.observed.ran_unrestricted,
+        from_before: e.spec.unrestricted.is_none(),
+    })
+}
+
+/// Has helper `id` start in its CLI's own Auto from its next turn on, passed
+/// explicitly, over whatever its spawn or its config said: for good, or with
+/// `settings`, the registry's words for that mode, until `let_again`.
+pub(crate) fn start_held(id: &str, settings: Option<Value>) -> Option<Provider> {
+    let mut r = lock();
+    let e = r.entries.get_mut(id)?;
+    let s = &mut e.spec;
+    let for_now = settings.is_some();
+    s.kept = settings.map(|settings| {
+        Box::new(KeptMode {
+            mode: s.mode.clone(),
+            own_mode: s.own_mode,
+            approval: s.approval.clone(),
+            auto_review: s.auto_review,
+            asks_person: s.asks_person,
+            operator_under: s.operator_under.clone(),
+            settings,
+        })
+    });
+    s.unrestricted = Some(false);
+    s.operator_under = None;
+    s.own_mode = false;
+    match s.provider {
+        Provider::Claude => s.mode = crate::claude::defaults::LUNA_MODE.into(),
+        Provider::Codex => {
+            s.mode = crate::codex::defaults::HELPER_SANDBOX.into();
+            s.approval = Some(crate::codex::defaults::HELPER_APPROVAL.into());
+            (s.auto_review, s.asks_person) = (false, true);
+        }
+    }
+    e.observed.ran_unrestricted = None;
+    let provider = s.provider;
+    note(
+        e,
+        if for_now {
+            "runs held for now: its parent has not said yet that it runs unrestricted"
+        } else {
+            "runs held from here on: its parent does not run unrestricted"
+        },
+    );
+    Some(provider)
+}
+
+/// Helper `id`, held for now (`start_held`), may run as it was let to: its
+/// mode is back from its next turn on. Returns the registry's words for it.
+pub(crate) fn let_again(id: &str) -> Option<Value> {
+    let mut r = lock();
+    let e = r.entries.get_mut(id)?;
+    let kept = *e.spec.kept.take()?;
+    let s = &mut e.spec;
+    (s.mode, s.own_mode, s.approval) = (kept.mode, kept.own_mode, kept.approval);
+    (s.auto_review, s.asks_person) = (kept.auto_review, kept.asks_person);
+    (s.unrestricted, s.operator_under) = (Some(true), kept.operator_under);
+    // The held turns' word is not this mode's.
+    e.observed.ran_unrestricted = None;
+    note(e, "runs in its own mode again: its parent runs unrestricted");
+    Some(kept.settings)
+}
+
+/// The turn of helper `id` running now allows nothing on its own word any
+/// more, whatever its CLI says from here on.
+pub(crate) fn says_nothing_more(id: &str) {
+    if let Some(standing) = lock().entries.get_mut(id).and_then(|e| e.run.as_mut()).and_then(|run| run.standing.take()) {
+        standing.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Set the parent for the helper's next turn after a session is deleted.

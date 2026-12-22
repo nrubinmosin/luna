@@ -502,7 +502,9 @@ pub(super) fn finish_job_handoff(id: &str, e: &mut Entry) -> Vec<crate::procs::K
 
 /// The helpers a core took up stopped mid-turn that were spawned with
 /// `resumeOnRestart`: each starts its next turn by itself. Off this thread,
-/// and only once the hub listens: a turn's MCP config names its port.
+/// and only once the hub listens: a turn's MCP config names its port. One let
+/// run unrestricted whose parent has yet to say that it does waits for that,
+/// at most `PARENT_WAIT`.
 pub fn resume_stopped() {
     let candidates: Vec<_> = lock()
         .entries
@@ -533,17 +535,64 @@ pub fn resume_stopped() {
     if ids.is_empty() {
         return;
     }
+    // Said before the thread is up: a notice of a turn cut short is not to go
+    // out for one about to go on.
+    for id in ids.iter().filter(|id| crate::agents::authority::not_known_yet(id)) {
+        set_resume_waits(id, true);
+    }
     let pending = ids.clone();
-    if let Err(e) = std::thread::Builder::new().name("luna-bg-resume".into()).spawn(move || {
-        for id in pending {
-            resume(&id);
-        }
-    }) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("luna-bg-resume".into())
+        .spawn(move || resume_each(pending, PARENT_WAIT, std::time::Duration::from_millis(500), resume))
+    {
         for id in ids {
+            set_resume_waits(&id, false);
             warn_interrupted(&id, &format!("could not start automatic resume: {e}"));
         }
         save();
     }
+}
+
+/// How long an automatic resume waits for the parents of an unrestricted helper
+/// to say which mode they run in: the window starts its chats' sessions over
+/// within seconds of a new core. After it the turn runs held.
+const PARENT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Resumes each of `pending` as soon as Luna can tell which mode it may run in,
+/// looking every `look`, and those left after `bound` as they are. A test
+/// gives a `resume` of its own.
+fn resume_each(mut pending: Vec<String>, bound: std::time::Duration, look: std::time::Duration, resume: impl Fn(&str)) {
+    let until = std::time::Instant::now() + bound;
+    loop {
+        let over = std::time::Instant::now() >= until;
+        let (waits, ready): (Vec<_>, Vec<_>) =
+            pending.into_iter().partition(|id| !over && crate::agents::authority::not_known_yet(id) && set_resume_waits(id, true));
+        for id in ready {
+            resume(&id);
+            // After it, as a resume that starts nothing leaves its senders to
+            // be told.
+            set_resume_waits(&id, false);
+        }
+        if waits.is_empty() {
+            return;
+        }
+        pending = waits;
+        std::thread::sleep(look);
+    }
+}
+
+/// Marks it as `resume_waits`, or not. Whether its turn is still to go on: one
+/// sent something meanwhile runs already.
+fn set_resume_waits(id: &str, waits: bool) -> bool {
+    let mut r = lock();
+    let Some(e) = r.entries.get_mut(id) else { return false };
+    e.resume_waits = waits && e.cut_short && e.run.is_none();
+    e.resume_waits
+}
+
+/// Whether its turn, stopped by the core going, is about to go on by itself.
+pub(crate) fn resume_waits(id: &str) -> bool {
+    lock().entries.get(id).is_some_and(|e| e.resume_waits && e.cut_short && e.run.is_none())
 }
 
 fn mark_interruption(entry: &mut Entry) -> bool {
@@ -853,6 +902,7 @@ pub(super) fn taken_up(mut s: Saved) -> Entry {
         error: None,
         cut_short: stopped,
         interruption_warned: s.interruption_warned && !s.running,
+        resume_waits: false,
         undelivered,
         tied: false,
         resumable,
@@ -1802,6 +1852,63 @@ mod tests {
         let e = lock().entries.remove("doubt").unwrap();
         assert_eq!(e.undelivered.iter().filter(|q| q.maybe_reached).count(), 1, "still its sender's to decide");
         assert!(e.undelivered.iter().filter(|q| q.maybe_reached).all(|q| q.text == "flying"));
+    }
+
+    /// The automatic resume of an unrestricted helper waits for its chat to say
+    /// that it still runs so, and goes on held where that takes too long.
+    #[test]
+    fn an_automatic_resume_waits_for_the_parents_mode_but_not_for_long() {
+        use crate::agents::authority::{chat_reports, hold_to_parent, unproven_for_test};
+        use crate::agents::{forget, register};
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let (top, id) = ("rw-top", "rw-kid");
+        let look = Duration::from_millis(5);
+        for provider in [Provider::Claude, Provider::Codex] {
+            // Whether its chat says its mode while the resume waits.
+            for says in [false, true] {
+                register(top, Provider::Claude, "C:/p", "C:/acc", None, true, json!({ "permissionMode": "bypassPermissions" }));
+                unproven_for_test(top);
+                register(id, provider, "C:/p", "C:/acc", Some(top), false, json!({ "background": true, "resumeOnRestart": true }));
+                let_for_test(id, provider, Some(true), None, Some(true));
+                cut_for_test(id);
+                let bound = if says { Duration::from_secs(60) } else { Duration::from_millis(100) };
+                let began = Instant::now();
+                let waited = Cell::new(false);
+                std::thread::scope(|s| {
+                    if says {
+                        s.spawn(|| {
+                            while !resume_waits(id) {
+                                std::thread::sleep(look);
+                            }
+                            std::thread::sleep(5 * look);
+                            assert!(resume_waits(id), "nothing has been said yet");
+                            chat_reports(top, "bypassPermissions");
+                        });
+                    }
+                    // As a turn's start judges it.
+                    resume_each(vec![id.into()], bound, look, |id| {
+                        waited.set(resume_waits(id));
+                        hold_to_parent(id);
+                    });
+                });
+                assert!(waited.get() && !resume_waits(id), "{provider:?}");
+                assert_eq!(began.elapsed() >= bound, !says, "{provider:?}");
+                let leave = leave_of(id).unwrap();
+                assert!(leave.may_run_unrestricted, "its mode is not lost");
+                assert_eq!(leave.held_for_now, !says, "{provider:?}");
+                for id in [id, top] {
+                    lock().entries.remove(id);
+                    forget(id);
+                }
+            }
+            // One a message has started meanwhile is not waited for.
+            let_for_test(id, provider, Some(true), None, Some(true));
+            cut_for_test(id);
+            claim(lock().entries.get_mut(id).unwrap());
+            assert!(!set_resume_waits(id, true) && !resume_waits(id));
+            lock().entries.remove(id);
+        }
     }
 
     /// What a stop put by, and a core's save, go the same way.

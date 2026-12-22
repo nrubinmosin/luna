@@ -2,6 +2,7 @@
 //! permissions and questions its CLI holds, and the answers to them.
 
 use super::*;
+use crate::agents::operator::{Covers, Detail, Reach};
 
 /// The real app-server driver's active RPC identity, for the fake smoke's
 /// interrupt. A rollout alone cannot say that the driver got turn/start.
@@ -94,7 +95,7 @@ fn hold(r: &mut Registry, id: &str, held: (Ask, Value, Option<String>), reply: O
     // after says so then (`events::made_calls`).
     ask.source = tool_use_id.as_deref().and_then(|t| e.calls.iter().find(|(c, _)| c == t)).map(|(_, by)| by.clone());
     note(e, &format!("waits: {}", ask.line()));
-    e.held.push_back(Held { serial, ask, input, tool_use_id, answer: None, reply });
+    e.held.push_back(Held { serial, ask, input, covers: Value::Null, tool_use_id, answer: None, reply });
     r.asked.insert(serial, id.to_string());
     Some(serial)
 }
@@ -127,17 +128,19 @@ fn reply_on(feed: &std::sync::mpsc::Sender<String>, request_id: &str, answer: Va
 ///   it: one of the CLI's own machinery names none, or one it makes up
 ///   (`MACHINERY_ASKS`), and is held as it is;
 /// - past `ASKS_PER_TURN` held at once.
-pub(super) fn take_ask(r: &mut Registry, id: &str, request_id: &str, request: &Value) {
-    let Some(e) = r.entries.get_mut(id) else { return };
-    let Some(run) = e.run.as_ref() else { return };
+///
+/// Its serial, where it is held.
+pub(super) fn take_ask(r: &mut Registry, id: &str, request_id: &str, request: &Value) -> Option<u64> {
+    let e = r.entries.get_mut(id)?;
+    let run = e.run.as_ref()?;
     let claim = run.claim;
     let Some(feed) = run.feed.clone() else {
         note(e, "an ask came with its stdin closed; its CLI has it as failed");
-        return;
+        return None;
     };
     let mine = |h: &Held| h.reply.as_ref().is_some_and(|to| to.claim == claim);
     if e.held.iter().any(|h| mine(h) && h.reply.as_ref().is_some_and(|to| to.request_id == request_id)) {
-        return;
+        return None;
     }
     let call = request["tool_use_id"].as_str().filter(|c| !c.is_empty());
     let machinery = request["tool_name"].as_str().is_some_and(|t| MACHINERY_ASKS.contains(&t));
@@ -151,10 +154,10 @@ pub(super) fn take_ask(r: &mut Registry, id: &str, request_id: &str, request: &V
     if let Some(why) = refused {
         reply_on(&feed, request_id, json!({ "behavior": "deny", "message": why }));
         note(e, &format!("refused an ask of its CLI's: {why}"));
-        return;
+        return None;
     }
     let reply = Reply { claim, request_id: request_id.to_string(), since: std::time::Instant::now() };
-    hold(r, id, ask_of(request), Some(reply));
+    hold(r, id, ask_of(request), Some(reply))
 }
 
 /// Lets go of what a helper holds of its CLI's asks that can no longer be
@@ -233,37 +236,98 @@ pub(crate) fn permission(id: &str, args: &Value) -> Value {
     answer.unwrap_or_else(|| json!({ "behavior": "deny", "message": NO_ANSWER }))
 }
 
-/// The agent's answer to what the helper holds: `answers` for a question
-/// (an option's number or label, or words of its own, one per question;
-/// several numbers apart by commas where more than one may be picked),
-/// `allow` for a permission, `note` as the reason for a refusal. An ask its
-/// CLI made on stdout is answered there and then (`take_ask`), on the stdin
-/// of the process that asked while that is open; one whose stdin has closed
-/// is refused, and goes.
-///
-/// `ask_id` says which of what it holds this answers: two responders who saw
-/// the same ask must not have the slower one's `allow` land on the next. One no
-/// longer open is refused. Without it the answer goes through only when a
-/// single ask is held, as it did when there could be only one: with several,
-/// nothing says it was written on the first.
-///
-/// `may`: whether the caller may give this answer to the ask it lands on
-/// (agents/answer.rs `answer_reach`), asked of that very ask under the lock it is
-/// recorded under, so that one looked at before is never the one let through.
-pub fn answer(
-    id: &str,
-    ask_id: Option<&str>,
-    answers: &[String],
-    allow: Option<bool>,
-    note_text: Option<&str>,
-    may: impl FnOnce(&Ask) -> Result<(), String>,
-) -> Result<(), String> {
+/// Whether `id` still holds the permission `ask_id`, unanswered.
+pub(crate) fn holds_ask(id: &str, ask_id: &str) -> bool {
     let mut r = lock();
-    let given = ask_id.is_some_and(|want| {
-        want.strip_prefix(ask_epoch()).and_then(|n| n.parse::<u64>().ok()).and_then(|n| r.asked.get(&n)).is_some_and(|to| to == id)
-    });
+    let Some(e) = r.entries.get_mut(id).filter(|e| e.run.is_some()) else { return false };
+    drop_dead_asks(e);
+    e.held.iter().any(|h| h.answer.is_none() && h.ask.kind == "permission" && h.ask.id.as_deref() == Some(ask_id))
+}
+
+/// The arguments shown first, where a request has them: what it does and where.
+const FIRST: &[&str] = &["command", "cwd", "file_path", "path", "url", "pattern", "reason"];
+
+/// Its CLI did not say what a file change is.
+const NO_PATCH: &str = "its CLI did not say what it changes";
+
+/// A file change that asks for a whole folder with it: Codex means that for
+/// the rest of the session and does not say whether it holds to it
+/// (docs/cli-compatibility.md, `grantRoot`).
+const WHOLE_FOLDER: &str = "it asks to write anywhere in a folder with the change, and Codex does not say how long that would last";
+
+/// How long a yes to `h` holds, by what Luna answers its CLI with. `covers`
+/// tells a Codex server's request: a Claude tool's own input may have a
+/// `method` too, of the helper's choosing.
+fn reach(h: &Held) -> Reach {
+    match (h.covers.is_null(), h.ask.tool.as_deref()) {
+        (true, Some("ExitPlanMode")) => Reach::PlanOver,
+        // Codex's extra permissions, answered with the scope `turn`.
+        (false, _) if h.input["method"] == PERMISSIONS => Reach::Turn,
+        _ => Reach::Once,
+    }
+}
+
+/// All that a yes to `h` covers, argument by argument, for the operator, none
+/// cut or left out; or why that cannot be told.
+fn covered(h: &Held) -> Result<Vec<Detail>, &'static str> {
+    let of = if h.covers.is_null() { &h.input } else { &h.covers };
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+    let Some(arguments) = of.as_object() else { return Ok(vec![Detail::new("input", text(of))]) };
+    let is_patch = h.ask.tool.as_deref() == Some(PATCH);
+    if is_patch && arguments.get("grantRoot").is_some_and(|root| !root.is_null()) {
+        return Err(WHOLE_FOLDER);
+    }
+    let (mut out, mut patches) = (Vec::new(), Vec::new());
+    for (name, v) in arguments {
+        match (name.as_str(), v) {
+            // Codex's patches, a path each: `changes` of a file change item,
+            // `fileChanges` of the older request.
+            ("changes", Value::Array(changes)) if is_patch => {
+                for change in changes {
+                    patches.push(Detail::new("file", format!("{} ({})", change["path"].as_str().ok_or(NO_PATCH)?, change["kind"])));
+                    patches.push(Detail::new("patch", change["diff"].as_str().ok_or(NO_PATCH)?));
+                }
+            }
+            ("fileChanges", Value::Object(changes)) if is_patch => {
+                for (path, change) in changes {
+                    patches.push(Detail::new("file", path));
+                    patches.push(Detail::new("patch", text(change)));
+                }
+            }
+            _ => out.push(Detail::new(name, text(v))),
+        }
+    }
+    if is_patch && patches.is_empty() {
+        return Err(NO_PATCH);
+    }
+    if arguments.is_empty() {
+        out.push(Detail::new("arguments", "none"));
+    }
+    out.sort_by_key(|d| FIRST.iter().position(|first| *first == d.name).unwrap_or(FIRST.len()));
+    out.extend(patches);
+    Ok(out)
+}
+
+/// The open ask of `id` an answer with `ask_id` would land on (`answer`), and
+/// what a yes to it covers, or why that cannot be told (`covered`).
+pub(crate) fn open_ask(id: &str, ask_id: Option<&str>) -> Result<(Ask, Result<Covers, &'static str>), String> {
+    let mut r = lock();
+    let given = was_given(&r, id, ask_id);
     let e = r.entries.get_mut(id).ok_or("no such helper")?;
     drop_dead_asks(e);
+    let h = find_open(e, id, ask_id, given)?;
+    Ok((h.ask.clone(), covered(h).map(|details| Covers { details, reach: reach(h) })))
+}
+
+/// Whether `ask_id` was ever an ask of `id`'s.
+fn was_given(r: &Registry, id: &str, ask_id: Option<&str>) -> bool {
+    ask_id.is_some_and(|want| {
+        want.strip_prefix(ask_epoch()).and_then(|n| n.parse::<u64>().ok()).and_then(|n| r.asked.get(&n)).is_some_and(|to| to == id)
+    })
+}
+
+/// The open ask of `e` that `ask_id` names, or the only one it holds.
+fn find_open<'a>(e: &'a mut Entry, id: &str, ask_id: Option<&str>, given: bool) -> Result<&'a mut Held, String> {
     let mut open = e.held.iter_mut().filter(|h| h.answer.is_none());
     let h = match ask_id {
         Some(want) => open.find(|h| h.ask.id.as_deref() == Some(want)).ok_or_else(|| {
@@ -291,6 +355,39 @@ pub fn answer(
     {
         return Err(format!("answering helper {id}'s spawn permission requires its askId"));
     }
+    Ok(h)
+}
+
+/// The agent's answer to what the helper holds: `answers` for a question
+/// (an option's number or label, or words of its own, one per question;
+/// several numbers apart by commas where more than one may be picked),
+/// `allow` for a permission, `note` as the reason for a refusal. An ask its
+/// CLI made on stdout is answered there and then (`take_ask`), on the stdin
+/// of the process that asked while that is open; one whose stdin has closed
+/// is refused, and goes.
+///
+/// `ask_id` says which of what it holds this answers: two responders who saw
+/// the same ask must not have the slower one's `allow` land on the next. One no
+/// longer open is refused. Without it the answer goes through only when a
+/// single ask is held, as it did when there could be only one: with several,
+/// nothing says it was written on the first.
+///
+/// `may`: whether the caller may give this answer to the ask it lands on
+/// (agents/answer.rs `answer_reach`), asked of that very ask under the lock it is
+/// recorded under, so that one looked at before is never the one let through.
+pub fn answer(
+    id: &str,
+    ask_id: Option<&str>,
+    answers: &[String],
+    allow: Option<bool>,
+    note_text: Option<&str>,
+    may: impl FnOnce(&Ask) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut r = lock();
+    let given = was_given(&r, id, ask_id);
+    let e = r.entries.get_mut(id).ok_or("no such helper")?;
+    drop_dead_asks(e);
+    let h = find_open(e, id, ask_id, given)?;
     may(&h.ask)?;
     let mut reply = build_answer(&h.ask, &h.input, answers, allow, note_text)?;
     // A Codex server's request (appserver.rs): its questions are answered by
@@ -545,7 +642,16 @@ mod tests {
     fn a_background_answer_is_checked_against_the_ask_it_lands_on() {
         use crate::agents::{answer, forget, register};
         let mode = |m: &str| serde_json::json!({ "permissionMode": m });
-        register("ba-plan", Provider::Claude, "C:/p", "C:/acc/one", None, true, mode("plan"));
+        register(
+            "ba-top",
+            Provider::Codex,
+            "C:/p",
+            "C:/acc/one",
+            None,
+            true,
+            json!({ "approval": "on-request", "sandbox": "danger-full-access" }),
+        );
+        register("ba-plan", Provider::Claude, "C:/p", "C:/acc/one", Some("ba-top"), true, mode("plan"));
         register("ba-other", Provider::Claude, "C:/p", "C:/acc/one", None, true, mode("bypassPermissions"));
         register("ba-kid", Provider::Claude, "C:/p", "C:/acc/one", Some("ba-plan"), false, mode("default"));
         lock().entries.insert("ba-kid".into(), entry(Provider::Claude));
@@ -557,6 +663,7 @@ mod tests {
                 serial,
                 ask,
                 input: Value::Null,
+                covers: Value::Null,
                 tool_use_id: None,
                 answer: None,
                 reply: None,
@@ -566,8 +673,9 @@ mod tests {
         let yes = |caller: &str, ask_id: Option<&str>| answer(caller, "ba-kid", ask_id, &[], Some(true), None, false).map(|_| ());
 
         // A model's question held first, a command behind it: a chat above
-        // nothing of it is refused; its own parent answers both, whatever
-        // mode either runs in.
+        // nothing of it is refused; its parent, which is held itself, answers
+        // the question, and the command is for the session above that one to
+        // allow, which runs unrestricted.
         let question = Ask::question(
             vec![crate::agents::AskQuestion {
                 text: "Which?".into(),
@@ -586,11 +694,103 @@ mod tests {
         assert!(!answered(902));
         answer("ba-plan", "ba-kid", Some("a901"), &["A".to_string()], None, None, false).unwrap();
         assert!(answered(901));
-        yes("ba-plan", Some("a902")).unwrap();
+        assert!(yes("ba-plan", Some("a902")).unwrap_err().contains("the operator's to allow"));
+        assert!(!answered(902));
+        yes("ba-top", Some("a902")).unwrap();
         assert!(answered(902));
+        // A no is free to its parent.
+        hold(903, Ask::permission(Some("Bash".into()), Some("rm -rf build".into())));
+        answer("ba-plan", "ba-kid", Some("a903"), &[], Some(false), None, false).unwrap();
+        assert!(answered(903));
 
         lock().entries.remove("ba-kid");
-        for id in ["ba-kid", "ba-plan", "ba-other"] {
+        for id in ["ba-kid", "ba-plan", "ba-top", "ba-other"] {
+            forget(id);
+        }
+    }
+
+    /// A held session's `allow` waits for the operator, whose word goes to
+    /// the ask it was about and to no other; anything but a yes refuses it.
+    #[test]
+    fn a_held_sessions_allow_is_the_operators_to_settle() {
+        use crate::agents::operator::{open_for_test, operator_says, OPERATOR_WAIT, WAIT_FOR_TEST};
+        use crate::agents::{answer_asking, forget, register, Given};
+        const KID: &str = "oa-kid";
+        // Started unrestricted, and not said so by its CLI: held.
+        let codex = json!({ "approval": "on-request", "sandbox": "danger-full-access" });
+        register("oa-chat", Provider::Claude, "C:/p", "C:/acc/one", None, true, json!({ "permissionMode": "auto" }));
+        register("oa-lead", Provider::Codex, "C:/p", "C:/acc/one", Some("oa-chat"), true, codex);
+        register(KID, Provider::Claude, "C:/p", "C:/acc/one", Some("oa-lead"), false, json!({ "permissionMode": "default" }));
+        in_claimed_turn(KID);
+        let hold = |serial: u64| {
+            let mut r = lock();
+            r.asked.insert(serial, KID.into());
+            let input = json!({ "command": "rm -rf build", "description": "clean", "run_in_background": true });
+            let ask = Ask { id: Some(ask_id_of(serial)), ..Ask::from_claude_tool("Bash", &input) };
+            r.entries.get_mut(KID).unwrap().held.push_back(Held {
+                serial,
+                ask,
+                input,
+                covers: Value::Null,
+                tool_use_id: None,
+                answer: None,
+                reply: None,
+            });
+            ask_id_of(serial)
+        };
+        let behavior = |serial: u64| {
+            let r = lock();
+            let h = r.entries[KID].held.iter().find(|h| h.serial == serial).expect("held");
+            h.answer.clone().map(|a| format!("{a:?}"))
+        };
+        let say = |caller: &str, ask_id: &str, allow: bool, canceled: bool| {
+            let given = Given { ask_id: Some(ask_id), allow: Some(allow), ..Default::default() };
+            answer_asking(caller, KID, given, &|| canceled).map(|_| ())
+        };
+
+        // The operator says yes: to this ask, shown whole.
+        let first = hold(9101);
+        let said = operator_says("oa-lead", true);
+        say("oa-lead", &first, true, false).unwrap();
+        let shown = said.join().unwrap();
+        assert_eq!((&shown["kind"], &shown["session"]["id"], &shown["helper"]["id"]), (&json!("answer"), &json!("oa-lead"), &json!(KID)));
+        assert_eq!(shown["asks"], "Bash");
+        let details = json!([
+            { "name": "command", "value": "rm -rf build" },
+            { "name": "description", "value": "clean" },
+            { "name": "run_in_background", "value": "true" },
+        ]);
+        assert_eq!(shown["details"], details);
+        assert!(shown["sessionMode"].as_str().unwrap().contains("approval_policy on-request"), "{shown}");
+        assert!(behavior(9101).unwrap().contains("allow"), "{:?}", behavior(9101));
+
+        // No: refused, with why, whichever session above asked.
+        let second = hold(9102);
+        let said = operator_says("oa-chat", false);
+        let why = say("oa-chat", &second, true, false).unwrap_err();
+        said.join().unwrap();
+        assert!(why.contains("the operator denied it"), "{why}");
+        let told = behavior(9102).unwrap();
+        assert!(told.contains("deny") && told.contains("the operator denied it"), "{told}");
+
+        // Nobody answers: a no.
+        let third = hold(9103);
+        WAIT_FOR_TEST.set(std::time::Duration::from_millis(30));
+        let why = say("oa-lead", &third, true, false).unwrap_err();
+        WAIT_FOR_TEST.set(OPERATOR_WAIT);
+        assert!(why.contains("did not answer within"), "{why}");
+        assert!(behavior(9103).unwrap().contains("did not answer within"));
+
+        // The call given up on: the ask is as it was, and still free to deny.
+        let fourth = hold(9104);
+        assert!(say("oa-lead", &fourth, true, true).unwrap_err().contains("withdrawn"));
+        assert_eq!(behavior(9104), None);
+        say("oa-lead", &fourth, false, false).unwrap();
+        assert!(behavior(9104).unwrap().contains("deny"));
+        assert!(open_for_test("oa-lead").is_empty(), "a no asks nobody");
+
+        lock().entries.remove(KID);
+        for id in [KID, "oa-lead", "oa-chat"] {
             forget(id);
         }
     }
@@ -642,7 +842,8 @@ mod tests {
         use crate::agents::{answer, forget, register};
         let (parent, id) = ("stdio-spawn-parent", "stdio-spawn-lead");
         for (who, under) in [(parent, None), (id, Some(parent))] {
-            register(who, Provider::Claude, "C:/p", "C:/acc", under, true, json!({ "permissionMode": "default" }));
+            let mode = if under.is_none() { "bypassPermissions" } else { "default" };
+            register(who, Provider::Claude, "C:/p", "C:/acc", under, true, json!({ "permissionMode": mode }));
         }
         let (lines, _) = asking_helper(id);
         let tool = "mcp__luna__luna_session_spawn";

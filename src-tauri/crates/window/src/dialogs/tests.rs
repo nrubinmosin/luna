@@ -81,6 +81,13 @@ impl D<'_> {
         self.settle();
     }
 
+    /// A helper's request has been up long enough to take a yes.
+    #[cfg(debug_assertions)]
+    fn arm_approval(&mut self) {
+        self.cx.executor().advance_clock(super::approval::ARM);
+        self.settle();
+    }
+
     #[cfg(debug_assertions)]
     fn drawn(&mut self, selector: &'static str) -> bool {
         self.cx.debug_bounds(selector).is_some()
@@ -3774,6 +3781,273 @@ fn held_requests_use_only_the_originating_native_link(cx: &mut TestAppContext) {
     let answers = d.calls(cmd::HELD_ANSWER);
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[0], serde_json::json!({"environment":"a".repeat(32),"id":"c".repeat(32),"allow":true}));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_helpers_request_is_allowed_by_an_explicit_click_alone(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let sample = super::approval::sample(false);
+    // Sent again, as a core does to every window that connects: asked once.
+    for _ in 0..2 {
+        d.mailbox.event(event, sample.clone());
+    }
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert_eq!(d.host.desktop.notices.lock().unwrap().len(), 1, "told on the desktop, for a window that is hidden");
+    d.cx.dispatch_action(super::Confirm);
+    d.settle();
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "Enter allows nothing");
+    // Nor does a click meant for what was there before.
+    d.click("approval-allow");
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+
+    // Esc is a no.
+    d.mailbox.event(event, super::approval::sample(true));
+    d.settle();
+    d.escape();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER)[1], json!({ "id": "e".repeat(32), "allow": false }));
+}
+
+/// The second click of a double one lands on the request that came up behind
+/// the first, and allows nothing there.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_double_click_allows_one_request(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let event = crate::event::HELPER_APPROVAL;
+    let mut second = super::approval::sample(false);
+    second["id"] = json!("f".repeat(32));
+    d.mailbox.event(event, super::approval::sample(false));
+    d.mailbox.event(event, second);
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    d.click("approval-allow");
+    assert_eq!(d.name(), Some("helper-approval"), "the second is up, and waits");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER)[1], json!({ "id": "f".repeat(32), "allow": true }));
+}
+
+/// A popover holds nothing begun, so it gives way.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_comes_up_over_a_popover_which_is_back_after_it(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.drive("dialog", "helpers all");
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"), "it does not wait for the popover to be closed");
+    // Opened over it, the popover waits: the request stays in sight.
+    d.drive("dialog", "helpers all");
+    assert_eq!(d.name(), Some("helper-approval"));
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(d.name(), Some("helpers"));
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    d.escape();
+    assert_eq!(d.name(), None);
+}
+
+/// The popover shows no banner, so one opened over New chat, which did, has the
+/// request over it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_popover_opened_while_a_request_waits_does_not_hide_it(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.new_chat();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    assert!(d.name() == Some("new-chat") && d.drawn("approval-show"));
+    d.drive("dialog", "helpers all");
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "nothing is answered for it");
+    d.escape();
+    assert_eq!(d.name(), Some("helpers"));
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": false })]);
+}
+
+/// What was begun in New chat is neither lost to a request nor hides it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_shows_over_new_chat_with_its_time_and_gives_the_draft_back(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let draft = d.new_chat();
+    let mut second = super::approval::sample(true);
+    second["id"] = json!("f".repeat(32));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, second);
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"), "it is not taken from under the person");
+    assert!(d.drawn("approval-show"));
+    d.click("approval-show");
+    assert_eq!(d.name(), Some("helper-approval"));
+    d.escape();
+    assert!(matches!(d.dialog(), Some(Dialog::NewChat(v)) if v == draft), "the same dialog, as it was left");
+    assert!(d.drawn("approval-show"), "the second still waits");
+    let answers = d.calls(cmd::HELPER_APPROVAL_ANSWER);
+    assert_eq!(answers, vec![json!({ "id": "e".repeat(32), "allow": false })]);
+    // A chat made while a request is over its dialog answers nothing.
+    d.click("approval-show");
+    let layer = d.view.read_with(d.cx, |v, _| v.dialogs.clone());
+    let id = draft.entity_id();
+    d.cx.update(|window, cx| layer.update(cx, |l, cx| l.close_done(id, window, cx)));
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"));
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+    d.escape();
+    assert_eq!(d.name(), None, "the dialog that was done does not come back");
+}
+
+/// A New chat whose target comes back while a request is over it is not left
+/// on what it was before.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_target_that_comes_back_reaches_new_chat_under_a_request(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    d.new_chat();
+    let down = CoreState { state: LinkState::Down, core: None, error: None, revision: 2 };
+    assert!(d.mailbox.event(crate::host::event::CORE_STATE, serde_json::to_value(down).unwrap()));
+    d.settle();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    d.click("approval-show");
+    assert_eq!(d.name(), Some("helper-approval"));
+    new_core(&mut d, 3);
+    d.escape();
+    let Some(Dialog::NewChat(v)) = d.dialog() else { panic!("New chat is back") };
+    assert!(v.read_with(d.cx, |v, _| v.can_create()), "it is a dialog of the target as it is now");
+}
+
+/// A dialog put in a request's place does not answer it: it waits again, with
+/// the time it had left.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_request_another_dialog_replaces_waits_again(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let mut short = super::approval::sample(false);
+    short["leftMs"] = json!(60_000);
+    d.mailbox.event(crate::event::HELPER_APPROVAL, short);
+    d.settle();
+    let until = |d: &mut D<'_>| {
+        let Some(Dialog::HelperApproval(v)) = d.dialog() else { panic!("the request is up") };
+        v.read_with(d.cx, |v, _| v.unanswered().unwrap().until())
+    };
+    let first = until(&mut d);
+    d.drive("dialog", "new-chat");
+    assert_eq!(d.name(), Some("new-chat"));
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    assert!(d.drawn("approval-show"));
+    d.escape();
+    assert_eq!(d.name(), Some("helper-approval"), "up again with nothing over it");
+    assert_eq!(until(&mut d), first, "with no more time than it had");
+}
+
+/// A request longer than the dialog is allowed only once its end was seen.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_long_request_is_allowed_only_once_read_to_its_end(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let mut long = super::approval::sample(false);
+    long["question"]["details"][0]["value"] = json!("echo one\n".repeat(400));
+    d.mailbox.event(crate::event::HELPER_APPROVAL, long);
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
+    let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+    assert!(f32::from(scroll.max_offset().y) > 100., "it does not fit");
+    view.update(d.cx, |_, cx| {
+        scroll.scroll_to_bottom();
+        cx.notify();
+    });
+    d.settle();
+    view.update(d.cx, |_, cx| cx.notify());
+    d.settle();
+    d.click("approval-allow");
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+}
+
+/// Who asks and where stand below the request, and need not be read for it: at
+/// the smallest screen a short one is allowed as it opens.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_short_request_is_allowed_unscrolled_on_a_small_screen(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    d.cx.simulate_resize(gpui::size(gpui::px(683.), gpui::px(400.)));
+    for spawn in [false, true] {
+        d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(spawn));
+        d.settle();
+        let Some(Dialog::HelperApproval(view)) = d.dialog() else { panic!("the request is up") };
+        let scroll = view.read_with(d.cx, |v, _| v.scroll().clone());
+        assert!(f32::from(scroll.max_offset().y) > 0., "the lines about it do not fit");
+        d.arm_approval();
+        d.click("approval-allow");
+        assert_eq!(d.name(), None, "spawn {spawn}");
+    }
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER).len(), 2);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_helpers_request_goes_with_its_core_and_its_link(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    let event = crate::event::HELPER_APPROVAL;
+    let over = json!({ "id": "e".repeat(32) });
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    assert_eq!(d.name(), Some("helper-approval"));
+    d.mailbox.event(event, over.clone());
+    d.settle();
+    assert_eq!(d.name(), None, "answered in another window, or out of time");
+    // One that waited behind another dialog goes unseen.
+    d.new_chat();
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    d.mailbox.event(event, over);
+    d.settle();
+    d.escape();
+    assert_eq!(d.name(), None);
+    // A link replaced takes no answer.
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    d.arm_approval();
+    d.host.reconnect(2);
+    d.click("approval-allow");
+    d.escape();
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_guests_helper_request_is_answered_to_that_guest(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    guest.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null);
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    let event = crate::event::HELPER_APPROVAL;
+    let sample = super::approval::sample(true);
+    assert!(crate::guest_wire::valid_event(event, &sample, 16384));
+    d.mailbox.scoped_event(guest.binding(), event, sample, 1024, || true);
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "This PC's core heard nothing of it");
 }
 
 #[gpui::test]

@@ -1,6 +1,7 @@
 # ADR-0034: Luna supplies a permission mode when the CLI config leaves it unset
 
-- **Status:** Accepted
+- **Status:** Accepted; its default for helpers superseded by
+  [ADR-0046](0046-authority-is-one-bit.md)
 - **Date:** 2026-11-23
 
 ## Context

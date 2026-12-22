@@ -377,6 +377,7 @@ pub struct Workspace {
     /// Chats whose wait was told as a notification, until they stop waiting.
     announced: HashSet<String>,
     last_guest_notice: Option<Instant>,
+    last_guest_approval: Option<Instant>,
     /// What the core's lifecycle record says each session does, by chat id
     /// (`set_lives`, from the power state): where it has one it is the status
     /// shown, as the counts have it at once; `sessions_meta` says the same
@@ -582,6 +583,7 @@ impl Workspace {
             exits: HashMap::new(),
             announced: HashSet::new(),
             last_guest_notice: None,
+            last_guest_approval: None,
             lives: HashMap::new(),
             notices: FileNotices::default(),
             gpu_hint: None,
@@ -2728,6 +2730,21 @@ impl Workspace {
             self.last_guest_notice = Some(now);
         }
         self.show_notice(title, body, chat_id, cx);
+    }
+
+    /// The notification of a core's request about a helper
+    /// (dialogs/approval.rs), which shows with the window hidden to the tray.
+    /// A guest's has a budget of its own, so that a chat's wait told just
+    /// before does not use it up.
+    pub(crate) fn approval_notice(&mut self, cx: &App) {
+        if self.host.session_paths().is_guest() {
+            let now = cx.background_executor().now();
+            if self.last_guest_approval.is_some_and(|at| now.duration_since(at) < Duration::from_secs(30)) {
+                return;
+            }
+            self.last_guest_approval = Some(now);
+        }
+        self.show_notice(crate::HELPER_APPROVAL_TITLE.into(), crate::HELPER_APPROVAL_BODY.into(), None, cx);
     }
 
     fn show_notice(&self, title: String, body: String, chat_id: Option<String>, cx: &App) {

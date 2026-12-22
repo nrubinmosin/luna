@@ -329,8 +329,16 @@ pub(super) fn build_command(
                 if let Some(approval) = &s.approval {
                     typed.insert("approvalPolicy".into(), json!(approval));
                     let policy = format!("approval_policy=\"{approval}\"");
-                    applied.push(Item::Approval.with(format!("-c {policy}")));
+                    let mut said = format!("-c {policy}");
                     args.extend(["-c".into(), policy]);
+                    if s.asks_person {
+                        use crate::codex::defaults::HELPER_REVIEWER;
+                        typed.insert("approvalsReviewer".into(), json!(HELPER_REVIEWER));
+                        let reviewer = format!("approvals_reviewer=\"{HELPER_REVIEWER}\"");
+                        said = format!("-c {reviewer} {said}");
+                        args.extend(["-c".into(), reviewer]);
+                    }
+                    applied.push(Item::Approval.with(said));
                 } else if let Some(approval) = e.observed.codex_approval.as_ref().filter(|_| resume.is_some()) {
                     typed.insert("approvalPolicy".into(), approval.clone());
                     applied.push(Item::Approval.with(format!("approval policy {approval} of the resumed thread")));
@@ -1558,8 +1566,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&account);
     }
 
-    /// With no mode named at spawn, pass review for an empty stack, leave a
-    /// configured mode to Codex, and keep the closed pair for unreadable choices.
+    /// With no mode named at spawn, pass Codex's own Auto for an empty stack,
+    /// its approvals going to a person, leave a configured mode to Codex, and
+    /// keep the closed pair for unreadable choices.
     #[test]
     fn golden_headless_turns_whose_spawn_named_no_mode() {
         crate::codex::config::use_empty_machine_layers_for_test();
@@ -1571,7 +1580,7 @@ mod tests {
             crate::agents::spawn::background_spec_for_test(provider, &acc, r"C:\p")
         };
         for (config, reviewer, sandbox, approval) in [
-            ("", Some("auto_review"), Some("workspace-write"), Some("on-request")),
+            ("", Some("user"), Some("workspace-write"), Some("on-request")),
             ("sandbox_mode = \"danger-full-access\"\n", None, None, None),
             ("approval_policy = \"sometimes\"\n", None, Some("read-only"), Some("on-request")),
         ] {
@@ -1583,9 +1592,9 @@ mod tests {
             let mode_flags = match (reviewer, sandbox) {
                 (Some(_), _) => strings(&[
                     "-c",
-                    "approvals_reviewer=\"auto_review\"",
-                    "-c",
                     "approval_policy=\"on-request\"",
+                    "-c",
+                    "approvals_reviewer=\"user\"",
                     "-c",
                     "sandbox_mode=\"workspace-write\"",
                 ]),

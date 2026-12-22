@@ -772,6 +772,7 @@ pub async fn ensure_claude_session(
         // conversation found" and leaves the pane at a dead CLI: a chat that
         // was opened and never typed into starts afresh instead.
         let transcript = resume.as_deref().and_then(|sid| crate::claude::session::find_transcript(&account_path, sid));
+        let asked_to_resume = resume.is_some();
         let resume = resume.filter(|_| transcript.is_some());
         // The skills the library gives sessions in this folder and keeps from
         // them, at every start (library/folders.rs `session_args`); not to a login
@@ -839,6 +840,12 @@ pub async fn ensure_claude_session(
         );
         if let Some(source) = mode_from {
             settings["modeFrom"] = serde_json::json!(source);
+        }
+        use crate::agents::authority;
+        let unrestricted = authority::claude_chat(&permission_mode, agent.as_deref(), &account_path, &folder);
+        settings[authority::UNRESTRICTED] = unrestricted.into();
+        if asked_to_resume && permission_mode == own_mode {
+            settings[authority::RESUMES_BY_SETTINGS] = (unrestricted && authority::resumes_by_settings(transcript.as_deref())).into();
         }
         // A login session is not a chat, so not one agents may see or write to.
         // Its tools are recorded as given only once the config that gives
@@ -1021,6 +1028,8 @@ pub async fn ensure_codex_session(
         } else if let Some(source) = mode_from {
             settings["modeFrom"] = serde_json::json!(source);
         }
+        use crate::agents::authority;
+        settings[authority::UNRESTRICTED] = serde_json::json!(authority::codex_chat(approval, sandbox, &account_path, &folder, trust_key));
         // Started into a worktree Codex makes in the account's folder: Luna's
         // own word for it, before any rollout says where the chat runs.
         if new_worktree {
@@ -1828,6 +1837,63 @@ mod tests {
             assert_eq!(s.registered["permissionMode"], "claude");
         }
         let _ = std::fs::remove_dir_all(&account);
+    }
+
+    /// A chat left to Claude Code's settings and resumed: they settle whether
+    /// it runs unrestricted, as they are now, where its transcript says that the
+    /// CLI goes by them. Else a hook has to say so.
+    #[test]
+    fn a_resumed_chat_counts_by_its_settings_where_its_transcript_bears_them_out() {
+        use crate::agents::authority::{bit_for_test, unproven_for_test, UNRESTRICTED};
+
+        if crate::claude::defaults::managed_mode_for_test() {
+            return;
+        }
+        const SID: &str = "0a1b2c3d-0000-4000-8000-0000000000a7";
+        let account = std::env::temp_dir().join(format!("luna-claude-resumed-mode-{}", std::process::id()));
+        let projects = account.join("projects").join("test");
+        std::fs::create_dir_all(&projects).unwrap();
+        let transcript = projects.join(format!("{SID}.jsonl"));
+        let acc = account.to_string_lossy().into_owned();
+        let id = "claude-resumed-mode";
+        // Whether its launch counts as unrestricted, and whether a hook has to say so first.
+        let start = |config: &str, mode: &str, agent, before: Option<bool>| {
+            std::fs::write(account.join("settings.json"), format!(r#"{{ "permissions": {{ "defaultMode": "{config}" }} }}"#)).unwrap();
+            let own = serde_json::json!({ "permissionMode": "claude", "modeFrom": "cli", UNRESTRICTED: before });
+            if before.is_some() {
+                crate::agents::register(id, Provider::Claude, "/p", &acc, None, true, own);
+                unproven_for_test(id);
+            }
+            let ask = ClaudeAsk { account: acc.clone(), mode, agent, resume: Some(SID.into()), ..ClaudeAsk::chat() };
+            capture::expect(id);
+            crate::runtime::block_on(ask.ensure(id)).unwrap();
+            assert!(capture::take(id).is_some());
+            let bit = bit_for_test(id);
+            crate::agents::forget(id);
+            bit
+        };
+        let bypass = "bypassPermissions";
+        assert_eq!(start(bypass, "", None, None), (true, true), "no transcript");
+        let entry = |mode: &str| format!("{{\"type\":\"permission-mode\",\"permissionMode\":\"{mode}\"}}\n");
+        for (lines, settled) in [
+            (entry(bypass), true),
+            (entry("default"), true),
+            (entry("plan") + &entry(bypass), true),
+            (entry(bypass) + &entry("plan"), false),
+            (entry("auto"), false),
+            (entry("acceptEdits"), false),
+            ("{}\n".into(), false),
+        ] {
+            std::fs::write(&transcript, &lines).unwrap();
+            for before in [None, Some(true), Some(false)] {
+                assert_eq!(start(bypass, "", None, before), (true, !settled), "{lines} {before:?}");
+                assert!(!start("auto", "", None, before).0, "by the settings as they are now, not as saved: {before:?}");
+                assert!(!start(bypass, "", Some("reviewer"), before).0, "an agent may name a mode of its own: {before:?}");
+                assert_eq!(start("auto", bypass, None, before), (true, false), "passed, so it is that one: {before:?}");
+            }
+        }
+        std::fs::remove_dir_all(&account).unwrap();
+        let _ = std::fs::remove_file(crate::paths::data_dir().join("hooks").join(format!("{}.json", crate::paths::id_file_name(id))));
     }
 
     #[test]

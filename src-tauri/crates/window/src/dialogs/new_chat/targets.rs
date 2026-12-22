@@ -46,21 +46,22 @@ impl NewChat {
             .is_some_and(|m| m.workspace == self.models.workspace && Stage::of(&m, cx) == Stage::Ready)
     }
 
-    // Only the open dialog can hand over to a fresh draft. This also keeps
+    // Only the open dialog, or the one a helper's request is over, can hand
+    // over to a fresh draft. This also keeps
     // delayed callbacks from reopening a closed dialog or replacing a newer one.
     fn replace(&mut self, models: Models, cx: &mut Context<Self>) -> Option<Entity<Self>> {
-        let old = cx.entity();
+        let old = cx.entity_id();
         let also = if models.workspace == self.models.workspace { self.reconnect_folder() } else { None };
         let layer = self.layer.clone();
         let next = layer
             .update(cx, |l, cx| {
-                if !matches!(&l.open, Some(Dialog::NewChat(v)) if *v == old) {
-                    return None;
-                }
-                let next = cx.new(|cx| Self::new(models, layer.clone(), also, cx));
-                l.open = Some(Dialog::NewChat(next.clone()));
-                cx.notify();
-                Some(next)
+                let mut fresh = None;
+                let next = |cx: &mut Context<DialogLayer>| {
+                    let next = cx.new(|cx| Self::new(models, layer.clone(), also, cx));
+                    Dialog::NewChat(fresh.insert(next).clone())
+                };
+                l.hand_over(old, next, cx);
+                fresh
             })
             .ok()
             .flatten()?;
@@ -106,8 +107,7 @@ impl NewChat {
         }
         let owner = self.layer.clone();
         let new = next.downgrade();
-        let wanted =
-            move |cx: &App| owner.upgrade().is_some_and(|l| matches!(&l.read(cx).open, Some(Dialog::NewChat(v)) if v.downgrade() == new));
+        let wanted = move |cx: &App| owner.upgrade().zip(new.upgrade()).is_some_and(|(l, new)| l.read(cx).keeps(new.entity_id()));
         crate::settings::start_environment(models, cx, wanted);
     }
 
@@ -123,11 +123,14 @@ impl NewChat {
             let pending = models.workspace.read(cx).environment_start.pending();
             let core = models.core.read(cx);
             let link = core.link().state;
+            let enabled = !self.creating && !(selected && pending);
+            // A button that is off is gray as it is.
+            let dim = link != LinkState::Up && enabled;
             let label = div()
                 .flex()
                 .items_center()
                 .gap(u(6.))
-                .child(div().max_w(u(260.)).truncate().opacity(if link == LinkState::Up { 1. } else { 0.6 }).child(name.clone()))
+                .child(div().max_w(u(260.)).truncate().opacity(if dim { 0.6 } else { 1. }).child(name.clone()))
                 .children(if let Some(status) = core.expected_shutdown {
                     Some(status)
                 } else if pending {
@@ -143,7 +146,7 @@ impl NewChat {
             row = row.child(
                 ui::Button::new(format!("newchat-target-{i}"), label)
                     .on(selected)
-                    .enabled(!self.creating && !(selected && pending))
+                    .enabled(enabled)
                     .on_click_rc(self.act(cx, move |v, window, cx| {
                         // A button shown for a live target never doubles as Start.
                         if pick.core.read(cx).link().state == link {

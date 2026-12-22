@@ -2196,6 +2196,32 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Workspace::admit`).
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
+- **Helper approval** (`approval.rs`): a core's request to the person about a
+  helper ([Agents](agents.md#authority)), of This PC's core or a guest's
+  (`event::HELPER_APPROVAL`), one sent again known by its id. The request comes
+  first: how far a yes goes (`Reach`, on the button too), the tool or the mode,
+  the folder, and each detail in a sunken box. Who asks, for which helper and
+  from where stand below. Every line has its label in a column of its own.
+  Line breaks, control characters, characters that show as nothing and long
+  runs of spaces are spelled out, and a detail's further lines open with `| `.
+  Names a session can choose (`name`) lose their runs of blanks and are cut at
+  60 characters, one line on a ground of their own, the id beside them. Allow
+  opens only once the dialog has been up for `ARM` (500 ms) and the end of the
+  request has been in view (`View::end`, noted as it is laid out); until then
+  it says there is more below. It answers yes and stays up until the core has
+  taken it. **Deny**, Esc and closing answer no; Enter does nothing.
+  Requests wait in `DialogLayer::approvals`. One comes up over the helpers
+  popover and the crash notice (`Dialog::gives_way`), also as one of them opens
+  while it waits, and `DialogLayer::under` keeps that as it was until the
+  answer. Over any other dialog `waiting_banner` says
+  that one waits and counts its time down; its **Show it** puts the request
+  over the dialog the same way, but not over a Docker question, which has a
+  time limit of its own. A dialog that takes a request's place puts it back at
+  the head of the queue with the time it has left. The
+  answer goes only to the attachment the request came on. The dialog goes when
+  the core takes the request back, its time runs out or that link is replaced.
+  Each new request sends a desktop notification with a fixed text, a guest's
+  at most once in 30 s an environment.
 - **Helpers popover** (`helpers.rs`): `DialogLayer::open_helpers(chat, opener)` opens it,
   for the status bar's working helper pill (all of them, through
   `Seams::helpers`) and a pane's helpers chip (that chat's, through

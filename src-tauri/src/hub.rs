@@ -305,6 +305,9 @@ fn on_hook(chat_id: &str, body: &str) -> u16 {
     if crate::pty::manager().provider(chat_id) == Some(crate::provider::Provider::Claude) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(body) {
             if v["agent_id"].is_null() {
+                if let Some(mode) = v["permission_mode"].as_str() {
+                    crate::agents::authority::chat_reports(chat_id, mode);
+                }
                 match v["hook_event_name"].as_str() {
                     Some("SessionStart") => {
                         if let Some(session) = v["session_id"].as_str() {

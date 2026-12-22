@@ -61,6 +61,7 @@ mod fit_tests;
 mod tests;
 
 pub use desktop::{Desktop, Request};
+pub use dialogs::approval::{HELPER_APPROVAL_BODY, HELPER_APPROVAL_TITLE};
 pub use dto::ThemePref;
 pub use host::{Answer, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox};
 pub use import::{chat_list_size, import_lost, reads_old_prefs_again};

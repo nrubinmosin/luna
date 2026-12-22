@@ -391,7 +391,7 @@ pub(super) fn render_notice(
     } else {
         notice_line_inner(pty, caller, who, id, k, o, &mut evidence, work, stopped)?
     };
-    if stopped && (!matches!(how, Settled::Waiting | Settled::Asked(_) | Settled::Exited) && !super::failure(&how)) {
+    if stopped && (!matches!(how, Settled::Waiting(_) | Settled::Asked(_) | Settled::Exited) && !super::failure(&how)) {
         return None;
     }
     if matches!(how, Settled::Exited) {
@@ -447,7 +447,7 @@ fn notice_line_inner(
     let background = ts.is_some_and(|t| t.children_busy) && alive;
     let left = if background { left_named(id) } else { None };
     let between_turns = turn != Some(crate::activity::Turn::Busy);
-    if o.wake.delivery_expired.is_some() {
+    if o.wake.delivery_expired.is_some() || crate::background::resume_waits(id) {
         return None;
     }
     let o = if between_turns { o.with_late_transcript(ended, || transcript_end(id)) } else { o };
@@ -474,7 +474,7 @@ fn notice_line_inner(
     }
     let standing = standing_line(pty, who, id, k, o);
     if o.resumed || o.job_went {
-        if let Some((Some(_), Settled::Waiting | Settled::Asked(_))) = &standing {
+        if let Some((Some(_), Settled::Waiting(_) | Settled::Asked(_))) = &standing {
             return standing;
         }
         let line = match (o.resumed, o.job_went) {
@@ -1494,7 +1494,7 @@ pub(in crate::agents) fn standing_line(
             },
             None => format!("{who} is stopped on a prompt in its terminal that Luna cannot read; luna_message_list with screen: true shows it, and only the person can answer it."),
         };
-        return Some((Some(line), Settled::Waiting));
+        return Some((Some(line), Settled::Waiting(ask.and_then(|a| a.id))));
     }
     // Codex's async question: the helper works on, the question waits.
     if let Some(a) = ask.filter(|a| !a.blocking) {
@@ -2125,7 +2125,7 @@ mod tests {
         crate::background::hold_for_test(id);
         let pty = crate::pty::manager();
         let line = |o| notice_line(pty, caller, "Session", id, &known, o);
-        assert!(matches!(line(o), Some((Some(_), Settled::Waiting))));
+        assert!(matches!(line(o), Some((Some(_), Settled::Waiting(_)))));
         assert!(line(Owed { told_waiting: true, ..o }).is_none(), "waiting is not idle");
         crate::background::idle_for_test(id, Provider::Claude, 4, false);
         assert!(matches!(line(o), Some((Some(_), Settled::Answered))), "the later idle can stall");
@@ -2551,7 +2551,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let Some((Some(line), Settled::Waiting)) = standing_line(pty, "Your helper", "bp-s", &known, o) else {
+        let Some((Some(line), Settled::Waiting(_))) = standing_line(pty, "Your helper", "bp-s", &known, o) else {
             panic!("a prompt goes through")
         };
         assert!(line.contains("asks for permission to run Bash: ls") && line.contains("askId"), "{line}");
@@ -2655,6 +2655,12 @@ mod tests {
         helper("ws-cut");
         let line = line_of("ws-cut", format!("{worked}{}", user("then the tests")), true);
         assert!(line.contains("did NOT finish") && line.contains("It ended with 2 messages since you asked"), "{line}");
+        // One about to go on by itself is not said to have stopped.
+        crate::background::cut_for_test("ws-cut");
+        crate::background::resume_waits_for_test("ws-cut", true);
+        let known = reg().lock().unwrap().known["ws-cut"].clone();
+        let cut = Owed { cut_short: true, held: Some((1, now_ms() - REPLY_GRACE_MS)), ..Owed::from(0, 0) };
+        assert!(notice_line(pty, "ws-caller", "Your helper", "ws-cut", &known, cut).is_none());
         // The same transcript with nothing cut, past the grace for a reply to
         // the prompt last: what it wrote before that prompt is still told.
         helper("ws-open");
@@ -2877,7 +2883,7 @@ mod tests {
         // A prompt it stops on comes as ever.
         crate::background::set_running_for_test(id);
         crate::background::hold_for_test(id);
-        assert!(matches!(line(waiting), Some((Some(_), Settled::Waiting))), "a permission is never held back");
+        assert!(matches!(line(waiting), Some((Some(_), Settled::Waiting(_)))), "a permission is never held back");
         crate::background::idle_for_test(id, Provider::Claude, 1, false);
         // Its delegates done: everything it wrote since its parent last heard.
         std::fs::write(&path, said_line(&interim)).unwrap();

@@ -36,7 +36,9 @@ pub use menu::{DropItem, Dropdown, Line, MenuItem, caret, menu};
 pub(crate) use menu::{PANE_MENU_ROW_H, key_target, menu_with_scroll, tab_controls};
 pub(crate) use paint::mix;
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
-pub use paint::{Gel, H, R_CARD, R_FRAME, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep, under_bar};
+pub use paint::{
+    Gel, H, R_CARD, R_FRAME, R_SMALL, R_WELL, bar, card_shadow, cast, fade, head, scrim, selected_text, sunk, sunk_deep, under_bar,
+};
 pub use scroll::scroll;
 pub use tip::{Tipped, tips_on};
 pub use window_controls::{Control, control, native_controls};

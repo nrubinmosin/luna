@@ -700,8 +700,10 @@ fn freeze(last: &Mutex<Vec<u8>>, frozen: &std::sync::atomic::AtomicBool) {
 }
 
 /// What there is to keep of the sessions the window runs, and the rest the next
-/// core is to tell. A chat also keeps the person's Codex trust choice.
+/// core is to tell. A chat also keeps the person's Codex trust choice, and the
+/// mode it lets its helpers run unrestricted by.
 pub(super) fn chats_now() -> SavedChats {
+    let unrestricted = crate::background::let_unrestricted();
     let (mut chats, sends, mut spawns, news, system_news, quota_told) = {
         let r = reg().lock().unwrap_or_else(|e| e.into_inner());
         let sends: Vec<SavedSend> = r
@@ -716,13 +718,17 @@ pub(super) fn chats_now() -> SavedChats {
                 reply: h.reply,
             })
             .collect();
+        // Whose mode says whether their helpers go on as they were let to
+        // (authority.rs).
+        let lets: std::collections::HashSet<&String> = unrestricted.iter().filter_map(|id| r.known.get(id)?.parent.as_ref()).collect();
         let chats: Vec<SavedChat> = r
             .known
             .iter()
             .filter(|(id, k)| {
                 k.settings["background"] != true
                     && !is_dev(id.as_str())
-                    && (k.codex_trust.is_some()
+                    && (lets.contains(id)
+                        || k.codex_trust.is_some()
                         || k.codex_project_hooks.is_some()
                         || r.owed.keys().any(|(_, s)| s == *id)
                         || sends.iter().any(|h| h.id == **id))

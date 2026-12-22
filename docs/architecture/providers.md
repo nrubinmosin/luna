@@ -404,8 +404,9 @@ The files, in order:
   the sandbox open on `codex` if a layer sets `approval_policy`,
   `sandbox_mode`, `approvals_reviewer` or `default_permissions`. Managed
   layers and project layers of either trust state count for this check. Codex
-  resolves those. With no configured mode, Luna passes Auto-review and uses
-  `workspace-write`. Where a
+  resolves those. With no configured mode, Luna passes a chat Auto-review and
+  uses `workspace-write`; a helper gets `on-request` there, its approvals
+  going to a person ([Agents](agents.md#authority)). Where a
   layer Codex might read, trusted or not, will not read or parse, or names
   an approval, a sandbox or a permission profile Luna does not know, do they
   open closed, `on-request` and `read-only` (source `closed`), passed

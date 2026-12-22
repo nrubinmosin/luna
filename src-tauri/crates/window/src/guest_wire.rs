@@ -39,13 +39,22 @@ fn within(value: &Value, nodes: &mut usize) -> bool {
     }
 }
 
+/// How many JSON values an event may be made of.
+const EVENT_NODES: usize = 2048;
+
+/// Whether `valid_event` takes a payload of this many parts: a core asks
+/// before it sends one that has to arrive.
+pub fn event_fits(value: &Value) -> bool {
+    within(value, &mut { EVENT_NODES })
+}
+
 pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
     if name == event::PTY_OUTPUT {
         return Output::deserialize(value).is_ok_and(|o| {
             id(o.id) && !o.data.is_empty() && o.data.len() <= max_output && o.offset.checked_add(o.data.len() as u64).is_some()
         });
     }
-    if !within(value, &mut 2048) {
+    if !event_fits(value) {
         return false;
     }
     match name {
@@ -54,6 +63,7 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
         event::HELPERS => typed::<Vec<crate::dialogs::rows::Helper>>(value),
         event::PTY_REMOVING => typed::<Vec<workspace::Removing>>(value),
         event::DOCKER_GUARD_ASK => crate::dialogs::valid_docker_ask(value),
+        event::HELPER_APPROVAL => crate::dialogs::approval::valid_wire(value),
         panels::event::CLI_STATUS => settings::CliStatus::deserialize(value).is_ok_and(|v| v.provider.is_some() && v.path.len() <= 4096),
         panels::event::CLI_CANARY => {
             #[derive(Deserialize)]
@@ -238,6 +248,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         | "delete_account_checked"
         | "claude_trust_folder"
         | "docker_guard_answer"
+        | "helper_approval_answer"
         | "cli_update_now" => value.is_null(),
         _ => return None,
     })

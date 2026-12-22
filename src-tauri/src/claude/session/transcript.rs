@@ -26,20 +26,60 @@ pub fn find_transcript(account_path: &str, session_id: &str) -> Option<PathBuf> 
     std::fs::read_dir(Path::new(account_path).join("projects")).ok()?.flatten().map(|e| e.path().join(&file)).find(|p| p.is_file())
 }
 
-const SNAPSHOT_SCAN: u64 = 8 * 1024 * 1024;
+/// How far back from its end a transcript is read at a chat's start.
+const TAIL_SCAN: u64 = 8 * 1024 * 1024;
 
-/// Whether the latest prompt snapshot since compaction names Luna's server.
-/// None if the read fails or the tail ends before this can be determined.
-pub(crate) fn snapshot_names_luna(path: &Path) -> Option<bool> {
+/// The whole lines in the last `TAIL_SCAN` of the file, and whether they are
+/// all there are.
+fn tail(path: &Path) -> Option<(String, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(SNAPSHOT_SCAN);
+    let start = len.saturating_sub(TAIL_SCAN);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = vec![0; (len - start) as usize];
     file.read_exact(&mut bytes).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let lines = if start == 0 { &text } else { text.split_once('\n').map_or("", |(_, rest)| rest) };
+    Some((lines.to_owned(), start == 0))
+}
+
+/// How long a chat's start waits for its transcript's mode.
+const MODE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The mode a session was last in, by the last `permission-mode` entry of its
+/// transcript, which is what `--resume` goes by (docs/cli-compatibility.md).
+/// None where the tail holds none, or the file does not read within
+/// `MODE_WAIT`.
+pub(crate) fn last_permission_mode(path: &Path) -> Option<String> {
+    let path = path.to_owned();
+    within(MODE_WAIT, move || permission_mode_in(&tail(&path)?.0))
+}
+
+fn permission_mode_in(lines: &str) -> Option<String> {
+    lines.lines().rev().filter(|line| line.contains("\"permission-mode\"")).find_map(|line| {
+        let row: serde_json::Value = serde_json::from_str(line).ok()?;
+        (row["type"] == "permission-mode").then(|| row["permissionMode"].as_str().unwrap_or_default().to_owned())
+    })
+}
+
+/// What `read` comes to, or None once `limit` is over: a disk that does not
+/// answer keeps the thread, not the caller.
+fn within<T: Send + 'static>(limit: std::time::Duration, read: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+    let (done, result) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("transcript-tail".into())
+        .spawn(move || {
+            let _ = done.send(read());
+        })
+        .ok()?;
+    result.recv_timeout(limit).ok().flatten()
+}
+
+/// Whether the latest prompt snapshot since compaction names Luna's server.
+/// None if the read fails or the tail ends before this can be determined.
+pub(crate) fn snapshot_names_luna(path: &Path) -> Option<bool> {
+    let (lines, whole) = tail(path)?;
     lines
         .lines()
         .rev()
@@ -55,7 +95,7 @@ pub(crate) fn snapshot_names_luna(path: &Path) -> Option<bool> {
             (row["type"] == "attachment" && attachment["type"] == "prompt_snapshot")
                 .then(|| attachment["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["server"] == "luna")))
         })
-        .or_else(|| (start == 0).then_some(false))
+        .or_else(|| whole.then_some(false))
 }
 
 /// Text of a transcript content field, which is either a bare string or an
@@ -456,12 +496,49 @@ mod tests {
             std::fs::write(&path, rows.join("\n")).unwrap();
             assert_eq!(snapshot_names_luna(&path), Some(expected));
         }
-        let padding = " ".repeat(SNAPSHOT_SCAN as usize);
+        let padding = " ".repeat(TAIL_SCAN as usize);
         std::fs::write(&path, format!("{LUNA}\n{padding}\n")).unwrap();
         assert_eq!(snapshot_names_luna(&path), None, "the snapshot is outside the scan");
         std::fs::write(&path, format!("{LUNA}\n{padding}\n{COMPACT}\n")).unwrap();
         assert_eq!(snapshot_names_luna(&path), Some(false), "the tail reaches compaction");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_last_permission_mode_entry_says_which_mode_a_session_was_in() {
+        let entry = |mode: &str| format!(r#"{{"type":"permission-mode","permissionMode":"{mode}","sessionId":"s"}}"#);
+        const USER: &str = r#"{"type":"user","permissionMode":"plan","message":{"role":"user","content":"\"permission-mode\""}}"#;
+        let path = std::env::temp_dir().join(format!("luna-claude-mode-{}.jsonl", std::process::id()));
+        for mode in ["bypassPermissions", "default", "plan", "auto", "acceptEdits"] {
+            for rows in [vec![entry(mode)], vec![entry("plan"), entry("bypassPermissions"), entry(mode), USER.into()]] {
+                std::fs::write(&path, rows.join("\n")).unwrap();
+                assert_eq!(last_permission_mode(&path).as_deref(), Some(mode), "a prompt's own mode is not the session's last");
+            }
+        }
+        for none in ["", "{}\n", USER, r#"{"type":"permission-mode","#] {
+            std::fs::write(&path, none).unwrap();
+            assert_eq!(last_permission_mode(&path), None, "{none}");
+        }
+        // One without a mode is still the last: an older one does not count.
+        std::fs::write(&path, format!("{}\n{}", entry("bypassPermissions"), r#"{"type":"permission-mode"}"#)).unwrap();
+        assert_eq!(last_permission_mode(&path).as_deref(), Some(""));
+
+        let padding = " ".repeat(TAIL_SCAN as usize);
+        std::fs::write(&path, format!("{}\n{padding}\n", entry("bypassPermissions"))).unwrap();
+        assert_eq!(last_permission_mode(&path), None, "the entry is outside the scan");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(last_permission_mode(&path), None, "no file");
+    }
+
+    #[test]
+    fn a_read_that_does_not_end_is_not_waited_for() {
+        use std::time::{Duration, Instant};
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let began = Instant::now();
+        assert_eq!(within(Duration::from_millis(50), move || ended.recv().ok()), None);
+        assert!(began.elapsed() < Duration::from_secs(10));
+        drop(end);
+        assert_eq!(within(Duration::from_secs(10), || Some(1)), Some(1));
     }
 
     #[test]

@@ -533,6 +533,11 @@ fn keep_full_speed() {
 #[cfg(not(windows))]
 fn keep_full_speed() {}
 
+/// Whether a window is linked to this core, hidden or not.
+pub(crate) fn has_window() -> bool {
+    !WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
 /// A held request belongs to exactly one same-build native UI pipe.
 pub(crate) fn approval_window() -> Option<u64> {
     WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|w| w.native).map(|w| w.id)
@@ -692,6 +697,8 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
             let _ = tx.try_send(frame);
         }
         windows.push(Window { id, native: coordinator.is_some(), tx: tx.clone(), stream: stream.try_clone()? });
+        drop(windows);
+        crate::agents::operator::show_open();
     }
     let replies = Replies { tx, stream: Arc::new(stream.try_clone()?) };
     let newer = crate::agents::newer_build(hello.fingerprint.as_deref(), hello.version.as_deref());

@@ -65,6 +65,10 @@ const SETTINGS_EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 /// The modes Claude Code takes (2.1.322's list), each read as itself.
 /// `defaultMode: auto` starts Claude Code in its own review (2.1.323).
 const PERMISSION_MODES: [&str; 6] = ["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"];
+/// The mode Claude Code asks for nothing in.
+pub(crate) const UNRESTRICTED_MODE: &str = "bypassPermissions";
+/// Claude Code's other name for `default` (docs/cli-compatibility.md).
+const MANUAL_MODE: &str = "manual";
 /// The displayed mode when a file names a mode Luna does not recognize.
 const UNKNOWN_PERMISSION_MODE: &str = "default";
 
@@ -372,26 +376,10 @@ fn managed_dropins(dir: &Path) -> Result<Vec<PathBuf>, ()> {
 }
 
 fn read_layers(account_path: &str, folder: &str, managed: &Path, mut read: impl FnMut(&'static str, &Value)) -> Setting {
-    // Lowest precedence first: every file that has something to say overwrites
-    // what the one before it said. The account folder is the CLI's user scope
-    // (it is the CLAUDE_CONFIG_DIR its sessions run with), then the project's
-    // own two files, then the managed one.
-    let mut files = Vec::new();
-    if !account_path.is_empty() {
-        files.push(("account", Path::new(account_path).join("settings.json"), true));
-    }
-    if !folder.is_empty() {
-        let dot = Path::new(folder).join(".claude");
-        files.push(("project", dot.join("settings.json"), true));
-        files.push(("project-local", dot.join("settings.local.json"), true));
-    }
-    files.push(("managed", managed.join("managed-settings.json"), true));
     let dropins = managed_dropins(&managed.join("managed-settings.d"));
     let mut unsure = dropins.is_err();
-    // The drop-ins are read here for permission mode only.
-    files.extend(dropins.unwrap_or_default().into_iter().map(|file| ("managed", file, false)));
     let mut mode = None;
-    for (source, path, other_defaults) in files {
+    for (source, path, other_defaults) in layer_files(account_path, folder, managed, dropins.unwrap_or_default()) {
         match read_settings_checked(&path) {
             Ok(Some(cfg)) => {
                 match read_mode(source, &cfg) {
@@ -414,8 +402,91 @@ fn read_layers(account_path: &str, folder: &str, managed: &Path, mut read: impl 
     }
 }
 
+/// The settings files that may name a mode, lowest precedence first: every one
+/// that has something to say overwrites what the one before it said. The
+/// account folder is the CLI's user scope (it is the CLAUDE_CONFIG_DIR its
+/// sessions run with), then the project's own two files, then the managed one
+/// and its drop-ins, read for permission mode only (the `false`).
+fn layer_files(account_path: &str, folder: &str, managed: &Path, dropins: Vec<PathBuf>) -> Vec<(&'static str, PathBuf, bool)> {
+    let mut files = Vec::new();
+    if !account_path.is_empty() {
+        files.push(("account", Path::new(account_path).join("settings.json"), true));
+    }
+    if !folder.is_empty() {
+        let dot = Path::new(folder).join(".claude");
+        files.push(("project", dot.join("settings.json"), true));
+        files.push(("project-local", dot.join("settings.local.json"), true));
+    }
+    files.push(("managed", managed.join("managed-settings.json"), true));
+    files.extend(dropins.into_iter().map(|file| ("managed", file, false)));
+    files
+}
+
 pub(crate) fn chat_mode(account_path: &str, folder: &str) -> Setting {
     read_layers(account_path, folder, &managed_dir(), |_, _| {})
+}
+
+/// The mode the settings files name, for whether a session left to them runs
+/// unrestricted (agents/authority.rs).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Configured {
+    /// No file names one.
+    Unset,
+    /// The mode in the file's own word, which Claude Code takes, and the file.
+    Mode(String, PathBuf),
+    /// A file that will not read, or names a mode Luna does not know: what it
+    /// says of it, and the file.
+    Unknown(String, PathBuf),
+}
+
+impl Configured {
+    /// Nothing read rules out that it is `bypassPermissions`.
+    pub(crate) fn may_be_unrestricted(&self) -> bool {
+        match self {
+            Configured::Unset => false,
+            Configured::Mode(mode, _) => mode == UNRESTRICTED_MODE,
+            Configured::Unknown(..) => true,
+        }
+    }
+
+    pub(crate) fn is_unrestricted(&self) -> bool {
+        matches!(self, Configured::Mode(mode, _) if mode == UNRESTRICTED_MODE)
+    }
+}
+
+/// The most of a settings file's own word that goes into a message.
+const MODE_WORD_MAX: usize = 64;
+
+pub(crate) fn configured_mode(account_path: &str, folder: &str) -> Configured {
+    configured_mode_under(account_path, folder, &managed_dir())
+}
+
+/// `configured_mode`, the machine's managed files under `managed`. A file
+/// that will not read leaves the whole unknown, as in `read_layers`: Claude
+/// Code may read what Luna could not.
+fn configured_mode_under(account_path: &str, folder: &str, managed: &Path) -> Configured {
+    let dropins = managed.join("managed-settings.d");
+    let Ok(more) = managed_dropins(&dropins) else {
+        return Configured::Unknown("managed settings Luna cannot read".into(), dropins);
+    };
+    let mut said = Configured::Unset;
+    for (_, path, _) in layer_files(account_path, folder, managed, more) {
+        let cfg = match read_settings_checked(&path) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => continue,
+            Err(()) => return Configured::Unknown("settings Luna cannot read".into(), path),
+        };
+        let Some(raw) = cfg.pointer("/permissions/defaultMode") else { continue };
+        let Some(raw) = raw.as_str() else { return Configured::Unknown("a permissions.defaultMode that is no text".into(), path) };
+        let mode = raw.trim();
+        said = if mode == MANUAL_MODE || PERMISSION_MODES.contains(&mode) {
+            Configured::Mode(mode.to_owned(), path)
+        } else {
+            let word: String = mode.chars().filter(|c| c.is_ascii_graphic()).take(MODE_WORD_MAX).collect();
+            Configured::Unknown(format!("permissionMode {word}, which Luna does not know"), path)
+        };
+    }
+    said
 }
 
 #[cfg(test)]

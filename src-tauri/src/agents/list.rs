@@ -384,7 +384,12 @@ pub fn session_get(caller: &str, id: &str, all: bool, include: &[String]) -> Res
         out.insert("places".into(), json!(places(caller)));
     }
     if wants("settings") {
-        out.insert("settings".into(), known.settings);
+        let mut settings = known.settings;
+        if let Some(o) = settings.as_object_mut() {
+            o.remove(crate::agents::authority::UNRESTRICTED);
+            o.remove(crate::agents::authority::REPORTED_OTHER);
+        }
+        out.insert("settings".into(), settings);
     }
     let pty = crate::pty::manager();
     if wants("paths") {
@@ -710,7 +715,7 @@ mod tests {
         };
         let codex = defaults(Provider::Codex);
         assert_eq!(codex["modeFrom"], "luna");
-        assert_eq!(codex["approval"], "auto-review");
+        assert_eq!(codex["approval"], "on-request");
         assert_eq!(codex["sandbox"], "workspace-write");
         std::fs::write(root.join("config.toml"), "default_permissions = \":workspace\"\n").unwrap();
         let codex = defaults(Provider::Codex);

@@ -28,6 +28,27 @@ pub struct Spec {
     pub approval: Option<String>,
     /// Codex: auto-review, a reviewer model answering what it would ask.
     pub auto_review: bool,
+    /// Codex: its approvals go to a person, the reviewer `user`, passed with
+    /// Luna's default for a helper; an approval its parent named leaves the
+    /// reviewer to its config.
+    #[serde(default)]
+    pub asks_person: bool,
+    /// Whether it may run unrestricted (agents/authority.rs): settled at its
+    /// spawn, asked again as each turn starts (`hold_to_parent`). A turn its
+    /// CLI says runs so without it is ended. None in a `helpers.json` from
+    /// before the rule: left as it was spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unrestricted: Option<bool>,
+    /// The parent under which the operator let it run unrestricted: their yes
+    /// goes no further than that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_under: Option<String>,
+    /// What it was let run unrestricted as, put by while its turns run held
+    /// because Luna cannot tell yet whether it still may
+    /// (`authority::hold_to_parent`). Saved: the core that can tell may be
+    /// the next one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kept: Option<Box<KeptMode>>,
     pub tools: bool,
     /// Claude: without the edit tools. Codex's sandbox says it there.
     #[serde(default)]
@@ -77,6 +98,20 @@ impl Spec {
             own_sandbox(&self.account_path, cwd, Some(&key), resume, history_pending)
         })
     }
+}
+
+/// A helper's mode as it was spawned with (`Spec::kept`).
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct KeptMode {
+    pub(super) mode: String,
+    pub(super) own_mode: bool,
+    pub(super) approval: Option<String>,
+    pub(super) auto_review: bool,
+    pub(super) asks_person: bool,
+    pub(super) operator_under: Option<String>,
+    /// The registry's words for it (`Known::settings`).
+    pub(super) settings: Value,
 }
 
 fn approval_before() -> Option<String> {
@@ -190,6 +225,10 @@ pub(super) struct Observed {
     /// The typed approval policy Codex reported for this helper's thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) codex_approval: Option<Value>,
+    /// Whether its CLI last said that it runs unrestricted (events.rs
+    /// `runs_in`); None before it said anything Luna could read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ran_unrestricted: Option<bool>,
     /// When its last turn ended: the last it did, for a core started since.
     pub(super) turn_ended_ms: u64,
     /// When it last printed anything.
@@ -398,6 +437,11 @@ pub(super) struct Run {
     /// Which claim this is, of all this core has made: a batch reserved on it
     /// (`Reservation`) tells the claim it holds from one made after it.
     pub(super) claim: u64,
+    /// Whether this process may allow on its own word what a helper of its
+    /// asks: false until its CLI has said it runs unrestricted (events.rs
+    /// `runs_in`), and for good once the process is gone. None where nothing
+    /// may give it that.
+    pub(super) standing: Option<crate::agents::Standing>,
 }
 
 /// A tool call of a Claude Code turn's main thread under way (`Run::open_tools`).
@@ -468,6 +512,7 @@ impl Run {
             listening_since: None,
             watched: Vec::new(),
             claim,
+            standing: None,
         }
     }
 }
@@ -565,6 +610,9 @@ pub(super) struct Held {
     pub(super) ask: Ask,
     /// The tool input as the CLI sent it, returned with the answer.
     pub(super) input: Value,
+    /// What a yes covers (ask.rs `covered`), where `input` is not that: a
+    /// Codex server's request, by its method's arguments. Null: `input` is.
+    pub(super) covers: Value,
     /// The call's id, by which its stream-json message says who made it.
     pub(super) tool_use_id: Option<String>,
     pub(super) answer: Option<Value>,

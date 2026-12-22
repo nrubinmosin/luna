@@ -158,8 +158,10 @@ impl Live {
     /// A registered session to spawn from, in `settings`' mode, with tools,
     /// and in a turn as far as the agent layer can tell: a `wait` lets go once
     /// its caller is no live session (agents/ask.rs `live`). A helper with no
-    /// process stands in, as in the agent layer's own tests.
-    fn caller(&self, folder: &str, settings: Value) -> String {
+    /// process stands in, as in the agent layer's own tests. It counts as
+    /// unrestricted, so that what a test allows waits for no operator.
+    fn caller(&self, folder: &str, mut settings: Value) -> String {
+        settings[crate::agents::authority::UNRESTRICTED] = json!(true);
         let id = format!("live-caller-{}", crate::background::mint_id());
         let account = self.account.to_string_lossy();
         crate::agents::register(&id, self.provider, folder, &account, None, true, settings);

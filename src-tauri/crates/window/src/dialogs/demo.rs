@@ -199,5 +199,10 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-docker-held", vec!["dialog docker-held"]),
         ("dialog-docker-network-join", vec!["dialog docker-network-join"]),
         ("dialog-docker-guard", vec!["dialog docker-guard"]),
+        ("dialog-helper-approval", vec!["dialog helper-approval"]),
+        ("dialog-helper-approval-spawn", vec!["dialog helper-approval spawn"]),
+        ("dialog-helper-approval-turn", vec!["dialog helper-approval turn"]),
+        ("dialog-helper-approval-long", vec!["dialog helper-approval long"]),
+        ("dialog-new-chat-approval-waits", vec!["dialog new-chat", "dialog helper-approval"]),
     ]
 }

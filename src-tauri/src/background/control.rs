@@ -866,6 +866,7 @@ mod tests {
                 serial: 1,
                 ask: Ask::permission(Some("Bash".into()), None),
                 input: Value::Null,
+                covers: Value::Null,
                 tool_use_id: None,
                 answer: None,
                 reply: None,

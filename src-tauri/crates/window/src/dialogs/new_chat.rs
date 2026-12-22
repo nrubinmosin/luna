@@ -856,7 +856,8 @@ impl NewChat {
                     v.creating = false;
                     match made {
                         Ok(_) => {
-                            let _ = layer.update(cx, |l, cx| l.close(window, cx));
+                            let id = cx.entity_id();
+                            let _ = layer.update(cx, |l, cx| l.close_done(id, window, cx));
                         }
                         Err(e) => {
                             crate::diagnostics::report("dialog-action-failed", "create-chat", 1);

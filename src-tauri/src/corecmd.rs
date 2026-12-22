@@ -62,6 +62,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("background_delete", Lane::Call),
     ("background_at_stake", Lane::Call),
     ("docker_guard_answer", Lane::Call),
+    ("helper_approval_answer", Lane::Call),
     ("background_transcript", Lane::Call),
     ("chat_names", Lane::Call),
     ("account_usage", Lane::Call),
@@ -334,6 +335,14 @@ pub fn dispatch_as(
                 return Err("The Docker approval must come from a window connection.".into());
             }
             crate::environments::guard::answer(answer)?;
+            Ok(Value::Null)
+        }
+        "helper_approval_answer" => {
+            let a = call!(@args args, id: String, allow: bool);
+            if asker.is_none() {
+                return Err("The answer to a helper's request must come from a window connection.".into());
+            }
+            agents::operator::answered(&a.id, a.allow)?;
             Ok(Value::Null)
         }
         "background_transcript" => call!(res args, crate::background::background_transcript,
@@ -872,6 +881,15 @@ mod tests {
             "cwd":"/work", "command":"docker stop foreign", "allow":true,
         });
         assert!(dispatch("docker_guard_answer", answer).unwrap_err().contains("window connection"));
+    }
+
+    #[test]
+    fn an_operators_answer_requires_the_window_role() {
+        let answer = json!({ "id": "0".repeat(32), "allow": true });
+        assert!(dispatch("helper_approval_answer", answer.clone()).unwrap_err().contains("window connection"));
+        let window = Some(crate::agents::Window::of(std::process::id()));
+        let e = dispatch_as("helper_approval_answer", answer, window, 0, None).unwrap_err();
+        assert!(e.contains("no longer open"), "a request nobody made: {e}");
     }
 
     #[test]

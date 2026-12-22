@@ -314,6 +314,8 @@ pub(crate) fn deliver(models: &Models, message: Message, cx: &mut App) {
                     crate::dialogs::held::event(payload, scope, cx);
                 } else if name == event::DOCKER_GUARD_ASK {
                     crate::dialogs::docker_ask(payload, scope, cx);
+                } else if name == event::HELPER_APPROVAL {
+                    crate::dialogs::approval::event(payload, scope, cx);
                 } else {
                     on_event(models, &name, payload, cx);
                 }
@@ -385,6 +387,7 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
     match name {
         event::DOCKER_HELD => crate::dialogs::held::event(payload, crate::host::Attachment::capture(&models.host), cx),
         event::DOCKER_GUARD_ASK => crate::dialogs::docker_ask(payload, crate::host::Attachment::capture(&models.host), cx),
+        event::HELPER_APPROVAL => crate::dialogs::approval::event(payload, crate::host::Attachment::capture(&models.host), cx),
         event::LIBRARY_INCOMING if !models.host.session_paths().is_guest() => crate::panels::incoming(payload["request"].as_str(), cx),
         event::ENVIRONMENT_DELIVERY => match serde_json::from_value::<DeliveryChanged>(payload) {
             Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),

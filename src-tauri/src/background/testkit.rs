@@ -108,10 +108,132 @@ pub fn hold_for_test(id: &str) {
         serial: 1,
         ask,
         input: Value::Null,
+        covers: Value::Null,
         tool_use_id: None,
         answer: None,
         reply: None,
     });
+}
+
+/// It holds a permission for a call of `input`, under an id of its own: that id.
+#[cfg(test)]
+pub(crate) fn hold_permission_for_test(id: &str, input: Value) -> String {
+    let mut r = lock();
+    let serial = r.next_serial;
+    r.next_serial += 1;
+    r.asked.insert(serial, id.into());
+    let ask = Ask { id: Some(ask_id_of(serial)), ..Ask::from_claude_tool("Bash", &input) };
+    r.entries.get_mut(id).unwrap().held.push_back(Held {
+        serial,
+        ask,
+        input,
+        covers: Value::Null,
+        tool_use_id: None,
+        answer: None,
+        reply: None,
+    });
+    ask_id_of(serial)
+}
+
+/// `hold_permission_for_test` for a file change of Codex's, by what it covers.
+#[cfg(test)]
+pub(crate) fn hold_patch_for_test(id: &str, covers: Value) -> String {
+    let ask_id = hold_permission_for_test(id, json!({}));
+    let mut r = lock();
+    let h = r.entries.get_mut(id).unwrap().held.back_mut().unwrap();
+    (h.ask.tool, h.covers) = (Some(PATCH.into()), covers);
+    ask_id
+}
+
+/// What the permission `ask_id` was answered with, still held as nothing
+/// waits on it here.
+#[cfg(test)]
+pub(crate) fn held_answer_for_test(id: &str, ask_id: &str) -> Option<Value> {
+    lock().entries.get(id)?.held.iter().find(|h| h.ask.id.as_deref() == Some(ask_id))?.answer.clone()
+}
+
+/// A helper let run unrestricted or not (`Spec::unrestricted`), started so,
+/// by the operator under `operator`, whose CLI last said it `ran` so.
+#[cfg(test)]
+pub(crate) fn let_for_test(id: &str, provider: Provider, leave: Option<bool>, operator: Option<&str>, ran: Option<bool>) {
+    let mut e = entry(provider);
+    let open = match provider {
+        Provider::Claude => crate::claude::defaults::UNRESTRICTED_MODE,
+        Provider::Codex => crate::codex::defaults::FULL_ACCESS,
+    };
+    (e.spec.mode, e.spec.own_mode) = (open.into(), true);
+    e.spec.unrestricted = leave;
+    e.spec.operator_under = operator.map(str::to_owned);
+    e.observed.ran_unrestricted = ran;
+    lock().entries.insert(id.into(), e);
+}
+
+/// It as the core saves it for the next one, and gone from this one.
+#[cfg(test)]
+pub(crate) fn save_for_test(id: &str) -> Value {
+    let saved = snapshot().into_iter().find(|s| s.id == id).expect("a helper of this core's");
+    lock().entries.remove(id);
+    serde_json::to_value(saved).unwrap()
+}
+
+/// It is taken up from what `save_for_test` gave, as `restore` does.
+#[cfg(test)]
+pub(crate) fn restore_for_test(saved: Value) {
+    let mut s: Saved = serde_json::from_value(saved).unwrap();
+    let ties = std::mem::take(&mut s.ties);
+    crate::agents::tie_back(&s.id, s.spec.provider, &s.spec.folder, &s.spec.account_path, ties);
+    lock().entries.insert(s.id.clone(), taken_up(s));
+}
+
+/// It names its mode to its CLI, rather than leave it to the CLI's settings.
+#[cfg(test)]
+pub(crate) fn names_its_mode_for_test(id: &str) {
+    lock().entries.get_mut(id).unwrap().spec.own_mode = false;
+}
+
+/// What its next turn asks its CLI to run in: Claude Code's flag, or the
+/// approval and sandbox of Codex's thread.
+#[cfg(test)]
+pub(crate) fn asks_to_run_in_for_test(id: &str) -> String {
+    let r = lock();
+    let e = &r.entries[id];
+    let ((args, ..), open) = command_and_open(e, id, &crate::library::role_texts(role_of(&e.spec)), None).unwrap();
+    match open {
+        None => args[args.iter().position(|a| a == "--permission-mode").expect("a mode of Luna's") + 1].clone(),
+        Some(open) => ["approvalPolicy", "sandbox"].map(|key| open["params"][key].as_str().unwrap_or("none").to_owned()).join(" "),
+    }
+}
+
+/// Its CLI says, as the turn that has `standing` opens, whether it runs
+/// unrestricted. Whether Luna ends the turn for it.
+#[cfg(test)]
+pub(crate) fn says_it_runs_for_test(id: &str, standing: crate::agents::Standing, unrestricted: bool) -> bool {
+    standing_for_test(id, standing);
+    let mut r = lock();
+    let e = r.entries.get_mut(id).unwrap();
+    let ended = runs_in(e, unrestricted, true, "in a test").is_some();
+    e.run = None;
+    ended
+}
+
+/// Its turn, cut off by a core's going, is about to go on by itself, or not.
+#[cfg(test)]
+pub(crate) fn resume_waits_for_test(id: &str, waits: bool) {
+    lock().entries.get_mut(id).unwrap().resume_waits = waits;
+}
+
+/// The mode and the approval it is started with next.
+#[cfg(test)]
+pub(crate) fn modes_for_test(id: &str) -> (String, Option<String>) {
+    let r = lock();
+    let s = &r.entries[id].spec;
+    (s.mode.clone(), s.approval.clone())
+}
+
+/// It is in a turn whose process has `standing`.
+#[cfg(test)]
+pub(crate) fn standing_for_test(id: &str, standing: crate::agents::Standing) {
+    lock().entries.get_mut(id).unwrap().run = Some(Run { standing: Some(standing), ..Run::claimed(None, 0) });
 }
 
 /// It stops on a question its model asked (`AskUserQuestion`), held the same way.
@@ -129,6 +251,7 @@ pub fn hold_question_for_test(id: &str) {
         serial: 1,
         ask,
         input: Value::Null,
+        covers: Value::Null,
         tool_use_id: None,
         answer: None,
         reply: None,
@@ -376,6 +499,10 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
             own_mode: false,
             approval: None,
             auto_review: false,
+            asks_person: false,
+            unrestricted: None,
+            operator_under: None,
+            kept: None,
             tools: false,
             read_only: false,
             agent: None,
@@ -405,6 +532,7 @@ pub fn test_helper(id: &str, account_path: &str, session: Option<&str>, busy: bo
         error: None,
         cut_short: false,
         interruption_warned: false,
+        resume_waits: false,
         undelivered: Vec::new(),
         tied: false,
         resumable: false,
@@ -460,6 +588,10 @@ pub(super) fn entry(provider: Provider) -> Entry {
             own_mode: false,
             approval: None,
             auto_review: false,
+            asks_person: false,
+            unrestricted: None,
+            operator_under: None,
+            kept: None,
             tools: false,
             read_only: false,
             agent: None,
@@ -489,6 +621,7 @@ pub(super) fn entry(provider: Provider) -> Entry {
         error: None,
         cut_short: false,
         interruption_warned: false,
+        resume_waits: false,
         undelivered: Vec::new(),
         tied: false,
         resumable: false,
