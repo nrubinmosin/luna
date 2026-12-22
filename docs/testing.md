@@ -190,9 +190,10 @@ local loopback registry and disposable fake accounts on both targets. The
 signed-image builds share a run-owned four-CPU Buildx builder. The driver
 renames and restores a guest account, then applies **Paste from** each way
 using different settings and checks the files on both targets.
-The test starts the stopped environment from New chat and verifies the
-default `/home/agent/projects` with Claude Code. It makes a subfolder with
-**Browse → New folder** and opens Codex there. The fake Codex checks its
+The test starts the stopped environment from New chat, picks
+`/home/agent/projects` and opens Claude Code there. It sets `sandbox_mode =
+"danger-full-access"` in the fake Codex account, since Docker blocks Codex's
+sandboxes, makes a subfolder with **Browse → New folder** and opens Codex there. The fake Codex checks its
 individual project-hook grant in both the chat and its helper.
 The providers exercise regular and login shells for the image toolchain.
 The driver pastes a PNG and a file through `LUNA_TEST_CLIPBOARD`. The fake
