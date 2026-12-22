@@ -842,11 +842,11 @@ fn ctrl_n_opens_the_dialog_on_what_the_accounts_settings_say(cx: &mut TestAppCon
     // Where the last chat was made: the folder, and the account.
     assert_eq!(folder, "C:\\work\\parser");
     assert_eq!((account.provider, account.name.as_str()), (Provider::Claude, "work"));
-    assert_eq!((claude.model.as_str(), claude.effort.as_str(), claude.perm.as_str()), ("Opus", "high", "Edits"));
+    assert_eq!((claude.model.as_str(), claude.effort.as_str(), claude.perm.as_str()), ("Opus", "", "Edits"));
     assert!(can, "every answer is in");
     let args = json!({ "accountPath": "C:\\accounts\\anthropic\\work", "folder": "C:\\work\\parser" });
     assert_eq!(d.calls(cmd::CLAUDE_DEFAULTS), vec![args]);
-    assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work", "ask": true })]);
+    assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work" })]);
     // The folder's check, as the start would make it, which says whether it is in git.
     assert_eq!(d.calls(cmd::CHAT_FOLDER_CHECK), vec![json!({ "folder": "C:\\work\\parser", "worktree": false })]);
     // Esc closes it, and nothing was made.
@@ -872,7 +872,7 @@ fn create_makes_the_chat_through_the_one_path_and_remembers_where(cx: &mut TestA
         .expect("a new chat")
         .clone();
     assert_eq!((chat.provider, chat.account.as_str()), (Provider::Claude, "work"));
-    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (Some("Opus"), "high", Some("Edits")));
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (Some("Opus"), "", Some("Edits")));
     assert!(chat.worktree && chat.tools);
     assert_eq!(
         state.folders.iter().find(|f| f.path == r"C:\work\parser").and_then(|f| f.start.clone()).map(|s| (s.worktree, s.tools)),
@@ -1003,20 +1003,41 @@ fn the_effort_follows_the_model_it_is_run_on(cx: &mut TestAppContext) {
     let mut d = open(cx);
     let v = d.new_chat();
     let effort = |v: &Entity<super::NewChat>, d: &mut D<'_>| v.read_with(d.cx, |v, _| v.claude.settings.effort.clone());
-    // A model that takes no effort runs with none.
-    v.update(d.cx, |v, cx| v.pick_claude_model("Haiku", cx));
+    // An alias has none: which model it is, the CLI says.
     assert_eq!(effort(&v, &mut d), "");
-    // Sonnet starts on the level the settings files keep for it.
-    v.update(d.cx, |v, cx| v.pick_claude_model("Sonnet", cx));
+    // One that runs by its full id starts on the level the core gives it.
+    v.update(d.cx, |v, cx| v.pick_claude_model("claude-opus-4-7", cx));
     assert_eq!(effort(&v, &mut d), "low");
-    // One picked by hand stays through another model, where that takes it.
-    v.update(d.cx, |v, cx| v.pick_effort("high", cx));
-    v.update(d.cx, |v, cx| v.pick_claude_model("Opus", cx));
-    assert_eq!(effort(&v, &mut d), "high");
-    // And moves to what the model takes where it does not: its own default.
-    v.update(d.cx, |v, cx| v.pick_effort("max", cx));
     v.update(d.cx, |v, cx| v.pick_claude_model("Sonnet", cx));
-    assert_eq!(effort(&v, &mut d), "medium");
+    assert_eq!(effort(&v, &mut d), "", "not the last model's");
+    // One picked by hand stays through every model, whatever its list says.
+    v.update(d.cx, |v, cx| v.pick_effort("max", cx));
+    for model in ["claude-opus-4-7", "Haiku", "Opus"] {
+        v.update(d.cx, |v, cx| v.pick_claude_model(model, cx));
+        assert_eq!(effort(&v, &mut d), "max", "{model}");
+    }
+}
+
+/// The core names no level for an alias: none is shown as chosen, and the
+/// chat carries none.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_effort_nobody_chose_is_left_to_the_cli(cx: &mut TestAppContext) {
+    let mut d = open(cx);
+    let v = d.new_chat();
+    let effort = |v: &Entity<super::NewChat>, d: &mut D<'_>| v.read_with(d.cx, |v, _| v.claude.settings.effort.clone());
+    assert_eq!(effort(&v, &mut d), "", "though the list names a default");
+    // Picked and put back; another model brings none of the last one's.
+    v.update(d.cx, |v, cx| v.pick_effort("low", cx));
+    assert_eq!(effort(&v, &mut d), "low");
+    v.update(d.cx, |v, cx| v.revert("effort", cx));
+    v.update(d.cx, |v, cx| v.pick_claude_model("Sonnet", cx));
+    assert_eq!(effort(&v, &mut d), "");
+    let before = chat_ids(&d.state());
+    d.click("newchat-create");
+    let state = d.state();
+    let chat = state.chats().find(|c| !before.contains(&c.id)).expect("a new chat");
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str()), (Some("Sonnet"), ""));
 }
 
 /// The older models are listed only under "More…", after the main ones,
@@ -1780,9 +1801,9 @@ fn the_quick_chat_is_made_at_once_in_the_folder_and_account_on_screen(cx: &mut T
     let chat = state.chats().find(|c| !before.contains(&c.id)).unwrap().clone();
     // The chat on screen is c-parser: its folder and account, the files' settings.
     assert_eq!((state.folder_of(&chat.id).map(|f| f.path.as_str()), chat.account.as_str()), (Some("C:\\work\\parser"), "work"));
-    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (Some("Opus"), "high", Some("Edits")));
-    // Asked as the dialog asks, through the same path.
-    assert_eq!(d.calls(cmd::CLAUDE_MODELS), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work", "ask": false })]);
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (Some("Opus"), "", Some("Edits")));
+    // Made through the same path as the dialog's, waiting on no CLI.
+    assert!(d.calls(cmd::CLAUDE_MODELS).is_empty());
     assert!(!d.calls(cmd::CHAT_FOLDER_CHECK).is_empty());
 }
 
@@ -3648,19 +3669,14 @@ fn the_accounts_models_are_not_waited_for(cx: &mut TestAppContext) {
     let v = d.new_chat();
     assert!(v.read_with(d.cx, |v, _| v.can_create()));
     assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.model.clone()), "Opus");
-    // Haiku is among the aliases, and takes no effort once the list comes: Sonnet is not in it.
     assert!(d.host.resolve(
         cmd::CLAUDE_MODELS,
         Ok(json!([{ "slug": "opus", "displayName": "Opus", "efforts": ["low", "high"], "defaultEffort": "low" }]))
     ));
     d.settle();
-    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.effort.clone()), "high");
+    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.effort.clone()), "", "a list's default is not an alias's");
     v.update(d.cx, |v, cx| v.pick_effort("max", cx));
-    assert_eq!(
-        v.read_with(d.cx, |v, _| v.claude.settings.effort.clone()),
-        "low",
-        "held to what the account's own list says the model takes"
-    );
+    assert_eq!(v.read_with(d.cx, |v, _| v.claude.settings.effort.clone()), "max", "picked, it is passed whatever the list says");
 }
 
 /// While an update installs (the chat list frozen until it is installed or

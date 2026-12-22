@@ -472,10 +472,9 @@ pub fn dispatch_as(
             #[serde(rename_all = "camelCase")]
             struct A {
                 account_path: OrEmpty<AccountPath>,
-                ask: Option<bool>,
             }
-            let A { account_path, ask } = parse(args)?;
-            answer(crate::runtime::block_on(crate::claude::models::claude_models(account_path, ask)))
+            let A { account_path } = parse(args)?;
+            answer(crate::runtime::block_on(crate::claude::models::claude_models(account_path)))
         }
         "codex_defaults" => {
             #[derive(Deserialize)]
@@ -707,7 +706,7 @@ mod tests {
         for account in [elsewhere, "relative", up] {
             for (cmd, body) in [
                 ("codex_models", json!({ "accountPath": account })),
-                ("claude_models", json!({ "accountPath": account, "ask": true })),
+                ("claude_models", json!({ "accountPath": account })),
                 ("codex_defaults", json!({ "accountPath": account, "folder": "" })),
                 ("claude_defaults", json!({ "accountPath": account, "folder": "" })),
                 ("claude_folder_trusted", json!({ "accountPath": account, "folder": elsewhere })),

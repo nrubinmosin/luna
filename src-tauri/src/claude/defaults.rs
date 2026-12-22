@@ -9,8 +9,11 @@
 //! Effort is the CLI's per model (2.1.322, `effort_for` below): `/effort`
 //! writes `modelSettings.<model>.effortLevel`, and the account's top-level
 //! `effortLevel` speaks only for older models. So it is resolved for each of
-//! the account's models, and a model nothing names one for runs at its own
-//! default, as the CLI would have it.
+//! the account's models, and only for one named by its full id: what the files
+//! name, else the model's own default in the catalog, else nothing. For an
+//! alias it is always nothing, and no `--effort` goes: which model `opus` is,
+//! and so whose level it takes, is the running CLI's to say, and it reads the
+//! same files. An update between here and the launch then changes nothing.
 
 pub(crate) use luna_window::dto::CLAUDE_OWN_MODE as OWN_MODE;
 use serde::Serialize;
@@ -25,7 +28,8 @@ use std::path::{Path, PathBuf};
 pub struct Setting {
     pub value: String,
     /// `account` | `project` | `project-local` | `managed` | `stock` | `luna`; for an
-    /// effort also `model`, the model's own default in its catalog.
+    /// effort also `model`, the model's own default in its catalog, or `cli`,
+    /// with an empty value: Luna passes none.
     pub source: String,
     /// The key it was read from where that is not the field's plain one: an
     /// effort's `modelSettings.<model>.effortLevel`.
@@ -53,7 +57,6 @@ pub struct Defaults {
 
 /// What a chat starts with when no file says anything Luna can use.
 const STOCK_MODEL: &str = "opus";
-const STOCK_EFFORT: &str = "high";
 pub(crate) const LUNA_MODE: &str = "auto";
 
 /// The levels a settings file may name (2.1.322's schema: `effortLevel` is one
@@ -118,6 +121,11 @@ fn read_mode(source: &str, cfg: &Value) -> Result<Option<Setting>, ()> {
     cfg.pointer("/permissions/defaultMode")
         .map(|raw| raw.as_str().map(|mode| Setting::new(permission_mode(mode.trim()), source)).ok_or(()))
         .transpose()
+}
+
+/// No effort of Luna's to pass: Claude Code picks the level.
+fn own_effort() -> Setting {
+    Setting::new("", "cli")
 }
 
 fn luna_mode() -> Setting {
@@ -217,13 +225,7 @@ pub(crate) fn canonical(models: &[crate::claude::models::ClaudeModel], raw: &str
 
 /// Whether the account's top-level `effortLevel` speaks for a model: one of the
 /// CLI's older models, or a name it cannot read as `claude-<family>-<version>`.
-/// Not an alias, bare (`opus`) or compound (`opusplan`), left so where the
-/// account's list has not named its id yet: the CLI reads it as the family's
-/// current model, never an older one.
 fn legacy_model(canonical: &str) -> bool {
-    if !canonical.contains('-') && crate::claude::models::ALIASES.iter().any(|a| canonical.contains(a)) {
-        return false;
-    }
     let mut parts = canonical.split('-');
     let standard =
         parts.next() == Some("claude") && parts.next().is_some_and(|f| !f.is_empty() && f.chars().all(|c| c.is_ascii_lowercase())) && {
@@ -267,12 +269,12 @@ struct EffortFile {
 }
 
 impl EffortFile {
-    fn read(source: &'static str, cfg: &Value, models: &[crate::claude::models::ClaudeModel]) -> EffortFile {
+    fn read(source: &'static str, cfg: &Value) -> EffortFile {
         let top = cfg.get("effortLevel").and_then(Value::as_str).and_then(effort_level);
         let mut by_model: Vec<(String, String, String)> = Vec::new();
         for (key, entry) in cfg.get("modelSettings").and_then(Value::as_object).into_iter().flatten() {
             let Some(level) = entry.get("effortLevel").and_then(Value::as_str).and_then(effort_level) else { continue };
-            let name = canonical(models, key);
+            let name = canonical(&[], key);
             // Two spellings of one model: the canonical one wins, else the first.
             match by_model.iter_mut().find(|(n, _, _)| *n == name) {
                 Some(slot) if *key == name => *slot = (name, key.clone(), level),
@@ -288,12 +290,17 @@ impl EffortFile {
 /// it (`FZe`, `Yko`): from the highest file down, the first that names one for
 /// the model in `modelSettings`, or names a top-level `effortLevel` and is not
 /// the account's own; else the account's top-level one, for an older model
-/// only and not one whose launch effort is held (`pinned`). None: nothing
-/// does, and the model runs at its own default.
+/// only and not one whose launch effort is held (`pinned`). A key that is an
+/// alias of the model's family (`modelSettings.opus`) may or may not mean it,
+/// which is the CLI's to say (`own_effort`). None: nothing does, and the model
+/// runs at its own default.
 fn effort_for(files: &[EffortFile], pinned: &[&str], name: &str) -> Option<Setting> {
     for f in files.iter().rev() {
         if let Some((_, key, level)) = f.by_model.iter().find(|(n, _, _)| n == name) {
             return Some(Setting { key: Some(format!("modelSettings.{key}.effortLevel")), ..Setting::new(level.clone(), f.source) });
+        }
+        if f.by_model.iter().any(|(n, _, _)| alias_of_family(n, name)) {
+            return Some(own_effort());
         }
         if let (Some(level), false) = (&f.top, f.source == "account") {
             return Some(Setting::new(level.clone(), f.source));
@@ -304,25 +311,36 @@ fn effort_for(files: &[EffortFile], pinned: &[&str], name: &str) -> Option<Setti
     Some(Setting::new(level.clone(), "account"))
 }
 
-/// What the files say of effort, and the account's models to resolve it for.
+/// A canonical name that is a model's full id, not an alias, bare (`opus`) or
+/// compound (`opusplan`), nor a name of a provider's or a gateway's own.
+fn full_id(canonical: &str) -> bool {
+    canonical.starts_with("claude-")
+}
+
+/// Whether the key `key` is an alias of the family of the full id `name`.
+fn alias_of_family(key: &str, name: &str) -> bool {
+    !full_id(key) && name.split('-').skip(1).any(|part| part.bytes().all(|b| b.is_ascii_lowercase()) && key.contains(part))
+}
+
+/// What the files say of effort, and the account's catalog for the defaults.
 struct Efforts {
     files: Vec<EffortFile>,
     pinned: Vec<&'static str>,
-    models: Vec<crate::claude::models::ClaudeModel>,
+    catalog: Vec<crate::claude::models::ClaudeModel>,
 }
 
 impl Efforts {
-    /// The effort a chat on `model` (a slug, alias or id) starts on: what the
-    /// files give it, else its own default where its catalog names one, else
-    /// Luna's stock.
+    /// The effort a chat on `model`, as `--model` is given it, starts on: for
+    /// a full id what the files give it, else its default in the catalog; else
+    /// the CLI's to pick.
     fn of(&self, model: &str) -> Setting {
-        let name = canonical(&self.models, model);
+        let name = canonical(&[], model);
+        if !full_id(&name) {
+            return own_effort();
+        }
         effort_for(&self.files, &self.pinned, &name).unwrap_or_else(|| {
-            let listed = self.models.iter().find(|m| canonical(&self.models, &m.slug) == name);
-            listed
-                .and_then(|m| m.default_effort.as_deref())
-                .and_then(effort_level)
-                .map_or_else(|| Setting::new(STOCK_EFFORT, "stock"), |level| Setting::new(level, "model"))
+            let listed = self.catalog.iter().find(|m| m.model_id.as_deref().is_some_and(|id| canonical(&[], id) == name));
+            listed.and_then(|m| m.default_effort.as_deref()).map_or_else(own_effort, |level| Setting::new(level, "model"))
         })
     }
 }
@@ -408,24 +426,24 @@ pub(crate) fn managed_mode_for_test() -> bool {
 fn resolve(account_path: &str, folder: &str) -> (Defaults, Efforts) {
     // What the files name is held to the account's list; read off disk only,
     // the CLI is not asked for it here.
-    let account_models = if account_path.is_empty() { Vec::new() } else { crate::claude::models::models_known(account_path) };
+    let (listed, catalog) = if account_path.is_empty() {
+        Default::default()
+    } else {
+        (crate::claude::models::models_known(account_path), crate::claude::models::catalog_models(account_path))
+    };
     let mut model = None;
     let mut effort_files = Vec::new();
     let mode = read_layers(account_path, folder, &managed_dir(), |source, cfg| {
         if let Some(s) = take(source, cfg.get("model")) {
             model = Some(s);
         }
-        effort_files.push(EffortFile::read(source, cfg, &account_models));
+        effort_files.push(EffortFile::read(source, cfg));
     });
-    let efforts = Efforts {
-        files: effort_files,
-        pinned: if account_path.is_empty() { Vec::new() } else { pinned(account_path) },
-        models: account_models,
-    };
-    let model = settle(model, |raw| model_in(&efforts.models, raw), STOCK_MODEL);
+    let efforts = Efforts { files: effort_files, pinned: if account_path.is_empty() { Vec::new() } else { pinned(account_path) }, catalog };
+    let model = settle(model, |raw| model_in(&listed, raw), STOCK_MODEL);
     let defaults = Defaults {
         effort: efforts.of(&model.value),
-        effort_by_model: efforts.models.iter().map(|m| (m.slug.clone(), efforts.of(&m.slug))).collect(),
+        effort_by_model: listed.iter().map(|m| (m.slug.clone(), efforts.of(&m.slug))).collect(),
         model,
         permission_mode: mode,
     };
@@ -437,21 +455,23 @@ pub fn claude_defaults(account_path: String, folder: String) -> Defaults {
 }
 
 /// The same as the flags a helper would be spawned with, for `luna_account_get`:
-/// `effortByModel` is the effort it gets on each model it may ask for.
+/// `effortByModel` is the effort it gets on each model it may ask for; null,
+/// or a model left out there, is the CLI's to pick, an alias's always.
 pub fn flags(account_path: &str, folder: &str) -> Value {
     let d = claude_defaults(account_path.to_owned(), folder.to_owned());
-    let by_model: serde_json::Map<String, Value> = d.effort_by_model.into_iter().map(|(m, s)| (m, Value::String(s.value))).collect();
+    let by_model: serde_json::Map<String, Value> =
+        d.effort_by_model.into_iter().filter(|(_, s)| !s.value.is_empty()).map(|(m, s)| (m, Value::String(s.value))).collect();
     serde_json::json!({
         "model": d.model.value,
-        "effort": d.effort.value,
+        "effort": Some(d.effort.value).filter(|e| !e.is_empty()),
         "effortByModel": by_model,
         "permissionMode": d.permission_mode.value,
         "modeFrom": d.permission_mode.mode_source(),
     })
 }
 
-/// The effort a helper on `model` starts on when its spawn names none: for a
-/// model the account's list does not carry too, as its name reads.
+/// The effort a helper on `model` starts on when its spawn names none, empty
+/// where the CLI is to pick.
 pub fn effort_of(account_path: &str, folder: &str, model: &str) -> String {
     resolve(account_path, folder).1.of(model).value
 }
@@ -473,20 +493,21 @@ pub(crate) mod tests {
         let folder = root.join("project");
         write(
             &account.join("settings.json"),
-            r#"{ "model": "opus", "modelSettings": { "opus": { "effortLevel": "xhigh" } },
+            r#"{ "model": "opus", "effortLevel": "xhigh",
                  "permissions": { "defaultMode": "bypassPermissions" } }"#,
         );
         write(&folder.join(".claude").join("settings.json"), r#"{ "model": "sonnet" }"#);
 
+        let catalog = account.join("cache").join("model-catalog").join("org-user-cc.json");
+        write(&catalog, include_str!("testdata/model-catalog-2.1.322.json"));
         let d = claude_defaults(account.to_string_lossy().into_owned(), folder.to_string_lossy().into_owned());
         assert_eq!(d.model.value, "sonnet");
         assert_eq!(d.model.source, "project");
         // Untouched by the project file, so the account still answers for them.
-        assert_eq!(
-            d.effort_by_model["opus"],
-            Setting { key: Some("modelSettings.opus.effortLevel".into()), ..Setting::new("xhigh", "account") }
-        );
+        assert_eq!(d.effort_by_model["claude-opus-4-7"], Setting::new("xhigh", "account"));
         assert_eq!(d.permission_mode.source, "account");
+        // The main models go by alias: their level is the CLI's.
+        assert_eq!((&d.effort, &d.effort_by_model["opus"]), (&own_effort(), &own_effort()));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -543,9 +564,9 @@ pub(crate) mod tests {
         if d.model.source != "managed" {
             assert_eq!((d.model.value.as_str(), d.model.source.as_str()), ("sonnet", "account"), "a full id names its alias");
         }
-        // Neither is one the CLI takes: nothing was said.
+        // Neither is one the CLI takes: nothing was said, and Luna adds none.
         if d.effort.source != "managed" {
-            assert_eq!((d.effort.value.as_str(), d.effort.source.as_str()), (STOCK_EFFORT, "stock"));
+            assert_eq!(d.effort, own_effort());
         }
         // A mode Luna does not know is the least, not the stock bypass.
         if !matches!(d.permission_mode.source.as_str(), "managed" | "cli") {
@@ -599,9 +620,8 @@ pub(crate) mod tests {
         // does not depend on either argument — so this asserts on the source
         // rather than on emptiness, which would fail on a managed machine.
         let d = claude_defaults(String::new(), String::new());
-        for s in [d.model, d.effort] {
-            assert!(s.source == "managed" || s.source == "stock", "{}", s.source);
-        }
+        assert!(d.model.source == "managed" || d.model.source == "stock", "{}", d.model.source);
+        assert_eq!(d.effort, own_effort());
         assert!(matches!(d.permission_mode.source.as_str(), "managed" | "cli") || d.permission_mode == luna_mode());
     }
 
@@ -642,14 +662,26 @@ pub(crate) mod tests {
     }
 
     fn efforts(files: &[(&'static str, &str)], pinned: Vec<&'static str>) -> Efforts {
-        let models = vec![
+        let catalog = vec![
             model("opus", Some("claude-opus-5-5"), Some("medium")),
             model("sonnet", Some("claude-sonnet-5-5"), Some("high")),
-            model("claude-opus-4-7", Some("claude-opus-4-7"), Some("xhigh")),
-            model("claude-sonnet-4-6", None, Some("high")),
+            model("claude-opus-4-7", Some("claude-opus-4-7"), Some("max")),
+            model("claude-sonnet-4-6", Some("claude-sonnet-4-6"), Some("high")),
         ];
-        let files = files.iter().map(|(source, body)| EffortFile::read(source, &serde_json::from_str(body).unwrap(), &models)).collect();
-        Efforts { files, pinned, models }
+        let files = files.iter().map(|(source, body)| EffortFile::read(source, &serde_json::from_str(body).unwrap())).collect();
+        Efforts { files, pinned, catalog }
+    }
+
+    /// Whatever the files and the catalog say of it: the CLI that runs says
+    /// which model it is, and reads the same files.
+    #[test]
+    fn an_alias_is_given_no_effort() {
+        let named = r#"{ "effortLevel": "low", "modelSettings": { "claude-opus-5-5": { "effortLevel": "xhigh" }, "opus": { "effortLevel": "high" } } }"#;
+        for files in [vec![], vec![("account", named)], vec![("project", named)]] {
+            for alias in ["opus", "Opus", "opus[1m]", "opusplan", "sonnet", "my-proxy-model"] {
+                assert_eq!(efforts(&files, vec![]).of(alias), own_effort(), "{alias}");
+            }
+        }
     }
 
     /// As /effort left it on an account (2.1.322): the level under
@@ -662,40 +694,53 @@ pub(crate) mod tests {
             &[("account", r#"{ "effortLevel": "medium", "modelSettings": { "claude-opus-5-5": { "effortLevel": "high" } } }"#)],
             vec![],
         );
-        let opus = e.of("opus");
+        let opus = e.of("claude-opus-5-5");
         assert_eq!((opus.value.as_str(), opus.source.as_str()), ("high", "account"));
         assert_eq!(opus.key.as_deref(), Some("modelSettings.claude-opus-5-5.effortLevel"));
         assert_eq!(e.of("claude-opus-5-5-20261001[1m]"), opus, "its dated and [1m] spellings are the model");
-        assert_eq!(e.of("sonnet"), Setting::new("high", "model"), "not an older model: its catalog's default");
+        assert_eq!(e.of("claude-sonnet-5-5"), Setting::new("high", "model"), "not an older model: its catalog's default");
         assert_eq!(e.of("claude-sonnet-4-6"), Setting::new("medium", "account"), "an older model: the account's top level");
         assert_eq!(e.of("claude-opus-4-7"), Setting::new("medium", "account"));
         // Held at its launch effort on an account older than `firstStartVersion`.
         let held = efforts(&[("account", r#"{ "effortLevel": "medium" }"#)], vec!["claude-opus-4-7"]);
-        assert_eq!(held.of("claude-opus-4-7"), Setting::new("xhigh", "model"));
-        // Nothing anywhere and no default in the catalog: Luna's stock.
-        assert_eq!(efforts(&[], vec![]).of("claude-mythos-6"), Setting::new(STOCK_EFFORT, "stock"));
+        assert_eq!(held.of("claude-opus-4-7"), Setting::new("max", "model"), "the catalog's word as it is");
+        // Nothing anywhere and not in the catalog: the CLI's to pick.
+        assert_eq!(efforts(&[], vec![]).of("claude-mythos-6"), own_effort());
     }
 
     /// From the highest file down, the first with a word for the model: its own
     /// level, or a top-level one of a file that is not the account's.
     #[test]
     fn a_higher_files_top_level_effort_beats_a_lower_files_per_model_one() {
+        let (opus, sonnet) = ("claude-opus-5-5", "claude-sonnet-5-5");
         let e = efforts(
             &[
-                ("account", r#"{ "modelSettings": { "opus": { "effortLevel": "low" }, "sonnet": { "effortLevel": "low" } } }"#),
+                ("account", r#"{ "modelSettings": { "claude-opus-5-5": { "effortLevel": "low" }, "sonnet": { "effortLevel": "low" } } }"#),
                 ("project", r#"{ "effortLevel": "medium" }"#),
                 ("project-local", r#"{ "modelSettings": { "claude-sonnet-5-5": { "effortLevel": "xhigh" } } }"#),
             ],
             vec![],
         );
-        assert_eq!(e.of("opus"), Setting::new("medium", "project"));
-        assert_eq!(e.of("sonnet").value, "xhigh");
-        assert_eq!(e.of("sonnet").source, "project-local");
+        assert_eq!(e.of(opus), Setting::new("medium", "project"));
+        assert_eq!(e.of(sonnet).value, "xhigh");
+        assert_eq!(e.of(sonnet).source, "project-local");
         // A project's top level speaks for every model, the newer ones too.
         assert_eq!(e.of("claude-mythos-6"), Setting::new("medium", "project"));
         // `max` is a session's only: a file naming it says nothing.
-        let max = efforts(&[("managed", r#"{ "effortLevel": "max", "modelSettings": { "opus": { "effortLevel": "max" } } }"#)], vec![]);
-        assert_eq!(max.of("opus"), Setting::new("medium", "model"));
+        let max = efforts(
+            &[("managed", r#"{ "effortLevel": "max", "modelSettings": { "claude-opus-5-5": { "effortLevel": "max" } } }"#)],
+            vec![],
+        );
+        assert_eq!(max.of(opus), Setting::new("medium", "model"));
+    }
+
+    /// A level keyed by an alias is the family's current model's, whichever
+    /// that is to the CLI: not passed to a full id, nor passed over.
+    #[test]
+    fn a_level_keyed_by_an_alias_leaves_the_familys_models_to_the_cli() {
+        let e = efforts(&[("account", r#"{ "modelSettings": { "opus": { "effortLevel": "xhigh" } } }"#)], vec![]);
+        assert_eq!(e.of("claude-opus-5-5"), own_effort());
+        assert_eq!(e.of("claude-sonnet-5-5"), Setting::new("high", "model"), "another family's is not touched");
     }
 
     #[test]
@@ -707,7 +752,7 @@ pub(crate) mod tests {
             )],
             vec![],
         );
-        assert_eq!(e.of("opus").value, "xhigh");
+        assert_eq!(e.of("claude-opus-5-5").value, "xhigh");
     }
 
     #[test]
@@ -724,22 +769,6 @@ pub(crate) mod tests {
             assert_eq!(canonical(&models, raw), "claude-opus-5-5", "{raw}");
         }
         assert!(legacy_model("claude-opus-4-7") && legacy_model("my-proxy-model") && !legacy_model("claude-opus-5-5"));
-        assert!(!legacy_model("opus"), "a bare alias is the family's current model");
-        assert!(!legacy_model("opusplan"), "and so is a compound one");
-    }
-
-    /// No catalog yet, only the aliases: the account's top-level level is not
-    /// the current models' (2.1.322 keeps it for older ones), so an alias runs
-    /// at Luna's stock rather than at it.
-    #[test]
-    fn with_no_catalog_an_alias_is_no_older_model() {
-        let models: Vec<ClaudeModel> = crate::claude::models::ALIASES.iter().map(|a| model(a, None, None)).collect();
-        let body = r#"{ "effortLevel": "medium", "modelSettings": { "claude-opus-5-5": { "effortLevel": "high" } } }"#;
-        let files = vec![EffortFile::read("account", &serde_json::from_str(body).unwrap(), &models)];
-        let e = Efforts { files, pinned: vec![], models };
-        assert_eq!(e.of("opus"), Setting::new(STOCK_EFFORT, "stock"));
-        assert_eq!(e.of("opusplan"), Setting::new(STOCK_EFFORT, "stock"), "a compound alias alike");
-        assert_eq!(e.of("claude-opus-4-7"), Setting::new("medium", "account"), "an older model named by id still takes it");
     }
 
     #[test]

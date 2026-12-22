@@ -12,9 +12,9 @@ use crate::agents::admission::{plain_text, refuse_luna};
 use crate::agents::registry::{depth_of, reg, stands, top_chat, Registry, TOKEN_GONE};
 use crate::agents::said::{first_words, TASK_CHARS};
 use crate::agents::spawn::account::{allowed_account_dirs, list_provider, pick_from_list, signed_in, AccountChoice};
-#[cfg(test)]
-pub(crate) use crate::agents::spawn::background::background_spec_for_test;
 use crate::agents::spawn::background::spawn_background;
+#[cfg(test)]
+pub(crate) use crate::agents::spawn::background::{background_spec_for_test, background_spec_on_for_test};
 use crate::agents::spawn::folder::caller_worktree;
 use crate::agents::spawn::role::settle_role;
 use crate::provider::Provider;

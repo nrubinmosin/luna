@@ -10,9 +10,7 @@
 //! `LOOK_EVERY` while it is up: the page was sent every change, the window
 //! asks only while someone looks.
 
-use super::choice::{
-    CODEX_APPROVALS, CODEX_SANDBOXES, ClaudeSettings, CodexSettings, Settings, effort_from_setting, model_from_setting, perm_from_setting,
-};
+use super::choice::{CODEX_APPROVALS, CODEX_SANDBOXES, ClaudeSettings, CodexSettings, Settings, model_from_setting, perm_from_setting};
 use super::create::{self, Make};
 use super::rows::{self, Helper, Names, Tab};
 use super::{DialogLayer, cmd};
@@ -540,10 +538,12 @@ fn place(opener: Bounds<Pixels>, window: Size<Pixels>, top: Pixels, width: Pixel
 /// The flags a helper ran with, over what its account would open on.
 pub fn promoted_settings(provider: Provider, flags: &serde_json::Map<String, Value>, defaults: Settings) -> Settings {
     let word = |k: &str| flags.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    // As it ran: with none, it goes on with none, the CLI's to pick.
+    let effort = |default: String| flags.get("effort").and_then(Value::as_str).map_or(default, str::to_owned);
     match (provider, defaults) {
         (Provider::Claude, Settings::Claude(d)) => Settings::Claude(ClaudeSettings {
             model: model_from_setting(&word("model")).unwrap_or(d.model),
-            effort: effort_from_setting(&word("effort")).unwrap_or(d.effort),
+            effort: effort(d.effort),
             perm: match word("permissionMode") {
                 m if m.is_empty() => d.perm,
                 m => perm_from_setting(&m).unwrap_or("Ask").to_owned(),
@@ -551,7 +551,7 @@ pub fn promoted_settings(provider: Provider, flags: &serde_json::Map<String, Val
         }),
         (_, Settings::Codex(d)) => Settings::Codex(CodexSettings {
             model: Some(word("model")).filter(|m| !m.is_empty()).or(d.model),
-            effort: effort_from_setting(&word("effort")).unwrap_or(d.effort),
+            effort: effort(d.effort),
             approval: CODEX_APPROVALS.iter().find(|a| **a == word("approval").to_lowercase()).map_or(d.approval, |a| (*a).to_owned()),
             sandbox: CODEX_SANDBOXES.iter().find(|a| **a == word("sandbox").to_lowercase()).map_or(d.sandbox, |a| (*a).to_owned()),
         }),
@@ -1068,6 +1068,13 @@ mod tests {
             defaults.clone(),
         );
         assert_eq!(s, Settings::Claude(ClaudeSettings { model: "Sonnet".into(), effort: "low".into(), perm: "Plan only".into() }));
+        // Run with no effort named, it goes on so, whatever the account would open on.
+        let medium = Settings::Claude(ClaudeSettings { effort: "medium".into(), ..choice::claude_stock() });
+        let s = promoted_settings(Provider::Claude, &flags(json!({ "model": "opus", "effort": "" })), medium);
+        assert!(matches!(s, Settings::Claude(c) if c.effort.is_empty()));
+        // And with one Luna does not know, on that one, as it was spelled.
+        let s = promoted_settings(Provider::Claude, &flags(json!({ "model": "opus", "effort": "XHigh" })), defaults.clone());
+        assert!(matches!(s, Settings::Claude(c) if c.effort == "XHigh"));
         // A mode no chat runs in opens on Ask, never on the account's default.
         let s = promoted_settings(Provider::Claude, &flags(json!({ "permissionMode": "dontAsk" })), defaults.clone());
         assert!(matches!(s, Settings::Claude(c) if c.perm == "Ask"));

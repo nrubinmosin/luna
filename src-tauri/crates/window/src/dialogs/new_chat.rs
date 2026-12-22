@@ -14,7 +14,6 @@ pub(super) use targets::initial_target;
 use super::choice::{
     self, AUTO_REVIEW_SANDBOX, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_SANDBOXES, ClaudeDefaults, ClaudeModel, ClaudeSettings, CodexDefaults,
     CodexModel, CodexSettings, ModelEntry, Origins, PERMS, Setting, Settings, codex_mode_label, effort_from_setting, model_label_of,
-    next_effort,
 };
 use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
@@ -68,18 +67,14 @@ struct Resolved {
     codex: Option<(CodexSettings, Origins, CodexOwnSandbox)>,
 }
 
-/// The settings `account` opens on in `folder`, as a start that cannot wait
-/// on the CLI takes them: from the models as far as they are known, without
-/// asking the CLI (the quick chat's, a helper's).
+/// The settings `account` opens on in `folder`, for a start with no dialog
+/// (the quick chat's, a helper's).
 pub(crate) async fn defaults_of(host: &Attachment, account: &Account, folder: &str) -> (Settings, CodexOwnSandbox) {
     let args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
             let dto = ask::<ClaudeDefaults>(host, cmd::CLAUDE_DEFAULTS, args).await.ok();
-            let models = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": false }))
-                .await
-                .unwrap_or_default();
-            (Settings::Claude(choice::claude_settings(dto.as_ref(), &models).0), CodexOwnSandbox::Unknown)
+            (Settings::Claude(choice::claude_settings(dto.as_ref()).0), CodexOwnSandbox::Unknown)
         }
         Provider::Codex => {
             let dto = ask::<CodexDefaults>(host, cmd::CODEX_DEFAULTS, args).await.ok();
@@ -447,25 +442,25 @@ impl NewChat {
     }
 
     /// Claude Code keeps effort per model: a model picked here starts on the
-    /// level the settings files give it unless one was picked by hand, and no
-    /// chat runs at a level its model lacks.
+    /// level the core gives it, or on none for the CLI to pick. A level picked
+    /// by hand stays as picked: what a model takes is the CLI's to say.
     fn settle_claude(&mut self) {
         let listed = self.listed_claude();
-        let own = listed.as_ref().and_then(|m| self.by_model.get(&m.slug)).cloned();
-        let own_effort = own.as_ref().and_then(|o| effort_from_setting(&o.value));
-        let touched = self.claude.touched.contains("effort");
-        let next = next_effort(listed.as_ref(), &self.claude.settings.effort, own_effort.as_deref(), touched);
-        if let (Some(own), Some(level)) = (&own, &own_effort) {
-            let held = next_effort(listed.as_ref(), level, Some(level), false);
-            self.claude.resolved.effort = held.clone();
-            if held == *level {
+        let slug = listed.as_ref().map_or_else(|| self.claude.settings.model.to_lowercase(), |m| m.slug.clone());
+        let own = self.by_model.get(&slug).cloned();
+        let own = own.and_then(|o| Some((effort_from_setting(&o.value)?, o)));
+        let d = &mut self.claude;
+        d.resolved.effort = own.as_ref().map(|(level, _)| level.clone()).unwrap_or_default();
+        match own {
+            None => d.origins.remove("effort"),
+            Some((_, own)) => {
                 let said = choice::claude_source(&own.source);
-                self.claude.origins.insert("effort", own.key.as_ref().map_or(said.clone(), |k| format!("{said}, {k}")));
-            } else {
-                self.claude.origins.insert("effort", choice::claude_source("model"));
+                d.origins.insert("effort", own.key.map_or(said.clone(), |k| format!("{said}, {k}")))
             }
+        };
+        if !d.touched.contains("effort") {
+            d.settings.effort = d.resolved.effort.clone();
         }
-        self.claude.settings.effort = next;
     }
 
     // ------------------------------------------------------------- choices
@@ -515,14 +510,13 @@ impl NewChat {
         }
         self.codex.settings.model = slug.clone();
         self.codex.touched.insert("model");
-        // The effort follows the model to its own default level, unless a
-        // settings file named one or it was picked by hand.
+        // The effort follows the model to its own default level, or to none
+        // where the list names none, unless a settings file named one or it
+        // was picked by hand.
         let from_file = self.codex.origins.get("effort").is_some_and(|s| s != &choice::codex_source("codex"));
         if !from_file && !self.codex.touched.contains("effort") {
             let own = self.codex_models.iter().flatten().find(|m| Some(&m.slug) == slug.as_ref()).and_then(|m| m.default_effort.clone());
-            if let Some(level) = own {
-                self.codex.settings.effort = level;
-            }
+            self.codex.settings.effort = own.unwrap_or_default();
         }
         cx.notify();
     }
@@ -881,14 +875,24 @@ impl NewChat {
     }
 }
 
+/// The effort the core gives each model, that of the files' own model with
+/// them where the account's list does not carry it.
+fn by_model_of(dto: ClaudeDefaults) -> HashMap<String, Setting> {
+    let mut by_model = dto.effort_by_model;
+    if let (Some(model), Some(effort)) = (dto.model, dto.effort) {
+        by_model.entry(model.value).or_insert(effort);
+    }
+    by_model
+}
+
 /// The files' answer for an account in a folder, and the account's models.
 async fn resolve(host: &Attachment, account: &Account, folder: &str, trust: Option<&ProjectTrust>) -> Resolved {
     let mut args = json!({ "accountPath": account.path, "folder": folder });
     match account.provider {
         Provider::Claude => {
             let dto = ask::<ClaudeDefaults>(host, cmd::CLAUDE_DEFAULTS, args).await.ok();
-            let (values, origins) = choice::claude_settings(dto.as_ref(), &[]);
-            let by_model = dto.map(|d| d.effort_by_model).unwrap_or_default();
+            let (values, origins) = choice::claude_settings(dto.as_ref());
+            let by_model = dto.map(by_model_of).unwrap_or_default();
             Resolved { claude: Some((values, origins, by_model)), codex: None }
         }
         Provider::Codex => {
@@ -907,7 +911,7 @@ async fn resolve(host: &Attachment, account: &Account, folder: &str, trust: Opti
 async fn fetch_models(host: &Attachment, account: &Account) -> (Option<Vec<ClaudeModel>>, Option<Vec<CodexModel>>) {
     match account.provider {
         Provider::Claude => {
-            let m = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path, "ask": true })).await;
+            let m = ask::<Vec<ClaudeModel>>(host, cmd::CLAUDE_MODELS, json!({ "accountPath": account.path })).await;
             (Some(m.unwrap_or_default()), None)
         }
         Provider::Codex => {
@@ -1267,6 +1271,7 @@ impl NewChat {
         }
         let said = match origins.get(field) {
             Some(src) => format!("from {src}"),
+            None if field == "effort" => format!("{} picks the level: Luna passes none", provider_label(self.provider())),
             None => "nothing in settings says: Luna's own default".to_owned(),
         };
         Some(ui::note(p, said).text_size(u(11.)))
@@ -1279,7 +1284,7 @@ impl NewChat {
                 let r = &self.claude.resolved;
                 match field {
                     "model" => r.model.clone(),
-                    "effort" if r.effort.is_empty() => "no effort".to_owned(),
+                    "effort" if r.effort.is_empty() => choice::CLAUDE_OWN_LABEL.to_owned(),
                     "effort" => r.effort.clone(),
                     _ if r.perm.is_empty() => choice::CLAUDE_OWN_LABEL.to_owned(),
                     _ => r.perm.clone(),
@@ -1294,6 +1299,7 @@ impl NewChat {
                         }
                         None => "Codex's default model".to_owned(),
                     },
+                    "effort" if r.effort.is_empty() => codex_mode_label(choice::CODEX_OWN).to_owned(),
                     "effort" => r.effort.clone(),
                     _ => format!("{} / {}", codex_mode_label(&r.approval), codex_mode_label(&r.sandbox)),
                 }
@@ -1360,8 +1366,10 @@ impl NewChat {
         let face = entries.iter().find(|e| e.value == s.model).map_or_else(|| s.model.clone(), |e| e.label.clone());
         let items = self.model_items(cx, &entries, |v| v == s.model);
         let model = self.dropdown(p, cx, "model", face, items, u(260.), true);
-        let mut efforts = choice::efforts_for(listed.as_ref());
-        if !efforts.is_empty() && !s.effort.is_empty() && !efforts.contains(&s.effort) {
+        let mut efforts = choice::efforts_for(&s.model, listed.as_ref());
+        // One picked on another model stays, on one that takes none too: it is
+        // what goes, and what can be put back.
+        if !s.effort.is_empty() && !efforts.contains(&s.effort) {
             efforts.push(s.effort.clone());
         }
         let effort: AnyElement = if efforts.is_empty() {
@@ -1424,7 +1432,7 @@ impl NewChat {
             Some(m) if !m.efforts.is_empty() => m.efforts.clone(),
             _ => CODEX_EFFORTS.iter().map(|e| (*e).to_owned()).collect(),
         };
-        if !efforts.contains(&s.effort) {
+        if !s.effort.is_empty() && !efforts.contains(&s.effort) {
             efforts.push(s.effort.clone());
         }
         let auto = s.approval == "auto-review";

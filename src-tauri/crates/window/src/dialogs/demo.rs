@@ -20,9 +20,13 @@ pub fn claude_models() -> Value {
 pub fn claude_defaults() -> Value {
     json!({
         "model": { "value": "opus", "source": "account" },
-        "effort": { "value": "high", "source": "stock" },
+        "effort": { "value": "", "source": "cli" },
         "permissionMode": { "value": "acceptEdits", "source": "account" },
-        "effortByModel": { "sonnet": { "value": "low", "source": "account", "key": "modelSettings.sonnet.effortLevel" } },
+        "effortByModel": {
+            "opus": { "value": "", "source": "cli" },
+            "sonnet": { "value": "", "source": "cli" },
+            "claude-opus-4-7": { "value": "low", "source": "account", "key": "modelSettings.claude-opus-4-7.effortLevel" },
+        },
     })
 }
 

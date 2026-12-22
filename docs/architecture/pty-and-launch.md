@@ -56,7 +56,7 @@ its config sets) no flag goes ([providers](providers.md#defaults)).
 **Claude Code:**
 
 ```
-claude --model <alias|id> --effort <a level of the model's, or ultracode>
+claude --model <alias|id> [--effort <a level of the model's, or ultracode>]
        [--permission-mode <mode>] [--resume <uuid>] [--worktree[=<name>]]
        --settings <data>/hooks/<chat>.json [--agent <name>] [--mcp-config …]
        [--append-system-prompt-file <data>/hooks/<chat>/CLAUDE.md]
@@ -103,7 +103,7 @@ passed only when the transcript exists; otherwise the chat starts afresh.
 
 ```
 codex [resume <uuid>] -C <cwd> --no-daemon [--worktree] --model <m>
-      -c model_reasoning_effort="<e>" -a <on-request|never> -s <sandbox> [-c …]
+      [-c model_reasoning_effort="<e>"] -a <on-request|never> -s <sandbox> [-c …]
       -c check_for_update_on_startup=false -c tui.notifications=false
       [-c tui.copy_on_select="never"|"always"] -c tui.terminal_title=["thread-id"]
 ```

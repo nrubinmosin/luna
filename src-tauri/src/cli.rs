@@ -2044,8 +2044,9 @@ mod tests {
         let staged = root.join("staging").join("3.0.0-new");
         whole(&staged).unwrap();
 
-        let (name, _held) = promote(&root, &staged, "3.0.0").unwrap();
+        let (name, held) = promote(&root, &staged, "3.0.0").unwrap();
         assert_eq!(name, "3.0.0~1");
+        assert_eq!(held.version(), "3.0.0");
         assert_eq!(snapshot(&running), before, "nothing in the running version changed");
         assert!(!staged.exists());
         assert_eq!(fs::read(root.join("versions").join(&name).join(BIN)).unwrap(), FILES[0].1);
@@ -2187,7 +2188,9 @@ mod tests {
         assert!(refused.contains("not started: cannot hold 1.0.0"), "{refused}");
         // Held again once the lock can be had.
         fs::remove_file(root.join(in_use::DIR)).unwrap();
-        assert!(launch_in(&root, BIN, "0").is_ok());
+        let (exe, version, held) = launch_in(&root, BIN, "0").unwrap();
+        assert!(exe.starts_with(root.join("versions").join("1.0.0")));
+        assert_eq!((version.as_str(), held.version()), ("1.0.0", "1.0.0"), "the hold names the version of the exe it came with");
         let _ = remove_tree(&root);
     }
 

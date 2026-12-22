@@ -3,10 +3,11 @@
 //! first (`config::system_layer`), then the account's, then the project's
 //! `.codex/config.toml` layers.
 //!
-//! The model and its effort, which Luna always passes, are the last layer's
-//! that Codex trusts (codex/trust.rs `Decisions`), or where nothing is said
-//! what Codex itself would pick (`source: codex`): the first model of its
-//! catalog (codex/models.rs) at that model's default level.
+//! The model and its effort are the last layer's that Codex trusts
+//! (codex/trust.rs `Decisions`), or where nothing is said what Codex itself
+//! would pick (`source: codex`): the first model of its catalog
+//! (codex/models.rs) at that model's default level. Where neither says one,
+//! Luna passes none and Codex decides: an effort is then empty.
 //!
 //! Luna leaves Codex-owned settings to the CLI. The Docker preflight also
 //! reads these layers to establish whether Codex explicitly selects full access. A
@@ -33,7 +34,7 @@ use crate::boundary::{AbsPath, AccountPath, OrEmpty};
 #[serde(rename_all = "camelCase")]
 pub struct Setting {
     pub value: String,
-    /// `system` | `account` | `project` | `codex` | `stock` | `closed` | `luna`.
+    /// `system` | `account` | `project` | `codex` | `closed` | `luna`.
     pub source: String,
 }
 
@@ -42,14 +43,12 @@ pub struct Setting {
 pub struct CodexDefaults {
     /// None only when no model list could be had: Codex picks.
     pub model: Option<Setting>,
+    /// Empty where neither the files nor a model list say one: Codex picks.
     pub effort: Setting,
     pub approval: Setting,
     pub sandbox: Setting,
     pub own_sandbox: Sandbox,
 }
-
-/// The effort a chat starts with when neither the files nor a model list say one.
-const STOCK_EFFORT: &str = "high";
 
 /// Luna's word for an approval or a sandbox it leaves to Codex: "Codex's own,
 /// from its config". No flag goes for it, and Luna does not say what it is.
@@ -226,9 +225,7 @@ fn settle(said: Said, models: &[CodexModel]) -> CodexDefaults {
         .and_then(effort_level);
     let effort = said.effort.and_then(|s| effort_level(&s.value).map(|value| Setting { value, source: s.source }));
     CodexDefaults {
-        effort: effort
-            .or_else(|| own_level.map(|value| Setting { value, source: OWN.to_owned() }))
-            .unwrap_or_else(|| Setting { value: STOCK_EFFORT.to_owned(), source: "stock".to_owned() }),
+        effort: effort.unwrap_or_else(|| Setting { value: own_level.unwrap_or_default(), source: OWN.to_owned() }),
         model,
         approval: Setting { value: approval.to_owned(), source: source.to_owned() },
         sandbox: Setting { value: sandbox.to_owned(), source: source.to_owned() },
@@ -432,7 +429,8 @@ pub(crate) fn helper_defaults(account_path: &str, folder: &str) -> (serde_json::
     (
         serde_json::json!({
             "model": d.model.map(|m| m.value).filter(|m| model_id(m)),
-            "effort": d.effort.value,
+            "effort": Some(d.effort.value).filter(|e| !e.is_empty()),
+            "effortFrom": d.effort.source,
             "approval": d.approval.value,
             "approvalFrom": d.approval.source,
             "sandbox": d.sandbox.value,
@@ -620,7 +618,8 @@ mod tests {
         }
         let d = resolve(&acc, "", &[]);
         assert!(d.model.is_none(), "no model list, no model");
-        assert_eq!(resolve("", "", &[]).effort.source, "stock");
+        assert_eq!(d.effort, Setting { value: String::new(), source: OWN.into() }, "nor an effort");
+        assert_eq!(resolve("", "", &[]).effort, d.effort);
         let _ = std::fs::remove_dir_all(&root);
     }
 

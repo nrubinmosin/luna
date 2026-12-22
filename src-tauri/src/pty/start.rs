@@ -1112,7 +1112,12 @@ pub async fn ensure_codex_session(
         if let Some(carried) = crate::agents::carried_into(&id, resume.as_deref()) {
             applied.push(crate::applied::Item::RoleLayersKept.with(format!("this conversation still carries {carried}")));
         }
-        let describe = format!("model {} effort {effort} approval {approval} sandbox {sandbox}", model.as_deref().unwrap_or("default"));
+        let named = |v: &str| if v.is_empty() { "default".to_owned() } else { v.to_owned() };
+        let describe = format!(
+            "model {} effort {} approval {approval} sandbox {sandbox}",
+            named(model.as_deref().unwrap_or_default()),
+            named(&effort)
+        );
         Ok(Launch {
             guard,
             provider: Provider::Codex,
@@ -1581,17 +1586,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Left to the CLI, an effort is empty, and Codex gets no
+    /// `model_reasoning_effort`.
+    #[test]
+    fn golden_codex_chat_with_no_effort_chosen_leaves_it_to_codex() {
+        const ID: &str = "golden-codex-no-effort";
+        let r = Redact::for_chat(ID);
+        let s = CodexAsk { effort: "", ..CodexAsk::chat() }.start(ID, &r);
+        let mut flags = strings(&["--model", "gpt-5.5"]);
+        flags.extend(codex_asks("on-request", "workspace-write"));
+        assert_eq!(s.args, codex_args(&[], flags, Vec::new()));
+        assert_eq!(s.value("effort"), None);
+        assert_eq!(s.describe, "model gpt-5.5 effort default approval on-request sandbox workspace-write");
+    }
+
     /// A model that takes no effort (Haiku 4.5 by its id) is asked for with
-    /// no effort, and starts with no `--effort`.
+    /// no effort, as is one whose level is left to the CLI, and starts with
+    /// no `--effort`.
     #[test]
     fn golden_claude_chat_on_a_model_without_effort_has_no_effort_flag() {
         const ID: &str = "golden-claude-no-effort";
         let r = Redact::for_chat(ID);
-        let s = ClaudeAsk { model: "claude-haiku-4-5-20251001", effort: "", ..ClaudeAsk::chat() }.start(ID, &r);
-        assert_eq!(
-            s.args,
-            strings(&["--model", "claude-haiku-4-5-20251001", "--permission-mode", "default", "--settings", "<settings-file>",])
-        );
+        for model in ["claude-haiku-4-5-20251001", "opus"] {
+            let s = ClaudeAsk { model, effort: "", ..ClaudeAsk::chat() }.start(ID, &r);
+            assert_eq!(s.args, strings(&["--model", model, "--permission-mode", "default", "--settings", "<settings-file>"]));
+        }
+    }
+
+    /// Chosen, it goes as chosen, whether or not Luna knows the word.
+    #[test]
+    fn golden_claude_chat_passes_a_chosen_effort_unchanged() {
+        const ID: &str = "golden-claude-chosen-effort";
+        let r = Redact::for_chat(ID);
+        for effort in ["max", "XHigh", "turbo"] {
+            let s = ClaudeAsk { effort, ..ClaudeAsk::chat() }.start(ID, &r);
+            assert_eq!(s.args[..4], strings(&["--model", "opus", "--effort", effort]));
+        }
     }
 
     /// The variables every start goes without, as applied.

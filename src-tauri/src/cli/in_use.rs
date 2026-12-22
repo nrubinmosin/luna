@@ -27,6 +27,14 @@ pub(super) const DIR: &str = "in-use";
 #[derive(Debug)]
 pub struct InUse {
     _lock: fs::File,
+    version: String,
+}
+
+impl InUse {
+    /// The version the directory held is of.
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
 }
 
 /// `<root>/in-use/<dir>`, its folder made where it is not there yet; None
@@ -48,7 +56,9 @@ fn lock_path(root: &Path, dir: &str) -> Option<PathBuf> {
 pub(super) fn hold(root: &Path, dir: &str) -> Option<InUse> {
     let file = crate::secret::open_private(&lock_path(root, dir)?).ok()?;
     file.lock_shared().ok()?;
-    Some(InUse { _lock: file })
+    // A version put beside a copy of itself is in `<version>~<n>` (cli.rs `promote`).
+    let version = dir.split('~').next().unwrap_or(dir).to_owned();
+    Some(InUse { _lock: file, version })
 }
 
 /// What the sweep holds while it removes `dir`: None while any process holds
@@ -160,7 +170,7 @@ mod tests {
         assert!(waiter.try_lock_shared().is_err(), "the sweep holds it");
         sweep.done();
         waiter.lock_shared().unwrap();
-        let _held = InUse { _lock: waiter };
+        let _held = InUse { _lock: waiter, version: "1.0.0".into() };
         assert!(busy(&root, "1.0.0"), "the start is seen");
         assert!(try_sweep(&root, "1.0.0").is_none(), "and the next sweep leaves its directory be");
         let _ = fs::remove_dir_all(&root);

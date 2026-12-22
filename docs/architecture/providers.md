@@ -363,9 +363,28 @@ down to the path (`link_free_below`), and a folder with one on the way goes by
 
 `claude/defaults.rs` and `codex/defaults.rs` read what the files say for the
 new-chat dialog and for launches that leave the permission mode to defaults.
-Claude Code gets `--effort` only where the model takes a level; Codex gets
-`--model` only when a model is known (none in the files or the catalog, and
-Codex picks its own). The files, in order:
+An effort goes only where a person or a spawn chose one, a file names one for
+the model, or the model's catalog entry names a default. With none of them,
+Luna passes no `--effort` and no `model_reasoning_effort`, and the CLI picks.
+Codex gets `--model` only when a model is known (none in the files or the
+catalog, and Codex picks its own).
+
+For Claude Code, a file's level or a catalog default goes only with a model
+named by its full id (`claude/defaults.rs` `Efforts::of`), which means the same
+model to every version of the CLI. An alias (`opus`, `opusplan`) launched with
+no effort chosen gets no `--effort` at all: which model it is depends on the
+version that runs, and on the organization, and Claude Code reads the same
+files itself. So an update between the dialog and the launch cannot put one
+model's effort on another. A file's level keyed by an alias
+(`modelSettings.opus`) leaves the full ids of that family to Claude Code too.
+Codex has no aliases.
+
+An effort that was chosen is passed as given, for both CLIs: Luna holds it to
+no list of its own, and the CLI takes it or answers for it. A spawn's is held
+only to being a word (`agents/spawn/background.rs` `effort_word`), so that it
+cannot be an option or, for Codex, more TOML.
+
+The files, in order:
 
 - **Claude Code**, in its order: the account's `settings.json` → the project's
   `.claude/settings.json` → `.claude/settings.local.json` → the machine-wide
@@ -381,7 +400,7 @@ Codex picks its own). The files, in order:
   layer's folder, the project root or the repository, a run's own `-c` trust
   counted, `codex/trust.rs` `Decisions`). No model there: the first model of
   the catalog (sorted by `priority`; source `codex`); no effort: that model's
-  `default_reasoning_level`. Codex always gets `--model`. The approval and
+  `default_reasoning_level`, else none. The approval and
   the sandbox open on `codex` if a layer sets `approval_policy`,
   `sandbox_mode`, `approvals_reviewer` or `default_permissions`. Managed
   layers and project layers of either trust state count for this check. Codex
@@ -396,14 +415,15 @@ Codex picks its own). The files, in order:
   asks through the same reading, an approval closed closing the sandbox with
   it; a `granular` or `profile` recorded by 0.20's first builds starts as
   `codex`.
-Picking another Codex model moves the effort to that model's default unless the
-effort came from a file or was picked by hand (`draft.follow`). Picking another
-Claude model moves it to that model's default only where the model does not
-take the level shown, and then whoever chose it (`draft.force`); a model that
-takes no effort shows no effort buttons and runs without `--effort`. What Codex actually ran
-is read from the rollout's `turn_context` (`modelSeen`). The core normalizes and
-supplies the values nothing names (Codex's own, or Luna's stock where it picks) so the dialog and a spawn use the same rules. The effective settings are available
-from `luna_session_get` with `include: ["settings"]`.
+Picking another Codex model moves the effort to that model's default, or to
+none, unless the effort came from a file or was picked by hand. Picking another
+Claude model moves it to what the core gives that model (`effortByModel`),
+none for an alias, unless it was picked by hand: that one stays as picked. A
+full id whose catalog entry takes no effort shows no effort buttons. What
+Codex actually ran is read from the rollout's `turn_context`
+(`modelSeen`). The core supplies the values nothing names (the CLI's own, or
+Luna's stock model) so the dialog and a spawn use the same rules. The effective
+settings are available from `luna_session_get` with `include: ["settings"]`.
 
 ## Models
 
@@ -457,17 +477,23 @@ from `luna_session_get` with `include: ["settings"]`.
   nothing else, settings.json or another account, waits on it
   and kept per account in `claude-models.json` in the data folder for six
   hours → the four aliases. A stale catalog or answer is returned at once and
-  asked again behind; an answer newer than the catalog wins over it; a
-  signed-out answer (`account.tokenSource: none`; signed in, `account` has a
+  asked again behind; an answer newer than the catalog wins over it; an
+  answer another version of the CLI gave is stale, since each version has its
+  own model for an alias (`opus` is Opus 5.5 to 2.1.353, Opus 5.6 to 2.1.354).
+  An answer is kept with the version whose directory the ask ran from
+  (`cli/in_use.rs` `InUse`), and that version is not asked again for 10 minutes
+  after an ask that brought nothing, which is settled before a thread is
+  started for one (`begin_ask`);
+  a signed-out answer (`account.tokenSource: none`; signed in, `account` has a
   `subscriptionType` and no `tokenSource`) is used but not kept. An answer is
   kept with a hash of what those settings said of the restricting keys when
   it was given, and one given under other restrictions is dropped, current
   or stale, so a list narrowed or widened since is asked for again. Each
   format is read strictly: a surprise skips that source, logged once per
-  account. `models_known` never runs the CLI (spawn checks,
-  `claude_defaults`, and `claude_models` with
-  `ask: false`, which every start's defaults read, a quick chat's included);
-  `models_for` (`claude_models`) may.
+  account. `models_known` never runs the CLI (spawn checks and
+  `claude_defaults`, which every start's defaults read); a helper's launch has
+  a list that is not current asked for behind it (`refresh_for_launch`).
+  `models_for` (`claude_models`, the dialog's) may.
   What `--model` gets (`slug`): a family's main model by its alias, so the
   chat follows the family to its next version as the CLI does; any other
   model by its full id. A catalog model is its family's main model when it is
@@ -475,12 +501,9 @@ from `luna_session_get` with `include: ["settings"]`.
   `provider_alias_targets.<alias>.default` points at it; in an `initialize`
   answer, when its `value` is an alias. The dialog keeps a family by its label
   (`Opus`) and a model by its id (`claude-opus-4-7`), `More…` holding the
-  latter. Each model's levels are its own, plus `ultracode`, which Claude Code
-  runs at any level; the aliases offer every level. Picking a model that does
-  not take the level shown moves it to that model's default, a hand-picked
-  level too; a model that takes none (Haiku 4.5) runs with no `--effort`, in
-  a pane and as a helper. A helper's effort is checked against the model it
-  will run on, the account's or project's default model included.
+  latter. The dialog offers a full id its own levels, plus `ultracode`, which
+  Claude Code runs at any level; an alias, or a model the list does not know,
+  every level. A helper's model is checked against the list, its effort is not.
 - **Claude Code context windows** from the Models API (`claude/context.rs`); a
   background thread reads the accounts root from Rust settings.
 - **Codex:** the catalog (`codex/models.rs`), sorted by priority, with
@@ -492,9 +515,9 @@ from `luna_session_get` with `include: ["settings"]`.
   about lately. A helper's explicitly requested model is checked against
   that list first. When the account has no list and the resolved launch
   config uses OpenAI's own catalog, Luna checks the installed CLI's built-in
-  list. A custom provider, catalog, endpoint or unresolved config skips
-  both the bundled model check and the bundled effort check. If the bundled
-  probe fails, Luna lets Codex validate the request and waits 30 seconds
+  list. A custom provider, catalog, endpoint or unresolved config skips the
+  bundled model check. A named effort is checked against no list. If the
+  bundled probe fails, Luna lets Codex validate the request and waits 30 seconds
   before retrying the probe for that binary. `models_for` may run the CLI.
   The built-in catalog is shared across accounts running the same binary.
 

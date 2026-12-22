@@ -639,20 +639,43 @@ fn initialize<H: Send + 'static>(
     answer
 }
 
+/// What the CLI said to the ask.
+pub(crate) struct Said {
+    pub(crate) models: Vec<ClaudeModel>,
+    /// Whether it is the account's own list (`parse_initialize`).
+    pub(crate) signed_in: bool,
+    /// The version that ran, from the hold on the very directory it was
+    /// started from; None for an exe that is no managed copy.
+    pub(crate) version: Option<String>,
+}
+
+fn version_of(held: &Option<crate::cli::InUse>) -> Option<String> {
+    held.as_ref().map(|h| h.version().to_owned())
+}
+
+/// The CLI an ask runs: `cli::for_account`'s exe, its hold and its prefix.
+type AskExe = (PathBuf, Option<crate::cli::InUse>, &'static [&'static str]);
+
+/// `ask_cli` on the CLI current now.
+#[cfg(any(test, luna_test))]
+pub(crate) fn from_cli(account_path: &str) -> Option<Said> {
+    ask_cli(account_path, crate::cli::for_account(Provider::Claude, account_path, None).ok()?)
+}
+
 /// Claude Code started headless on the account (`ASK_ARGS`), asked
 /// `initialize` and let go: no prompt is sent, so no turn runs and no
 /// conversation is written. Answered or not, it gets `EXIT_GRACE` to leave
 /// by itself once its stdin is closed, on a thread of its own; then what is
-/// left of its tree is taken down.
-pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
+/// left of its tree is taken down. The version is held while it runs, so the
+/// sweep does not take its directory meanwhile.
+fn ask_cli(account_path: &str, (exe, on_version, prefix): AskExe) -> Option<Said> {
     // The window runs this too, and a window run as administrator runs no CLI.
     crate::elevation::guard().ok()?;
     // Started on the account, the CLI may renew its token.
     if !crate::token_use::allowed("asking Claude Code for its models", account_path) {
         return None;
     }
-    // Held while it runs, so the sweep does not take its directory meanwhile.
-    let (exe, on_version, prefix) = crate::cli::for_account(Provider::Claude, account_path, None).ok()?;
+    let version = version_of(&on_version);
     let cwd = crate::paths::data_dir().join(ASK_CWD);
     if let Err(e) = crate::secret::private_dir(&cwd) {
         crate::log::warn("claude-models", &format!("not asking Claude Code for its models: {}: {e}", cwd.display()));
@@ -695,7 +718,7 @@ pub(crate) fn from_cli(account_path: &str) -> Option<(Vec<ClaudeModel>, bool)> {
     };
     let answer = initialize(asked, (on_version, rewriting), counted, ASK_TIMEOUT, EXIT_GRACE);
     match answer {
-        Some(Some(found)) => Some(found),
+        Some(Some((models, signed_in))) => Some(Said { models, signed_in, version }),
         Some(None) => {
             surprise(account_path, "initialize", "the CLI's initialize answer is not in the format Luna knows");
             None
@@ -722,6 +745,11 @@ struct Remembered {
     /// (`restrictions_in`): an answer given under others is not this one.
     #[serde(default)]
     restrictions: String,
+    /// The CLI that answered: an alias is the model that version runs under
+    /// it (`opus` is Opus 5.5 to 2.1.353 and Opus 5.6 to 2.1.354), so
+    /// another's answer is asked again. None from before it was kept.
+    #[serde(default)]
+    version: Option<String>,
 }
 
 /// How long an answer stands before it is asked again, behind.
@@ -749,9 +777,8 @@ fn read_store(file: &Path) -> HashMap<String, Remembered> {
     }
 }
 
-fn remember_in(file: &Path, account_path: &str, models: &[ClaudeModel], at: u64, restrictions: &str) {
+fn remember_in(file: &Path, account_path: &str, answer: Remembered) {
     let mut all = read_store(file);
-    let answer = Remembered { at, models: models.to_vec(), restrictions: restrictions.to_owned() };
     all.insert(crate::paths::path_key(account_path), answer);
     match serde_json::to_vec_pretty(&all) {
         Ok(bytes) => {
@@ -773,9 +800,9 @@ fn remembered(account_path: &str) -> Option<Remembered> {
     read_store(&store_file()).remove(&crate::paths::path_key(account_path))
 }
 
-fn remember(account_path: &str, models: &[ClaudeModel], restrictions: &str) {
+fn remember(account_path: &str, models: &[ClaudeModel], restrictions: String, version: Option<String>) {
     let _held = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-    remember_in(&store_file(), account_path, models, crate::throttle::now_ms(), restrictions);
+    remember_in(&store_file(), account_path, Remembered { at: crate::throttle::now_ms(), models: models.to_vec(), restrictions, version });
 }
 
 // ------------------------------------------------------------- choosing --
@@ -791,8 +818,11 @@ enum Known {
 
 /// The order of the module doc: a current catalog; a current answer, unless
 /// a catalog newer than it says otherwise; a stale catalog; a stale answer.
-fn choose(catalog: Option<Catalog>, remembered: Option<Remembered>, now: u64) -> Known {
-    let answer_current = remembered.as_ref().is_some_and(|r| now.saturating_sub(r.at) < REMEMBERED_FOR_MS);
+/// An answer is current only from `version`, the CLI sessions start on now,
+/// and not where either's is not known.
+fn choose(catalog: Option<Catalog>, remembered: Option<Remembered>, version: Option<&str>, now: u64) -> Known {
+    let answer_current = version.is_some()
+        && remembered.as_ref().is_some_and(|r| r.version.as_deref() == version && now.saturating_sub(r.at) < REMEMBERED_FOR_MS);
     match (catalog, remembered) {
         (Some(c), _) if now < c.stale_at => Known::Current(c.models),
         (c, Some(r)) if answer_current && c.as_ref().is_none_or(|c| r.at > c.fetched_at) => Known::Current(r.models),
@@ -836,15 +866,16 @@ fn restrictions(account_path: &str) -> String {
 /// `choose`, with the catalog left out under restrictions and an answer given
 /// under other restrictions than today's dropped, current or not: it would
 /// list what the account may no longer pick, or leave out what it now may.
-fn choose_under(catalog: Option<Catalog>, remembered: Option<Remembered>, restrictions: &str, now: u64) -> Known {
+fn choose_under(catalog: Option<Catalog>, remembered: Option<Remembered>, restrictions: &str, version: Option<&str>, now: u64) -> Known {
     let catalog = catalog.filter(|_| restrictions.is_empty());
-    choose(catalog, remembered.filter(|r| r.restrictions == restrictions), now)
+    choose(catalog, remembered.filter(|r| r.restrictions == restrictions), version, now)
 }
 
 fn known(account_path: &str) -> Known {
     let restrictions = restrictions(account_path);
     let catalog = if restrictions.is_empty() { read_catalog(account_path) } else { None };
-    choose_under(catalog, remembered(account_path), &restrictions, crate::throttle::now_ms())
+    let version = crate::cli::current_version(Provider::Claude);
+    choose_under(catalog, remembered(account_path), &restrictions, version.as_deref(), crate::throttle::now_ms())
 }
 
 /// The list as far as it can be had without running the CLI, the aliases
@@ -856,38 +887,75 @@ pub fn models_known(account_path: &str) -> Vec<ClaudeModel> {
     }
 }
 
-/// The accounts whose list the CLI is being asked for now, and when it was
-/// last asked: one ask per account at a time, and not again for a few
-/// minutes after one that brought nothing.
-fn asking() -> &'static Mutex<(HashSet<String>, HashMap<String, Instant>)> {
-    static A: OnceLock<Mutex<(HashSet<String>, HashMap<String, Instant>)>> = OnceLock::new();
-    A.get_or_init(|| Mutex::new((HashSet::new(), HashMap::new())))
+/// The models of the account's catalog, current or not: their default efforts
+/// go by full id, which means one model to every version (claude/defaults.rs).
+pub(crate) fn catalog_models(account_path: &str) -> Vec<ClaudeModel> {
+    read_catalog(account_path).map(|c| c.models).unwrap_or_default()
+}
+
+/// The accounts whose list the CLI is being asked for now, and the version
+/// last asked and when: one ask per account at a time, and not again of that
+/// version for a few minutes after one that brought nothing.
+#[derive(Default)]
+struct Asking {
+    now: HashSet<String>,
+    last: HashMap<String, (Option<String>, Instant)>,
+}
+
+fn asking() -> &'static Mutex<Asking> {
+    static A: OnceLock<Mutex<Asking>> = OnceLock::new();
+    A.get_or_init(Default::default)
 }
 
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// Asks the CLI unless it is being asked for this account already or was
-/// lately; what it says is remembered. None when it was not asked or said
-/// nothing usable.
-fn ask(account_path: &str) -> Option<Vec<ClaudeModel>> {
-    let key = crate::paths::path_key(account_path);
-    {
-        let mut a = asking().lock().unwrap_or_else(|e| e.into_inner());
-        if a.0.contains(&key) || a.1.get(&key).is_some_and(|t| t.elapsed() < ASK_AGAIN_AFTER) {
-            return None;
+impl Asking {
+    /// Whether `version` may be asked for the account `key` now; if so, it is
+    /// counted as asked.
+    fn begin(&mut self, key: &str, version: Option<String>) -> bool {
+        let lately = self.last.get(key).is_some_and(|(asked, at)| *asked == version && at.elapsed() < ASK_AGAIN_AFTER);
+        if lately || !self.now.insert(key.to_owned()) {
+            return false;
         }
-        a.0.insert(key.clone());
-        a.1.insert(key.clone(), Instant::now());
+        self.last.insert(key.to_owned(), (version, Instant::now()));
+        true
     }
+}
+
+/// An ask that may go ahead, counted from here (`Asking`) until it is dropped.
+struct Ask {
+    account_path: String,
+    exe: AskExe,
+}
+
+impl Drop for Ask {
+    fn drop(&mut self) {
+        asking().lock().unwrap_or_else(|e| e.into_inner()).now.remove(&crate::paths::path_key(&self.account_path));
+    }
+}
+
+/// The ask of the CLI current now, or None where it is not to be asked: the
+/// very executable the ask would run is being asked for this account already,
+/// or was lately.
+fn begin_ask(account_path: &str) -> Option<Ask> {
+    crate::elevation::guard().ok()?;
+    let exe = crate::cli::for_account(Provider::Claude, account_path, None).ok()?;
+    let begun = asking().lock().unwrap_or_else(|e| e.into_inner()).begin(&crate::paths::path_key(account_path), version_of(&exe.1));
+    begun.then(|| Ask { account_path: account_path.to_owned(), exe })
+}
+
+/// Asks the CLI; what it says is remembered. None when it said nothing usable.
+fn ask(mut ask: Ask) -> Option<Vec<ClaudeModel>> {
+    let account_path = ask.account_path.clone();
     // As the settings are when it starts: an answer is kept under them.
-    let restrictions = restrictions(account_path);
-    let found = from_cli(account_path);
-    asking().lock().unwrap_or_else(|e| e.into_inner()).0.remove(&key);
-    let (models, signed_in) = found?;
+    let restrictions = restrictions(&account_path);
+    // The hold goes with the CLI; `ask` still counts it until this returns.
+    let exe = (std::mem::take(&mut ask.exe.0), ask.exe.1.take(), ask.exe.2);
+    let Said { models, signed_in, version } = ask_cli(&account_path, exe)?;
     // Signed out, the CLI lists what it would offer anyone, not this
     // account: good for this once, not to keep.
     if signed_in {
-        remember(account_path, &models, &restrictions);
+        remember(&account_path, &models, restrictions, version);
     }
     Some(models)
 }
@@ -896,12 +964,37 @@ pub fn models_for(account_path: &str) -> Vec<ClaudeModel> {
     match known(account_path) {
         Known::Current(m) => m,
         Known::Stale(m) => {
-            let path = account_path.to_owned();
-            std::thread::spawn(move || ask(&path));
+            ask_behind(account_path);
             m
         }
-        Known::Nothing => ask(account_path).unwrap_or_else(aliases),
+        Known::Nothing => begin_ask(account_path).and_then(ask).unwrap_or_else(aliases),
     }
+}
+
+/// A thread only for an ask that goes ahead: every helper's launch comes here.
+fn ask_behind(account_path: &str) {
+    if let Some(begun) = begin_ask(account_path) {
+        std::thread::spawn(move || ask(begun));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The accounts `refresh_for_launch` would have asked for, on this test
+    /// thread: a unit test starts no CLI.
+    pub(crate) static REFRESHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// For a helper's launch, which does not wait for the list its model was
+/// looked up in (`models_known`): a list not current is asked for behind it.
+pub(crate) fn refresh_for_launch(account_path: &str) {
+    if matches!(known(account_path), Known::Current(_)) {
+        return;
+    }
+    #[cfg(test)]
+    REFRESHED.with(|r| r.borrow_mut().push(account_path.to_owned()));
+    #[cfg(not(test))]
+    ask_behind(account_path);
 }
 
 /// Format surprises, logged once per account and source.
@@ -913,23 +1006,18 @@ fn surprise(account_path: &str, source: &str, what: &str) {
     }
 }
 
-/// Async and off to a blocking thread: asking the CLI takes seconds. `ask: false` lists
-/// only what is known without running the CLI (`models_known`), for a start
-/// that cannot wait on it, a quick chat's.
+/// Async and off to a blocking thread: asking the CLI takes seconds.
 ///
 /// A miss runs Claude Code with `CLAUDE_CONFIG_DIR` set to the account, which
 /// reads its settings and credentials and may renew its token there: the
 /// page's path is held to an account folder of Luna's (boundary.rs). An empty
 /// one, no account chosen yet, lists nothing and runs nothing.
-pub async fn claude_models(account_path: OrEmpty<AccountPath>, ask: Option<bool>) -> Vec<ClaudeModel> {
+pub async fn claude_models(account_path: OrEmpty<AccountPath>) -> Vec<ClaudeModel> {
     let account_path = account_path.into_string();
     if account_path.is_empty() {
         return vec![];
     }
-    let ask = ask.unwrap_or(true);
-    crate::runtime::spawn_blocking(move || if ask { models_for(&account_path) } else { models_known(&account_path) })
-        .await
-        .unwrap_or_default()
+    crate::runtime::spawn_blocking(move || models_for(&account_path)).await.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -939,6 +1027,10 @@ mod tests {
     const CATALOG: &str = include_str!("testdata/model-catalog-2.1.322.json");
     const INITIALIZE: &str = include_str!("testdata/initialize-2.1.322.json");
     const INITIALIZE_SIGNED_IN: &str = include_str!("testdata/initialize-signed-in-2.1.322.json");
+    /// Fetched on 2026-12-22, the day of 2.1.354: only what Luna reads is
+    /// kept of each model, and nothing of the account's own (`state`).
+    const CATALOG_2_1_354: &str = include_str!("testdata/model-catalog-2.1.354.json");
+    const INITIALIZE_2_1_354: &str = include_str!("testdata/initialize-2.1.354.json");
 
     fn catalog() -> Catalog {
         parse_catalog(CATALOG).expect("the 2.1.322 catalog reads")
@@ -967,6 +1059,25 @@ mod tests {
         assert!(older.more);
         assert_eq!(older.display_name, "Opus 4.7");
         assert_eq!(older.default_effort.as_deref(), Some("xhigh"));
+    }
+
+    /// Two of a family in the main section: the alias is the one it targets,
+    /// the other goes by its id.
+    #[test]
+    fn the_2_1_354_sources_have_opus_and_sonnet_as_5_6() {
+        let c = parse_catalog(CATALOG_2_1_354).expect("the 2.1.354 catalog reads");
+        assert_eq!(slugs(&c.models)[..6], ["opus", "claude-opus-5-5", "fable", "sonnet", "claude-sonnet-5-5", "haiku"]);
+        assert!(c.models[..6].iter().all(|m| !m.more && m.default_effort.as_deref() == Some("medium")));
+        assert!(!slugs(&c.models).contains(&"claude-sonnet-4-6"), "deprecated and disabled");
+        let line = serde_json::from_str::<serde_json::Value>(INITIALIZE_2_1_354).unwrap().to_string();
+        let (m, signed_in) = parse_initialize(&line, "r1").unwrap();
+        assert!(!signed_in, "recorded on a signed-out throwaway account");
+        assert_eq!(slugs(&m), ["opus", "fable", "sonnet", "haiku"]);
+        for models in [&c.models, &m] {
+            let id = |slug: &str| models.iter().find(|m| m.slug == slug).and_then(|m| m.model_id.clone());
+            assert_eq!(id("opus").as_deref(), Some("claude-opus-5-6"));
+            assert_eq!(id("sonnet").as_deref(), Some("claude-sonnet-5-6"));
+        }
     }
 
     #[test]
@@ -1111,8 +1222,10 @@ mod tests {
     fn a_stale_catalog_still_answers_and_a_newer_answer_wins_over_it() {
         let stale_at = catalog().stale_at;
         let fetched = catalog().fetched_at;
-        let answer = |at| Remembered { at, models: aliases(), restrictions: String::new() };
-        assert!(matches!(choose(Some(catalog()), None, stale_at - 1), Known::Current(m) if m[0].model_id.is_some()));
+        let answer = |at| Remembered { at, models: aliases(), restrictions: String::new(), version: Some("2.1.354".into()) };
+        let choose = |catalog, answer, now| choose(catalog, answer, Some("2.1.354"), now);
+        assert!(matches!(choose(Some(catalog()), Some(answer(5)), stale_at - 1), Known::Current(m) if m[0].model_id.is_some()));
+        assert!(matches!(choose(Some(catalog()), None, stale_at - 1), Known::Current(_)));
         assert!(matches!(choose(Some(catalog()), None, stale_at), Known::Stale(m) if m[0].model_id.is_some()));
         // Asked after the catalog was written, and lately: the answer.
         assert_eq!(choose(Some(catalog()), Some(answer(stale_at + 10)), stale_at + 20), Known::Current(aliases()));
@@ -1122,6 +1235,44 @@ mod tests {
         assert_eq!(choose(None, Some(answer(1000)), 1000 + REMEMBERED_FOR_MS - 1), Known::Current(aliases()));
         assert_eq!(choose(None, Some(answer(1000)), 1000 + REMEMBERED_FOR_MS), Known::Stale(aliases()));
         assert_eq!(choose(None, None, 0), Known::Nothing);
+    }
+
+    /// What 2.1.353 said of `opus` is not 2.1.354's, however lately it said
+    /// it; nor is an answer from before Luna kept the version.
+    #[test]
+    fn an_answer_from_another_cli_version_is_asked_again() {
+        let answer = |version: Option<&str>| Remembered {
+            at: 1000,
+            models: aliases(),
+            restrictions: String::new(),
+            version: version.map(str::to_owned),
+        };
+        let chosen = |from, now_on| choose(None, Some(answer(from)), now_on, 1001);
+        assert_eq!(chosen(Some("2.1.354"), Some("2.1.354")), Known::Current(aliases()));
+        for other in [Some("2.1.353"), None] {
+            assert_eq!(chosen(other, Some("2.1.354")), Known::Stale(aliases()), "{other:?}");
+        }
+        assert_eq!(chosen(None, None), Known::Stale(aliases()), "no known version is no match");
+        // A stale catalog goes before it, as before any answer not current.
+        let late = catalog().stale_at + 20;
+        let newer = Remembered { at: late - 10, ..answer(Some("2.1.353")) };
+        assert!(matches!(choose(Some(catalog()), Some(newer), Some("2.1.354"), late), Known::Stale(m) if m[0].model_id.is_some()));
+        let old: Remembered = serde_json::from_str(r#"{"at":5,"models":[]}"#).unwrap();
+        assert_eq!(old.version, None, "a store from before it still reads");
+    }
+
+    #[test]
+    fn a_new_cli_version_is_asked_without_waiting_out_the_last_ask() {
+        let mut a = Asking::default();
+        let v = |s: &str| Some(s.to_owned());
+        assert!(a.begin("one", v("2.1.353")));
+        assert!(!a.begin("one", v("2.1.354")), "one ask at a time");
+        a.now.remove("one");
+        assert!(!a.begin("one", v("2.1.353")), "asked lately");
+        assert!(a.begin("one", v("2.1.354")), "another version was not");
+        a.now.remove("one");
+        assert!(!a.begin("one", v("2.1.354")));
+        assert!(a.begin("two", v("2.1.354")), "nor on another account");
     }
 
     #[test]
@@ -1145,12 +1296,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("claude-models.json");
-        remember_in(&file, "/a/one", &aliases()[..1], 5, "");
-        remember_in(&file, "/a/two", &aliases(), 6, "abc");
+        let answer = |models: &[ClaudeModel], at, restrictions: &str| Remembered {
+            at,
+            models: models.to_vec(),
+            restrictions: restrictions.to_owned(),
+            version: Some("2.1.354".into()),
+        };
+        remember_in(&file, "/a/one", answer(&aliases()[..1], 5, ""));
+        remember_in(&file, "/a/two", answer(&aliases(), 6, "abc"));
         let all = read_store(&file);
         assert_eq!(all[&crate::paths::path_key("/a/one")].models.len(), 1);
         assert_eq!(all[&crate::paths::path_key("/a/two")].at, 6);
         assert_eq!(all[&crate::paths::path_key("/a/two")].restrictions, "abc");
+        assert_eq!(all[&crate::paths::path_key("/a/two")].version.as_deref(), Some("2.1.354"));
         // A file past any real store's size is not taken, private or not.
         let mut big = serde_json::to_vec(&all).unwrap();
         big.resize(STORE_MAX as usize + 10, b' ');
@@ -1198,19 +1356,27 @@ mod tests {
     #[test]
     fn an_answer_given_under_other_restrictions_is_dropped_current_or_not() {
         let now = 10 * REMEMBERED_FOR_MS;
-        let answer = |at, restrictions: &str| Remembered { at, models: aliases(), restrictions: restrictions.to_owned() };
+        let version = Some("2.1.354");
+        let answer = |at, restrictions: &str| Remembered {
+            at,
+            models: aliases(),
+            restrictions: restrictions.to_owned(),
+            version: version.map(str::to_owned),
+        };
         // Kept under none, then `availableModels` is added: not shown, so asked for.
-        assert_eq!(choose_under(None, Some(answer(now - 10, "")), "r1", now), Known::Nothing);
+        assert_eq!(choose_under(None, Some(answer(now - 10, "")), "r1", version, now), Known::Nothing);
         // Nor as a stale fallback, when a refresh brings nothing.
-        assert_eq!(choose_under(None, Some(answer(now - 2 * REMEMBERED_FOR_MS, "")), "r1", now), Known::Nothing);
+        assert_eq!(choose_under(None, Some(answer(now - 2 * REMEMBERED_FOR_MS, "")), "r1", version, now), Known::Nothing);
         // Under the same ones it stands, current or stale.
-        assert_eq!(choose_under(None, Some(answer(now - 10, "r1")), "r1", now), Known::Current(aliases()));
-        assert_eq!(choose_under(None, Some(answer(now - 2 * REMEMBERED_FOR_MS, "r1")), "r1", now), Known::Stale(aliases()));
+        assert_eq!(choose_under(None, Some(answer(now - 10, "r1")), "r1", version, now), Known::Current(aliases()));
+        assert_eq!(choose_under(None, Some(answer(now - 2 * REMEMBERED_FOR_MS, "r1")), "r1", version, now), Known::Stale(aliases()));
         // Restrictions taken away: the catalog again, never the narrowed answer.
         let fresh = catalog().stale_at - 1;
-        assert!(matches!(choose_under(Some(catalog()), Some(answer(fresh - 10, "r1")), "", fresh), Known::Current(m) if m.len() == 7));
+        assert!(
+            matches!(choose_under(Some(catalog()), Some(answer(fresh - 10, "r1")), "", version, fresh), Known::Current(m) if m.len() == 7)
+        );
         // Under restrictions the raw catalog is not offered.
-        assert_eq!(choose_under(Some(catalog()), None, "r1", fresh), Known::Nothing);
+        assert_eq!(choose_under(Some(catalog()), None, "r1", version, fresh), Known::Nothing);
     }
 
     /// `exe` started as the ask starts the CLI (`Asked::spawn`), its stdin

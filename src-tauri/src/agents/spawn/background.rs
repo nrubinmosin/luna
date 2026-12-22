@@ -9,12 +9,6 @@ use crate::agents::teardown::{forget, Auto};
 use crate::codex::models::CodexModel;
 use crate::provider::Provider;
 
-/// The levels a Claude model the account's list does not know may be asked
-/// at. `ultracode` is Claude Code's standing orchestration, which it runs at
-/// any level, so every model that takes effort takes it too.
-const CLAUDE_EFFORTS: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultracode"];
-const ULTRACODE: &str = "ultracode";
-
 /// The permission modes a Claude Code helper starts in: every one `claude -p
 /// --permission-mode` takes but `manual`, Luna's `default` by another name
 /// (2.1.322's choices; docs/cli-compatibility.md). `auto` has a model review
@@ -27,58 +21,31 @@ pub(in crate::agents) fn asked(v: &Option<String>) -> Option<&str> {
     v.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
 
-/// A Claude helper's model and effort: what the spawn asks for over the
-/// account's and project's defaults (`default_model`, and `default_effort` of
-/// the model it runs on: Claude Code keeps effort per model), held to the
-/// account's model list. The effort is checked against the model the helper
-/// will run on, asked for or not; a model that takes no effort gets none (an
-/// empty effort: no `--effort`), and a default level it does not take moves
-/// to its own default.
-fn claude_model_and_effort(
+/// An effort a spawn names, passed on as given: which levels a model takes is
+/// its CLI's to say, not Luna's list's. Only a word is one, never text for an
+/// argument or a `-c`.
+fn effort_word(e: &str) -> Result<String, String> {
+    let word = e.len() <= 32 && !e.starts_with('-') && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    word.then(|| e.to_owned()).ok_or_else(|| format!("\"{e}\" is not an effort level; use a word such as low, medium or high"))
+}
+
+/// A Claude helper's model: what the spawn asks for, held to the account's
+/// list, over the account's and project's default.
+fn claude_model(
     models: &[crate::claude::models::ClaudeModel],
-    asked_model: Option<&str>,
-    asked_effort: Option<&str>,
-    default_model: Option<&str>,
-    default_effort: impl Fn(Option<&str>) -> String,
-) -> Result<(Option<String>, String), String> {
-    let find = |m: &str| {
-        models.iter().find(|x| x.slug.eq_ignore_ascii_case(m) || x.model_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(m)))
-    };
-    let model = match asked_model {
-        Some(m) if find(m).is_some() => Some(m.to_string()),
-        // A spelling the list does not carry that names a family plainly
-        // (`opusplan`, `claude-opus-5[1m]`): the CLI's to read.
-        Some(m) if crate::claude::models::ALIASES.iter().any(|a| m.to_lowercase().contains(a)) => Some(m.to_string()),
-        Some(m) => {
-            let all: Vec<&str> = models.iter().map(|x| x.slug.as_str()).collect();
-            return Err(format!("unknown Claude model \"{m}\"; this account lists {}, or a full id such as claude-opus-5", all.join(", ")));
-        }
-        None => default_model.map(str::to_owned),
-    };
-    let listed = model.as_deref().and_then(find);
-    // As in the dialog: the model brings its own levels, and its own default
-    // level where it does not take the default one.
-    let efforts: Vec<&str> = match listed {
-        Some(l) if !l.efforts.is_empty() => l.efforts.iter().map(String::as_str).chain([ULTRACODE]).collect(),
-        _ => CLAUDE_EFFORTS.to_vec(),
-    };
-    let effort = match (asked_effort, listed) {
-        (Some(_), Some(l)) if l.efforts.is_empty() => return Err(format!("{} takes no effort level; leave effort out", l.slug)),
-        (None, Some(l)) if l.efforts.is_empty() => String::new(),
-        (Some(e), _) if efforts.contains(&e) => e.to_string(),
-        (Some(e), Some(l)) => return Err(format!("{} takes effort {}, not \"{e}\"", l.slug, efforts.join(", "))),
-        (Some(e), None) => return Err(format!("unknown Claude effort \"{e}\"; use {}", efforts.join(", "))),
-        (None, _) => {
-            let default_effort = default_effort(model.as_deref());
-            match listed {
-                Some(l) if !efforts.contains(&default_effort.as_str()) => {
-                    l.default_effort.clone().or_else(|| l.efforts.first().cloned()).unwrap_or_default()
-                }
-                _ => default_effort,
-            }
-        }
-    };
-    Ok((model, effort))
+    asked: Option<&str>,
+    default: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(m) = asked else { return Ok(default.map(str::to_owned)) };
+    let listed =
+        models.iter().any(|x| x.slug.eq_ignore_ascii_case(m) || x.model_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(m)));
+    // A spelling the list does not carry that names a family plainly
+    // (`opusplan`, `claude-opus-5[1m]`): the CLI's to read.
+    if listed || crate::claude::models::ALIASES.iter().any(|a| m.to_lowercase().contains(a)) {
+        return Ok(Some(m.to_string()));
+    }
+    let all: Vec<&str> = models.iter().map(|x| x.slug.as_str()).collect();
+    Err(format!("unknown Claude model \"{m}\"; this account lists {}, or a full id such as claude-opus-5", all.join(", ")))
 }
 
 /// An explicit model uses the account's own catalog, or the CLI's bundled
@@ -120,11 +87,11 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
             // The account's own list (claude/models.rs), or the four aliases
             // where Luna knows none yet.
             let models = crate::claude::models::models_known(account_path);
-            let (model, effort) =
-                claude_model_and_effort(&models, asked(&params.model), asked(&params.effort), d["model"].as_str(), |m| match m {
-                    Some(m) => crate::claude::defaults::effort_of(account_path, folder, m),
-                    None => d["effort"].as_str().unwrap_or("high").to_owned(),
-                })?;
+            let model = claude_model(&models, asked(&params.model), d["model"].as_str())?;
+            let effort = match asked(&params.effort) {
+                Some(e) => effort_word(e)?,
+                None => model.as_deref().map(|m| crate::claude::defaults::effort_of(account_path, folder, m)).unwrap_or_default(),
+            };
             // Leave a configured mode to the CLI, and pass Luna's Auto when
             // no settings file chose a mode.
             let (mode, own_mode) = match asked(&params.permission_mode) {
@@ -189,11 +156,8 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
                 },
             };
             let requested = asked(&params.model);
-            let requested_effort = asked(&params.effort);
-            let use_bundled =
-                (requested.is_some() || requested_effort.is_some()) && crate::codex::config::uses_openai_catalog(account_path, folder);
             let models = codex_spawn_models(crate::codex::models::models_known(account_path), requested, || {
-                if use_bundled {
+                if crate::codex::config::uses_openai_catalog(account_path, folder) {
                     crate::codex::models::bundled_models(account_path)
                 } else {
                     Vec::new()
@@ -202,27 +166,12 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
             let model = requested.or_else(|| d["model"].as_str()).map(str::to_owned);
             let listed = model.as_deref().and_then(|m| models.iter().find(|x| x.slug == m));
             // As in the dialog: a model asked for brings its own default level.
-            let effort = match (requested_effort, listed) {
-                (Some(e), Some(l)) if !l.efforts.is_empty() && !l.efforts.iter().any(|x| x == e) => {
-                    return Err(format!("{} takes effort {}, not \"{e}\"", l.slug, l.efforts.join(", ")))
-                }
-                // Without per-model levels: as asked, whatever
-                // its case, unless Codex's built-in catalog was read this run
-                // and does not have it. A word, never text for a `-c`
-                // (it is given as a TOML string all the same).
-                (Some(e), _) if e.is_empty() || e.len() > 32 || !e.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => {
-                    return Err(format!("\"{e}\" is not an effort level; use a word such as low, medium or high"))
-                }
-                (Some(e), Some(l)) if !l.efforts.is_empty() => e.to_string(),
-                (Some(e), _) if use_bundled => match crate::codex::models::known_efforts() {
-                    Some(known) if !known.iter().any(|k| k == e) => {
-                        return Err(format!("Codex takes effort {}, not \"{e}\"", known.join(", ")))
-                    }
-                    _ => e.to_string(),
-                },
-                (Some(e), _) => e.to_string(),
+            let effort = match (asked(&params.effort), listed) {
+                (Some(e), _) => effort_word(e)?,
                 (None, Some(l)) if requested.is_some() && l.default_effort.is_some() => l.default_effort.clone().unwrap_or_default(),
-                (None, _) => d["effort"].as_str().unwrap_or("medium").to_string(),
+                // The default model's own level is not another model's.
+                (None, _) if requested.is_some() && d["effortFrom"] == crate::codex::defaults::OWN => String::new(),
+                (None, _) => d["effort"].as_str().unwrap_or_default().to_string(),
             };
             Ok(crate::background::Spec {
                 provider,
@@ -251,6 +200,18 @@ fn background_spec(params: &SpawnParams, provider: Provider, account_path: &str,
 #[cfg(test)]
 pub(crate) fn background_spec_for_test(provider: Provider, account_path: &str, folder: &str) -> crate::background::Spec {
     background_spec(&SpawnParams::default(), provider, account_path, folder).unwrap()
+}
+
+/// `background_spec` for a spawn that names a model, and an effort if any.
+#[cfg(test)]
+pub(crate) fn background_spec_on_for_test(
+    provider: Provider,
+    account_path: &str,
+    model: &str,
+    effort: Option<&str>,
+) -> crate::background::Spec {
+    let params = SpawnParams { model: Some(model.into()), effort: effort.map(str::to_owned), ..Default::default() };
+    background_spec(&params, provider, account_path, "").unwrap()
 }
 
 fn mode_source(params: &SpawnParams, spec: &crate::background::Spec) -> Option<&'static str> {
@@ -322,6 +283,9 @@ pub(in crate::agents) fn spawn_background(
     }
     spec.constraints = constraints;
     let tools = spec.tools;
+    // Once it has started: the ask holds the account's `.claude.json`
+    // (claude/models.rs `from_cli`), which a start may write.
+    let refresh = (provider == Provider::Claude).then(|| account_path.clone());
     let auto_delete = params.auto_delete.unwrap_or(true);
     let token = register(&id, provider, &run_in, &account_path, Some(caller), tools, settings.clone());
     // A token only with Luna's tools: a Claude Code helper's asks come on its
@@ -349,6 +313,9 @@ pub(in crate::agents) fn spawn_background(
         return Err(e);
     }
     let skipped_project_hooks = start(&id, spec, &params.prompt, Some(request)).inspect_err(|_| forget(&id))?;
+    if let Some(account) = refresh {
+        crate::claude::models::refresh_for_launch(&account);
+    }
     crate::agentlog::spawned(&crate::agentlog::Spawn {
         id: &id,
         parent: caller,
@@ -450,6 +417,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Right after an update: the account's catalog, no longer current, and
+    /// settings are the old CLI's, with 5.5 as `opus` and a level saved for
+    /// it. The helper is spawned with none, and the CLI is asked for its
+    /// models behind it.
+    #[test]
+    fn a_helper_spawned_right_after_an_update_gets_no_effort_and_the_list_is_asked_for() {
+        use crate::agents::test_support::spawn_taken;
+        let root = std::env::temp_dir().join(format!("luna-spawn-effort-{}", std::process::id()));
+        let catalog = root.join("cache").join("model-catalog");
+        std::fs::create_dir_all(&catalog).unwrap();
+        std::fs::write(catalog.join("org-user-cc.json"), include_str!("../../claude/testdata/model-catalog-2.1.322.json")).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{ "modelSettings": { "claude-opus-5-5": { "effortLevel": "xhigh" } } }"#).unwrap();
+        let account = root.to_string_lossy().into_owned();
+        let (caller, request) = ("spawn-effort", 9_811_021);
+        for (effort, want) in [(None, ""), (Some("low"), "low")] {
+            crate::claude::models::REFRESHED.take();
+            reg().lock().unwrap().spawns.insert(request, spawn_taken(request, caller, None, false));
+            let params = SpawnParams {
+                provider: Some("claude".into()),
+                prompt: "review".into(),
+                model: Some("opus".into()),
+                effort: effort.map(str::to_owned),
+                ..Default::default()
+            };
+            let spawned = spawn_background(caller, params, account.clone(), None, request, Vec::new(), |_, spec, _, _| {
+                assert_eq!((spec.model.as_deref(), spec.effort.as_str()), (Some("opus"), want));
+                assert!(crate::claude::models::REFRESHED.with_borrow(Vec::is_empty), "asked only once it has started");
+                Ok(Vec::new())
+            })
+            .unwrap();
+            assert_eq!(crate::claude::models::REFRESHED.take(), std::slice::from_ref(&account));
+            forget(&spawned.id);
+            reg().lock().unwrap().spawns.remove(&request);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_codex_helpers_effort_is_asked_for_configured_the_catalogs_or_none() {
+        crate::codex::config::use_empty_machine_layers_for_test();
+        let account = tempfile::tempdir().unwrap();
+        let path = account.path().to_str().unwrap();
+        let effort = |effort: Option<&str>| {
+            let params = SpawnParams { effort: effort.map(str::to_owned), ..Default::default() };
+            background_spec(&params, Provider::Codex, path, "").unwrap().effort
+        };
+        assert_eq!(effort(None), "", "nothing says one: Codex picks");
+        assert_eq!(effort(Some("low")), "low");
+        std::fs::write(account.path().join("config.toml"), "model_reasoning_effort = \"xhigh\"\n").unwrap();
+        assert_eq!(effort(None), "xhigh");
+    }
+
     #[test]
     fn a_fresh_codex_accounts_requested_model_uses_the_bundled_catalog() {
         let bundled = || {
@@ -484,17 +503,11 @@ mod tests {
         let account = tempfile::tempdir().unwrap();
         let path = account.path().to_str().unwrap();
         let effort = |e: &str| background_spec(&SpawnParams { effort: Some(e.into()), ..Default::default() }, Provider::Codex, path, "");
-        assert!(effort("high\"\nx=1").err().unwrap().contains("not an effort level"), "no list: a plain word only");
-        assert_eq!(effort("high").ok().unwrap().effort, "high");
-        assert_eq!(effort("XHigh").ok().unwrap().effort, "XHigh", "no list: passed as asked, not lowercased or refused");
-        // Codex's built-in catalog, once read, is the set to hold an effort to
-        // where the account has no list of its own.
-        crate::codex::models::set_known_efforts_for_test(Some(&["low", "medium", "high"]));
-        if crate::codex::config::uses_openai_catalog(path, "") {
-            let why = effort("ultra").err().unwrap();
-            assert!(why.contains("Codex takes effort low, medium, high"), "{why}");
+        for bad in ["high\"\nx=1", "--model", "two words"] {
+            assert!(effort(bad).err().unwrap().contains("not an effort level"), "{bad}: a plain word only");
         }
-        assert_eq!(effort("medium").ok().unwrap().effort, "medium");
+        assert_eq!(effort("high").ok().unwrap().effort, "high");
+        assert_eq!(effort("XHigh").ok().unwrap().effort, "XHigh", "passed as asked, not lowercased or refused");
         for config in
             ["model_provider = 'local'", "model_catalog_json = 'models.json'", "openai_base_url = 'http://localhost'", "model = ["]
         {
@@ -504,7 +517,6 @@ mod tests {
             let spec = background_spec(&params, Provider::Codex, path, "").unwrap();
             assert_eq!(spec.model.as_deref(), Some("local-model"), "{config}");
         }
-        crate::codex::models::set_known_efforts_for_test(None);
         assert!(spec("auto-review").err().unwrap().contains("workspace-write only"), "the reviewer's sandbox is fixed");
     }
 
@@ -607,33 +619,12 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_helpers_effort_is_held_to_the_model_it_will_run_on() {
-        let list = [
-            model("opus", &["low", "medium", "high", "xhigh", "max"], Some("medium")),
-            model("claude-opus-4-7", &["medium", "xhigh"], Some("xhigh")),
-            model("claude-haiku-4-5-20251001", &[], None),
-        ];
-        let pick = |m, e, dm, de: &str| claude_model_and_effort(&list, m, e, dm, |_| de.to_owned());
-        // The model from the account's settings, not asked for: its levels count.
-        assert!(pick(None, Some("low"), Some("claude-opus-4-7"), "high").unwrap_err().contains("takes effort medium, xhigh"));
-        assert_eq!(pick(None, Some("xhigh"), Some("claude-opus-4-7"), "high").unwrap().1, "xhigh");
-        // A default level the model does not take moves to its own default.
-        assert_eq!(pick(None, None, Some("claude-opus-4-7"), "high").unwrap().1, "xhigh");
-        assert_eq!(pick(Some("opus"), None, None, "high").unwrap().1, "high");
-        // A model that takes no effort runs with none, asked for or by default.
-        assert_eq!(
-            pick(Some("claude-haiku-4-5-20251001"), None, None, "high").unwrap(),
-            (Some("claude-haiku-4-5-20251001".into()), String::new())
-        );
-        assert_eq!(pick(None, None, Some("claude-haiku-4-5-20251001"), "high").unwrap().1, "");
-        assert!(pick(None, Some("high"), Some("claude-haiku-4-5-20251001"), "high").unwrap_err().contains("takes no effort"));
-        // Unknown models and levels are refused; a family spelling passes.
-        assert!(pick(Some("gpt-6"), None, None, "high").is_err());
-        assert!(pick(Some("opusplan"), Some("turbo"), None, "high").unwrap_err().contains("unknown Claude effort"));
-        assert_eq!(pick(Some("opus"), Some("ultracode"), None, "high").unwrap().1, "ultracode");
-        // The default level is the one of the model it runs on, asked for or not.
-        let per_model = |m: Option<&str>| if m == Some("opus") { "low".to_owned() } else { "high".to_owned() };
-        assert_eq!(claude_model_and_effort(&list, Some("opus"), None, Some("claude-opus-4-7"), per_model).unwrap().1, "low");
-        assert_eq!(claude_model_and_effort(&list, None, None, Some("opus"), per_model).unwrap().1, "low");
+    fn a_claude_helpers_model_is_held_to_the_accounts_list() {
+        let list = [model("opus", &["low", "medium"], Some("medium")), model("claude-opus-4-7", &["medium"], None)];
+        let pick = |asked, default| claude_model(&list, asked, default);
+        assert_eq!(pick(None, Some("claude-opus-4-7")).unwrap().as_deref(), Some("claude-opus-4-7"));
+        assert_eq!(pick(Some("opus"), Some("claude-opus-4-7")).unwrap().as_deref(), Some("opus"));
+        assert_eq!(pick(Some("opusplan"), None).unwrap().as_deref(), Some("opusplan"), "a family spelling passes");
+        assert!(pick(Some("gpt-6"), None).unwrap_err().contains("this account lists opus, claude-opus-4-7"));
     }
 }

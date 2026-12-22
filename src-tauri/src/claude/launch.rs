@@ -50,7 +50,7 @@ pub(crate) fn chat_args(s: &ChatStart) -> (Vec<String>, Vec<(&'static str, Strin
         Item::Model.with(format!("--model {}", s.model)),
     ];
     let mut args = vec!["--model".to_string(), s.model.to_string()];
-    // No effort for a model that takes none (claude/models.rs): no flag.
+    // None for a model that takes none, or one left to the CLI (claude/defaults.rs): no flag.
     if !s.effort.is_empty() {
         args.extend(["--effort".to_string(), s.effort.to_string()]);
         applied.push(Item::Effort.with(format!("--effort {}", s.effort)));

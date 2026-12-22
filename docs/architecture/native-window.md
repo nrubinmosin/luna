@@ -1176,7 +1176,7 @@ look for a later resume. Its settings are what the core's agent registry says
 the session was started with, its Luna tools included (`OrphanModes`; a
 start records the tools only once what gives them is there, Claude Code's
 MCP config written or the hub's address known, pty/start.rs `delivered`);
-with no word from it, the stock model and effort and the most guarded modes
+with no word from it, the stock model, no effort and the most guarded modes
 (Ask; on-request, read-only). They matter only if its CLI starts again. A
 session gone, a core replaced or an answer that fails lists nothing, and a
 notice says why. The chat is saved with that start (`Chat::adopt`), so a
@@ -2131,10 +2131,10 @@ it closes, the keyboard goes back to the terminal it belongs in.
   CLI's own files say for the account in that folder, asked of the core
   (`claude_defaults`, `codex_defaults`, `claude_models`, `codex_models`) and
   resolved by `choice.rs`. effort follows the model (Claude Code keeps it per
-  model; a model that takes none runs with none, a level the model lacks moves
-  to its own default), a value changed here is for this chat only and stays
-  through another account or folder, and a line under each says which file it
-  came from, or offers "back to" it once changed. Configured permission modes
+  model: a full id opens on the level the core gives it, an alias on none; with
+  none chosen no level is lit and the CLI picks; one picked by hand stays on
+  every model), a value changed here is for this chat only and stays through
+  another account or folder, and a line under each says which file it came from, or offers "back to" it once changed. Configured permission modes
   are left to the CLI, with Codex's displayed as `codex`. With no configured
   mode, the dialog opens on Claude Auto or Codex Auto-review. If Codex's
   config is unreadable or unsupported, the dialog shows the closed pair as

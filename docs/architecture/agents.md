@@ -286,13 +286,15 @@ For a model named in a Codex spawn, Luna checks the selected account's
 `models_cache.json` or its recent online model list first. If neither is
 available, it checks the visible models in the CLI's bundled catalog when the
 effective configuration uses OpenAI's own catalog. A custom provider, catalog,
-endpoint or unresolved configuration skips the bundled model and effort
-checks. Luna reuses the catalog for that CLI binary or runs `codex debug models --bundled`
+endpoint or unresolved configuration skips the bundled model check. Luna
+reuses the catalog for that CLI binary or runs `codex debug models --bundled`
 with a 10-second deadline outside the registry lock. If the catalog is
 unavailable, Codex receives the requested model and can reject it at launch.
 The bundled check applies only to explicit requests. A Claude spawn uses the
 account's catalog or cached `initialize` answer, with four family aliases
 on a fresh account. It also passes through names containing a known family.
+An effort a spawn names goes to either CLI as given, checked only for being
+one word ([providers.md](providers.md#defaults)).
 
 Every helper runs in the core (`spawn/background.rs`, [background
 helpers](background-helpers.md)); the window takes no part. `spawn` settles the

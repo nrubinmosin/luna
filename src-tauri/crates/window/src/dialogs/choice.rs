@@ -316,9 +316,10 @@ pub struct ClaudeSettings {
 }
 
 /// Where a chat opens when no settings file says otherwise (the core's stock,
-/// claude/defaults.rs), for the moment before it answers or if it cannot.
+/// claude/defaults.rs), for the moment before it answers or if it cannot. An
+/// empty effort is the CLI's to pick: the chat starts with no flag for it.
 pub fn claude_stock() -> ClaudeSettings {
-    ClaudeSettings { model: "Opus".into(), effort: "high".into(), perm: "Auto".into() }
+    ClaudeSettings { model: "Opus".into(), effort: String::new(), perm: "Auto".into() }
 }
 
 /// And the Codex way: no model means Codex's own default.
@@ -335,55 +336,29 @@ pub struct CodexSettings {
 /// `CLOSED_APPROVAL`, `CLOSED_SANDBOX`), since nothing heard is not nothing
 /// said, and never a mode that goes further than the files might.
 pub fn codex_stock() -> CodexSettings {
-    CodexSettings { model: None, effort: "high".into(), approval: "on-request".into(), sandbox: "read-only".into() }
+    CodexSettings { model: None, effort: String::new(), approval: "on-request".into(), sandbox: "read-only".into() }
 }
 
 /// The file each value came from, by field; none for a stock value.
 pub type Origins = HashMap<&'static str, String>;
 
-/// The levels a Claude model takes: its own and ultracode, none for a model
-/// that takes no effort, every level for one the list does not know.
-pub fn efforts_for(listed: Option<&ClaudeModel>) -> Vec<String> {
-    match listed {
+/// The levels to offer on `model`, a chat's label for it: what the account's
+/// list says of one that runs by its full id, with ultracode, none for one
+/// that takes no effort. Every level for one it does not know, and for an
+/// alias: which model that is, the CLI the chat runs on says, not the list.
+/// Only an offer: a level picked is passed as it is, whatever model it is on.
+pub fn efforts_for(model: &str, listed: Option<&ClaudeModel>) -> Vec<String> {
+    match listed.filter(|_| model.starts_with("claude-")) {
         None => EFFORTS.iter().map(|e| (*e).to_owned()).collect(),
         Some(m) if m.efforts.is_empty() => Vec::new(),
         Some(m) => m.efforts.iter().cloned().chain(std::iter::once(ULTRACODE.to_owned())).collect(),
     }
 }
 
-/// The effort a chat on this model must move to from `current`, or None where
-/// `current` will do: none (`""`, no `--effort`) for a model that takes none,
-/// the model's own default (else `high`, else its first level) for one that
-/// does not take `current`.
-pub fn effort_moved_to(listed: Option<&ClaudeModel>, current: &str) -> Option<String> {
-    let takes = efforts_for(listed);
-    if takes.is_empty() {
-        return (!current.is_empty()).then(String::new);
-    }
-    if takes.iter().any(|e| e == current) {
-        return None;
-    }
-    let own: Vec<String> = listed.map(|m| m.efforts.clone()).unwrap_or_else(|| EFFORTS.iter().map(|e| (*e).to_owned()).collect());
-    Some(listed.and_then(|m| m.default_effort.clone()).unwrap_or_else(|| {
-        if own.iter().any(|e| e == "high") { "high".into() } else { own.first().cloned().unwrap_or_else(|| "high".into()) }
-    }))
-}
-
-/// The effort a chat on `listed` is to run at, from `current`: the level the
-/// settings files keep for the model (`own`) unless the effort was picked by
-/// hand, then held to what the model takes.
-pub fn next_effort(listed: Option<&ClaudeModel>, current: &str, own: Option<&str>, touched: bool) -> String {
-    let start = match own {
-        Some(o) if !touched => o,
-        _ => current,
-    };
-    effort_moved_to(listed, start).unwrap_or_else(|| start.to_owned())
-}
-
 /// Model, effort and permission mode as Claude Code itself would resolve them
 /// for the account in the folder. A value Luna has no equivalent for comes
 /// back as the stock one; an unrecognized permission mode opens on Ask.
-pub fn claude_settings(dto: Option<&ClaudeDefaults>, models: &[ClaudeModel]) -> (ClaudeSettings, Origins) {
+pub fn claude_settings(dto: Option<&ClaudeDefaults>) -> (ClaudeSettings, Origins) {
     let mut values = claude_stock();
     let mut from = Origins::new();
     if let Some(d) = dto {
@@ -417,11 +392,6 @@ pub fn claude_settings(dto: Option<&ClaudeDefaults>, models: &[ClaudeModel]) -> 
                 from.insert("perm", CLAUDE_OWN_LABEL.to_owned());
             }
         }
-    }
-    let listed = models.iter().find(|m| model_label_of(&m.slug) == values.model);
-    if let Some(moved) = effort_moved_to(listed, &values.effort) {
-        values.effort = moved;
-        from.remove("effort");
     }
     (values, from)
 }
@@ -552,28 +522,13 @@ mod tests {
     }
 
     #[test]
-    fn a_model_that_does_not_take_the_effort_moves_it() {
-        let opus = model("opus", &["low", "high"], Some("high"));
-        assert_eq!(efforts_for(Some(&opus)), ["low", "high", "ultracode"]);
-        assert_eq!(effort_moved_to(Some(&opus), "high"), None);
-        assert_eq!(effort_moved_to(Some(&opus), "max").as_deref(), Some("high"));
-        // No default of its own: high, else its first level.
-        assert_eq!(effort_moved_to(Some(&model("m", &["low", "medium"], None)), "max").as_deref(), Some("low"));
-        // One that takes none runs with none.
-        let none = model("haiku", &[], None);
-        assert!(efforts_for(Some(&none)).is_empty());
-        assert_eq!(effort_moved_to(Some(&none), "high").as_deref(), Some(""));
-        assert_eq!(effort_moved_to(Some(&none), ""), None);
-        // One the list does not know takes every level.
-        assert_eq!(effort_moved_to(None, "xhigh"), None);
-    }
-
-    #[test]
-    fn the_models_own_level_leads_unless_the_effort_was_picked() {
-        let opus = model("opus", &["low", "medium", "high"], Some("high"));
-        assert_eq!(next_effort(Some(&opus), "high", Some("low"), false), "low");
-        assert_eq!(next_effort(Some(&opus), "medium", Some("low"), true), "medium");
-        assert_eq!(next_effort(Some(&opus), "max", None, true), "high");
+    fn a_full_ids_levels_are_the_lists_and_an_aliass_are_all() {
+        let id = "claude-opus-4-7";
+        assert_eq!(efforts_for(id, Some(&model(id, &["low", "high"], Some("high")))), ["low", "high", "ultracode"]);
+        assert!(efforts_for(id, Some(&model(id, &[], None))).is_empty(), "one that takes none");
+        assert_eq!(efforts_for(id, None), EFFORTS, "one the list does not know");
+        assert_eq!(efforts_for("Opus", Some(&model("opus", &["low", "high"], Some("high")))), EFFORTS);
+        assert_eq!(efforts_for("Haiku", Some(&model("haiku", &[], None))), EFFORTS);
     }
 
     #[test]
@@ -584,32 +539,27 @@ mod tests {
             "permissionMode": { "value": "dontAsk", "source": "project" },
         }))
         .unwrap();
-        let models = [model("sonnet", &["low", "medium", "high"], None)];
-        let (s, from) = claude_settings(Some(&dto), &models);
+        let (s, from) = claude_settings(Some(&dto));
         assert_eq!((s.model.as_str(), s.effort.as_str(), s.perm.as_str()), ("Sonnet", "medium", ""));
         assert_eq!(from["model"], "the account's settings.json");
         assert_eq!(from["effort"], "the account's settings.json, effortLevel");
         assert_eq!(from["perm"], CLAUDE_OWN_LABEL);
         let unreadable = serde_json::from_value(json!({ "permissionMode": { "value": "claude", "source": "cli" } })).unwrap();
-        let (s, from) = claude_settings(Some(&unreadable), &[]);
+        let (s, from) = claude_settings(Some(&unreadable));
         assert!(s.perm.is_empty());
         assert_eq!(from["perm"], CLAUDE_OWN_LABEL);
         // Nothing said: the stock values, naming no file.
-        let (s, from) = claude_settings(None, &[]);
+        let (s, from) = claude_settings(None);
         assert_eq!(s, claude_stock());
         assert!(from.is_empty());
-        // A stock mode that is a known one is taken, with no file.
-        let dto: ClaudeDefaults = serde_json::from_value(json!({ "permissionMode": { "value": "plan", "source": "stock" } })).unwrap();
-        assert_eq!(claude_settings(Some(&dto), &[]).0.perm, "Plan only");
-        // An effort the settled model does not take is moved, its origin dropped.
-        let dto: ClaudeDefaults = serde_json::from_value(json!({
-            "model": { "value": "haiku", "source": "account" },
-            "effort": { "value": "high", "source": "account" },
-        }))
-        .unwrap();
-        let (s, from) = claude_settings(Some(&dto), &[model("haiku", &[], None)]);
+        // An effort the core leaves to the CLI is none.
+        let dto: ClaudeDefaults = serde_json::from_value(json!({ "effort": { "value": "", "source": "cli" } })).unwrap();
+        let (s, from) = claude_settings(Some(&dto));
         assert_eq!(s.effort, "");
         assert!(!from.contains_key("effort"));
+        // A stock mode that is a known one is taken, with no file.
+        let dto: ClaudeDefaults = serde_json::from_value(json!({ "permissionMode": { "value": "plan", "source": "stock" } })).unwrap();
+        assert_eq!(claude_settings(Some(&dto)).0.perm, "Plan only");
     }
 
     #[test]
@@ -629,6 +579,10 @@ mod tests {
         assert_eq!(from["model"], "Codex's own default");
         assert!(!from.contains_key("sandbox"));
         assert_eq!(codex_settings(None).0, codex_stock());
+        let dto: CodexDefaults = serde_json::from_value(json!({ "effort": { "value": "", "source": "codex" } })).unwrap();
+        let (s, from) = codex_settings(Some(&dto));
+        assert_eq!(s.effort, "");
+        assert!(!from.contains_key("effort"));
     }
 
     /// What the core answers for files it can read is Codex's own, kept as

@@ -131,9 +131,12 @@ pub(crate) fn chat_args_with_guard(
         args.push(m.to_string());
         applied.push(Item::Model.with(format!("--model {m}")));
     }
-    args.push("-c".into());
-    args.push(format!("model_reasoning_effort=\"{}\"", s.effort));
-    applied.push(Item::Effort.with(format!("-c model_reasoning_effort=\"{}\"", s.effort)));
+    // None chosen, none in its config or catalog: Codex's to pick, no flag.
+    if !s.effort.is_empty() {
+        args.push("-c".into());
+        args.push(format!("model_reasoning_effort=\"{}\"", s.effort));
+        applied.push(Item::Effort.with(format!("-c model_reasoning_effort=\"{}\"", s.effort)));
+    }
     let (approval, sandbox) = (s.approval, s.sandbox);
     // The pair Codex itself spells as one flag.
     if approval == "never" && sandbox == "danger-full-access" {

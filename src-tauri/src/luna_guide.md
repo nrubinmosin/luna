@@ -78,8 +78,8 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   provider reports: a window missing there was not sent, it is not at 0%.
 - `luna_account_get` gives one: `defaults` (what a helper gets there unless the spawn says
   otherwise, from the account's and the project's settings, in `folder`, default yours; Claude
-  Code's effort is per model, `effortByModel`), `usage`
-  and `models` (Claude Code's aliases, a full id works too; Codex's catalog with each model's
+  Code's effort is per model, `effortByModel`; null or left out, as for an alias: the CLI
+  picks), `usage` and `models` (Claude Code's aliases, a full id works too; Codex's catalog with each model's
   efforts).
 - `account` as a list, of one provider: the first signed in with every usage window under 95%
   or unknown, else the most room. `accountChoice` says which and why.

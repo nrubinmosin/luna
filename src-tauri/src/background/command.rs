@@ -125,7 +125,7 @@ pub(super) fn build_command(
                 args.extend(["--model".into(), m.clone()]);
                 applied.push(Item::Model.with(format!("--model {m}")));
             }
-            // No effort for a model that takes none (claude/models.rs): no flag.
+            // None for a model that takes none, or one left to the CLI (claude/defaults.rs): no flag.
             if !s.effort.is_empty() {
                 args.extend(["--effort".into(), s.effort.clone()]);
                 applied.push(Item::Effort.with(format!("--effort {}", s.effort)));
@@ -647,6 +647,44 @@ mod tests {
         let at = args.iter().position(|a| a == "--resume").unwrap();
         assert_eq!(args[at + 1], "s-1");
         assert!(envs.iter().any(|(k, v)| *k == "CLAUDE_CONFIG_DIR" && v == "C:\\acc"));
+    }
+
+    /// What a spawn names and what it leaves out, on the flags the CLI gets,
+    /// on an account whose catalog and settings are from before 2.1.354: 5.5
+    /// is `opus` there, with a level saved for it.
+    #[test]
+    fn a_claude_helpers_effort_flag_is_the_spawns_or_a_full_ids_default_never_an_aliass() {
+        let root = std::env::temp_dir().join(format!("luna-bg-effort-{}", std::process::id()));
+        let catalog = root.join("cache").join("model-catalog");
+        std::fs::create_dir_all(&catalog).unwrap();
+        std::fs::write(catalog.join("org-user-cc.json"), include_str!("../claude/testdata/model-catalog-2.1.322.json")).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{ "modelSettings": { "claude-opus-5-5": { "effortLevel": "xhigh" } } }"#).unwrap();
+        let account = root.to_string_lossy().into_owned();
+        for (model, asked, want) in [
+            ("opus", None, None),
+            ("sonnet", None, None),
+            // By its id: the level saved for it, or the catalog's default.
+            ("claude-opus-5-5", None, Some("xhigh")),
+            ("claude-sonnet-5-5", None, Some("medium")),
+            ("claude-opus-4-7", None, Some("xhigh")),
+            // One the catalog gives no default, and one it does not list.
+            ("claude-haiku-4-5-20251001", None, None),
+            ("claude-opus-5-6", None, None),
+            // Named by the spawn: as named, whatever the lists say of it.
+            ("opus", Some("high"), Some("high")),
+            ("opus", Some("XHigh"), Some("XHigh")),
+            ("claude-opus-4-7", Some("turbo"), Some("turbo")),
+            ("claude-haiku-4-5-20251001", Some("high"), Some("high")),
+        ] {
+            let mut e = entry(Provider::Claude);
+            let spec = crate::agents::spawn::background_spec_on_for_test(Provider::Claude, &account, model, asked);
+            (e.spec.model, e.spec.effort) = (spec.model, spec.effort);
+            let (args, _, _, _) = command_for(&e, "bg-effort").unwrap();
+            assert_eq!(args[args.iter().position(|a| a == "--model").unwrap() + 1], model);
+            let effort = args.iter().position(|a| a == "--effort").map(|at| args[at + 1].as_str());
+            assert_eq!(effort, want, "{model} {asked:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

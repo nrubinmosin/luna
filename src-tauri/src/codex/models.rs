@@ -275,32 +275,6 @@ impl BundledCache {
     }
 }
 
-/// The reasoning levels Codex is known to take, where no account's own list
-/// says: those of its built-in catalog, if it was read this run. None where it
-/// was not, and an effort is then passed through for Codex to judge.
-pub fn known_efforts() -> Option<Vec<String>> {
-    #[cfg(test)]
-    if let Some(efforts) = TEST_EFFORTS.with(|efforts| efforts.borrow().clone()) {
-        return Some(efforts);
-    }
-    let cached = bundled_cache().results.lock().ok()?;
-    let (_, models) = cached.values().filter(|(_, models)| !models.is_empty()).max_by_key(|(at, _)| *at)?;
-    let mut efforts: Vec<_> = models.iter().flat_map(|m| m.efforts.iter().cloned()).collect();
-    efforts.sort();
-    efforts.dedup();
-    Some(efforts)
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_EFFORTS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub fn set_known_efforts_for_test(efforts: Option<&[&str]>) {
-    TEST_EFFORTS.with(|slot| *slot.borrow_mut() = efforts.map(|e| e.iter().map(|s| s.to_string()).collect()));
-}
-
 /// Async and off to a blocking thread: the CLI fallbacks take seconds.
 ///
 /// A miss in the catalog runs the CLI with `CODEX_HOME` set to the account,

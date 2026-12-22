@@ -193,17 +193,19 @@ account, since whether to trust it is yours to say.
   from the account's own Claude Code cache, or asks Claude Code for it in the
   background; until either has answered, and for an account that never
   signed in, it lists Fable, Opus, Sonnet and Haiku.
-- Effort: the levels the chosen model takes (`low/medium/high/xhigh/max`
-  today), plus `ultracode`, each with the hint Claude Code gives it, if any,
-  as a tooltip. A model that takes no effort, such as Haiku 4.5,
-  shows none. Claude Code keeps effort per model (what `/effort` sets in a
-  chat is saved for that model), so each model opens on its own level, as
-  Claude Code would pick it: the one the settings files keep for it, else
-  the model's own default, and the line under it names the file and key.
-  The account's top-level `effortLevel` counts only for older models, as in
-  Claude Code; a project's or a managed one counts for every model. Picking a
-  model moves to its level unless you picked one by hand; one that does not
-  take the level shown moves it to that model's own default.
+- Effort: `low/medium/high/xhigh/max` and `ultracode`, each with the hint
+  Claude Code gives it, if any, as a tooltip. A family's current model (`opus`)
+  opens with no level lit: Luna passes none, and Claude Code picks by its own
+  settings (what `/effort` saved for the model) or the model's default. A
+  version under **More…**, which runs by its full id, offers the levels Claude
+  Code lists for it, none for one that takes no effort, such as Haiku 4.5. It
+  opens on the level the settings files keep for it, else on its default, and
+  the line under it names the file and key. The account's top-level
+  `effortLevel` counts only for older models, as in Claude Code; a project's or
+  a managed one counts for every model.
+  A level you pick is passed as it is and stays when you pick another model.
+  Whether the model takes it is up to Claude Code: 2.1.354 ignores a level it
+  does not know and runs at the default.
 - Permission mode: **Ask** (`default`, confirm
   every action), **Edits** (`acceptEdits`), **Plan only** (`plan`), **Auto**
   (`auto`) and **Bypass** (`bypassPermissions`). In Auto Claude Code decides
@@ -233,7 +235,8 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Reasoning effort as that model takes it (`low … ultra`, each level's
   description as a tooltip), opening on the model's default and following the
   model when another is picked, unless a settings file names a level or one was
-  picked by hand.
+  picked by hand. With neither a level nor a default known, none is lit and
+  Codex picks.
 - Approval policy (`Codex's own/on-request/never/auto-review`) and sandbox
   mode (`Codex's own/read-only/read-only-net/workspace-write/danger-full-access`).
   Both open on **Codex's own** when a config layer sets `approval_policy`,
