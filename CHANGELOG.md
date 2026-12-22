@@ -8,6 +8,249 @@ from the git tags; `git log v<a>..v<b>` has the detail.
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-23
+
+The Library says where each skill and instructions file runs, on This PC, in
+environments or both, and accepts waiting edits in one step. Accounts lists
+and edits an account's hooks. New chat shows each CLI's settings as its own
+files have them, and Luna passes only what you pick: where no file sets a
+mode or an effort, the CLI's own default now applies. A helper gets no more
+rights than the session above it without your yes. After the update, press
+**Update** or **Refresh** on each environment in Settings: its part of these
+changes reaches it only then.
+
+### Added
+
+- **Hooks** on an account's card in Accounts lists the account's own Claude Code
+  or Codex hooks and lets you add, edit and remove them. A change rewrites only
+  that hook and keeps the rest of the file, comments included. A command whose
+  script no longer exists is marked. Codex hooks say when Codex needs you to
+  review them, when it does not load their file, and before a change what it does
+  to each hook that takes another place.
+- Ctrl+G in a chat on This PC opens the prompt in the editor from Settings,
+  or in Notepad on Windows if none is set. Codex could not do this before.
+  An editor that does not wait by itself needs its flag for it, as in
+  `code --wait`.
+- Sessions in Docker environments receive an explanation of how work there
+  differs from This PC and which Host-read folders the environment can use.
+  A current guest gets the environment text and facts before restoring
+  helpers or opening its first chat. A resumed Codex thread can keep its
+  previous instructions until compaction.
+- When a helper needs more rights than the sessions above it can give (see
+  Security below), Luna asks you by itself. A dialog shows all that your yes
+  covers and how long it holds, who asks and for which helper, with **Deny**,
+  a button to allow and the time left. It comes up over a popover; over a
+  dialog you are working in, a line says that it waits. A desktop notification
+  comes with it, for This PC also while Luna's window is closed. After two
+  minutes without an answer the request is denied, and the session that asked
+  is told why.
+- Each skill and instructions file in Library has **Runs on**: This PC,
+  Environments, or both, which is where everything you have starts. The place
+  comes before accounts, folders and roles, so you can give all accounts one
+  instructions file on This PC and another in Docker environments. Choose a
+  file for one place beside one for both, and the one for both is still used in
+  the other place. The lists show **This PC only** and **Environments only**,
+  and Placement says where a file doesn't run in place of its reach. After
+  going back to an older Luna, set the places again.
+- **Session preview** in Library has **Place**: see what a session gets on
+  This PC or in any of your environments. It also lists what is left out
+  because it runs elsewhere, and the environment system text.
+- Library Review has **Accept all…**: one confirmation accepts every edit
+  that needs no look of its own, lists each item's files as Add, Update or
+  Delete, and says which items stay in Review and why. Luna saves the
+  previous versions in a folder of the batch's own under `library-conflicts`
+  first, accepts nothing if Review or the reach changed since the list was
+  shown, and on a failure stops and names the edits it accepted.
+- A write to the library that was cut short no longer costs an item its
+  copies in the accounts: Luna finishes it or puts the previous version back
+  before it lays anything out. If it can do neither, layout pauses, and
+  Library names the item, the reason and the way out, with **Try again**.
+- The main window's status bar shows **Review N** while Library edits wait
+  on This PC, and Luna sends one desktop notification when they have waited
+  30 seconds with Luna in the background.
+
+### Changed
+
+- The warning that a sync can replace a child account's settings now also shows
+  while the child is still the same as its parent, in Edit settings too.
+- Luna passes an effort only when you chose one, or when a settings file or the
+  catalog names one for the model. For a Claude model named by an alias such as
+  `opus` it passes none unless you chose one. Otherwise Claude Code and Codex
+  pick their own. Before, chats and helpers got `high`.
+- An effort you or a helper's spawn chose is passed as given, and the CLI says
+  whether it takes it. Before, Luna refused or changed one its list did not have.
+- New chat shows model, effort and modes as the CLI's own settings files have
+  them, under the CLI's names (`permissions.defaultMode`, `approval_policy`,
+  `approvals_reviewer`, `sandbox_mode`), with the file or **not set**. Luna
+  passes only what you pick. A new chat where no file sets a mode now runs in
+  the CLI's own default instead of one Luna passes.
+- A model you pick is passed by its full id, so the chat stays on that version.
+  To follow a family, set its alias in Claude Code's settings.
+- Codex's approvals reviewer and its sandbox are picked separately.
+  `auto-review` and `read-only-net`, which were Luna's words, are gone. Chats
+  saved with them run as before. An agent that passes them is told what to
+  pass instead: `approvalsReviewer` and `networkEnabled` are new in
+  `luna_session_spawn`.
+- A Codex helper that names a model and no effort keeps the effort its config
+  sets, instead of the model's own default.
+- **Retry with danger-full-access** says which approval goes with it.
+- Luna no longer checks a helper's model against a list before it starts: its
+  CLI answers for it.
+- `luna_account_get` lists models by full id, and gives null for a setting no
+  file sets.
+- Settings stays usable during Docker environment work. Reopen the window to
+  see a create or update that the core still owns.
+- First-time environment downloads show their phase, allow cancellation, and
+  have up to an hour to finish.
+- Codex helpers started without a mode, where no setting names one, run in
+  `on-request` with `workspace-write`, and their approvals go to the session
+  above them. They used to run in Auto-review.
+- Buttons that cannot be pressed are gray in both themes, whatever they are
+  for, with a label that can be read. The main ones used to stay blue.
+- A chat has 32 places for its helpers at work by default, up from 16.
+  A value you set in Settings stays as it is.
+- Fresh Windows installs default to `%LOCALAPPDATA%\Luna`. Updates and
+  reinstalls can recover the previous folder from the uninstall entry or
+  the old default when the main record is missing or points to a deleted
+  folder.
+- Windows Setup checks for an occupied folder on the directory page so
+  you can choose a different folder before installing. Silent Setup
+  reports folder refusals to the caller's console when available.
+- Library Placement shows which repositories it finds inside a folder, indents
+  nested folders, and lets you move repository skill settings up to a shared
+  project folder in one step.
+- Library Placement lists each Docker environment's folders and lets you edit
+  their skill settings using that environment's accounts and folder browser.
+- Widening keeps a working Codex copy until its replacement is ready and
+  keeps the original listing if preparation fails. Folder skills follow
+  linked Git worktrees. Guest placement stays within `~/projects`, and
+  skill renames carry folder rules to attached environments.
+- A listed folder that does not answer when a session starts still keeps its
+  excluded skills out, and gives none until it answers. Submodules and other
+  repositories inside a linked worktree follow the project's folder too.
+- Docker environments no longer receive a Library item that runs only on
+  This PC, and an environment's edit in Review cannot delete, rename or
+  replace one. **Accept all** leaves edits of one for you to review.
+- Accepting an environment's deletion in Library Review also clears the
+  item's placement, as deleting it on This PC does.
+- Sessions no longer see a copy of a deleted or renamed skill while removing
+  it waits for your confirmation.
+- Library Review opens inside the Library window, in place of the tabs,
+  with the pending items listed beside the one being read.
+- Settings shows whether G-SYNC is off for Luna and offers **Turn off** where
+  Luna can change the NVIDIA profile.
+- Uninstall leaves shared NVIDIA profiles untouched. The NVIDIA Control
+  Panel can change the setting again.
+- On Windows, **Open in editor** uses Notepad for local files when the editor
+  setting is blank or cannot be read privately.
+- The chat list no longer shows a yellow usage strip under each target; the
+  status bar keeps the usage meters.
+
+### Removed
+
+- The frosted title bar option and Windows backdrop effect.
+
+### Fixed
+
+- After a Claude Code update, Luna asks again which models an account has, and
+  a chat or a helper on a name such as `opus` no longer runs at the effort saved
+  for the model the name stood for before the update.
+- One model in a form Luna does not know no longer hides the CLI's whole
+  model list.
+- Claude Code ignores `auto` and `bypassPermissions` in a project's own
+  settings. New chat, `luna_account_get` and helpers now do too.
+- The model and effort of managed settings are shown, for Claude Code its
+  drop-ins included.
+- Holding Ctrl (Cmd on macOS) in a terminal underlines path-like text and
+  local file hyperlinks. Ordinary words no longer appear as file links.
+- Ctrl+Z and Ctrl+Shift+Z use the verified typing undo shortcut in Linux
+  and macOS chats, preventing accidental suspension.
+- Ctrl+G pressed while a chat asks a question no longer keeps another agent
+  from answering that question until it is closed.
+- Luna presses no Ctrl+S on a Claude Code draft that may be on its way into
+  the editor.
+- New chat shows the mode Claude Code goes by where a settings file names one
+  that does not exist: the one of the file below it.
+- Copying text in a focused Docker chat puts the selection on the desktop
+  clipboard when the CLI sends it immediately after your copy gesture.
+  Guest output can substitute text during that window. The pane shows the
+  counts and a clipped first line of what reached the clipboard.
+- In a Docker environment, `docker pull`, `docker run` and Compose accept an
+  image pinned by digest, such as `name:tag@sha256:...`, instead of refusing
+  it as an invalid image name. The pull writes no tag, so the environment
+  gains no claim on the tag in the name.
+- Docker chats show no file links while holding Ctrl, since the file viewer
+  can read only files on This PC.
+- Environment chats, quick chats, helpers, and terminals expose the
+  environment ID through `LUNA_DOCKER_ENVIRONMENT_ID`.
+- Docker bind refusals identify the requested source and explain how to put
+  temporary bind sources under projects.
+- Docker chats paste short, readable paths for files and images copied into
+  their environment.
+- Short attachment paths use the original upload directory and file identities
+  for publication, and cleanup survives guest device renumbering.
+- Environment attachment copies expire after five days in both storage layouts.
+- Interrupted attachment removal resumes on sweep, and damaged records no
+  longer block pastes.
+- Docker environments explain known unavailable Codex sandboxes up front.
+  New chat disables unavailable options, and Quick Chat opens that dialog
+  when its saved choice needs a sandbox. Settings Luna cannot resolve are
+  left to Codex. Recognized namespace
+  failures on create or resume leave the CLI version's rollback count
+  alone and offer the window's explicit full-access retry.
+- Starting a Docker environment no longer shows a red "Unable to verify guest
+  control" for the first seconds, while its core is still coming up. If it
+  does not answer within a minute, the error appears.
+- Environments show progress during checks and a short startup grace.
+  Persistent Docker startup failures show the probe error or recovery guidance.
+- Successful host-read folder changes and network revocations no longer
+  show an error in Settings.
+- Host-read grants explain what containers can mount and why protected
+  Windows folders are refused.
+- Claude Code model catalogs keep their effort defaults and hints when they
+  contain deprecated models. Disabled models stay out of the model picker.
+- New chat highlights the folder it will use. When Luna needs you to pick
+  a folder, New chat and Quick chat both wait for your choice.
+- Pane menus show their last actions at the default window size. The
+  environment's New folder form and Library review diff open in view on
+  small windows.
+- Luna keeps ordinary quit and restart messages out of its fault diagnostics
+  and records confirmed Windows shutdown for its detached core.
+- Docker environment polling avoids a redundant container lookup. Guest
+  accounts reload when the link connects, and the log describes engine
+  outages once when a guest is expected to run. An open attachment checks
+  for guest faults after Docker returns.
+- Slow settings saves distinguish lock acquisition from the write, and
+  typing diagnostics identify time spent waiting for CLI output.
+- Persistent guest attachment failures and interrupted helpers that stay
+  stopped warn. A retryable attachment failure can take about 46 seconds
+  to warn. The window allows up to 250 ms for the shutdown notice before
+  reattaching. Control admission contention stays quiet for 60 seconds
+  after a successful operation. Restart progress, including the automatic
+  restart countdown, reports at INFO.
+- A running Claude Code chat in an environment, or on This PC under Linux or
+  macOS, with its theme set to auto, now changes its colors when Luna turns
+  from light to dark or back, also when that happened while the chat was not
+  on screen. Claude Code chats on This PC under Windows do not follow yet:
+  Windows does not pass their question about the colors on to Luna.
+
+### Security
+
+- An environment can no longer remove an image that This PC or another
+  environment pinned by digest. Removing the environment's own tag of such
+  an image used to delete the pin too. Remove these images from This PC.
+- A session that does not run unrestricted can no longer give a helper more
+  than it has. Starting a helper in `bypassPermissions`, or in the Codex
+  sandbox `danger-full-access`, and allowing a helper's permission prompt now
+  need a session that runs that way itself, or your yes. This holds at every
+  level, and also when the mode comes from the account's or project's
+  settings, or when Luna cannot read them. Denying a prompt needs nobody.
+- An unrestricted helper is checked again at each turn. If the session above
+  it no longer runs unrestricted, it goes on in its CLI's Auto. After a
+  restart of Luna's core it does so only until its chat has come back
+  unrestricted, and then has its own mode again. If its CLI says it runs
+  unrestricted without that leave, its turn is ended with the reason.
+
 ## [0.30.3] - 2026-12-20
 
 Containers in an environment can use tmpfs and named volumes nobody created
@@ -2800,7 +3043,8 @@ fixes below.
 - First release: Claude Code sessions in panes, accounts with isolated configs,
   usage limits, worktrees, the updater.
 
-[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.30.3...HEAD
+[Unreleased]: https://github.com/nrubinmosin/luna/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/nrubinmosin/luna/compare/v0.30.3...v0.31.0
 [0.30.3]: https://github.com/nrubinmosin/luna/compare/v0.30.2...v0.30.3
 [0.30.2]: https://github.com/nrubinmosin/luna/compare/v0.30.1...v0.30.2
 [0.30.1]: https://github.com/nrubinmosin/luna/compare/v0.30.0...v0.30.1
