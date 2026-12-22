@@ -2809,6 +2809,30 @@ pub(super) mod tests {
         assert_eq!(manager().has_draft_at(id, 99_100), Some(false), "and stays over");
     }
 
+    /// Pressed on a question the CLI asks, the key opens nothing, and the
+    /// prompt that would say so is covered for as long as the question
+    /// stands: an answer to it must not wait for that.
+    #[test]
+    fn a_key_for_the_editor_pressed_in_a_dialog_does_not_hold_its_answer() {
+        for (provider, id) in [(Provider::Codex, "dr-codex-dialog"), (Provider::Claude, "dr-claude-dialog")] {
+            let terminal = notice_terminal(id, provider, false);
+            terminal.show_output(&prompt_on_screen(provider, "", true));
+            let dialog = "\x1b[2J\x1b[3;1HWhich one?\x1b[4;1H❯ 1. This\x1b[5;1H  2. That\x1b[?25l";
+            terminal.show_output(dialog);
+            write_session(id.into(), "\x07".into(), None).unwrap();
+            terminal.typed_at(1_000);
+            assert_eq!(manager().has_draft_at(id, 10_500), Some(true), "{id}: it may yet open");
+            for now in [11_000, 11_100, 600_000] {
+                assert_ne!(manager().has_draft_at(id, now), Some(true), "{id}");
+            }
+            assert!(!manager().has_draft(id) && !manager().may_be_in_editor(id), "{id}");
+            // Opened late all the same: the CLI's own word still counts.
+            terminal.show_output("\x1b[?2004l");
+            assert_eq!(manager().has_draft_at(id, 700_000), Some(true), "{id}");
+            assert!(manager().may_be_in_editor(id), "{id}");
+        }
+    }
+
     /// The line in a reply, or in what is typed, is not the CLI's own.
     #[test]
     fn a_reply_that_quotes_the_editors_line_holds_nothing() {

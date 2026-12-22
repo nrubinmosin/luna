@@ -114,17 +114,16 @@ fn word(raw: &str) -> String {
 }
 
 /// What a file's `permissions.defaultMode` says, in its own word. Err: it is
-/// no text, or text that is shown cleaned, and what Claude Code makes of it is
-/// not Luna's to say; with what to show for it.
-fn read_mode(source: &str, cfg: &Value) -> Result<Option<Setting>, Setting> {
+/// no text, or text that is no plain word.
+fn read_mode(source: &str, cfg: &Value) -> Result<Option<Setting>, ()> {
     let Some(raw) = cfg.pointer("/permissions/defaultMode") else { return Ok(None) };
-    let Some(raw) = raw.as_str() else { return Err(Setting::new("a value that is no text", source)) };
-    let mode = Setting::new(word(raw), source);
-    if mode.value == raw {
-        Ok(Some(mode))
-    } else {
-        Err(mode)
-    }
+    let mode = raw.as_str().filter(|raw| word(raw) == *raw).ok_or(())?;
+    Ok(Some(Setting::new(mode, source)))
+}
+
+/// Whether it is a mode Luna knows Claude Code to take.
+fn is_mode(word: &str) -> bool {
+    word == MANUAL_MODE || PERMISSION_MODES.contains(&word)
 }
 
 /// Claude Code also takes a `defaultMode` outside `permissions`, in the
@@ -374,8 +373,13 @@ fn managed_dropins(dir: &Path) -> Result<Vec<PathBuf>, ()> {
 /// What the files come to for a permission mode.
 #[derive(Debug, Default, PartialEq)]
 struct Modes {
-    /// The word Claude Code goes by (`in_force`), and its file.
+    /// The mode Claude Code goes by (`in_force`), and its file. A word that is
+    /// no mode is not here: Claude Code drops it, and the file below goes
+    /// (2.1.354, docs/cli-compatibility.md).
     said: Option<(Setting, PathBuf)>,
+    /// The word in its place that is no mode Luna knows. A Claude Code that
+    /// knows it goes by it.
+    unknown: Option<(Setting, PathBuf)>,
     /// The first file that will not read.
     unread: Option<PathBuf>,
     /// The first whose mode is no word (`read_mode`).
@@ -385,7 +389,7 @@ struct Modes {
 impl Modes {
     /// What the mode is, is Claude Code's to say.
     fn unsure(&self) -> bool {
-        self.unread.is_some() || self.odd.is_some()
+        self.unread.is_some() || self.odd.is_some() || self.unknown.is_some()
     }
 
     /// The same for whether a session left to it runs unrestricted. A file
@@ -398,11 +402,10 @@ impl Modes {
         if let Some(file) = self.odd {
             return Configured::Unknown("a permissions.defaultMode that is no mode's name".into(), file);
         }
-        match self.said {
-            None => Configured::Unset,
-            Some((s, file)) if s.value == MANUAL_MODE || PERMISSION_MODES.contains(&s.value.as_str()) => Configured::Mode(s.value, file),
-            Some((s, file)) => Configured::Unknown(format!("permissionMode {}, which Luna does not know", s.value), file),
+        if let Some((s, file)) = self.unknown {
+            return Configured::Unknown(format!("permissionMode {}, which Luna does not know", s.value), file);
         }
+        self.said.map_or(Configured::Unset, |(s, file)| Configured::Mode(s.value, file))
     }
 }
 
@@ -446,9 +449,8 @@ fn read_layers(account_path: &str, folder: &str, managed: &Path, mut read: impl 
                 match read_mode(source, &cfg) {
                     Ok(Some(mode)) => said.push((mode, path)),
                     Ok(None) => {}
-                    Err(shown) => {
-                        modes.odd.get_or_insert_with(|| path.clone());
-                        said.push((shown, path));
+                    Err(()) => {
+                        modes.odd.get_or_insert(path);
                     }
                 }
             }
@@ -456,7 +458,9 @@ fn read_layers(account_path: &str, folder: &str, managed: &Path, mut read: impl 
             Err(()) => cannot_read(&mut modes, &path),
         }
     }
-    modes.said = in_force(said).or(outer);
+    let known = said.iter().filter(|(s, _)| is_mode(&s.value)).cloned().collect();
+    modes.said = in_force(known).or(outer);
+    modes.unknown = in_force(said).filter(|(s, _)| !is_mode(&s.value));
     modes
 }
 
@@ -713,7 +717,7 @@ pub(crate) mod tests {
         let d = claude_defaults(path.clone(), String::new());
         assert_eq!(d.model, Some(Setting::new("claude-Sonnet-5-5[1m]", "account")));
         assert_eq!(d.effort, own_effort());
-        assert_eq!(d.permission_mode, Some(Setting::new("Turbo", "account")));
+        assert_eq!(d.permission_mode, None, "Claude Code drops it");
         assert!(helper_mode(&path, "").own, "what it means is Claude Code's to say");
         for mode in PERMISSION_MODES.into_iter().chain([MANUAL_MODE]) {
             write(&file, &serde_json::json!({ "permissions": { "defaultMode": mode } }).to_string());
@@ -726,9 +730,9 @@ pub(crate) mod tests {
             &file,
             &serde_json::json!({ "model": "-x y", "permissions": { "defaultMode": format!("a\u{1b} b{}", "c".repeat(99)) } }).to_string(),
         );
-        let mode = claude_defaults(path.clone(), String::new()).permission_mode.unwrap().value;
-        assert!(mode.starts_with("abc") && mode.len() == WORD_MAX, "{mode}");
-        assert_eq!(flags(&path, "")["model"], Value::Null, "no model's name");
+        assert_eq!(claude_defaults(path.clone(), String::new()).permission_mode, None);
+        let f = flags(&path, "");
+        assert_eq!((&f["model"], &f["permissionMode"]), (&Value::Null, &Value::Null), "no model's name, no mode's");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -773,16 +777,16 @@ pub(crate) mod tests {
         let plan = || Some((Setting::new("plan", "managed"), dropins.join("20-late.json")));
         assert_eq!(modes(), Modes { said: plan(), ..Default::default() });
         write(&account_file, "{broken");
-        assert_eq!(modes(), Modes { said: plan(), unread: Some(account_file.clone()), odd: None });
+        assert_eq!(modes(), Modes { said: plan(), unread: Some(account_file.clone()), ..Default::default() });
         for odd in ["false", r#"" bypassPermissions""#, r#""auto\u0000""#, r#""""#] {
             write(&account_file, &format!(r#"{{ "permissions": {{ "defaultMode": {odd} }} }}"#));
             let said = if odd == r#""""# { None } else { Some(account_file.clone()) };
-            assert_eq!(modes(), Modes { said: plan(), unread: None, odd: said }, "{odd}");
+            assert_eq!(modes(), Modes { said: plan(), odd: said, ..Default::default() }, "{odd}");
         }
         std::fs::remove_file(account_file).unwrap();
         let invalid = dropins.join("30-invalid.json");
         write(&invalid, "{broken");
-        assert_eq!(modes(), Modes { said: plan(), unread: Some(invalid), odd: None });
+        assert_eq!(modes(), Modes { said: plan(), unread: Some(invalid), ..Default::default() });
         let left = of_helper(&modes());
         assert_eq!((left.value.as_str(), left.own), (OWN_MODE, true));
         // Unread alone, with no mode said, is Claude Code's too: not Auto.
@@ -887,6 +891,38 @@ pub(crate) mod tests {
             }
             write(&files[3], "{}");
             assert!(!configured_mode_under(&a, &f, &managed).is_unrestricted(), "{said:?}");
+        }
+    }
+
+    /// Claude Code drops a word that is no mode, and the file below goes:
+    /// that is what is shown. Whether a session is unrestricted stays open,
+    /// as a version that knows the word would go by it.
+    #[test]
+    fn a_word_that_is_no_mode_is_dropped_and_the_file_below_shown() {
+        const BYPASS: &str = r#""bypassPermissions""#;
+        let root = tempfile::tempdir().unwrap();
+        let (account, folder, managed) = (root.path().join("account"), root.path().join("project"), root.path().join("policy"));
+        let files = [account.join("settings.json"), folder.join(".claude/settings.json"), folder.join(".claude/settings.local.json")];
+        let (a, f) = (account.to_string_lossy().into_owned(), folder.to_string_lossy().into_owned());
+        for no_mode in [r#""yolo""#, r#""Plan""#, r#"" acceptEdits""#, "\"\"", "7"] {
+            for (said, want) in [
+                ([BYPASS, no_mode, ""], Some(("bypassPermissions", "account"))),
+                ([r#""plan""#, no_mode, ""], Some(("plan", "account"))),
+                ([r#""acceptEdits""#, r#""plan""#, no_mode], Some(("plan", "project"))),
+                (["", r#""auto""#, no_mode], None),
+                ([no_mode, "", ""], None),
+            ] {
+                for (file, mode) in files.iter().zip(said) {
+                    let body = if mode.is_empty() { "{}".into() } else { format!(r#"{{ "permissions": {{ "defaultMode": {mode} }} }}"#) };
+                    write(file, &body);
+                }
+                let shown = resolve_under(&a, &f, &managed).0.permission_mode;
+                assert_eq!(shown, want.map(|(mode, source)| Setting::new(mode, source)), "{said:?}");
+                let configured = configured_mode_under(&a, &f, &managed);
+                assert!(matches!(configured, Configured::Unknown(..)), "{said:?}: {configured:?}");
+                assert!(!configured.is_unrestricted() && configured.may_be_unrestricted(), "{said:?}");
+                assert!(of_helper(&read_layers(&a, &f, &managed, |_, _| {})).own, "{said:?}: left to Claude Code");
+            }
         }
     }
 

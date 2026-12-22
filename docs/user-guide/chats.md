@@ -227,7 +227,8 @@ chat goes by that file all the same.
   Claude Code picks: 2.1.354 starts a chat in auto mode. `auto` and
   `bypassPermissions` count only in the account's settings and in managed
   ones. Claude Code ignores them in a project's own files, trusted or not,
-  and goes by the account's mode; the dialog shows that one.
+  and goes by the account's mode; the dialog shows that one. A value that is
+  no mode is dropped too, and the mode of the file below it counts.
 
 Isolation runs `claude --worktree` (Claude Code 2.1.325's `-w, --worktree
 [name]`), which makes `<folder>/.claude/worktrees/<name>` on a

@@ -74,4 +74,5 @@ This supersedes ADR-0034 for chats, and with ADR-0046 all of it.
 - The bit of ADR-0046 is read from the files for a chat with no mode picked,
   as it was.
 - A new value of a CLI's key is shown at once. To offer it, Luna needs a
-  release.
+  release. A new mode of Claude Code needs one to be shown as well: Claude
+  Code drops a word that is no mode, so New chat shows the file below it.

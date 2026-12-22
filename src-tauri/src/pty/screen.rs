@@ -4,7 +4,7 @@
 //! takes typing as. With what a chat is described by (`SessionMeta`).
 
 use super::start::without_note;
-use super::{manager, now_ms, PtyManager};
+use super::{manager, now_ms, PtyManager, Session};
 use crate::provider::Provider;
 use luna_window::dto::{BacklogPart, MAX_REATTACHES};
 use serde::Serialize;
@@ -1014,7 +1014,46 @@ pub fn session_modes(id: String) -> String {
     replay
 }
 
+impl Session {
+    /// Whether the person's editor has the prompt, or may be about to, by
+    /// what the screen shows now: its `editor_open` and `Modes::aways`.
+    /// Brings `editing` up to date: what is left of it is an editor that had
+    /// the prompt, until the prompt is seen again.
+    fn in_editor(&self, editor: bool, aways: u32, now: u64) -> bool {
+        // It has had the prompt since the last look, or has it now, whatever
+        // key it was: nobody need have looked while it did.
+        if self.aways.swap(aways, Ordering::Relaxed) != aways || editor {
+            self.editing.store(EDITING_SEEN, Ordering::Relaxed);
+            return editor;
+        }
+        let key = self.editing.load(Ordering::Relaxed);
+        if key <= EDITING_SEEN {
+            return false;
+        }
+        let settling = now.saturating_sub(key) < EDITOR_SETTLE_MS;
+        if !settling {
+            // The CLI has kept the terminal all along: the key opened
+            // nothing, whatever covers the prompt now.
+            self.editing.store(0, Ordering::Relaxed);
+        }
+        settling
+    }
+}
+
 impl PtyManager {
+    /// Whether the prompt is in the person's editor, or a key of theirs may
+    /// be opening it (`Session::in_editor`): no key of Luna's may go then,
+    /// not even around a draft the composer still shows.
+    pub(crate) fn may_be_in_editor(&self, id: &str) -> bool {
+        let Some((editor, aways)) =
+            self.with_screen(id, |screen, rows, cols, provider, modes| (editor_open(screen, rows, cols, provider, modes), modes.aways))
+        else {
+            return false;
+        };
+        let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(id).is_some_and(|s| s.in_editor(editor, aways, now_ms()))
+    }
+
     /// Whether to show a draft tag. An unreadable Codex screen with no
     /// counted keys gives no evidence for a tag or permission to type.
     pub fn has_draft(&self, id: &str) -> bool {
@@ -1063,18 +1102,10 @@ impl PtyManager {
         {
             return Some(true);
         }
-        // The editor has had the prompt since the last look, or has it now,
-        // whatever key it was: nobody need have looked while it did.
-        let editing = if s.aways.swap(aways, Ordering::Relaxed) != aways || editor {
-            s.editing.store(EDITING_SEEN, Ordering::Relaxed);
-            EDITING_SEEN
-        } else {
-            editing
-        };
-        if editor || (editing > EDITING_SEEN && now.saturating_sub(editing) < EDITOR_SETTLE_MS) {
+        if s.in_editor(editor, aways, now) {
             return Some(true);
         }
-        let (typed, editing) = (n & !DRAFT_FLAGS > 0, editing > 0);
+        let (typed, editing) = (n & !DRAFT_FLAGS > 0, s.editing.load(Ordering::Relaxed) > 0);
         if !typed && !editing && !s.stashing.load(Ordering::Relaxed) && s.provider == Provider::Claude {
             return Some(false);
         }

@@ -472,7 +472,8 @@ held, and held modes are not compared
 - **What a helper would run in** (`unrestricted_child`): the named mode, else
   the config's. `claude/defaults.rs` `configured_mode` and `codex/defaults.rs`
   `reach` read the layers for this one question. A file that will not read and
-  a value Luna does not know count as unrestricted. A project's own
+  a value Luna does not know count as unrestricted, also where New chat shows
+  the mode of the file below it. A project's own
   `bypassPermissions` or `auto` does not: Claude Code ignores both there and
   goes by the account's mode (`claude/defaults.rs` `in_force`). For Codex a named approval
   or sandbox beats every layer but the managed ones, and a layer Codex may

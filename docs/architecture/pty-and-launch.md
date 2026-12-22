@@ -76,10 +76,14 @@ holding a draft (`pty/control.rs` `has_draft_at`). Three things say it is:
   composer. The same words in a reply hold nothing.
 - The key itself, until the screen has answered it (`Session::editing`,
   `opens_editor`): Ctrl+G, and for Claude Code Ctrl+E right after Ctrl+X. A
-  key in a paste or a terminal's report is none. A key that opened nothing
-  holds for `EDITOR_SETTLE_MS` (10 s) at most.
+  key in a paste or a terminal's report is none. If the CLI has not let go of
+  the terminal `EDITOR_SETTLE_MS` (10 s) later, the key opened nothing and its
+  hold is over, also where a dialog covers the prompt.
 
-The hold ends once the composer is back, which is read as a message is about
+Meanwhile Luna presses no Ctrl+S either, to type around a draft that a slow
+Claude Code still shows (`agents/delivery.rs` `stash_and_type`).
+
+Once the editor has had the prompt, the hold ends when the composer is back, which is read as a message is about
 to be typed in, so it needs nobody to focus the pane. The text that comes back
 is a draft like any other.
 

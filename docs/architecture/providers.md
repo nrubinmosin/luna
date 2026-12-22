@@ -395,8 +395,9 @@ The files, in order:
   read. The highest file that names a mode wins, except that Claude Code
   ignores `auto` and `bypassPermissions` in the project's two files and goes
   by the account's mode instead (`in_force`, one rule for the dialog,
-  `luna_account_get`, helpers and ADR-0046). An unreadable file, or a mode
-  that is no plain word, leaves a helper's choice to
+  `luna_account_get`, helpers and ADR-0046). A value that is no mode Luna
+  knows is dropped, as Claude Code does, and the file below is shown. That
+  value, or an unreadable file, leaves a helper's choice to
   Claude Code; with no mode in force, a helper gets `--permission-mode auto`.
 - **Codex**: its system layer (`codex/config.rs` `system_layer`), the
   account's `config.toml`, then the project's `.codex/config.toml` layers
