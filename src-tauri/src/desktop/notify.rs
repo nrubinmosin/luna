@@ -130,16 +130,19 @@ pub fn show(notice: Notice) -> Result<(), String> {
         use tauri_winrt_notification::{Duration, Sound, Toast};
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let id = exe.parent().and_then(app_id).unwrap_or(Toast::POWERSHELL_APP_ID);
+        let review = notice.click.review;
         let activate = notice.click.activation(clicked);
         // As notify-rust builds it: the title, no subtitle, the body; the
         // system's sound or none. Windows calls `on_activated` on a thread of
         // its own, and only if the toast is acted on; nothing waits for it.
-        Toast::new(id)
+        let toast = Toast::new(id)
             .title(&notice.title)
             .text1("")
             .text2(&notice.body)
             .sound(notice.sound.then_some(Sound::Default))
-            .duration(Duration::Short)
+            .duration(Duration::Short);
+        let toast = if review { toast.add_button("Open Review", luna_window::desktop::OPEN_REVIEW) } else { toast };
+        toast
             .on_activated(move |action| {
                 activate(action.as_deref());
                 Ok(())
@@ -151,6 +154,10 @@ pub fn show(notice: Notice) -> Result<(), String> {
     {
         let mut n = notify_rust::Notification::new();
         n.summary(&notice.title).body(&notice.body);
+        #[cfg(target_os = "macos")]
+        if notice.click.review {
+            n.action(luna_window::desktop::OPEN_REVIEW, "Open Review");
+        }
         if notice.sound {
             n.sound_name(sound_name());
         }
@@ -167,10 +174,10 @@ pub fn show(notice: Notice) -> Result<(), String> {
             };
             let activate = notice.click.activation(clicked);
             let spawned = std::thread::Builder::new().name("notification".into()).spawn(move || {
-                let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
-                    if matches!(response, notify_rust::NotificationResponse::Default) {
-                        activate(None);
-                    }
+                let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| match response {
+                    notify_rust::NotificationResponse::Default => activate(None),
+                    notify_rust::NotificationResponse::Action(action) => activate(Some(action.as_str())),
+                    _ => {}
                 });
                 waiters().done(id);
             });
@@ -222,12 +229,23 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         on_click(move |chat| log.lock().unwrap().push(chat));
-        let click =
-            ToastClick { origin: luna_window::identity::Binding { generation: 7, ..Default::default() }, chat_id: Some("chat-1".into()) };
+        let click = ToastClick {
+            origin: luna_window::identity::Binding { generation: 7, ..Default::default() },
+            chat_id: Some("chat-1".into()),
+            review: false,
+        };
         let activate = click.clone().activation(clicked);
         activate(Some("snooze"));
+        activate(Some(luna_window::desktop::OPEN_REVIEW));
         activate(None);
-        assert_eq!(*seen.lock().unwrap(), [click]);
+        assert_eq!(*seen.lock().unwrap(), std::slice::from_ref(&click));
+        // Review's notice opens Review from its body and from its own button.
+        let review = ToastClick { review: true, chat_id: None, ..click };
+        let activate = review.clone().activation(clicked);
+        activate(Some("snooze"));
+        activate(Some(luna_window::desktop::OPEN_REVIEW));
+        activate(None);
+        assert_eq!(seen.lock().unwrap()[1..], [review.clone(), review]);
         // A callback that panics is contained.
         on_click(|_| panic!("the window's callback panicked"));
         activate(None);

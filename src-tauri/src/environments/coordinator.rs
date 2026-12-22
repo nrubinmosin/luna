@@ -35,6 +35,17 @@ pub(crate) enum Operation {
         view: String,
         accept: bool,
     },
+    LibraryPending,
+    LibraryBatch,
+    LibraryBatchFiles {
+        id: String,
+        view: String,
+        from: usize,
+    },
+    LibraryAcceptAll {
+        token: String,
+        ids: Vec<String>,
+    },
     List {
         status: bool,
         updates: bool,
@@ -97,7 +108,18 @@ pub(crate) enum Operation {
 
 impl Operation {
     fn allowed_on(&self, guest: bool, environments: bool) -> bool {
-        !guest && (environments || matches!(self, Self::LibraryInbox | Self::LibraryPage { .. } | Self::LibraryReview { .. }))
+        !guest
+            && (environments
+                || matches!(
+                    self,
+                    Self::LibraryInbox
+                        | Self::LibraryPage { .. }
+                        | Self::LibraryReview { .. }
+                        | Self::LibraryPending
+                        | Self::LibraryBatch
+                        | Self::LibraryBatchFiles { .. }
+                        | Self::LibraryAcceptAll { .. }
+                ))
     }
 }
 
@@ -387,6 +409,10 @@ impl Connection {
             Operation::LibraryPage { id, view, index } => crate::library::exchange::page(&id, &view, index),
             Operation::LibraryInbox => crate::library::exchange::incoming(true),
             Operation::LibraryReview { id, view, accept } => crate::library::exchange::review(&id, &view, accept),
+            Operation::LibraryPending => crate::library::exchange::pending(),
+            Operation::LibraryBatch => crate::library::exchange::batch_plan(),
+            Operation::LibraryBatchFiles { id, view, from } => crate::library::exchange::batch_files(&id, &view, from),
+            Operation::LibraryAcceptAll { token, ids } => crate::library::exchange::accept_all(&token, &ids),
             Operation::List { status: true, updates: false, refresh: None, only: Some(id) } => {
                 STATUS_READS.read(&id, || list(true, false, None, Some(&id)))
             }
@@ -1169,6 +1195,10 @@ mod tests {
             Operation::LibraryInbox,
             Operation::LibraryPage { id: "edit".into(), view: "view".into(), index: 0 },
             Operation::LibraryReview { id: "edit".into(), view: "view".into(), accept: true },
+            Operation::LibraryPending,
+            Operation::LibraryBatch,
+            Operation::LibraryBatchFiles { id: "edit".into(), view: "view".into(), from: 100 },
+            Operation::LibraryAcceptAll { token: "token".into(), ids: vec!["edit".into()] },
         ] {
             assert!(operation.allowed_on(false, false));
             assert!(!operation.allowed_on(true, true));

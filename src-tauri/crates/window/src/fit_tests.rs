@@ -172,11 +172,15 @@ const OPENS: &[Opens] = &[
     popup("library-folder-project", "lib-folder-remove", "library"),
     popup("library-folder-widen", "lib-folder-widen", "library"),
     popup("library-system", "lib-compare", "library"),
-    popup("library-incoming", "lib-accept", "lib-inbox"),
+    popup("library-incoming", "lib-accept", "library"),
+    popup("library-review-confirm", "lib-batch-accept", "library"),
+    popup("library-review-saved", "lib-saved-back", "library"),
+    popup("library-review-empty", "lib-review-close", "library"),
     popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
     popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
     popup("library-paused", "lib-confirm-layout", "library"),
     popup("library-replacement", "lib-confirm-layout", "library"),
+    popup("library-unfinished", "lib-try-again", "library"),
     popup("library-source-missing", "lib-change", "library"),
     popup("settings", "settings-close", "settings"),
     popup("settings-environments", "environment-host-read-remove-0-0", "settings"),
@@ -672,7 +676,7 @@ fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut Tes
     for at in SIZES {
         let (_view, vcx) = open(cx, &scene, at);
         let window = size(px(at.0), px(at.1));
-        for id in ["lib-inbox", "lib-inbox-close", "lib-reject", "lib-accept", "lib-edit-sources", "lib-source-details"] {
+        for id in ["library", "lib-review-close", "lib-accept-all", "lib-reject", "lib-accept", "lib-edit-sources", "lib-source-details"] {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
             assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
             assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
@@ -686,6 +690,32 @@ fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut Tes
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("lib-edit-sources").is_some());
         assert!(vcx.debug_bounds("lib-edit-reasons").is_some());
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
+/// What paused layout is read whole where the window has the room, and scrolls
+/// where it has not, with the button that tries again beside it.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_unfinished_write_is_read_without_a_tip_and_tried_again_at_every_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-unfinished" && scene.theme == ThemePref::Light)
+        .expect("the unfinished write's scene");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let window = size(px(at.0), px(at.1));
+        for id in ["lib-source-problem", "lib-try-again"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
+            assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
+            assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
+        }
+        let (shown, text) = (vcx.debug_bounds("lib-source-problem").unwrap(), vcx.debug_bounds("lib-source-problem-text").unwrap());
+        assert!(text.size.height > px(30. * at.2), "wrapped at {at:?}");
+        assert!(at.2 > 1. || text.bottom() <= shown.bottom(), "cut off at {at:?}");
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
     }

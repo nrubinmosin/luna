@@ -14,6 +14,7 @@
 
 mod editor;
 mod placement;
+pub(crate) mod signal;
 mod view;
 
 pub use editor::EditorDoc;
@@ -89,6 +90,8 @@ pub struct Overview {
     pub found: bool,
     /// Why the library cannot be used for layout.
     pub source_problem: Option<String>,
+    /// That is a write to the library cut short, which another pass may finish.
+    pub unfinished_write: bool,
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<Instructions>,

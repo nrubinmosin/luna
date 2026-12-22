@@ -1041,7 +1041,7 @@ fn guest_open_waits_for_the_shared_board_and_survives_a_restamped_reader(cx: &mu
     let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
     let origin = guest.host.binding();
     let target = origin.target.clone();
-    let click = ToastClick { origin, chat_id: Some("c-notes".into()) };
+    let click = ToastClick { origin, chat_id: Some("c-notes".into()), review: false };
     let owner = guest.host.clone();
     assert!(click.clone().open_chat(&w.mailbox, move |b| owner.binding().target == b.target));
     host.reconnect(7);
@@ -1078,7 +1078,7 @@ fn last_toast_wins_across_targets_while_the_shared_board_waits_for_retry(cx: &mu
     assert!(w.mailbox.attachment(1, "first".into(), a.clone()));
     w.cx.run_until_parked();
     for origin in [b.host.binding(), a.binding()] {
-        let click = ToastClick { origin, chat_id: Some("c-notes".into()) };
+        let click = ToastClick { origin, chat_id: Some("c-notes".into()), review: false };
         assert!(click.open_chat(&w.mailbox, |_| true));
         w.cx.run_until_parked();
     }
@@ -1205,7 +1205,7 @@ fn guest_wait_uses_the_desktop_and_opens_only_the_originating_catalog(cx: &mut T
     assert_eq!(notice.title, "guest · Claude Code is waiting");
     assert_eq!(notice.origin, binding);
     assert_eq!(notice.chat_id.as_deref(), Some("c-parser"));
-    let click = ToastClick { origin: notice.origin, chat_id: notice.chat_id };
+    let click = ToastClick { origin: notice.origin, chat_id: notice.chat_id, review: false };
     let live = guest.host.clone();
     assert!(click.clone().open_chat(&w.mailbox, move |b| live.binding() == *b));
     w.cx.run_until_parked();
@@ -1230,15 +1230,14 @@ fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx:
     let display = |generation| {
         let attachment = attachment.clone();
         let inbox = inbox.clone();
-        ToastClick { origin: crate::identity::Binding { generation, ..Default::default() }, chat_id: Some(id.clone()) }.activation(
-            move |click| {
+        ToastClick { origin: crate::identity::Binding { generation, ..Default::default() }, chat_id: Some(id.clone()), review: false }
+            .activation(move |click| {
                 let attachment = attachment.clone();
                 click.open_chat(&inbox, move |origin| {
                     let selected = attachment.load(Ordering::Acquire);
                     selected.is_multiple_of(2) && selected == origin.generation
                 });
-            },
-        )
+            })
     };
     let old_toast = display(8);
     old_toast(None); // A click admitted just before the switch.

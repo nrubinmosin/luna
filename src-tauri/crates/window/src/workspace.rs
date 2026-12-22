@@ -2755,7 +2755,8 @@ impl Workspace {
         }
         let paths = self.host.session_paths();
         let title = crate::target_text(&origin.target, paths.display_message(&title).into_owned(), cx);
-        let notice = Notice { origin, title, body: paths.display_message(&body).into_owned(), chat_id, sound: self.prefs.sound };
+        let notice =
+            Notice { origin, title, body: paths.display_message(&body).into_owned(), chat_id, sound: self.prefs.sound, review: false };
         if let Err(e) = native.host.notify(notice) {
             log::warn!("notify: {e}");
         }

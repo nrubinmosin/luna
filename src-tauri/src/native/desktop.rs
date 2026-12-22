@@ -125,7 +125,11 @@ pub(super) fn start(mailbox: Mailbox) {
     notify::on_click(|click| {
         request(Request::Show);
         if let Some(inbox) = WINDOW.get() {
-            super::environments::notification_click(inbox, click);
+            if click.review {
+                inbox.request(Request::OpenReview);
+            } else {
+                super::environments::notification_click(inbox, click);
+            }
         }
     });
     let actions = tray::Actions {
@@ -346,7 +350,7 @@ impl luna_window::Desktop for NativeHost {
         let notice = notify::Notice {
             title: n.title,
             body: n.body,
-            click: luna_window::desktop::ToastClick { origin: n.origin, chat_id: n.chat_id },
+            click: luna_window::desktop::ToastClick { origin: n.origin, chat_id: n.chat_id, review: n.review },
             sound: n.sound,
         };
         // Elsewhere the call stays as it was: macOS wants its notifications

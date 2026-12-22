@@ -803,6 +803,38 @@ fn only_the_confirmation_action_sends_the_token_already_shown(cx: &mut TestAppCo
     assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({}), json!({}), json!({ "confirmation": "seen" })]);
 }
 
+/// A write the core could not finish keeps layout paused: the alert has the
+/// one button that tries it again, and other problems of the source none.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn an_unfinished_write_can_be_tried_again_from_its_alert(cx: &mut TestAppContext) {
+    let mut overview = demo::overview();
+    overview["sourceProblem"] = json!("Luna has not finished writing skills/review to the Library.");
+    let missing = overview.clone();
+    overview["unfinishedWrite"] = json!(true);
+    let mut f = open_as(cx, move |host| host.answer(cmd::LIBRARY_OVERVIEW, overview));
+    let lib = f.library();
+    let library = lib.read_with(f.cx, |v, _| v.library.clone());
+    assert!(f.calls(cmd::LIBRARY_SYNC).is_empty(), "nothing lays out unasked while it is paused");
+    let again = |f: &mut Fixture<'_>, answer: Value| {
+        f.host.answer(cmd::LIBRARY_SYNC, answer);
+        let at = f.cx.debug_bounds("lib-try-again").expect("the button is drawn").center();
+        f.cx.simulate_click(at, gpui::Modifiers::none());
+        f.cx.run_until_parked();
+    };
+    // Still unfinished, now with another reason.
+    let mut still = missing.clone();
+    still["sourceProblem"] = json!("Luna has not finished writing skills/review to the Library. Disk full.");
+    still["unfinishedWrite"] = json!(true);
+    again(&mut f, still);
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({})]);
+    let problem = library.read_with(f.cx, |l, _| l.overview.as_ref().and_then(|o| o.source_problem.clone()));
+    assert!(problem.unwrap().ends_with("Disk full."));
+    again(&mut f, missing);
+    assert_eq!(f.calls(cmd::LIBRARY_SYNC).len(), 2);
+    assert!(!shown(f.cx, "lib-try-again"));
+}
+
 /// Sync is the core's pass alone (ADR-0030): one command, after which it
 /// says what it wrote and took out, what it left alone as not Luna's, and
 /// what it could not do.
@@ -2363,4 +2395,114 @@ fn library_review_click_after_a_swap_never_sends_a_decision(cx: &mut TestAppCont
     f.cx.run_until_parked();
     lib.update(f.cx, |v, cx| assert!(!v.drive_accept("skills/one", cx)));
     assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+}
+
+/// The status bar's Review button and Review's desktop notice open Library
+/// on Review, and the signal can tell it is up.
+#[gpui::test]
+fn open_review_opens_library_on_review(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({}));
+        host.answer(cmd::LIBRARY_INBOX, json!([]));
+    });
+    assert!(!f.cx.update(|_, cx| super::review_open(cx)));
+    f.cx.update(super::open_review);
+    f.cx.run_until_parked();
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    assert!(lib.read_with(f.cx, |v, _| v.review_is_open()));
+    assert!(f.cx.update(|_, cx| super::review_open(cx)));
+}
+
+#[cfg(debug_assertions)]
+fn shown(cx: &mut VisualTestContext, id: &'static str) -> bool {
+    cx.debug_bounds(id).is_some()
+}
+
+#[cfg(debug_assertions)]
+fn review_with(cx: &mut TestAppContext, batch: impl Fn(&Value) -> Value + Send + Sync + 'static) -> Fixture<'_> {
+    let f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({}));
+        host.answer(
+            cmd::LIBRARY_INBOX,
+            json!([{"id":"a","item":"skills/a","target":"work","view":"v","pages":1},{"id":"b","item":"skills/b","target":"work","view":"v","pages":1}]),
+        );
+        host.respond(cmd::LIBRARY_BATCH, batch);
+    });
+    f.cx.update(super::open_review);
+    f.cx.run_until_parked();
+    f
+}
+
+#[cfg(debug_assertions)]
+fn batch_plan() -> Value {
+    json!({"token":"t","accept":[{"id":"a","view":"v","item":"skills/a","target":"work","paths":[["Add","SKILL.md"]],"more":[1,0,0]},
+        {"id":"b","view":"v","item":"skills/b","target":"work","paths":[["Update","SKILL.md"]]}],"hold":[]})
+}
+
+/// Esc, Cancel and the tabs leave a running Accept all alone, and what it
+/// says stays: the edits accepted, what went wrong and the saved versions.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_all_keeps_its_confirmation_while_it_runs_and_its_report_after(cx: &mut TestAppContext) {
+    let mut f = review_with(cx, |args| {
+        if args.get("token").is_none() {
+            return batch_plan();
+        }
+        json!({"accepted":1,"archive":"C:\\saved","error":"Disk full. 1 of 2 edits were accepted: skills/a from work.",
+            "items":[{"id":"a","item":"skills/a","target":"work","paths":[["Added","skills/a/SKILL.md"]]}]})
+    });
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    lib.update_in(f.cx, |v, window, cx| {
+        assert!(v.drive_accept_all(false, cx));
+        assert!(!v.may_close(window, cx), "Esc is taken");
+        assert!(v.accepting() && v.review_is_open());
+    });
+    f.cx.run_until_parked();
+    assert!(!lib.read_with(f.cx, |v, _| v.accepting()));
+    assert!(shown(f.cx, "lib-receipt-error") && shown(f.cx, "lib-open-saved"));
+    assert!(!shown(f.cx, "lib-batch"), "the confirmation is done");
+}
+
+/// Every file of an edit can be read before it is accepted.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_all_lists_the_files_past_the_first_on_request(cx: &mut TestAppContext) {
+    let mut f =
+        review_with(cx, |args| if args.get("from").is_some() { json!({"paths":[["Add","last.md"]],"more":[0,0,0]}) } else { batch_plan() });
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    lib.update(f.cx, |v, cx| assert!(v.drive_accept_all(true, cx)));
+    f.cx.run_until_parked();
+    assert!(shown(f.cx, "lib-more-files-a") && !shown(f.cx, "lib-more-files-b"));
+    let at = f.cx.debug_bounds("lib-more-files-a").unwrap().center();
+    f.cx.simulate_click(at, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert_eq!(f.calls(cmd::LIBRARY_BATCH).last().unwrap()["from"], 1);
+    assert!(!shown(f.cx, "lib-more-files-a"), "nothing is left to list");
+}
+
+/// A plan the core can't make is said, not only a button that does nothing.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_all_says_why_it_is_not_available(cx: &mut TestAppContext) {
+    let mut f = review_with(cx, |_| batch_plan());
+    f.host.fail(cmd::LIBRARY_BATCH, Some("The Library is locked."));
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    lib.update(f.cx, |v, cx| v.refresh_incoming(cx));
+    f.cx.run_until_parked();
+    assert!(shown(f.cx, "lib-plan-error"));
+}
+
+/// They take another panel's place only as Esc would: a sign-in running
+/// stays where it is.
+#[gpui::test]
+fn open_review_leaves_a_running_sign_in_in_place(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let a = f.accounts();
+    let work = account_of(&mut f, &a, 0);
+    a.update_in(f.cx, |v, window, cx| v.sign_in(work.clone(), window, cx));
+    f.cx.run_until_parked();
+    drop(a);
+    f.cx.update(super::open_review);
+    f.cx.run_until_parked();
+    assert!(matches!(f.open(), Some(Open::Accounts(_))), "the sign-in's panel stays");
 }

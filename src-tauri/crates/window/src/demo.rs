@@ -50,6 +50,7 @@ impl FakeHost {
     pub fn new() -> Arc<FakeHost> {
         let host = Arc::new(FakeHost::default());
         host.answer(crate::panels::cmd::LIBRARY_INBOX, json!([]));
+        host.answer(crate::panels::cmd::LIBRARY_PENDING, json!({"pending":0}));
         host
     }
 
@@ -1106,8 +1107,27 @@ pub fn scenes() -> Vec<Scene> {
                 "library-folder-project" | "library-folder-widen" => {
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, crate::panels::demo::folder_scope_overview()));
                 }
-                "library-incoming" => {
+                "library-incoming" | "library-review-confirm" | "library-review-saved" => {
                     scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
+                    // One answer for the plan and for its acceptance: each
+                    // reads the fields it knows.
+                    scene.answers.push((
+                        crate::panels::cmd::LIBRARY_BATCH,
+                        json!({
+                            "token":"demo",
+                            "accept":[{"id":"2","view":"second","target":"sandbox","item":"instructions/project.md",
+                                       "paths":[["Add","instructions/project.md"]]},
+                                      {"id":"3","view":"third","target":"sandbox","item":"skills/api-reference",
+                                       "paths":[["Update","SKILL.md"],["Add","references/accounts.md"],["Add","references/billing.md"]],
+                                       "more":[24,0,0]}],
+                            "hold":[{"id":"1","view":"shown","target":"work","item":"skills/code-review",
+                                     "paths":[["Update","SKILL.md"]],"reason":"A newer version is on This PC."}],
+                            "accepted":1,
+                            "items":[{"id":"2","target":"sandbox","item":"instructions/project.md",
+                                      "paths":[["Added","instructions/project.md"]]}],
+                            "archive":"C:\\Users\\me\\AppData\\Luna\\library-conflicts\\Review batch 2026-12-22 14-32-05"
+                        }),
+                    ));
                     scene.answers.push((
                         crate::panels::cmd::LIBRARY_INBOX,
                         json!([
@@ -1116,7 +1136,8 @@ pub fn scenes() -> Vec<Scene> {
                             "authors":[{"session":"notes","why":"Give reviewers a way to reproduce the issue."},
                                        {"session":"checks","why":"Record the tests that ran."}],"moreAuthors":2,"directEdits":true,
                             "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
-                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."}
+                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."},
+                            {"id":"3","target":"sandbox","item":"skills/api-reference","view":"third","diff":"Changed SKILL.md\n+ Read references first."}
                         ]),
                     ));
                 }
@@ -1129,6 +1150,17 @@ pub fn scenes() -> Vec<Scene> {
                         "The library has no readable skills to lay out. Confirm removal of copies no longer wanted."
                     };
                     overview["removalConfirmation"] = json!({ "token": "demo", "message": message, "replacement": replacement });
+                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
+                }
+                "library-unfinished" => {
+                    let mut overview = crate::panels::demo::overview();
+                    overview["unfinishedWrite"] = json!(true);
+                    overview["sourceProblem"] = json!(
+                        "Luna has not finished writing skills/review to the Library. Layout is paused and the copies in accounts stay as \
+                         they are. C:\\Users\\me\\AppData\\Luna\\library\\skills\\review is in the way. Skill is missing SKILL.md. Move it \
+                         out of the library folder or repair it, then choose Try again. The previous version is at \
+                         C:\\Users\\me\\AppData\\Luna\\library\\skills\\.luna-3f1c8ab2946d70e5b1c2d3e4f5a60718.old."
+                    );
                     scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
                 }
                 "library-source-missing" => {

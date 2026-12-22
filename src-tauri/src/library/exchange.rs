@@ -11,11 +11,15 @@ mod disk;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) mod guest;
 mod host;
+mod recovery;
 mod tools;
 use disk::*;
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{export, respond, seed};
-pub(crate) use host::{incoming, outbound, page, received, removal, request, review, target_removed, Cursor};
+pub(crate) use host::{
+    accept_all, batch_files, batch_plan, incoming, outbound, page, pending, received, removal, request, review, target_removed, Cursor,
+};
+use recovery::*;
 pub(crate) use tools::{get, list, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -237,6 +241,10 @@ impl Manifest {
     pub(crate) fn revision(&self) -> String {
         hash(&(&self.source, &self.hashes, &self.skipped))
     }
+    /// The digest of what `key` is here, empty where it is not.
+    fn digest_of(&self, key: &str) -> &str {
+        self.hashes.get(key).map_or("", String::as_str)
+    }
     fn other_spelling(&self, key: &str) -> Option<(&String, &String)> {
         if self.hashes.contains_key(key) {
             return None;
@@ -306,6 +314,18 @@ impl Operation {
         self.from.as_deref().unwrap_or(&self.key)
     }
     fn validate(&self, bytes: Option<&Content>) -> Result<()> {
+        self.validate_record(bytes.is_some())?;
+        if self.submitted != digest(bytes) {
+            return Err(INVALID.into());
+        }
+        if let Some(value) = bytes {
+            value.checked(&self.key)?;
+        }
+        Ok(())
+    }
+
+    /// `validate`, but for the staged content itself.
+    fn validate_record(&self, present: bool) -> Result<()> {
         if let Some(proposal) = &self.proposal {
             proposal.validate()?;
         }
@@ -317,16 +337,12 @@ impl Operation {
         }
         let kind = item(&self.key)?.0;
         if let Some(from) = &self.from {
-            if item(from)?.0 != kind || kind == Kind::System || self.base.is_empty() || self.key == *from || bytes.is_none() {
+            if item(from)?.0 != kind || kind == Kind::System || self.base.is_empty() || self.key == *from || !present {
                 return Err(INVALID.into());
             }
         }
-        if !hex(&self.id, 32) || !hex(&self.source, 64) || !(self.base.is_empty() || hex(&self.base, 64)) || self.submitted != digest(bytes)
-        {
+        if !hex(&self.id, 32) || !hex(&self.source, 64) || !(self.base.is_empty() || hex(&self.base, 64)) {
             return Err(INVALID.into());
-        }
-        if let Some(value) = bytes {
-            value.checked(&self.key)?;
         }
         Ok(())
     }
@@ -434,4 +450,13 @@ pub(super) fn before_layout(dirs: &Dirs) -> std::result::Result<(), String> {
     }
     host::before_layout(dirs);
     Ok(())
+}
+
+/// Why account layout has to wait for the Library (recovery.rs `unfinished`).
+/// An environment's own copy is `guest::capture`'s to watch.
+pub(super) fn unfinished(dirs: &Dirs) -> Option<String> {
+    if crate::core_volume::root().is_some() {
+        return None;
+    }
+    recovery::unfinished(dirs)
 }

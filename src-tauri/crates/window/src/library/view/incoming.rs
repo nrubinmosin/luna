@@ -1,6 +1,11 @@
 //! Incoming Library text is plain data. Each button is bound to the diff
-//! being shown, even if a refresh races the click.
+//! being shown, even if a refresh races the click; Accept all is bound to
+//! the plan its confirmation shows (the core's token for it).
 use super::*;
+
+/// What the core says when the plan the window shows is no longer the one
+/// it would run (library/exchange/batch.rs `STALE`).
+const STALE: &str = "Review changed. Refresh the list before accepting.";
 
 #[derive(Clone, serde::Deserialize)]
 struct Author {
@@ -103,9 +108,114 @@ impl Edit {
     }
 }
 
+/// One edit in the Accept all plan: what it does to each file, and why it
+/// stays in Review where it does.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct Unit {
+    id: String,
+    #[serde(default)]
+    view: String,
+    target: String,
+    item: String,
+    #[serde(default)]
+    paths: Vec<(String, String)>,
+    /// The files past `paths`: how many are added, updated and deleted. The
+    /// core lists more of them on request (`more_files`).
+    #[serde(default)]
+    more: [usize; 3],
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+impl Unit {
+    fn more(&self) -> usize {
+        self.more.iter().sum()
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct Plan {
+    token: String,
+    accept: Vec<Unit>,
+    hold: Vec<Unit>,
+    /// The edits that stay in Review past those `hold` names.
+    #[serde(default, rename = "heldMore")]
+    held_more: usize,
+}
+
+/// The next of an edit's files, and how many are left after them.
+#[derive(serde::Deserialize)]
+struct Files {
+    paths: Vec<(String, String)>,
+    more: [usize; 3],
+}
+
+impl Plan {
+    fn unit(&self, id: &str) -> Option<&Unit> {
+        self.accept.iter().chain(&self.hold).find(|u| u.id == id)
+    }
+
+    fn held(&self, id: &str) -> bool {
+        self.hold.iter().any(|u| u.id == id) || self.held_more > 0 && self.accept.iter().all(|u| u.id != id)
+    }
+
+    /// How many edits stay in Review.
+    fn waiting(&self) -> usize {
+        self.hold.len() + self.held_more
+    }
+
+    /// Whether the plan is of `rows` edits.
+    fn covers(&self, rows: usize) -> bool {
+        self.accept.len() + self.waiting() == rows
+    }
+
+    /// Adds the files the core listed from the `from`th on, where they are
+    /// the next ones of the very edit the plan has.
+    fn list_more(&mut self, id: &str, view: &str, from: usize, files: &Files) {
+        if let Some(unit) = self.accept.iter_mut().chain(&mut self.hold).find(|u| u.id == id && u.view == view && u.paths.len() == from) {
+            unit.paths.extend(files.paths.iter().cloned());
+            unit.more = files.more;
+        }
+    }
+}
+
+/// The confirmation, open: the plan it shows, whether Review changed since,
+/// and why the last try failed.
+struct Confirming {
+    plan: Plan,
+    stale: bool,
+    error: Option<String>,
+}
+
+/// What the last Accept all did, and where it saved the versions it replaced.
+#[derive(Clone)]
+struct Receipt {
+    text: String,
+    archive: String,
+    /// The edits written, each with what reversing it takes: the files it
+    /// added, as `Added files.txt` lists them, and those it replaced.
+    items: Vec<Unit>,
+    /// What went wrong after some were accepted.
+    error: Option<String>,
+}
+
+/// The core's answer to Accept all.
+#[derive(serde::Deserialize)]
+struct Accepted {
+    accepted: usize,
+    archive: String,
+    #[serde(default)]
+    items: Vec<Unit>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+const RESTORE: &str = "Copy the saved items to their original paths in the Library.";
+const REMOVE: &str = "Then remove the files marked Added. \u{201c}Added files.txt\u{201d} in the folder lists every one.";
+
 // GPUI cannot wrap every unbroken token (a minified line, a long path
 // or a digest). Add soft break opportunities without losing either end.
-fn wrap(text: &str) -> String {
+pub(super) fn wrap(text: &str) -> String {
     let mut out = String::new();
     let mut count = 0;
     for c in text.chars() {
@@ -121,6 +231,34 @@ fn wrap(text: &str) -> String {
     out
 }
 
+fn plural(n: usize, word: &str) -> String {
+    format!("{n} {word}{}", if n == 1 { "" } else { "s" })
+}
+
+/// "3 edits · 5 files · 1 added, 3 updated, 1 deleted · 2 stay in Review".
+fn summary(plan: &Plan) -> (String, String) {
+    let count = |kind: &str, at: usize| {
+        plan.accept.iter().flat_map(|u| &u.paths).filter(|(k, _)| k == kind).count() + plan.accept.iter().map(|u| u.more[at]).sum::<usize>()
+    };
+    let (added, updated, deleted) = (count("Add", 0), count("Update", 1), count("Delete", 2));
+    let head = format!("{} · {}", plural(plan.accept.len(), "edit"), plural(added + updated + deleted, "file"));
+    let mut rest = format!(" · {added} added, {updated} updated, {deleted} deleted");
+    match plan.waiting() {
+        0 => {}
+        1 => rest.push_str(" · 1 stays in Review"),
+        n => rest.push_str(&format!(" · {n} stay in Review")),
+    }
+    (head, rest)
+}
+
+fn receipt_text(accepted: usize, remaining: usize) -> String {
+    let mut text = format!("Accepted {}.", plural(accepted, "edit"));
+    if remaining > 0 {
+        text.push_str(&format!(" {remaining} still in Review."));
+    }
+    text
+}
+
 #[derive(Default)]
 pub(super) struct Inbox {
     pub(super) open: bool,
@@ -131,6 +269,27 @@ pub(super) struct Inbox {
     epoch: u64,
     busy: bool,
     error: Option<String>,
+    plan: Option<Plan>,
+    /// Why there is no plan, where the core could not make one.
+    plan_error: Option<String>,
+    plan_epoch: u64,
+    confirm: Option<Confirming>,
+    /// Refresh list was pressed: the next plan goes into the confirmation.
+    reconfirm: bool,
+    /// Accept all is running: the confirmation stays up for what it says.
+    accepting: bool,
+    receipt: Option<Receipt>,
+    saved_open: bool,
+    /// Where the keyboard goes on the next frame: Review's heading on entry,
+    /// Cancel when the confirmation opens.
+    focus: Option<Focus>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Heading,
+    Cancel,
+    AcceptAll,
 }
 
 impl Inbox {
@@ -145,6 +304,7 @@ impl Inbox {
     fn can_decide(&self, shown: &Edit, accept: bool) -> bool {
         self.open
             && !self.busy
+            && self.confirm.is_none()
             && self.current().is_some_and(|r| {
                 r.id == shown.id
                     && r.view == shown.view
@@ -197,9 +357,47 @@ impl Inbox {
         }
         self.rows = rows;
     }
+
+    /// A new plan from the core. The confirmation keeps the one it shows and
+    /// only learns that Review changed: it accepts nothing until refreshed.
+    /// After Refresh list it shows the new plan, or goes where nothing is
+    /// left to accept.
+    fn planned(&mut self, plan: Plan) {
+        if std::mem::take(&mut self.reconfirm) && self.confirm.is_some() {
+            if plan.accept.is_empty() {
+                self.confirm = None;
+                self.focus = Some(Focus::Heading);
+            } else {
+                self.confirm = Some(Confirming { plan: plan.clone(), stale: false, error: None });
+            }
+        } else if let Some(confirm) = &mut self.confirm
+            && confirm.plan.token != plan.token
+        {
+            confirm.stale = true;
+        }
+        self.plan = Some(plan);
+        self.plan_error = None;
+    }
+
+    /// Accept all… is offered while some edit qualifies.
+    fn batch_ready(&self) -> bool {
+        !self.busy && self.plan.as_ref().is_some_and(|p| !p.accept.is_empty() && p.covers(self.rows.len()))
+    }
+
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.selected = None;
+        self.confirm = None;
+        self.reconfirm = false;
+        self.saved_open = false;
+    }
 }
 
 impl LibraryPanel {
+    pub(crate) fn review_is_open(&self) -> bool {
+        self.inbox.open
+    }
+
     #[cfg(luna_test)]
     pub(crate) fn incoming_item(&self) -> &str {
         self.inbox.current().map_or("none", |e| e.item.as_str())
@@ -208,15 +406,49 @@ impl LibraryPanel {
     pub(crate) fn show_incoming(&mut self, cx: &mut Context<Self>) {
         self.show_overview = false;
         self.show_problems = false;
+        self.menu = None;
         if !self.inbox.open
             && self.inbox.replaced.is_none()
             && let Some(row) = self.inbox.rows.first().cloned()
         {
             self.inbox.select(&row);
         }
+        if !self.inbox.open {
+            self.inbox.focus = Some(Focus::Heading);
+        }
         self.inbox.open = true;
+        if !self.models.host.session_paths().is_guest() {
+            crate::library::signal::opened(cx);
+        }
         self.ensure_page(cx);
+        self.refresh_plan(cx);
         cx.notify();
+    }
+
+    /// Whether Accept all is running, which nothing in the panel leaves.
+    pub(crate) fn accepting(&self) -> bool {
+        self.inbox.accepting
+    }
+
+    /// Esc in Review: the confirmation or the saved versions go back to the
+    /// list; the list closes Review. Says whether it took the key; while
+    /// Accept all runs it takes it and does nothing.
+    pub(super) fn review_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.inbox.open {
+            return false;
+        }
+        if self.inbox.accepting {
+            return true;
+        }
+        if self.inbox.confirm.take().is_some() {
+            self.inbox.focus = Some(Focus::AcceptAll);
+        } else if std::mem::take(&mut self.inbox.saved_open) {
+            self.inbox.focus = Some(Focus::Heading);
+        } else {
+            self.inbox.close();
+        }
+        cx.notify();
+        true
     }
 
     pub(crate) fn refresh_incoming(&mut self, cx: &mut Context<Self>) {
@@ -253,11 +485,14 @@ impl LibraryPanel {
                 match result {
                     Ok(rows) => {
                         v.inbox.error = None;
+                        crate::library::signal::set(rows.len(), cx);
                         if cmd == cmd::LIBRARY_REVIEW {
                             v.inbox.selected = None;
+                            v.inbox.receipt = None;
                         }
                         v.inbox.show(rows);
                         v.ensure_page(cx);
+                        v.refresh_plan(cx);
                         if cmd == cmd::LIBRARY_REVIEW {
                             v.library.update(cx, |l, cx| l.load(cx));
                             // Catch any push received while the decision was out.
@@ -272,9 +507,154 @@ impl LibraryPanel {
                             v.inbox.error = Some(e);
                             v.inbox.invalidate();
                             v.inbox.rows.clear();
+                            v.inbox.plan = None;
                         }
                     }
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The Accept all plan as Review stands, while Review is open.
+    fn refresh_plan(&mut self, cx: &mut Context<Self>) {
+        if !self.inbox.open || self.models.host.session_paths().is_guest() {
+            return;
+        }
+        let scope = self.scope_host.clone();
+        self.inbox.plan_epoch += 1;
+        let epoch = self.inbox.plan_epoch;
+        let read = ask::<Plan>(&scope, cmd::LIBRARY_BATCH, json!({}));
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.on_scope(&scope) || epoch != v.inbox.plan_epoch {
+                    return;
+                }
+                match result {
+                    Ok(plan) => v.inbox.planned(plan),
+                    Err(e) => {
+                        v.inbox.plan = None;
+                        v.inbox.plan_error = Some(e.clone());
+                        if std::mem::take(&mut v.inbox.reconfirm)
+                            && let Some(confirm) = &mut v.inbox.confirm
+                        {
+                            confirm.error = Some(format!("Couldn't accept the edits. {e}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The next of the files of the edit `id`, shown as `view`, past the
+    /// `from` listed: into the plan and the confirmation.
+    fn more_files(&mut self, id: String, view: String, from: usize, cx: &mut Context<Self>) {
+        let scope = self.scope_host.clone();
+        let read = ask::<Files>(&scope, cmd::LIBRARY_BATCH, json!({"id":id,"view":view,"from":from}));
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.on_scope(&scope) {
+                    return;
+                }
+                match result {
+                    Ok(files) => {
+                        let shown = v.inbox.confirm.as_mut().map(|c| &mut c.plan);
+                        for plan in v.inbox.plan.as_mut().into_iter().chain(shown) {
+                            plan.list_more(&id, &view, from, &files);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(confirm) = &mut v.inbox.confirm {
+                            confirm.error = Some(format!("Couldn't list the files. {e}"));
+                        }
+                        // The edit may have changed: a new plan says so.
+                        v.refresh_plan(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Accept all…: the confirmation, with the plan as it stands now.
+    fn open_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(plan) = self.inbox.plan.clone().filter(|_| self.inbox.batch_ready()) else { return };
+        self.inbox.receipt = None;
+        self.inbox.confirm = Some(Confirming { plan, stale: false, error: None });
+        self.inbox.focus = Some(Focus::Cancel);
+        cx.notify();
+    }
+
+    /// Refresh list: the inbox and a new plan, which the confirmation then
+    /// shows (`planned`). The inbox's answer asks for a plan of its own, and
+    /// the last one asked for is the one taken.
+    fn refresh_batch(&mut self, cx: &mut Context<Self>) {
+        if let Some(confirm) = &mut self.inbox.confirm {
+            confirm.error = None;
+        }
+        self.inbox.reconfirm = true;
+        self.refresh_incoming(cx);
+        self.refresh_plan(cx);
+        cx.notify();
+    }
+
+    /// Accept N edits: exactly the plan shown, by its token.
+    fn accept_batch(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.inbox.confirm.as_mut().filter(|c| !c.stale) else { return };
+        if self.inbox.busy {
+            return;
+        }
+        confirm.error = None;
+        let plan = confirm.plan.clone();
+        let ids: Vec<_> = plan.accept.iter().map(|u| u.id.clone()).collect();
+        let scope = self.scope_host.clone();
+        self.inbox.busy = true;
+        self.inbox.accepting = true;
+        self.inbox.epoch += 1;
+        let epoch = self.inbox.epoch;
+        let read = ask::<Accepted>(&scope, cmd::LIBRARY_BATCH, json!({"token":plan.token,"ids":ids}));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |v, cx| {
+                if !v.on_scope(&scope) || epoch != v.inbox.epoch {
+                    return;
+                }
+                v.inbox.busy = false;
+                v.inbox.accepting = false;
+                match result {
+                    Ok(done) => {
+                        v.inbox.receipt = Some(Receipt {
+                            text: receipt_text(done.accepted, plan.waiting() + plan.accept.len().saturating_sub(done.accepted)),
+                            archive: done.archive,
+                            items: done.items,
+                            error: done.error,
+                        });
+                        v.inbox.confirm = None;
+                        v.inbox.selected = None;
+                        v.inbox.replaced = None;
+                        v.inbox.focus = Some(Focus::Heading);
+                        v.library.update(cx, |l, cx| l.load(cx));
+                    }
+                    Err(e) if e == STALE => {
+                        if let Some(confirm) = &mut v.inbox.confirm {
+                            confirm.stale = true;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(confirm) = &mut v.inbox.confirm {
+                            confirm.error = Some(format!("Couldn't accept the edits. {e}"));
+                        }
+                        v.library.update(cx, |l, cx| l.load(cx));
+                    }
+                }
+                v.refresh_incoming(cx);
                 cx.notify();
             });
         })
@@ -325,104 +705,194 @@ impl LibraryPanel {
         cx.notify();
     }
 
-    pub(super) fn incoming_banner(&self, p: &Palette, cx: &Context<Self>) -> Option<Div> {
-        let rows = &self.inbox.rows;
-        if rows.is_empty() && self.inbox.error.is_none() {
-            return None;
+    /// The source bar's end: Review with its count, or its name while open.
+    pub(super) fn review_control(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        if self.inbox.open {
+            return div().flex_none().font_weight(FontWeight::BOLD).child("Review").into_any_element();
         }
-        let title = if rows.is_empty() {
-            "Incoming edits unavailable".into()
-        } else if rows.iter().any(|e| e.request.is_some()) {
-            format!("Review requested • {} pending", rows.len())
-        } else {
-            format!("Incoming edits • {} pending", rows.len())
-        };
-        Some(div().flex().items_center().gap(u(8.)).child(ui::badge(p, Some(p.attention), title)).child(ui::button(
-            "lib-incoming",
-            p,
-            "Review",
-            true,
-            self.act(cx, |v, _, cx| v.show_incoming(cx)),
-        )))
+        let n = self.inbox.rows.len();
+        let label = if n > 0 { format!("Review {n}") } else { "Review".into() };
+        ui::button("lib-incoming", p, label, !self.models.host.session_paths().is_guest(), self.act(cx, |v, _, cx| v.show_incoming(cx)))
+            .tip(self.tips, p, vec![plural(n, "pending review item").into()])
+            .into_any_element()
     }
 
-    pub(super) fn incoming_sheet(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let close = self.act(cx, |v, _, cx| {
-            v.inbox.open = false;
-            v.inbox.selected = None;
-            cx.notify();
-        });
+    fn focus_on(&self, which: Focus, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = match which {
+            Focus::Heading => self.review_focus.clone(),
+            Focus::Cancel => self.cancel_focus.clone(),
+            Focus::AcceptAll => self.accept_all_focus.clone(),
+        };
+        window.defer(cx, move |window, cx| handle.focus(window, cx));
+    }
+
+    /// Review, in place of the tabs' content: the pending edits listed, the
+    /// chosen one's diff and decisions, Accept all and its confirmation.
+    pub(super) fn review(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if let Some(which) = self.inbox.focus.take() {
+            let which = if which == Focus::AcceptAll && !self.inbox.batch_ready() { Focus::Heading } else { which };
+            self.focus_on(which, window, cx);
+        }
+        if let Some(confirm) = &self.inbox.confirm {
+            return self.confirmation(confirm, p, cx);
+        }
+        if self.inbox.saved_open
+            && let Some(receipt) = &self.inbox.receipt
+        {
+            return self.saved_versions(receipt, p, cx);
+        }
+        let n = self.inbox.rows.len();
+        let plan = self.inbox.plan.as_ref();
+        let locked = n > 0 && plan.is_some_and(|p| p.accept.is_empty() && p.covers(n));
+        let heading = div()
+            .flex()
+            .items_center()
+            .gap(u(8.))
+            .child(
+                div()
+                    .id("lib-review-heading")
+                    .selector(|| "lib-review-heading".into())
+                    .track_focus(&self.review_focus)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::BOLD)
+                    .child(if n > 0 { plural(n, "pending item") } else { "Review".into() }),
+            )
+            .when(n > 0, |d| {
+                d.child(div().id("lib-accept-all-wrap").track_focus(&self.accept_all_focus).child(ui::button(
+                    "lib-accept-all",
+                    p,
+                    "Accept all…",
+                    self.inbox.batch_ready(),
+                    self.act(cx, |v, _, cx| v.open_batch(cx)),
+                )))
+            })
+            .child(ui::button(
+                "lib-review-close",
+                p,
+                "Close",
+                true,
+                self.act(cx, |v, _, cx| {
+                    v.inbox.close();
+                    cx.notify();
+                }),
+            ));
+        let mut view = div().flex().flex_col().flex_1().min_h_0().gap(u(8.)).child(heading.flex_none());
+        if let Some(receipt) = &self.inbox.receipt {
+            view = view.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(8.))
+                    .child(div().flex_1().min_w_0().child(ui::note(p, receipt.text.clone())))
+                    .child(ui::button(
+                        "lib-open-saved",
+                        p,
+                        "Open saved versions",
+                        true,
+                        self.act(cx, |v, _, cx| {
+                            v.inbox.saved_open = true;
+                            cx.notify();
+                        }),
+                    )),
+            );
+            if let Some(error) = &receipt.error {
+                view = view.child(ui::alert(p, Tone::Trouble, wrap(error)).selector(|| "lib-receipt-error".into()).flex_none());
+            }
+        }
+        if let Some(error) = &self.inbox.error {
+            return view.child(ui::alert(p, Tone::Trouble, error.clone()));
+        }
+        if n == 0 {
+            return view.child(ui::card(p).p(u(16.)).child("No edits awaiting review."));
+        }
+        if locked {
+            view = view.child(ui::note(p, "These items need separate review."));
+        }
+        if let Some(error) = &self.inbox.plan_error {
+            view = view.child(ui::note(p, wrap(&format!("Accept all isn't available. {error}"))).selector(|| "lib-plan-error".into()));
+        }
+        let mut list = div().flex().flex_col().py(u(4.));
+        for (i, row) in self.inbox.rows.iter().enumerate() {
+            let chosen = self.inbox.selected == Some(i);
+            let held = plan.is_some_and(|plan| plan.held(&row.id));
+            let subtitle = if held { format!("{} · Review separately", row.target) } else { row.target.clone() };
+            let open = row.clone();
+            let id = format!("lib-review-row-{i}");
+            let selector = id.clone();
+            list = list.child(
+                ui::list::row(p, chosen)
+                    .h(u(38.))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(row.item.clone()))
+                            .child(div().truncate().font_weight(FontWeight::NORMAL).text_size(u(11.)).child(subtitle.clone())),
+                    )
+                    .id(SharedString::from(id))
+                    .selector(move || selector.clone())
+                    .focusable()
+                    .tab_stop(true)
+                    .focus(|style| style.bg(p.raise))
+                    .tip(self.tips, p, vec![row.item.clone().into(), subtitle.into()])
+                    .on_click({
+                        let act = self.act(cx, move |v, _, cx| v.open_edit(&open, cx));
+                        move |_, window, cx| act(window, cx)
+                    }),
+            );
+        }
+        view.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .gap(u(8.))
+                .child(self.source_list("lib-review-list", p, list, None))
+                .child(self.edit_detail(p, cx)),
+        )
+    }
+
+    fn edit_detail(&self, p: &Palette, cx: &Context<Self>) -> Div {
         let mut content = div().flex().flex_col().gap(u(6.));
         let mut footer = None;
         let enabled = !self.inbox.busy;
-        let n = self.inbox.rows.len();
-        let index = self.inbox.selected;
-        let previous = index.and_then(|i| i.checked_sub(1)).and_then(|i| self.inbox.rows.get(i)).cloned();
-        let next = self.inbox.next_row().cloned();
-        let edit = self.inbox.current();
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(u(6.))
-            .child(ui::button(
-                "lib-prev",
-                p,
-                "Previous",
-                enabled && previous.is_some(),
-                self.act(cx, move |v, _, cx| {
-                    if let Some(row) = &previous {
-                        v.open_edit(row, cx);
-                    }
-                }),
-            ))
-            .child(format!("{} of {n}", index.map_or(0, |i| i + 1)))
-            .child(ui::button(
-                "lib-next",
-                p,
-                if index.is_some() { "Next" } else { "Open edit" },
-                enabled && next.is_some(),
-                self.act(cx, move |v, _, cx| {
-                    if let Some(row) = &next {
-                        v.open_edit(row, cx);
-                    }
-                }),
-            ))
-            .child(div().flex_1())
-            .when(edit.is_some_and(|edit| edit.reasons().next().is_some()), |d| {
-                d.child(ui::button(
-                    "lib-source-details",
-                    p,
-                    if self.inbox.show_reasons { "Hide reasons" } else { "Show reasons" },
-                    true,
-                    self.act(cx, |v, _, cx| {
-                        v.inbox.show_reasons = !v.inbox.show_reasons;
-                        cx.notify();
-                    }),
-                ))
-            })
-            .child(ui::button("lib-reload", p, "Refresh", enabled, self.act(cx, |v, _, cx| v.refresh_incoming(cx))));
-        if let Some(error) = &self.inbox.error {
-            content = content.child(ui::alert(p, Tone::Trouble, error.clone()));
-        } else if let Some(edit) = edit {
+        if let Some(edit) = self.inbox.current() {
             let take = edit.clone();
             let keep = edit.clone();
             let accept = self.act(cx, move |v, _, cx| v.inbox_call(Some((&take, true)), cx));
             let reject = self.act(cx, move |v, _, cx| v.inbox_call(Some((&keep, false)), cx));
-            let sources = edit.source_summary();
+            let unit = self.inbox.plan.as_ref().and_then(|plan| plan.unit(&edit.id));
+            let reason = unit.and_then(|u| u.reason.clone()).filter(|_| !edit.conflict || edit.excluded);
+            let request = edit
+                .request
+                .as_ref()
+                .map(|request| if request == "Review requested" { request.clone() } else { format!("Session {request}") });
+            let heading = [Some(edit.target.clone()), request, Some(edit.source_summary())]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" • ");
             content = content.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(u(4.))
-                    .child(div().font_weight(FontWeight::BOLD).child(format!("{}   /   {}", edit.target, wrap(&edit.item))))
-                    .when(!sources.is_empty(), |d| d.child(ui::note(p, wrap(&sources)).selector(|| "lib-edit-sources".into())))
-                    .children(edit.request.as_ref().map(|request| {
-                        let label = if request == "Review requested" { request.clone() } else { format!("Session {request}") };
-                        ui::note(p, label)
-                    }))
+                    .child(div().font_weight(FontWeight::BOLD).child(wrap(&edit.item)))
+                    // Where it goes, who asked and who wrote it on one line:
+                    // a short window keeps the diff's first lines in view.
+                    .child(ui::note(p, wrap(&heading)).selector(|| "lib-edit-sources".into()))
                     .when(edit.conflict && !edit.excluded, |d| {
                         d.child(ui::alert(p, Tone::Attention, "Conflict. Accept replaces the newer copy on This PC."))
-                    }),
+                    })
+                    .children(reason.map(|why| ui::note(p, wrap(&why))))
+                    .children(unit.filter(|u| !u.paths.is_empty() || u.more() > 0).map(|u| self.unit_files(u, p, cx))),
             );
             if self.inbox.show_reasons {
                 content = content.child(div().flex().flex_col().gap(u(4.)).selector(|| "lib-edit-reasons".into()).children(
@@ -469,12 +939,28 @@ impl LibraryPanel {
                 ));
             }
             let page = edit.page;
+            let reasons = edit.reasons().next().is_some();
             footer = Some(
                 div()
                     .flex()
                     .gap(u(8.))
                     .items_center()
                     .justify_end()
+                    // On the footer's row, not under the heading: a short
+                    // window keeps the diff's first lines in view.
+                    .when(reasons, |d| {
+                        d.child(ui::button(
+                            "lib-source-details",
+                            p,
+                            if self.inbox.show_reasons { "Hide reasons" } else { "Show reasons" },
+                            true,
+                            self.act(cx, |v, _, cx| {
+                                v.inbox.show_reasons = !v.inbox.show_reasons;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when(reasons && edit.pages <= 1, |d| d.child(div().flex_1()))
                     .when(edit.pages > 1, |d| {
                         d.child(ui::button(
                             "lib-back-page",
@@ -512,35 +998,171 @@ impl LibraryPanel {
                     .child(ui::button("lib-reject", p, "Reject", false, self.act(cx, |_, _, _| {})))
                     .child(ui::primary("lib-accept", p, "Accept", false, self.act(cx, |_, _, _| {}))),
             );
-        } else if n == 0 {
-            content = content.child(ui::note(p, "No edits awaiting review."));
+            if let Some(next) = self.inbox.next_row().cloned() {
+                content = content.child(div().flex().child(ui::button(
+                    "lib-next",
+                    p,
+                    "Open edit",
+                    enabled,
+                    self.act(cx, move |v, _, cx| v.open_edit(&next, cx)),
+                )));
+            }
+        } else {
+            content = content.child(ui::note(p, "Choose an edit to review."));
         }
-        let body = div()
+        let index = self.inbox.selected;
+        div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
-            .p(u(8.))
             .gap(u(6.))
-            .child(header.flex_none())
             .child(ui::scroll(
                 ("lib-diff", index.map_or(0, |i| i + 1) * 100_000 + self.inbox.current().map_or(0, |r| r.page)),
                 p,
                 div().flex_1().min_h_0().child(content),
             ))
-            .children(footer);
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+            .children(footer)
+    }
+
+    /// The edit's files as far as they are listed, and the button that lists
+    /// more: whatever a batch does can be read before it is accepted.
+    fn unit_files(&self, unit: &Unit, p: &Palette, cx: &Context<Self>) -> Div {
+        let left = unit.more();
+        let (id, view, from) = (unit.id.clone(), unit.view.clone(), unit.paths.len());
+        paths(p, &unit.paths).when(left > 0, |d| {
+            d.child(div().flex().pt(u(3.)).child(ui::button(
+                &format!("lib-more-files-{}", unit.id),
+                p,
+                format!("Show more files ({left} left)"),
+                !self.inbox.accepting,
+                self.act(cx, move |v, _, cx| v.more_files(id.clone(), view.clone(), from, cx)),
+            )))
+        })
+    }
+
+    fn confirmation(&self, confirm: &Confirming, p: &Palette, cx: &Context<Self>) -> Div {
+        let plan = &confirm.plan;
+        let (head, rest) = summary(plan);
+        let busy = self.inbox.busy;
+        let unit = |unit: &Unit, held: bool| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(u(2.))
+                .py(u(5.))
+                .px(u(8.))
+                .child(div().font_weight(FontWeight::BOLD).child(wrap(&unit.item)))
+                .child(ui::note(p, unit.target.clone()))
+                .when_some(unit.reason.as_ref().filter(|_| held), |d, why| d.child(div().child(wrap(why))))
+                .child(self.unit_files(unit, p, cx))
+        };
+        let mut manifest = div().flex().flex_col().p(u(6.)).child(ui::list::heading(p, "Will accept"));
+        for item in &plan.accept {
+            manifest = manifest.child(unit(item, false));
+        }
+        if !plan.hold.is_empty() {
+            manifest = manifest.child(ui::list::heading(p, format!("Stays in Review ({})", plan.waiting())));
+            for item in &plan.hold {
+                manifest = manifest.child(unit(item, true));
+            }
+            if plan.held_more > 0 {
+                manifest = manifest.child(ui::note(p, format!("And {} more, listed in Review.", plan.held_more)).px(u(8.)).py(u(5.)));
+            }
+        }
+        let actions = div()
             .flex()
+            .flex_none()
             .items_center()
-            .justify_center()
-            .px(u(22.))
-            .bg(ui::scrim(p))
-            .occlude()
-            .child(ui::frame(p, "lib-inbox", "Incoming edits", u(1100.), close, body).h(relative(0.94)))
+            .justify_end()
+            .flex_wrap()
+            .gap(u(8.))
+            .child(div().id("lib-batch-cancel-wrap").track_focus(&self.cancel_focus).child(ui::button(
+                "lib-batch-cancel",
+                p,
+                "Cancel",
+                !self.inbox.accepting,
+                self.act(cx, |v, _, cx| {
+                    if v.inbox.accepting {
+                        return;
+                    }
+                    v.inbox.confirm = None;
+                    v.inbox.focus = Some(Focus::AcceptAll);
+                    cx.notify();
+                }),
+            )))
+            .when(confirm.stale, |d| {
+                d.child(ui::primary("lib-batch-refresh", p, "Refresh list", !busy, self.act(cx, |v, _, cx| v.refresh_batch(cx))))
+            })
+            .child(ui::primary(
+                "lib-batch-accept",
+                p,
+                format!("Accept {}", plural(plan.accept.len(), "edit")),
+                !busy && !confirm.stale,
+                self.act(cx, |v, _, cx| v.accept_batch(cx)),
+            ));
+        let body = div()
+            .id("lib-batch")
+            .selector(|| "lib-batch".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_w(u(690.))
+            .gap(u(8.))
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child("Accept all eligible edits?"))
+            .child(div().flex_none().child(div().child(format!("{head}{rest}"))))
+            .child(div().flex_none().child("Accepted text can become instructions for other sessions."))
+            .when(confirm.stale, |d| d.child(ui::alert(p, Tone::Attention, STALE).flex_none()))
+            .children(confirm.error.as_ref().map(|e| ui::alert(p, Tone::Trouble, wrap(e)).flex_none()))
+            .child(ui::inset(p, ui::scroll("lib-batch-manifest", p, div().size_full().child(manifest))).flex_1().min_h(u(80.)))
+            .child(ui::note(p, "Luna saves the previous versions before applying this batch.").flex_none())
+            .child(actions);
+        div().flex().flex_col().flex_1().min_h_0().items_center().child(body)
+    }
+
+    fn saved_versions(&self, receipt: &Receipt, p: &Palette, cx: &Context<Self>) -> Div {
+        let mut list = div().flex().flex_col().gap(u(4.)).p(u(6.));
+        for unit in &receipt.items {
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(u(2.))
+                    .child(div().child(wrap(&format!("{} · {}", unit.item, unit.target))))
+                    .child(paths(p, &unit.paths))
+                    .when(unit.more() > 0, |d| d.child(ui::note(p, plural(unit.more(), "more file")))),
+            );
+        }
+        let added = receipt.items.iter().any(|u| u.more[0] > 0 || u.paths.iter().any(|(kind, _)| kind == "Added"));
+        let body = div()
+            .id("lib-saved")
+            .selector(|| "lib-saved".into())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_w(u(690.))
+            .gap(u(8.))
+            .child(div().flex_none().font_weight(FontWeight::BOLD).child("Saved versions"))
+            .child(ui::well(p, ui::target_path(p, self.scope_host.session_paths(), &receipt.archive)).flex_none())
+            .child(div().flex_none().child(if added { format!("{RESTORE} {REMOVE}") } else { RESTORE.to_owned() }))
+            .child(ui::inset(p, ui::scroll("lib-saved-list", p, div().size_full().child(list))).flex_1().min_h(u(80.)))
+            .child(div().flex().flex_none().justify_end().child(ui::button(
+                "lib-saved-back",
+                p,
+                "Back to Review",
+                true,
+                self.act(cx, |v, _, cx| {
+                    v.inbox.saved_open = false;
+                    v.inbox.focus = Some(Focus::Heading);
+                    cx.notify();
+                }),
+            )));
+        div().flex().flex_col().flex_1().min_h_0().items_center().child(body)
     }
 
     #[cfg(any(test, luna_test, feature = "shots"))]
@@ -554,6 +1176,47 @@ impl LibraryPanel {
         self.inbox_call(Some((&row, true)), cx);
         true
     }
+
+    /// Accept all…, then its confirmation's Accept, as the driver and the
+    /// demo scenes take them: `open` stops at the confirmation.
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_accept_all(&mut self, open: bool, cx: &mut Context<Self>) -> bool {
+        if self.inbox.confirm.is_none() {
+            if !self.inbox.batch_ready() {
+                return false;
+            }
+            self.open_batch(cx);
+            if open {
+                return true;
+            }
+        }
+        if self.inbox.confirm.as_ref().is_some_and(|c| c.stale) || self.inbox.busy {
+            return false;
+        }
+        self.accept_batch(cx);
+        true
+    }
+
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_saved(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.inbox.receipt.is_none() {
+            return false;
+        }
+        self.inbox.saved_open = true;
+        cx.notify();
+        true
+    }
+}
+
+/// Each file with what is done to it, the path wrapping where it must.
+fn paths(p: &Palette, paths: &[(String, String)]) -> Div {
+    div().flex().flex_col().gap(u(1.)).children(paths.iter().map(|(kind, path)| {
+        div()
+            .flex()
+            .gap(u(8.))
+            .child(div().flex_none().w(u(56.)).text_color(p.text_dim).child(kind.clone()))
+            .child(div().flex_1().min_w_0().child(wrap(path)))
+    }))
 }
 
 #[cfg(test)]
@@ -562,6 +1225,11 @@ mod tests {
 
     fn row(id: &str, view: &str) -> Edit {
         serde_json::from_value(json!({"id":id,"item":id,"target":"work","view":view,"pages":1})).unwrap()
+    }
+
+    fn plan(token: &str, accept: &[&str], hold: &[&str]) -> Plan {
+        let unit = |id: &&str| Unit { id: (*id).into(), item: (*id).into(), target: "work".into(), ..Default::default() };
+        Plan { token: token.into(), accept: accept.iter().map(unit).collect(), hold: hold.iter().map(unit).collect(), held_more: 0 }
     }
 
     #[test]
@@ -671,5 +1339,85 @@ mod tests {
         inbox.show(vec![row]);
         assert!(!inbox.rows[0].complete());
         assert_eq!(wrap(&"x".repeat(2000)).replace('\u{200b}', ""), "x".repeat(2000));
+    }
+
+    #[test]
+    fn accept_all_is_offered_only_for_a_plan_of_the_rows_shown_and_goes_stale_on_change() {
+        let mut inbox = Inbox { open: true, ..Default::default() };
+        inbox.show(vec![row("a", "v1"), row("b", "v1")]);
+        assert!(!inbox.batch_ready(), "no plan yet");
+        inbox.planned(plan("t1", &[], &["a", "b"]));
+        assert!(!inbox.batch_ready(), "every item needs separate review");
+        inbox.planned(plan("t1", &["a"], &[]));
+        assert!(!inbox.batch_ready(), "a plan of other rows");
+        inbox.planned(plan("t1", &["a"], &["b"]));
+        assert!(inbox.batch_ready());
+        inbox.rows.push(row("c", "v1"));
+        assert!(!inbox.batch_ready());
+        inbox.planned(Plan { held_more: 1, ..plan("t1", &["a"], &["b"]) });
+        assert!(inbox.batch_ready(), "an edit the plan only counts is one of its rows");
+        assert!(inbox.plan.as_ref().unwrap().held("c"));
+        inbox.rows.pop();
+        inbox.confirm = Some(Confirming { plan: plan("t1", &["a"], &["b"]), stale: false, error: None });
+        // Single decisions wait while the confirmation is open.
+        assert!(!inbox.can_decide(&row("a", "v1"), true));
+        inbox.planned(plan("t1", &["a"], &["b"]));
+        assert!(!inbox.confirm.as_ref().unwrap().stale);
+        inbox.planned(plan("t2", &["a", "c"], &["b"]));
+        let confirm = inbox.confirm.as_ref().unwrap();
+        assert!(confirm.stale);
+        assert_eq!(confirm.plan.token, "t1", "the confirmation keeps what it showed");
+    }
+
+    #[test]
+    fn refresh_list_puts_the_next_plan_in_the_confirmation() {
+        let mut inbox = Inbox { open: true, ..Default::default() };
+        inbox.show(vec![row("a", "v1"), row("b", "v1")]);
+        inbox.confirm = Some(Confirming { plan: plan("t1", &["a"], &["b"]), stale: true, error: None });
+        // Refresh list: the plan that comes next is the one shown.
+        inbox.reconfirm = true;
+        inbox.planned(plan("t2", &["a", "b"], &[]));
+        let confirm = inbox.confirm.as_ref().unwrap();
+        assert!(!confirm.stale);
+        assert_eq!(confirm.plan.token, "t2");
+        // Later plans only mark it again.
+        inbox.planned(plan("t3", &["a"], &["b"]));
+        assert!(inbox.confirm.as_ref().unwrap().stale);
+        // Nothing left to accept: back to the list.
+        inbox.reconfirm = true;
+        inbox.planned(plan("t4", &[], &["a", "b"]));
+        assert!(inbox.confirm.is_none());
+        assert!(inbox.focus == Some(Focus::Heading));
+    }
+
+    #[test]
+    fn more_files_go_only_where_they_are_the_next_ones() {
+        let mut shown = plan("t", &["a"], &["b"]);
+        shown.accept[0].view = "v1".into();
+        shown.accept[0].paths = vec![("Add".into(), "one".into())];
+        shown.accept[0].more = [2, 0, 0];
+        let files = Files { paths: vec![("Add".into(), "two".into())], more: [1, 0, 0] };
+        for (id, view, from) in [("a", "v2", 1), ("a", "v1", 0), ("b", "v1", 1)] {
+            shown.list_more(id, view, from, &files);
+        }
+        assert_eq!((shown.accept[0].paths.len(), shown.accept[0].more()), (1, 2));
+        shown.list_more("a", "v1", 1, &files);
+        assert_eq!((shown.accept[0].paths.len(), shown.accept[0].more()), (2, 1));
+        assert_eq!(summary(&shown).0, "1 edit · 3 files", "the totals stay");
+    }
+
+    #[test]
+    fn accept_all_texts_count_files_by_what_happens_to_them() {
+        let mut shown = plan("t", &["a", "b"], &["c"]);
+        shown.accept[0].paths = vec![("Update".into(), "SKILL.md".into()), ("Add".into(), "references/a.md".into())];
+        shown.accept[1].paths = vec![("Delete".into(), "old.md".into())];
+        assert_eq!(summary(&shown), ("2 edits · 3 files".to_owned(), " · 1 added, 1 updated, 1 deleted · 1 stays in Review".to_owned()));
+        shown.hold.clear();
+        assert_eq!(summary(&shown).1, " · 1 added, 1 updated, 1 deleted");
+        // Files past the list the core sends still count.
+        shown.accept[1].more = [2, 0, 1];
+        assert_eq!(summary(&shown), ("2 edits · 6 files".to_owned(), " · 3 added, 1 updated, 2 deleted".to_owned()));
+        assert_eq!(receipt_text(3, 2), "Accepted 3 edits. 2 still in Review.");
+        assert_eq!(receipt_text(1, 0), "Accepted 1 edit.");
     }
 }

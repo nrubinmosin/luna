@@ -3,6 +3,8 @@
 use super::*;
 
 const FILE_LIMIT: &str = "File exceeds the 1 MiB Library limit.";
+/// Why an item has no room beside those before it.
+pub(super) const OVER_LIMITS: &str = "Library snapshot limit exceeded.";
 
 pub(super) fn folder(dir: &Dir, name: &str, make: bool) -> Result<Option<Dir>> {
     let Some(child) = dir.child_dir(name, make)? else { return Ok(None) };
@@ -32,7 +34,7 @@ fn read(dir: &Dir, name: &str, cap: usize) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(bytes))
 }
-fn sync(dir: &Dir) -> Result<()> {
+pub(super) fn sync(dir: &Dir) -> Result<()> {
     #[cfg(unix)]
     dir.sync()?;
     #[cfg(not(unix))]
@@ -46,7 +48,7 @@ fn create(dir: &Dir, name: &str, bytes: &[u8]) -> Result<std::fs::File> {
     Ok(file)
 }
 
-pub(super) struct Vault(Dir);
+pub(super) struct Vault(pub(super) Dir);
 impl Vault {
     #[cfg(target_os = "linux")]
     pub fn for_export(data: &Dir) -> Result<Option<Self>> {
@@ -162,12 +164,12 @@ impl Vault {
 }
 
 #[derive(Default)]
-struct Budget {
+pub(super) struct Budget {
     bytes: usize,
     files: usize,
     ignored: bool,
     sizes: Option<BTreeMap<String, u64>>,
-    reason: Option<&'static str>,
+    pub(super) reason: Option<&'static str>,
 }
 impl Budget {
     fn file(&mut self, dir: &Dir, name: &str, path: &str) -> Result<Option<String>> {
@@ -228,7 +230,7 @@ impl Budget {
         }
         Ok(())
     }
-    fn one(&mut self, group: &Dir, key: &str) -> Result<Option<Content>> {
+    pub(super) fn one(&mut self, group: &Dir, key: &str) -> Result<Option<Content>> {
         let (kind, name) = item(key).inspect_err(|_| self.reason = Some("Item has an invalid Library name."))?;
         let mut content = Content::default();
         match kind {
@@ -279,13 +281,28 @@ pub(super) fn file_sizes(root: &Dir, key: &str) -> Result<BTreeMap<String, u64>>
     Ok(budget.sizes.unwrap_or_default())
 }
 
-fn category(key: &str) -> Result<&str> {
+pub(super) fn category(key: &str) -> Result<&str> {
     item(key)?;
     Ok(key.split_once('/').ok_or(INVALID)?.0)
 }
-fn read_one(root: &Dir, key: &str) -> Result<Option<Content>> {
+pub(super) fn read_one(root: &Dir, key: &str) -> Result<Option<Content>> {
     let Some(group) = folder(root, category(key)?, false)? else { return Ok(None) };
     Budget::default().one(&group, key)
+}
+
+/// Whether an edit is in the Library: `key` there under that very spelling
+/// with the content `new` is the digest of (or gone, where it is empty), and
+/// the name it was moved from gone. A disk that folds case opens either
+/// spelling, so a name is looked up in its folder's listing.
+pub(super) fn installed(root: &Dir, key: &str, from: Option<&str>, new: &str) -> Result<bool> {
+    let spelled = |key: &str| -> Result<bool> {
+        let name = item(key)?.1;
+        Ok(folder(root, category(key)?, false)?.map(|dir| dir.entries()).transpose()?.is_some_and(|all| all.iter().any(|(n, _)| n == name)))
+    };
+    if from.map(spelled).transpose()? == Some(true) || !new.is_empty() && !spelled(key)? {
+        return Ok(false);
+    }
+    Ok(digest(read_one(root, key)?.as_ref()) == new)
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -634,21 +651,47 @@ pub(super) fn incarnation(dirs: &Dirs, root: &Dir) -> Result<String> {
     Ok(hash(&(super::super::ident(&dirs.root), root.id()?)))
 }
 
-pub(super) fn verified_root(dirs: &Dirs) -> Result<Option<Dir>> {
+/// The source, where it is the one the ledger is bound to, before anything in
+/// it is judged; with the ledger, which an environment's core does not go by.
+fn confirmed_root(dirs: &Dirs) -> Result<Option<(Dir, Option<super::super::Ledger>)>> {
     let root = super::super::open_source(dirs, dirs.is_default)?;
-    if crate::core_volume::root().is_none() {
-        let (_, ledger) = super::super::Ledger::read(dirs)?;
-        if let Some(root) = &root {
-            let id = root.id()?;
-            check_inventory(dirs, root, &ledger)?;
-            if ledger.source.as_ref().is_some_and(|s| !super::super::source_matches(dirs, &id, s)) {
-                return Err(CHANGED.into());
-            }
-        } else if ledger.source.is_some() {
-            return Err(CHANGED.into());
+    if crate::core_volume::root().is_some() {
+        return Ok(root.map(|root| (root, None)));
+    }
+    let (_, ledger) = super::super::Ledger::read(dirs)?;
+    let Some(root) = root else {
+        return if ledger.source.is_some() { Err(CHANGED.into()) } else { Ok(None) };
+    };
+    let id = root.id()?;
+    if ledger.source.as_ref().is_some_and(|s| !super::super::source_matches(dirs, &id, s)) {
+        return Err(CHANGED.into());
+    }
+    Ok(Some((root, Some(ledger))))
+}
+
+fn checked(dirs: &Dirs, found: Option<(Dir, Option<super::super::Ledger>)>) -> Result<Option<Dir>> {
+    let Some((root, ledger)) = found else { return Ok(None) };
+    if let Some(ledger) = &ledger {
+        check_inventory(dirs, &root, ledger)?;
+    }
+    Ok(Some(root))
+}
+
+/// The source with its inventory as the ledger expects it, for a look.
+pub(super) fn verified_root(dirs: &Dirs) -> Result<Option<Dir>> {
+    checked(dirs, confirmed_root(dirs)?)
+}
+
+/// The same for what writes, under the Library lock. A write that was cut
+/// short is finished first: its item may be all the inventory lacks.
+pub(super) fn recovered_root(dirs: &Dirs) -> Result<Option<Dir>> {
+    let found = confirmed_root(dirs)?;
+    if let Some((root, _)) = &found {
+        if let Some(vault) = Vault::existing(dirs)? {
+            recover(dirs, root, &vault).map_err(|error| unfinished(dirs).map_or(error, Into::into))?;
         }
     }
-    Ok(root)
+    checked(dirs, found)
 }
 
 pub(super) fn absent(dirs: &Dirs) -> Manifest {
@@ -656,20 +699,48 @@ pub(super) fn absent(dirs: &Dirs) -> Manifest {
 }
 
 pub(super) fn source(dirs: &Dirs) -> Result<(Dir, Manifest)> {
-    let root = match verified_root(dirs)? {
+    source_inventory(dirs).map(|(root, manifest, _)| (root, manifest))
+}
+
+/// The source, as `source` reads it, with why each skipped item was left out.
+pub(super) fn source_inventory(dirs: &Dirs) -> Result<(Dir, Manifest, BTreeMap<String, &'static str>)> {
+    let root = match recovered_root(dirs)? {
         Some(root) => root,
         None => {
             std::fs::create_dir(&dirs.root)?;
             dirs.open_root()?
         }
     };
-    let vault = Vault::open(dirs)?;
-    recover(dirs, &root, &vault)?;
-    let manifest = scan(&root, incarnation(dirs, &root)?)?;
+    Vault::open(dirs)?;
+    let (manifest, reasons) = inventory(&root, incarnation(dirs, &root)?)?;
     if !root.same_directory(&dirs.open_root()?) {
         return Err(CHANGED.into());
     }
-    Ok((root, manifest))
+    Ok((root, manifest, reasons))
+}
+
+/// Writes `bytes` at `path` (checked names joined by `/`) under `dir`, making
+/// its folders: a copy for the operator to read, never read back by Luna.
+pub(super) fn save_file(dir: &Dir, path: &str, bytes: &[u8]) -> Result<()> {
+    let mut parts = path.split('/');
+    let leaf = parts.next_back().ok_or(INVALID)?;
+    let mut nested: Option<Dir> = None;
+    for part in parts {
+        portable(part)?;
+        nested = Some(folder(nested.as_ref().unwrap_or(dir), part, true)?.ok_or(INVALID)?);
+    }
+    portable(leaf)?;
+    let target = nested.as_ref().unwrap_or(dir);
+    create(target, leaf, bytes)?;
+    sync(target)
+}
+
+/// Writes `bytes` as `name` in `dir`, in place of any file of the name.
+pub(super) fn save_over(dir: &Dir, name: &str, bytes: &[u8]) -> Result<()> {
+    let tmp = format!(".luna-{}.tmp", crate::secret::random_hex(16));
+    let file = create(dir, &tmp, bytes)?;
+    dir.rename(dir, &file, &tmp, name, true)?;
+    sync(dir)
 }
 
 fn check_inventory(dirs: &Dirs, root: &Dir, ledger: &super::super::Ledger) -> Result<()> {
@@ -690,6 +761,7 @@ fn check_inventory(dirs: &Dirs, root: &Dir, ledger: &super::super::Ledger) -> Re
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn scan(root: &Dir, source: String) -> Result<Manifest> {
     inventory(root, source).map(|(manifest, _)| manifest)
 }
@@ -753,7 +825,7 @@ pub(super) fn inventory(root: &Dir, source: String) -> Result<(Manifest, BTreeMa
                     items.insert(key, content);
                     continue;
                 }
-                skipped.insert(key, "Library snapshot limit exceeded.");
+                skipped.insert(key, OVER_LIMITS);
             } else if group != "system" || budget.reason.is_some() {
                 skipped.insert(key, budget.reason.unwrap_or("Item could not be read safely."));
             }
@@ -766,39 +838,62 @@ pub(super) fn inventory(root: &Dir, source: String) -> Result<(Manifest, BTreeMa
 }
 
 #[cfg(test)]
+type Countdown = std::thread::LocalKey<std::cell::Cell<Option<usize>>>;
+
+/// A failure a test asked for, once its countdown is out.
+#[cfg(test)]
+pub(super) fn failing(after: &'static Countdown, error: &str) -> Result<()> {
+    let left = after.get();
+    after.set(left.and_then(|n| n.checked_sub(1)));
+    if left == Some(0) {
+        return Err(error.into());
+    }
+    Ok(())
+}
+#[cfg(test)]
 thread_local! {
-    pub(super) static FAIL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Fails the publish after this many more succeed.
+    pub(super) static FAIL_PUBLISH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Fails the recovery of a write that was cut short after this many more
+    /// succeed.
+    pub(super) static FAIL_RECOVERY: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-fn publish(parent: &Dir, name: &str, skill: bool, value: &Content) -> Result<()> {
+pub(super) fn publish(parent: &Dir, name: &str, skill: bool, value: &Content) -> Result<()> {
     #[cfg(test)]
-    if FAIL_PUBLISH.replace(false) {
-        return Err("Injected publish failure".into());
-    }
+    failing(&FAIL_PUBLISH, "Injected publish failure")?;
     if !skill {
         let tmp = format!(".luna-{}.tmp", crate::secret::random_hex(16));
         let file = create(parent, &tmp, &STANDARD.decode(value.0.get("").ok_or(INVALID)?)?)?;
-        parent.rename(parent, &file, &tmp, name, false)?;
+        parent.rename(parent, &file, &tmp, name, false).inspect_err(|_| parent.remove_file(&file, &tmp))?;
     } else {
         let tmp = format!(".luna-{}.new", crate::secret::random_hex(16));
-        let dir = folder(parent, &tmp, true)?.ok_or(INVALID)?;
-        for (rel, b64) in &value.0 {
-            let mut pieces = rel.split('/');
-            let leaf = pieces.next_back().ok_or(INVALID)?;
-            let mut nested = None;
-            for part in pieces {
-                nested = folder(nested.as_ref().unwrap_or(&dir), part, true)?;
-            }
-            let target = nested.as_ref().unwrap_or(&dir);
-            create(target, leaf, &STANDARD.decode(b64)?)?;
-            sync(target)?;
-        }
-        sync(&dir)?;
-        let id = dir.id()?;
-        drop(dir);
-        parent.rename_child_dir(&tmp, name, &id)?;
+        // One that fails is tried again on each pass: it leaves nothing behind.
+        publish_skill(parent, &tmp, name, value).inspect_err(|_| {
+            let _ = parent.remove_tree(&tmp, None);
+        })?;
     }
     sync(parent)
+}
+
+fn publish_skill(parent: &Dir, tmp: &str, name: &str, value: &Content) -> Result<()> {
+    let dir = folder(parent, tmp, true)?.ok_or(INVALID)?;
+    for (rel, b64) in &value.0 {
+        let mut pieces = rel.split('/');
+        let leaf = pieces.next_back().ok_or(INVALID)?;
+        let mut nested = None;
+        for part in pieces {
+            nested = folder(nested.as_ref().unwrap_or(&dir), part, true)?;
+        }
+        let target = nested.as_ref().unwrap_or(&dir);
+        create(target, leaf, &STANDARD.decode(b64)?)?;
+        sync(target)?;
+    }
+    sync(&dir)?;
+    let id = dir.id()?;
+    drop(dir);
+    parent.rename_child_dir(tmp, name, &id)?;
+    Ok(())
 }
 
 // Persist both versions and the exact operation before moving the old
@@ -806,17 +901,17 @@ fn publish(parent: &Dir, name: &str, skill: bool, value: &Content) -> Result<()>
 // only this replacement, and only while nothing newer is in its place.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WriteIntent {
-    source: String,
-    key: String,
+pub(super) struct WriteIntent {
+    pub(super) source: String,
+    pub(super) key: String,
     #[serde(default)]
-    from: Option<String>,
-    old: String,
-    new: String,
-    backup: String,
+    pub(super) from: Option<String>,
+    pub(super) old: String,
+    pub(super) new: String,
+    pub(super) backup: String,
 }
-const INTENT: &str = "install.json";
-const ENVIRONMENT_INTENT: &str = "install-environment.json";
+pub(super) const INTENT: &str = "install.json";
+pub(super) const ENVIRONMENT_INTENT: &str = "install-environment.json";
 
 pub(super) fn replace(
     dirs: &Dirs,
@@ -850,22 +945,13 @@ pub(super) fn replace(
     // Older builds can recover the shared intent without knowing this item.
     let intent = if key == ENVIRONMENT_TEXT_KEY { ENVIRONMENT_INTENT } else { INTENT };
     vault.put(intent, &op)?;
-    finish(root, vault, intent, op)
+    // One that failed with nothing moved aside is over: it stays in Review.
+    finish(root, vault, intent, &op).inspect_err(|_| {
+        let _ = abandon(root, vault, intent, &op);
+    })
 }
 
-pub(super) fn recover(dirs: &Dirs, root: &Dir, vault: &Vault) -> Result<()> {
-    for intent in [INTENT, ENVIRONMENT_INTENT] {
-        if let Some(op) = vault.get::<Option<WriteIntent>>(intent)? {
-            if op.source != incarnation(dirs, root)? || intent == ENVIRONMENT_INTENT && op.key != ENVIRONMENT_TEXT_KEY {
-                return Err(CHANGED.into());
-            }
-            finish(root, vault, intent, op)?;
-        }
-    }
-    Ok(())
-}
-
-fn finish(root: &Dir, vault: &Vault, intent: &str, op: WriteIntent) -> Result<()> {
+pub(super) fn finish(root: &Dir, vault: &Vault, intent: &str, op: &WriteIntent) -> Result<()> {
     let (kind, name) = item(&op.key)?;
     if !hex(&op.backup, 32) {
         return Err(INVALID.into());
@@ -877,7 +963,7 @@ fn finish(root: &Dir, vault: &Vault, intent: &str, op: WriteIntent) -> Result<()
     let group = folder(root, category(&op.key)?, true)?.ok_or(INVALID)?;
     let sub = if kind == Kind::System { folder(&group, name, true)? } else { None };
     let (parent, leaf) = sub.as_ref().map_or((&group, name), |d| (d, "TEXT.md"));
-    let backup = format!(".luna-{}.old", op.backup);
+    let backup = backup_name(op);
     let skill = kind == Kind::Skill;
     let backup_id = |p: &Dir| -> Result<Option<String>> {
         Ok(if skill {
@@ -923,7 +1009,9 @@ fn finish(root: &Dir, vault: &Vault, intent: &str, op: WriteIntent) -> Result<()
         }
         sync(parent)?;
     } else if !published && !(current.is_empty() && (op.old.is_empty() || saved.is_some())) {
-        cancel(saved.as_deref().filter(|_| op.from.is_some()))?;
+        // Something newer has the item's name, and stays. A rename's own
+        // version goes back to the old name unless that is taken too.
+        cancel(saved.as_deref().filter(|_| op.from.is_some() && !taken(parent, original).unwrap_or(true)))?;
         return Err(CHANGED.into());
     }
     // A writer outside Luna could have changed the old name between

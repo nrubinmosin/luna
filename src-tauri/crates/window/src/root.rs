@@ -90,6 +90,7 @@ impl LunaWindow {
                 this.rescale(window, cx);
             } else {
                 crate::diagnostics::keys::unfocused();
+                crate::library::signal::backgrounded(cx);
             }
         }));
         let mut this = LunaWindow {
@@ -108,6 +109,7 @@ impl LunaWindow {
             #[cfg(feature = "shots")]
             gallery: false,
         };
+        crate::library::signal::watch(&this.models, cx);
         this.follow_focus(cx);
         this.rescale(window, cx);
         this

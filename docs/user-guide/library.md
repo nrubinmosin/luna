@@ -17,7 +17,11 @@ Luna checks for edits when turns and sessions end, on connection, before
 layout and about once a minute. Changes on This PC reach clean items in
 connected environments automatically. Refresh older guest builds first.
 
-Open **Library → Review** on This PC to see incoming edits. Check the
+Open **Library → Review** on This PC to see incoming edits. The **Review**
+button at the end of the Library folder's row shows how many wait, and
+Review takes the place of the tabs until you **Close** it or pick a tab. It
+lists the pending items on the left; pick one to read it on the right. With
+nothing pending it reads "No edits awaiting review." Check the
 target, the item and the diff. Guest text may include instructions
 you did not write. The unit of review is the whole skill folder, one
 instructions file or one system text. Luna lists every changed path, size and
@@ -39,6 +43,82 @@ the list without moving the open edit.
   expires. The edit stays pending until you click **Accept** or **Reject**.
 - **Confirm layout** names the environment and items involved in removing
   the last copies or using a replacement Library folder.
+
+**Accept all…** accepts every edit that a single **Accept** could take
+without a look of its own, after one confirmation. "Accept all eligible
+edits?" gives the totals (edits, files added, updated and deleted), then
+under **Will accept** each item with its source (an environment or This PC)
+and each file marked **Add**, **Update** or **Delete**. Under **Stays in
+Review** it names the items it leaves for you to review one by one, and why:
+
+- "A newer version is on This PC." The item changed here since the edit
+  was made (a conflict). Accept it on its own if the edit should win.
+- "Excluded on This PC." with the reason the item is excluded.
+- "Contains a binary file." Single review asks you to check each one.
+- "Several edits target this item." Two edits of one item are never
+  accepted together.
+- "Two names differ only in case. Review them separately." Two items, both
+  waiting or one of them on This PC, whose names a disk may take for one.
+- "Accepting this with the others goes over the Library limits. Review it
+  separately." While the library is already over its limits, every edit
+  waits with this reason, because any change could leave out an item your
+  sessions have now.
+- "One batch takes up to 200 edits. Accept these first, then the rest."
+- "A session asked for a decision on this edit. Decide it separately."
+- "This layout would remove the last skill copies. Confirm it separately."
+  An environment's layout confirmation, or edits after which no skill (or
+  no instructions) would be laid out where accounts still have copies, as
+  the next layout would see it with the current reach. Blank instructions
+  count as none.
+
+The button is unavailable when every item needs separate review ("These
+items need separate review."), or when Luna cannot put the batch together,
+with the reason under the heading. **Accept N edits** applies exactly the
+versions listed. If anything changed meanwhile (a new or withdrawn edit, a
+file on This PC, the layout), Luna accepts nothing and shows "Review
+changed. Refresh the list before accepting."; a reach changed in
+Placement counts too. **Refresh list** shows the batch as it stands now.
+An item with many files lists the first 100; **Show more files** lists the
+next. The confirmation shows files, not their text: open an edit in Review
+to read it first. Before
+writing anything, Luna saves the previous versions in a folder of their
+own under `library-conflicts`, named `Review batch` with the date and
+time. It then accepts the edits one at a time. If one fails, it stops
+there: the edits accepted so far stay accepted, the rest stay in Review,
+and Review says how many were accepted, which, and why it stopped, with
+**Open saved versions** as after a full batch. **Cancel** and Esc wait until
+the batch is done. Nothing is put back on its own; the saved
+folder has what was replaced. If Luna exits partway through, it finishes
+the last write when it starts and takes the accepted edits out of Review.
+
+If a write to the library is cut short, Luna finishes it before the next
+layout, or puts the previous version back and leaves the edit in Review. If
+it can do neither, it lays nothing out and the copies in your accounts stay
+as they are. Library then names the item, the reason, what to do and where
+the previous version is: for example, a folder of yours without SKILL.md
+that now has the item's name has to be moved or repaired, and a full disk
+needs room. Then choose **Try again** beside the message. Renaming the
+previous version back to the item's name also ends the pause. If you choose
+another library folder while a write is unfinished, Review can decide nothing
+until you choose the first folder again and the write there is done.
+
+After the batch, Review says "Accepted N edits. M still in Review."
+**Open saved versions** shows that folder and what it holds: each item's
+previous files at their Library paths, and `Added files.txt` listing the
+files the batch added, which the window marks **Added** (up to 100 an
+item). To reverse the batch, copy the saved items back
+into the Library and remove the listed files. There is no bulk Reject and
+no automatic restore.
+
+While edits wait, the main window's status bar shows **Review N** beside
+the activity counts, whichever pane has focus; one click opens This PC's
+Review. The count stays the same until edits are decided, and the button
+goes at zero. If edits have waited 30 seconds while Luna is in the
+background and Review has not been up, Luna shows one desktop
+notification, "Library review: N items waiting in Luna.". Clicking it, or
+its **Open Review** button on Windows and macOS, opens Review; a panel in
+the way closes only as Esc would close it, so a sign-in in progress stays. There is one notification until nothing waits again: agents save
+often, and closing Review does not bring it back.
 
 Luna keeps replaced, rejected and superseded versions in `library-conflicts`
 in its data folder. It never cleans out these archives automatically.

@@ -313,6 +313,10 @@ and the CLIs' chips gather under a **...** button.
   pill appears when a helper needs an answer or permission. Click it to
   open the Waiting tab. The status bar keeps both labels at narrow widths
   and moves account pills into **+N** as needed.
+- **Review N**: Library edits waiting for review on This PC. One click opens
+  **Library → Review**; the button goes once nothing waits. It keeps its
+  room the way the helper pills do; on a bar too full for it and the power
+  chip, it is listed under **…** instead. See [Library](library.md).
 - With multiple targets the bar names the focused target.
 - **Accounts**: each Claude Code account has an orange pill and each Codex
   account has a gray pill. A red dot signals an account agents are blocked

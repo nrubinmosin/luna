@@ -827,6 +827,28 @@ pub(super) const COMMANDS: &[NamedCommand] = &[
             accept: args["accept"].as_bool().ok_or(invalid)?,
         })
     }),
+    ("library_pending", |_, _| coordinate(Operation::LibraryPending)),
+    ("library_batch", |_, args| {
+        let invalid = "Invalid Library batch.";
+        if args.get("from").is_some() {
+            return coordinate(Operation::LibraryBatchFiles {
+                id: args["id"].as_str().ok_or(invalid)?.into(),
+                view: args["view"].as_str().ok_or(invalid)?.into(),
+                from: args["from"].as_u64().and_then(|n| n.try_into().ok()).ok_or(invalid)?,
+            });
+        }
+        if args.get("token").is_none() {
+            return coordinate(Operation::LibraryBatch);
+        }
+        let ids = args["ids"].as_array().ok_or(invalid)?;
+        if ids.is_empty() || ids.len() > 4096 {
+            return Err(invalid.into());
+        }
+        coordinate(Operation::LibraryAcceptAll {
+            token: args["token"].as_str().ok_or(invalid)?.into(),
+            ids: ids.iter().map(|id| id.as_str().map(str::to_owned).ok_or(invalid)).collect::<Result<_, _>>()?,
+        })
+    }),
     ("environment_held_answer", |_, args| {
         let answer = serde_json::from_value(args).map_err(|_| "Invalid held request answer.")?;
         coordinate(Operation::HeldAnswer { answer })
@@ -887,6 +909,8 @@ pub(super) fn dispatch(generation: u64, name: &str, args: Value) -> Option<Resul
 }
 
 const DISABLED: &str = "Docker environments are unavailable in this build";
+/// Library Review's commands: the window's, with or without Docker.
+const LIBRARY: [&str; 4] = ["library_inbox", "library_review", "library_pending", "library_batch"];
 
 fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, args: Value) -> Option<Result<Value, String>> {
     let lookup = |(command, _): &&NamedCommand| *command == name;
@@ -894,10 +918,16 @@ fn dispatch_with(available: impl FnOnce() -> bool, generation: u64, name: &str, 
     let &(name, command) = row_command.or_else(|| COMMANDS.iter().find(lookup))?;
     let _time = matches!(
         name,
-        "environment_stop" | "environment_remove" | "environment_update" | "environment_open_terminal" | "library_inbox" | "library_review"
+        "environment_stop"
+            | "environment_remove"
+            | "environment_update"
+            | "environment_open_terminal"
+            | "library_inbox"
+            | "library_review"
+            | "library_batch"
     )
     .then(|| crate::diagnostics::time("background-command", name));
-    if !matches!(name, "library_inbox" | "library_review") && !available() {
+    if !LIBRARY.contains(&name) && !available() {
         return Some(Err(DISABLED.into()));
     }
     Some(command(generation, args).and_then(|mut answer| {
@@ -1211,7 +1241,7 @@ fn keyless_environment_dispatch_allows_only_library_review() {
     link.state(None);
     // Neither malformed arguments nor a stale generation can reach the
     // handlers. Listing would otherwise try the registry or platform probe.
-    for (name, _) in COMMANDS.iter().chain(ROW_COMMANDS).filter(|(name, _)| !matches!(*name, "library_inbox" | "library_review")) {
+    for (name, _) in COMMANDS.iter().chain(ROW_COMMANDS).filter(|(name, _)| !LIBRARY.contains(name)) {
         assert_eq!(dispatch_with(|| false, u64::MAX, name, Value::Null), Some(Err(DISABLED.into())), "{name}");
     }
     let id = "a".repeat(32);
@@ -1238,8 +1268,20 @@ fn keyless_environment_dispatch_allows_only_library_review() {
         ("library_inbox", json!({})),
         ("library_inbox", json!({"id":"row","view":"shown","page":0})),
         ("library_review", json!({"id":"row","view":"shown","accept":true})),
+        ("library_pending", json!({})),
+        ("library_batch", json!({})),
+        ("library_batch", json!({"token":"shown","ids":["row"]})),
+        ("library_batch", json!({"id":"row","view":"shown","from":100})),
     ] {
         assert_eq!(dispatch_with(|| false, generation, name, args), Some(Err("the core is not running".into())), "{name}");
+    }
+    for args in [
+        json!({"token":"shown","ids":[]}),
+        json!({"token":"shown","ids":[1]}),
+        json!({"token":1,"ids":["row"]}),
+        json!({"id":"row","from":1}),
+    ] {
+        assert_eq!(dispatch_with(|| false, generation, "library_batch", args), Some(Err("Invalid Library batch.".into())));
     }
 }
 

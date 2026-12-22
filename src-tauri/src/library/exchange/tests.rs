@@ -329,7 +329,7 @@ fn an_interrupted_environment_install_leaves_the_legacy_intent_free() {
     let (root, previous) = source(&f.dirs).unwrap();
     let vault = Vault::open(&f.dirs).unwrap();
     let replacement = Content(BTreeMap::from([(String::new(), STANDARD.encode("New environment text"))]));
-    FAIL_PUBLISH.set(true);
+    FAIL_PUBLISH.set(Some(0));
     let error = replace(&f.dirs, &root, &vault, ENVIRONMENT_TEXT_KEY, None, &previous.hashes[ENVIRONMENT_TEXT_KEY], Some(&replacement))
         .unwrap_err();
     assert_eq!(error.to_string(), "Injected publish failure");
@@ -1062,7 +1062,7 @@ fn failed_destination_publish_restores_source_before_returning() {
     let id = stage(&mut q, &v, guest_save(&g));
     let shown = rows(&q, &v, &pc);
     let view = shown[0]["view"].as_str().unwrap();
-    FAIL_PUBLISH.set(true);
+    FAIL_PUBLISH.set(Some(0));
     let failure = q.decide(&pc.dirs, &v, &id, view, true).unwrap_err();
     assert_eq!(failure.to_string(), "Injected publish failure");
     assert!(pc.dirs.skills().join("a/SKILL.md").exists());
@@ -1161,4 +1161,844 @@ fn excluded_host_skill_does_not_hide_other_reviews() {
     assert!(page[0]["diff"].as_str().unwrap().contains("edited"));
     q.decide(&pc.dirs, &v, id, view, true).unwrap();
     assert_eq!(snapshot(&pc).items["skills/other"], snapshot(&g).items["skills/other"]);
+}
+
+fn proposal(session: &str) -> Proposal {
+    Proposal { session: session.into(), label: session.into(), why: "Batch".into() }
+}
+
+fn propose_as(q: &mut Queue, v: &Vault, pc: &Fixture, session: &str, change: Value) -> String {
+    let change = tools::Change::parse(&change).unwrap();
+    q.stage_local(v, change.edit(&snapshot(pc), proposal(session)).unwrap()).unwrap().unwrap()
+}
+
+fn base(pc: &Fixture, key: &str) -> String {
+    snapshot(pc).hashes[key].clone()
+}
+
+fn no_layout() -> impl Fn(&Dirs, &Dir) -> std::result::Result<crate::library::LayoutCheck, String> {
+    batch::test_layout(&Default::default(), &[])
+}
+
+#[test]
+fn accept_all_takes_only_the_edits_single_accept_could_take_without_a_look_of_their_own() {
+    let pc = fixture("batch-plan");
+    for name in ["a", "b", "binary", "twice", "asked", "late", "broken"] {
+        pc.skill(name, "original");
+    }
+    fs::write(pc.dirs.skills().join("binary").join("data"), [0, 255]).unwrap();
+    let skill_md = |name: &str| fs::read_to_string(pc.dirs.skills().join(name).join("SKILL.md")).unwrap();
+    let original = skill_md("a");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let write =
+        |key: &str, path: &str, text: &str| json!({"key":key,"base":base(&pc,key),"action":"write","files":[{"path":path,"text":text}]});
+    propose_as(&mut q, &v, &pc, "s1", write("skills/a", "SKILL.md", "from a"));
+    propose_as(
+        &mut q,
+        &v,
+        &pc,
+        "s2",
+        json!({"key":"skills/b","base":base(&pc,"skills/b"),"action":"write","files":[
+            {"path":"SKILL.md","text":"from b"},{"path":"references/new.md","text":"added"}
+        ]}),
+    );
+    propose_as(
+        &mut q,
+        &v,
+        &pc,
+        "s3",
+        json!({"key":"skills/binary","base":base(&pc,"skills/binary"),"action":"write","files":[{"path":"data","text":null}]}),
+    );
+    propose_as(&mut q, &v, &pc, "s4", write("skills/twice", "SKILL.md", "one"));
+    propose_as(&mut q, &v, &pc, "s5", write("skills/twice", "SKILL.md", "two"));
+    let asked = propose_as(&mut q, &v, &pc, "s6", write("skills/asked", "SKILL.md", "asked"));
+    q.ask("Reviewer", &asked, true, now()).unwrap();
+    propose_as(&mut q, &v, &pc, "s7", write("skills/late", "SKILL.md", "late"));
+    propose_as(&mut q, &v, &pc, "s8", write("skills/broken", "SKILL.md", "fixed"));
+    // Two new items whose names differ only in case.
+    for (session, key) in [("s9", "skills/Case"), ("s10", "skills/case")] {
+        propose_as(&mut q, &v, &pc, session, json!({"key":key,"action":"write","files":[{"path":"SKILL.md","text":"new"}]}));
+    }
+    pc.skill("late", "newer on This PC");
+    fs::remove_file(pc.dirs.skills().join("broken").join("SKILL.md")).unwrap();
+    fs::write(pc.dirs.skills().join("broken").join("notes.md"), "kept").unwrap();
+
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    let mut taken: Vec<_> = plan.accepted().into_iter().map(|(_, item)| item).collect();
+    taken.sort();
+    assert_eq!(taken, ["skills/a", "skills/b"]);
+    let mut held = plan.held();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            ("skills/Case", "Two names differ only in case. Review them separately."),
+            ("skills/asked", "A session asked for a decision on this edit. Decide it separately."),
+            ("skills/binary", "Contains a binary file."),
+            ("skills/broken", "Excluded on This PC. Skill is missing SKILL.md."),
+            ("skills/case", "Two names differ only in case. Review them separately."),
+            ("skills/late", "A newer version is on This PC."),
+            ("skills/twice", "Several edits target this item."),
+            ("skills/twice", "Several edits target this item."),
+        ]
+    );
+    assert_eq!(plan.paths("skills/b"), [("Update", "SKILL.md"), ("Add", "references/new.md")]);
+
+    let before = q.pending.len();
+    let done = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    assert_eq!((done.count(), done.error()), (2, None));
+    assert_eq!(q.pending.len(), before - 2);
+    assert_eq!(Queue::load(&v).unwrap().pending.len(), before - 2, "each accepted row is out of the inbox on disk");
+    assert_eq!(fs::read_to_string(pc.dirs.skills().join("a/SKILL.md")).unwrap(), "from a");
+    assert_eq!(fs::read_to_string(pc.dirs.skills().join("b/references/new.md")).unwrap(), "added");
+    // The previous versions sit at their Library paths, and the additions are listed.
+    let saved = std::path::Path::new(done.archive());
+    assert!(saved.parent().unwrap().ends_with("library-conflicts"));
+    assert_eq!(fs::read_to_string(saved.join("skills/a/SKILL.md")).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(saved.join("skills/b/SKILL.md")).unwrap(),
+        original.replace("name: a", "name: b").replace("Does a.", "Does b.")
+    );
+    assert_eq!(fs::read_to_string(saved.join("Added files.txt")).unwrap(), "skills/b/references/new.md\n");
+    let mut shown = done.saved();
+    shown.sort();
+    assert_eq!(shown, [("Added", "skills/b/references/new.md"), ("Saved", "skills/a/SKILL.md"), ("Saved", "skills/b/SKILL.md")]);
+    // The held edits are untouched and still wait.
+    assert_eq!(skill_md("twice"), original.replace("name: a", "name: twice").replace("Does a.", "Does twice."));
+}
+
+#[test]
+fn accept_all_refuses_a_plan_that_changed_and_writes_nothing() {
+    let pc = fixture("batch-stale");
+    pc.skill("a", "original");
+    pc.skill("other", "original");
+    let original = fs::read_to_string(pc.dirs.skills().join("a/SKILL.md")).unwrap();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let layout = no_layout();
+    propose_as(
+        &mut q,
+        &v,
+        &pc,
+        "s1",
+        json!({"key":"skills/a","base":base(&pc,"skills/a"),"action":"write","files":[{"path":"SKILL.md","text":"new"}]}),
+    );
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    // Another copy on This PC changes: the plan shown is not the one that would run.
+    pc.skill("other", "edited by hand");
+    let error = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap_err();
+    assert_eq!(error.to_string(), batch::STALE);
+    // A new edit arrives.
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    propose_as(
+        &mut q,
+        &v,
+        &pc,
+        "s2",
+        json!({"key":"skills/other","base":base(&pc,"skills/other"),"action":"write","files":[{"path":"SKILL.md","text":"x"}]}),
+    );
+    assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap_err().to_string(), batch::STALE);
+    // Ids other than the ones planned.
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids()[..1], &layout).unwrap_err().to_string(), batch::STALE);
+    // A reach changed while the confirmation is open.
+    let reached = crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&["a"]), ..Default::default() };
+    let other_layout = batch::test_layout(&reached, &pc.accounts);
+    assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &other_layout).unwrap_err().to_string(), batch::STALE);
+    assert_eq!(fs::read_to_string(pc.dirs.skills().join("a/SKILL.md")).unwrap(), original);
+    assert_eq!(q.pending.len(), 2);
+}
+
+fn two_edits(tag: &str) -> (Fixture, Vault, Queue) {
+    let pc = fixture(tag);
+    pc.skill("a", "original a");
+    pc.skill("b", "original b");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    for (session, key) in [("s1", "skills/a"), ("s2", "skills/b")] {
+        propose_as(
+            &mut q,
+            &v,
+            &pc,
+            session,
+            json!({"key":key,"base":base(&pc,key),"action":"write","files":[{"path":"SKILL.md","text":"new"}]}),
+        );
+    }
+    (pc, v, q)
+}
+
+#[test]
+fn accept_all_finishes_a_write_recovery_can_finish() {
+    let (pc, v, mut q) = two_edits("batch-recovered");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    FAIL_PUBLISH.set(Some(1));
+    let done = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    FAIL_PUBLISH.set(None);
+    assert_eq!((done.count(), done.error()), (2, None));
+    assert!(q.pending.is_empty() && Queue::load(&v).unwrap().pending.is_empty());
+    for name in ["a", "b"] {
+        assert_eq!(fs::read_to_string(pc.dirs.skills().join(name).join("SKILL.md")).unwrap(), "new");
+    }
+}
+
+#[test]
+fn accept_all_stops_at_a_write_it_cannot_finish_and_recovery_settles_it() {
+    let (pc, v, mut q) = two_edits("batch-stopped");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    FAIL_PUBLISH.set(Some(1));
+    FAIL_RECOVERY.set(Some(0));
+    let done = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    FAIL_PUBLISH.set(None);
+    FAIL_RECOVERY.set(None);
+    let error = done.error().unwrap();
+    assert_eq!(done.count(), 1);
+    assert!(error.starts_with("Injected publish failure. 1 of 2 edits were accepted: "), "{error}");
+    assert!(error.contains("was left partway: Luna finishes it before the next layout"), "{error}");
+    // As the core finds it after an exit: the first edit's row gone, the
+    // second's still in Review while its write waits.
+    let mut saved = Queue::load(&v).unwrap();
+    assert_eq!(saved.pending.len(), 1);
+    assert!(batch::settle(&pc.dirs, &v, &mut saved).unwrap());
+    assert!(saved.pending.is_empty() && Queue::load(&v).unwrap().pending.is_empty());
+    for name in ["a", "b"] {
+        assert_eq!(fs::read_to_string(pc.dirs.skills().join(name).join("SKILL.md")).unwrap(), "new");
+    }
+    assert!(!batch::settle(&pc.dirs, &v, &mut saved).unwrap(), "the journal is cleared");
+}
+
+#[test]
+fn accept_all_holds_what_would_stop_layout_as_a_pass_sees_it() {
+    let pc = fixture("batch-last");
+    pc.skill("only", "original");
+    pc.instructions("one", "kept");
+    let lib = crate::settings::LibrarySettings {
+        skills: crate::library::testkit::skills(&["only"]),
+        instructions: BTreeMap::from([("one".to_string(), crate::library::testkit::all())]),
+        ..Default::default()
+    };
+    fs::create_dir_all(&pc.dirs.data).unwrap();
+    crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), true, None).unwrap();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    propose_as(&mut q, &v, &pc, "s1", json!({"key":"skills/only","base":base(&pc,"skills/only"),"action":"delete"}));
+    // Blank instructions lay out nothing, as no instructions would.
+    propose_as(
+        &mut q,
+        &v,
+        &pc,
+        "s2",
+        json!({"key":"instructions/one.md","base":base(&pc,"instructions/one.md"),"action":"write","files":[{"path":"one.md","text":"  \n"}]}),
+    );
+    let layout = batch::test_layout(&lib, &pc.accounts);
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert!(plan.accepted().is_empty());
+    let mut held = plan.held();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            ("instructions/one.md", "This layout would remove the last instructions copies. Confirm it separately."),
+            ("skills/only", "This layout would remove the last skill copies. Confirm it separately."),
+        ]
+    );
+    assert_eq!(plan.paths("skills/only"), [("Delete", "SKILL.md")]);
+    // With no account to hold a copy, nothing stops layout and both go.
+    let unplaced = batch::test_layout(&lib, &[]);
+    assert_eq!(batch::plan_with(&pc.dirs, &q, &v, &unplaced).accepted().len(), 2);
+}
+
+#[test]
+fn accept_all_checks_the_limits_on_what_it_writes_after_its_holds() {
+    let pc = fixture("batch-limits");
+    let big = |n: usize| "x".repeat(n);
+    pc.skill("a", "original");
+    fs::write(pc.dirs.skills().join("a/one.md"), big(1_000_000)).unwrap();
+    fs::write(pc.dirs.skills().join("a/two.md"), big(1_000_000)).unwrap();
+    pc.skill("b", &big(900_000));
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    // Proposed while it fits; then instructions take the room.
+    propose_as(&mut q, &v, &pc, "s2", json!({"key":"skills/new","action":"write","files":[{"path":"SKILL.md","text":big(900_000)}]}));
+    pc.instructions("one", &big(1_000_000));
+    let lib = crate::settings::LibrarySettings {
+        skills: crate::library::testkit::skills(&["a", "b"]),
+        instructions: BTreeMap::from([("one".to_string(), crate::library::testkit::all())]),
+        ..Default::default()
+    };
+    fs::create_dir_all(&pc.dirs.data).unwrap();
+    crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), true, None).unwrap();
+    // Deleting the only instructions would make room for the new skill, but
+    // stays in Review: written alone, the new skill goes over the limit.
+    propose_as(&mut q, &v, &pc, "s1", json!({"key":"instructions/one.md","base":base(&pc,"instructions/one.md"),"action":"delete"}));
+    let layout = batch::test_layout(&lib, &pc.accounts);
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert!(plan.accepted().is_empty());
+    let mut held = plan.held();
+    held.sort();
+    assert_eq!(
+        held,
+        [
+            ("instructions/one.md", "This layout would remove the last instructions copies. Confirm it separately."),
+            ("skills/new", "Accepting this with the others goes over the Library limits. Review it separately."),
+        ]
+    );
+}
+
+/// An edit as an environment would send it.
+fn guest_edit(current: &Manifest, key: &str, from: Option<&str>, files: &[(&str, &str)]) -> Return {
+    let content = Content(files.iter().map(|(path, text)| ((*path).to_owned(), STANDARD.encode(text))).collect());
+    let op = Operation {
+        id: hash(&key)[..32].to_owned(),
+        source: current.source.clone(),
+        key: key.into(),
+        from: from.map(str::to_owned),
+        base: current.digest_of(from.unwrap_or(key)).to_owned(),
+        submitted: hash(&content),
+        proposal: None,
+        attribution: None,
+    };
+    Return { op, bytes: Some(content) }
+}
+
+#[test]
+fn accept_all_lists_the_first_hundred_files_and_pages_the_rest() {
+    let pc = fixture("batch-paths");
+    pc.skill("many", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let files: Vec<_> = (0..102).map(|n| json!({"path":format!("references/f{n:03}.md"),"text":"x"})).collect();
+    let id = propose_as(&mut q, &v, &pc, "s1", json!({"key":"skills/many","base":base(&pc,"skills/many"),"action":"write","files":files}));
+    q.commit(&v).unwrap();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    assert_eq!(plan.paths("skills/many").len(), 100);
+    let shown = serde_json::to_value(&plan).unwrap();
+    assert_eq!(shown["accept"][0]["more"], json!([2, 0, 0]));
+    let view = shown["accept"][0]["view"].as_str().unwrap();
+    assert_eq!(
+        batch::files_in(&pc.dirs, &id, view, 100).unwrap(),
+        json!({"paths":[["Add","references/f100.md"],["Add","references/f101.md"]],"more":[0,0,0]})
+    );
+    // Only for the version the window shows.
+    pc.skill("many", "newer");
+    assert_eq!(batch::files_in(&pc.dirs, &id, view, 100).unwrap_err().to_string(), CHANGED);
+}
+
+#[test]
+fn accept_all_takes_two_hundred_edits_and_says_why_the_rest_wait() {
+    let pc = fixture("batch-full");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let current = snapshot(&pc);
+    for n in 0..210 {
+        stage(&mut q, &v, guest_edit(&current, &format!("skills/new-{n}"), None, &[("SKILL.md", "One text for all.")]));
+    }
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    assert_eq!(plan.accepted().len(), 200);
+    assert_eq!(plan.held().len(), 10);
+    assert!(plan.held().iter().all(|(_, why)| *why == "One batch takes up to 200 edits. Accept these first, then the rest."));
+}
+
+#[test]
+fn accept_all_plan_stays_small_whatever_an_environment_stages() {
+    let pc = fixture("batch-size");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let current = snapshot(&pc);
+    let part = "p".repeat(200);
+    let names: Vec<_> = (0..100).map(|n| format!("{part}/{part}/{part}/{n:03}")).collect();
+    let mut files: Vec<_> = names.iter().map(|name| (name.as_str(), "x")).collect();
+    files.push(("SKILL.md", "text"));
+    for n in 0..600 {
+        stage(&mut q, &v, guest_edit(&current, &format!("skills/new-{n}"), None, &files));
+    }
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    let shown = serde_json::to_value(&plan).unwrap();
+    assert!(serde_json::to_vec(&shown).unwrap().len() < MAX_WIRE / 2);
+    // As many as fit the Library, each with all its files told of.
+    let accept = shown["accept"].as_array().unwrap();
+    assert_eq!(accept.len(), MAX_FILES / 101);
+    for unit in accept {
+        let more: u64 = unit["more"].as_array().map_or(0, |more| more.iter().filter_map(Value::as_u64).sum());
+        assert_eq!(unit["paths"].as_array().unwrap().len() as u64 + more, 101);
+    }
+    let held = shown["hold"].as_array().unwrap();
+    assert_eq!(held.len(), 500);
+    assert_eq!(shown["heldMore"], json!(600 - 500 - accept.len()));
+    assert!(held.iter().all(|u| u["reason"] == "Accepting this with the others goes over the Library limits. Review it separately."));
+}
+
+#[test]
+fn accept_all_holds_a_name_differing_only_in_case_from_an_item_there() {
+    let pc = fixture("batch-case");
+    pc.skill("demo", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let current = snapshot(&pc);
+    stage(&mut q, &v, guest_edit(&current, "skills/Demo", None, &[("SKILL.md", "another")]));
+    for n in 0..80 {
+        stage(&mut q, &v, guest_edit(&current, &format!("skills/new-{n}"), None, &[("SKILL.md", "new")]));
+    }
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    assert_eq!(plan.held(), [("skills/Demo", "Two names differ only in case. Review them separately.")]);
+    assert_eq!(plan.accepted().len(), 80, "it holds nothing but itself");
+}
+
+fn case_rename(tag: &str) -> (Fixture, Vault, Queue, String) {
+    let pc = fixture(tag);
+    pc.skill("Demo", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let text = fs::read_to_string(pc.dirs.skills().join("Demo/SKILL.md")).unwrap();
+    let edit = guest_edit(&snapshot(&pc), "skills/demo", Some("skills/Demo"), &[("SKILL.md", &text)]);
+    let id = stage(&mut q, &v, edit);
+    q.commit(&v).unwrap();
+    (pc, v, q, id)
+}
+
+fn skill_names(f: &Fixture) -> Vec<String> {
+    fs::read_dir(f.dirs.skills()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect()
+}
+
+// A disk that folds case opens the unrenamed folder under the new name, with
+// the very bytes the rename leaves.
+#[test]
+fn accept_all_never_takes_an_unwritten_case_rename_for_done() {
+    let (pc, v, mut q, id) = case_rename("batch-case-failed");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    FAIL_PUBLISH.set(Some(0));
+    let error = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap_err();
+    FAIL_PUBLISH.set(None);
+    assert_eq!(error.to_string(), "Injected publish failure");
+    assert_eq!(skill_names(&pc), ["Demo"]);
+    assert!(q.pending.contains_key(&id));
+    // The core's exit between the journal and the write.
+    q.journal(&v);
+    assert!(batch::settle(&pc.dirs, &v, &mut q).unwrap());
+    assert!(q.pending.contains_key(&id), "the rename still waits in Review");
+    // And between the write and the inbox.
+    fs::rename(pc.dirs.skills().join("Demo"), pc.dirs.skills().join("moving")).unwrap();
+    fs::rename(pc.dirs.skills().join("moving"), pc.dirs.skills().join("demo")).unwrap();
+    q.journal(&v);
+    assert!(batch::settle(&pc.dirs, &v, &mut q).unwrap());
+    assert!(q.pending.is_empty());
+}
+
+#[test]
+fn a_case_rename_lists_nothing_to_remove() {
+    let (pc, v, mut q, _) = case_rename("batch-case-saved");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert_eq!(plan.paths("skills/Demo → skills/demo"), [("Delete", "skills/Demo/SKILL.md"), ("Add", "skills/demo/SKILL.md")]);
+    let done = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    assert_eq!((done.count(), done.error()), (1, None));
+    assert_eq!(skill_names(&pc), ["demo"]);
+    assert_eq!(done.saved(), [("Saved", "skills/Demo/SKILL.md")]);
+    assert!(!std::path::Path::new(done.archive()).join("Added files.txt").exists());
+}
+
+#[test]
+fn accept_all_writes_what_makes_room_first() {
+    let pc = fixture("batch-room");
+    let big = |n: usize| "x".repeat(n);
+    for (name, size) in [("a", 1_000_000), ("b", 1_000_000), ("grows", 500_000), ("shrinks", 1_000_000)] {
+        pc.skill(name, &big(size));
+    }
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let current = snapshot(&pc);
+    stage(&mut q, &v, guest_edit(&current, "skills/grows", None, &[("SKILL.md", &big(1_000_000)), ("more.md", &big(300_000))]));
+    stage(&mut q, &v, guest_edit(&current, "skills/shrinks", None, &[("SKILL.md", "small")]));
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    let order: Vec<_> = plan.accepted().into_iter().map(|(_, item)| item).collect();
+    assert_eq!(order, ["skills/shrinks", "skills/grows"]);
+    // Stopped between the two, the Library is within its limits.
+    FAIL_PUBLISH.set(Some(1));
+    FAIL_RECOVERY.set(Some(0));
+    let done = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    FAIL_PUBLISH.set(None);
+    FAIL_RECOVERY.set(None);
+    assert_eq!(done.count(), 1);
+    batch::settle(&pc.dirs, &v, &mut q).unwrap();
+    let after = snapshot(&pc);
+    assert!(after.skipped.is_empty() && after.items.len() == 4);
+}
+
+#[test]
+fn accept_all_keeps_its_report_when_the_inbox_or_layout_fails_after_it() {
+    let (pc, v, mut q) = two_edits("batch-report");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    // The inbox can't be saved from here on.
+    fs::create_dir(pc.dirs.data.join("library-conflicts").join(JOURNAL)).unwrap();
+    let done = q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    let failed = |why: &str| Err::<(), _>(why.into());
+    let done = batch::outcome(Some(done), failed("disk full"), || Err("No lock".into())).unwrap();
+    assert_eq!(done.count(), 1);
+    assert_eq!(done.saved().len(), 1);
+    assert!(std::path::Path::new(done.archive()).is_dir());
+    let error = done.error().unwrap();
+    assert!(error.contains("1 of 2 edits were accepted: skills/"), "{error}");
+    assert!(error.contains("is in the Library, and leaves Review once Luna can save the inbox."), "{error}");
+    assert!(error.ends_with("The accepted edits are in the Library but not in the accounts yet. No lock."), "{error}");
+    // With nothing accepted the reason stands alone, and nothing is laid out.
+    let refused = batch::outcome(None, failed(batch::STALE), || unreachable!()).unwrap_err();
+    assert_eq!(refused, batch::STALE);
+}
+
+#[test]
+fn layout_waits_for_a_write_that_was_cut_short_and_keeps_its_copies() {
+    let (pc, v, mut q) = two_edits("batch-layout-waits");
+    q.commit(&v).unwrap();
+    let lib = crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&["a", "b"]), ..Default::default() };
+    let run = |act| crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), act, None).unwrap();
+    assert!(run(true).source_problem.is_none());
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    FAIL_PUBLISH.set(Some(1));
+    FAIL_RECOVERY.set(Some(0));
+    q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap();
+    FAIL_PUBLISH.set(None);
+    let away = ["a", "b"].into_iter().find(|name| !pc.dirs.skills().join(name).exists()).expect("one is out of the Library");
+    let copy = pc.account(0).join("skills").join(away).join("SKILL.md");
+    assert!(copy.exists());
+    // The next pass can't finish the write either.
+    FAIL_RECOVERY.set(Some(0));
+    before_layout(&pc.dirs);
+    FAIL_RECOVERY.set(None);
+    for act in [true, false] {
+        let o = run(act);
+        let problem = o.source_problem.unwrap();
+        assert!(problem.starts_with(&format!("Luna has not finished writing skills/{away} to the Library. Layout is paused")), "{problem}");
+        assert!(o.written.is_empty() && o.removed.is_empty() && o.removal_confirmation.is_none());
+        assert!(copy.exists());
+    }
+    // One that can lays out again, with nothing left in Review.
+    before_layout(&pc.dirs);
+    let o = run(true);
+    assert!(o.source_problem.is_none() && o.removed.is_empty());
+    assert_eq!(fs::read_to_string(copy).unwrap(), "new");
+    assert!(Queue::load(&v).unwrap().pending.is_empty());
+}
+
+#[test]
+fn a_waiting_layout_names_the_kinds_of_copies_it_would_remove() {
+    let why = |items: &[&str]| {
+        let mut q = Queue::default();
+        let inventory = Inventory { token: "t".into(), replacement: false, items: items.iter().map(|i| (*i).to_owned()).collect() };
+        q.layouts.insert("target".into(), Layout { name: "work".into(), inventory, approved: false });
+        let pc = fixture("batch-waits");
+        let v = Vault::open(&pc.dirs).unwrap();
+        batch::plan_with(&pc.dirs, &q, &v, &no_layout()).held()[0].1.to_owned()
+    };
+    assert_eq!(why(&["/a/skills/demo"]), "This layout would remove the last skill copies. Confirm it separately.");
+    assert_eq!(why(&["/a/CLAUDE.md", "/b/AGENTS.md"]), "This layout would remove the last instructions copies. Confirm it separately.");
+    assert_eq!(
+        why(&["/a/CLAUDE.md", "/a/skills/demo"]),
+        "This layout would remove the last skill and instructions copies. Confirm it separately."
+    );
+}
+
+/// `key` replaced by a write cut short with its previous version set aside,
+/// laid out before that.
+fn cut_short(pc: &Fixture, key: &str, value: &Content) -> (Vault, crate::settings::LibrarySettings) {
+    let name = item(key).unwrap().1;
+    let lib = if key.starts_with("skills/") {
+        crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&[name]), ..Default::default() }
+    } else {
+        let name = name.strip_suffix(".md").unwrap().to_owned();
+        crate::settings::LibrarySettings { instructions: BTreeMap::from([(name, crate::library::testkit::all())]), ..Default::default() }
+    };
+    assert!(pass(pc, &lib).source_problem.is_none());
+    let (root, current) = source(&pc.dirs).unwrap();
+    let v = Vault::open(&pc.dirs).unwrap();
+    FAIL_PUBLISH.set(Some(0));
+    replace(&pc.dirs, &root, &v, key, None, current.digest_of(key), Some(value)).unwrap_err();
+    FAIL_PUBLISH.set(None);
+    (v, lib)
+}
+
+fn pass(pc: &Fixture, lib: &crate::settings::LibrarySettings) -> crate::library::Overview {
+    before_layout(&pc.dirs);
+    crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), true, None).unwrap()
+}
+
+fn text(name: &str, text: &str) -> Content {
+    Content(BTreeMap::from([(name.to_owned(), STANDARD.encode(text))]))
+}
+
+fn intent(v: &Vault) -> Option<WriteIntent> {
+    v.get(INTENT).unwrap()
+}
+
+/// What is under a name of Luna's own in the folder of `key`.
+fn hidden(pc: &Fixture, group: &str) -> Vec<String> {
+    let names = fs::read_dir(pc.dirs.root.join(group)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.starts_with(".luna-")).collect()
+}
+
+const MAIN: &str = "instructions/main.md";
+
+#[test]
+fn a_cut_short_write_is_finished_before_the_inventory_is_judged() {
+    let pc = fixture("cut-legacy");
+    pc.instructions("main", "original");
+    fs::write(pc.dirs.root.join("instructions.md"), "legacy").unwrap();
+    let (v, lib) = cut_short(&pc, MAIN, &text("", "new"));
+    let main = pc.dirs.instructions_file("main");
+    assert!(!main.exists());
+    // One that can't be finished is what is said, not the inventory it broke,
+    // and the legacy file stays out of the item's place.
+    FAIL_RECOVERY.set(Some(0));
+    let o = pass(&pc, &lib);
+    FAIL_RECOVERY.set(None);
+    let problem = o.source_problem.unwrap();
+    assert!(o.unfinished_write && problem.starts_with("Luna has not finished writing instructions/main.md to the Library."), "{problem}");
+    assert!(o.written.is_empty() && o.removed.is_empty() && !main.exists());
+    let o = pass(&pc, &lib);
+    assert_eq!((o.source_problem, o.unfinished_write), (None, false));
+    assert_eq!(fs::read_to_string(&main).unwrap(), "new");
+    assert!(pc.dirs.root.join("instructions.md").exists() && intent(&v).is_none());
+}
+
+#[test]
+fn a_cut_short_write_is_left_alone_in_a_source_that_is_not_the_confirmed_one() {
+    let pc = fixture("cut-unconfirmed");
+    pc.instructions("main", "original");
+    fs::write(pc.dirs.root.join("instructions.md"), "legacy").unwrap();
+    let (v, lib) = cut_short(&pc, MAIN, &text("", "new"));
+    let (_, mut ledger) = crate::library::Ledger::read(&pc.dirs).unwrap();
+    ledger.source.as_mut().unwrap().id = "another".into();
+    ledger.save(&pc.dirs).unwrap();
+    let pending = pass(&pc, &lib).removal_confirmation.unwrap();
+    assert!(pending.replacement);
+    assert!(!pc.dirs.instructions_file("main").exists());
+    assert!(intent(&v).is_some() && hidden(&pc, "instructions").len() == 1);
+    // Confirmed, whatever its inventory lacks, it is recovered on the next.
+    let confirmed = Some(crate::library::Confirmation::Token(&pending.token));
+    let o = crate::library::overview_for(&pc.dirs, lib.clone(), pc.accounts.clone(), true, confirmed).unwrap();
+    assert!(o.unfinished_write && o.removal_confirmation.is_none() && o.written.is_empty() && o.removed.is_empty());
+    assert!(pass(&pc, &lib).source_problem.is_none());
+    assert_eq!(fs::read_to_string(pc.dirs.instructions_file("main")).unwrap(), "new");
+}
+
+#[test]
+fn a_cut_short_write_waits_for_its_folder_and_never_makes_it() {
+    let pc = fixture("cut-folder");
+    pc.skill("demo", "original");
+    let (v, lib) = cut_short(&pc, "skills/demo", &text("SKILL.md", "new"));
+    let away = pc.base.join("away");
+    fs::rename(pc.dirs.skills(), &away).unwrap();
+    let copy = pc.account(0).join("skills/demo/SKILL.md");
+    let o = pass(&pc, &lib);
+    assert!(o.source_problem.is_some() && !o.unfinished_write && o.removed.is_empty());
+    assert!(!pc.dirs.skills().exists() && copy.exists() && intent(&v).is_some());
+    fs::rename(&away, pc.dirs.skills()).unwrap();
+    assert!(pass(&pc, &lib).source_problem.is_none());
+    assert_eq!(fs::read_to_string(copy).unwrap(), "new");
+}
+
+#[test]
+fn a_new_item_that_fails_to_write_pauses_nothing_and_is_not_written_later() {
+    let pc = fixture("cut-new");
+    pc.skill("demo", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, guest_edit(&snapshot(&pc), "skills/new", None, &[("SKILL.md", "new")]));
+    q.commit(&v).unwrap();
+    let view = rows(&q, &v, &pc)[0]["view"].as_str().unwrap().to_owned();
+    FAIL_PUBLISH.set(Some(0));
+    assert_eq!(q.decide(&pc.dirs, &v, &id, &view, true).unwrap_err().to_string(), "Injected publish failure");
+    FAIL_PUBLISH.set(None);
+    assert!(intent(&v).is_none() && q.pending.contains_key(&id));
+    let lib = crate::settings::LibrarySettings { skills: crate::library::testkit::skills(&["demo"]), ..Default::default() };
+    let o = pass(&pc, &lib);
+    assert!(o.source_problem.is_none() && !o.written.is_empty());
+    assert_eq!(skill_names(&pc), ["demo"]);
+    // Nor does one the core's exit left before anything was set aside.
+    let (root, _) = source(&pc.dirs).unwrap();
+    let left = WriteIntent {
+        source: incarnation(&pc.dirs, &root).unwrap(),
+        key: "skills/new".into(),
+        from: None,
+        old: String::new(),
+        new: hash(&text("SKILL.md", "new")),
+        backup: "a".repeat(32),
+    };
+    v.put(INTENT, &Some(left)).unwrap();
+    FAIL_RECOVERY.set(Some(0));
+    assert!(pass(&pc, &lib).source_problem.is_none());
+    FAIL_RECOVERY.set(None);
+}
+
+#[test]
+fn a_write_that_keeps_failing_puts_the_previous_version_back() {
+    let pc = fixture("cut-back");
+    pc.skill("demo", "original");
+    let before = snapshot(&pc);
+    let (v, _) = cut_short(&pc, "skills/demo", &text("SKILL.md", "new"));
+    let root = pc.dirs.open_root().unwrap();
+    FAIL_PUBLISH.set(Some(0));
+    recover(&pc.dirs, &root, &v).unwrap();
+    FAIL_PUBLISH.set(None);
+    assert!(intent(&v).is_none() && hidden(&pc, "skills").is_empty());
+    assert_eq!(snapshot(&pc), before);
+}
+
+#[test]
+fn a_pause_names_the_item_the_reason_and_the_way_out() {
+    let pc = fixture("cut-way-out");
+    pc.skill("demo", "original");
+    let (v, lib) = cut_short(&pc, "skills/demo", &text("SKILL.md", "new"));
+    let demo = pc.dirs.skills().join("demo");
+    let previous = pc.dirs.skills().join(&hidden(&pc, "skills")[0]);
+    let copy = pc.account(0).join("skills/demo/SKILL.md");
+    let said = |o: crate::library::Overview, reason: &str, next: &str| {
+        let problem = o.source_problem.expect("still paused");
+        assert!(o.unfinished_write && o.removed.is_empty() && copy.exists());
+        assert!(problem.starts_with("Luna has not finished writing skills/demo to the Library. Layout is paused"), "{problem}");
+        assert!(problem.contains(reason) && problem.contains(next) && !problem.contains("disk space"), "{problem}");
+        assert!(problem.contains(&format!("The previous version is at {}", previous.display())), "{problem}");
+    };
+    let in_the_way = format!("{} is in the way. ", demo.display());
+    let mv = "Move it out of the library folder or repair it, then choose Try again.";
+    // What the person made at the name while the write was cut short.
+    fs::create_dir(&demo).unwrap();
+    said(pass(&pc, &lib), &format!("{in_the_way}Skill is missing SKILL.md."), mv);
+    fs::write(demo.join("SKILL.md"), "x".repeat(MAX_FILE + 1)).unwrap();
+    said(pass(&pc, &lib), &format!("{in_the_way}File exceeds the 1 MiB Library limit."), mv);
+    #[cfg(unix)]
+    {
+        fs::write(demo.join("SKILL.md"), "mine").unwrap();
+        std::os::unix::fs::symlink("SKILL.md", demo.join("link")).unwrap();
+        said(pass(&pc, &lib), &format!("{in_the_way}Item contains a link."), mv);
+    }
+    // Out of the way, a failure is said as it was, and how to be done with it.
+    fs::remove_dir_all(&demo).unwrap();
+    FAIL_RECOVERY.set(Some(0));
+    let o = pass(&pc, &lib);
+    FAIL_RECOVERY.set(None);
+    said(o, "Injected recovery failure. Check that Luna can change the library folder, then choose Try again.", "Renaming it back to demo");
+    // Which it is: put back by hand it pauses nothing, whatever fails.
+    fs::rename(&previous, &demo).unwrap();
+    FAIL_RECOVERY.set(Some(0));
+    assert!(pass(&pc, &lib).source_problem.is_none());
+    FAIL_RECOVERY.set(None);
+    assert!(pass(&pc, &lib).source_problem.is_none());
+    assert_eq!(fs::read_to_string(demo.join("SKILL.md")).unwrap(), "new");
+    assert!(intent(&v).is_none());
+}
+
+#[test]
+fn a_pause_ends_once_what_the_person_made_there_can_be_read() {
+    let pc = fixture("cut-repaired");
+    pc.skill("demo", "original");
+    let (v, lib) = cut_short(&pc, "skills/demo", &text("SKILL.md", "new"));
+    let demo = pc.dirs.skills().join("demo");
+    fs::create_dir(&demo).unwrap();
+    assert!(pass(&pc, &lib).unfinished_write);
+    fs::write(demo.join("SKILL.md"), "mine").unwrap();
+    assert!(pass(&pc, &lib).source_problem.is_none());
+    assert!(intent(&v).is_none());
+    assert_eq!(fs::read_to_string(pc.account(0).join("skills/demo/SKILL.md")).unwrap(), "mine");
+}
+
+#[test]
+fn a_cut_short_rename_ends_where_both_names_are_taken() {
+    let pc = fixture("cut-rename");
+    pc.skill("old", "original");
+    let (root, current) = source(&pc.dirs).unwrap();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let new = text("SKILL.md", "new");
+    v.archive(Some(&new)).unwrap();
+    let op = WriteIntent {
+        source: incarnation(&pc.dirs, &root).unwrap(),
+        key: "skills/new".into(),
+        from: Some("skills/old".into()),
+        old: current.digest_of("skills/old").into(),
+        new: hash(&new),
+        backup: "b".repeat(32),
+    };
+    fs::rename(pc.dirs.skills().join("old"), pc.dirs.skills().join(backup_name(&op))).unwrap();
+    v.put(INTENT, &Some(op)).unwrap();
+    pc.skill("old", "mine");
+    pc.skill("new", "mine too");
+    assert!(unfinished(&pc.dirs).is_some());
+    recover(&pc.dirs, &root, &v).unwrap();
+    assert!(unfinished(&pc.dirs).is_none() && intent(&v).is_none());
+    assert_eq!(snapshot(&pc).items.len(), 2);
+}
+
+#[test]
+fn an_unreadable_record_of_a_write_is_named_with_the_way_out() {
+    let pc = fixture("cut-record");
+    pc.skill("demo", "original");
+    Vault::open(&pc.dirs).unwrap();
+    let record = pc.dirs.data.join("library-conflicts").join(INTENT);
+    fs::write(&record, "{").unwrap();
+    let problem = unfinished(&pc.dirs).unwrap();
+    assert!(problem.contains(&record.display().to_string()) && problem.contains("Move that file to another folder"), "{problem}");
+    fs::remove_file(record).unwrap();
+    assert!(unfinished(&pc.dirs).is_none());
+}
+
+#[test]
+fn a_failed_publish_leaves_nothing_of_its_own() {
+    let pc = fixture("publish-litter");
+    pc.skill("demo", "original");
+    pc.instructions("one", "original");
+    let root = pc.dirs.open_root().unwrap();
+    for (group, name, value) in [("skills", "demo", text("SKILL.md", "new")), ("instructions", "one.md", text("", "new"))] {
+        let dir = folder(&root, group, false).unwrap().unwrap();
+        publish(&dir, name, group == "skills", &value).unwrap_err();
+        assert!(hidden(&pc, group).is_empty());
+    }
+}
+
+#[test]
+fn more_files_of_a_held_edit_go_by_the_same_view_as_the_plan() {
+    let pc = fixture("batch-held-pages");
+    let big = "x".repeat(900_000);
+    for name in ["a", "b", "c", "d", "demo"] {
+        pc.skill(name, &big);
+    }
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let files: Vec<_> = (0..120).map(|n| (format!("f{n:03}.md"), "x")).chain([("SKILL.md".into(), "new")]).collect();
+    let files: Vec<_> = files.iter().map(|(name, text)| (name.as_str(), *text)).collect();
+    // The last of them has no room left in a snapshot, and is there all the same.
+    let id = stage(&mut q, &v, guest_edit(&snapshot(&pc), "skills/demo", None, &files));
+    q.commit(&v).unwrap();
+    let plan = serde_json::to_value(batch::plan_with(&pc.dirs, &q, &v, &no_layout())).unwrap();
+    let unit = &plan["hold"][0];
+    assert_eq!(unit["reason"], "Excluded on This PC. Library snapshot limit exceeded.");
+    let more = batch::files_in(&pc.dirs, &id, unit["view"].as_str().unwrap(), 100).unwrap();
+    assert_eq!(more["paths"].as_array().unwrap().len(), 21);
+}
+
+#[test]
+fn accept_all_holds_every_edit_while_the_library_is_over_its_limits() {
+    let pc = fixture("batch-over");
+    // `b` has no room after `a` and `aa`; with less in `aa` it would, and `c`,
+    // which sessions have now, would not.
+    for (name, half) in [("a", 1_040_000), ("b", 1_040_000), ("c", 950_000)] {
+        pc.skill(name, &"x".repeat(half));
+        fs::write(pc.dirs.skills().join(name).join("more.md"), "x".repeat(half)).unwrap();
+    }
+    pc.skill("aa", &"x".repeat(100_000));
+    let current = snapshot(&pc);
+    assert_eq!(current.skipped.iter().collect::<Vec<_>>(), ["skills/b"]);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    stage(&mut q, &v, guest_edit(&current, "skills/aa", None, &[("SKILL.md", "small")]));
+    stage(&mut q, &v, guest_edit(&current, "skills/new", None, &[("SKILL.md", "new")]));
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    assert!(plan.accepted().is_empty());
+    let why = "Accepting this with the others goes over the Library limits. Review it separately.";
+    assert_eq!(plan.held().iter().map(|(_, reason)| *reason).collect::<Vec<_>>(), [why, why]);
 }

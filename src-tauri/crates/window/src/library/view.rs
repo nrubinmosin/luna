@@ -137,6 +137,11 @@ pub struct LibraryPanel {
     preview_role: Role,
     preview_open: bool,
     inbox: incoming::Inbox,
+    /// Review's heading, Accept all and the confirmation's Cancel, for the
+    /// keyboard to land on as Review opens, the confirmation closes and opens.
+    review_focus: gpui::FocusHandle,
+    accept_all_focus: gpui::FocusHandle,
+    cancel_focus: gpui::FocusHandle,
     show_overview: bool,
     show_problems: bool,
     scope_scroll: ScrollHandle,
@@ -203,6 +208,9 @@ impl LibraryPanel {
             preview_role: Role::Chat,
             preview_open: false,
             inbox: Default::default(),
+            review_focus: cx.focus_handle(),
+            accept_all_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
             show_overview: false,
             show_problems: false,
             scope_scroll: ScrollHandle::new(),
@@ -283,7 +291,7 @@ impl LibraryPanel {
     pub fn may_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.notify();
         if self.ask.take().is_some()
-            || std::mem::take(&mut self.inbox.open)
+            || self.review_back(cx)
             || std::mem::take(&mut self.show_overview)
             || std::mem::take(&mut self.show_problems)
             || self.creation.take().is_some()
@@ -765,6 +773,8 @@ impl Render for LibraryPanel {
         let p = self.models.shell.read(cx).palette();
         let library = self.library.read(cx);
         let (overview, error, busy, sync) = (library.overview.clone(), library.error.clone(), library.busy(), library.sync.clone());
+        let review =
+            (overview.is_some() && self.inbox.open && self.ask.is_none() && self.creation.is_none()).then(|| self.review(&p, window, cx));
         let place = self.placement_place();
         let placed = place.library.read(cx);
         let placed_overview = placed.overview.clone();
@@ -787,6 +797,7 @@ impl Render for LibraryPanel {
                 .p(u(8.))
                 .gap(u(6.))
                 .child(self.header(o, error.as_deref(), &sync, busy, &p, cx))
+                .children(review)
                 .when(!self.inbox.open && !self.show_overview && !self.show_problems && self.creation.is_none(), |d| {
                     d.child(match self.tab {
                         Tab::Placement => self.placement(
@@ -809,9 +820,9 @@ impl Render for LibraryPanel {
         let tabs = Self::segments(
             &p,
             "lib-tab",
-            [(Tab::Placement, "Placement"), (Tab::Files, "Files"), (Tab::System, "System texts")]
-                .into_iter()
-                .map(|(tab, name)| (name.into(), self.tab == tab, self.act(cx, move |v, w, cx| v.change_tab(tab, w, cx)))),
+            [(Tab::Placement, "Placement"), (Tab::Files, "Files"), (Tab::System, "System texts")].into_iter().map(|(tab, name)| {
+                (name.into(), self.tab == tab && !self.inbox.open, self.act(cx, move |v, w, cx| v.change_tab(tab, w, cx)))
+            }),
             true,
         );
         let frame = ui::frame_with_controls(&p, "library", "Library", u(1240.), close, body, tabs).h(u(1080.)).relative();
@@ -839,9 +850,6 @@ impl Render for LibraryPanel {
         }
         if let Some(creation) = &self.creation {
             return frame.child(self.creation_sheet(creation, busy, &p, cx));
-        }
-        if self.inbox.open {
-            return frame.child(self.incoming_sheet(&p, cx));
         }
         if let Some(browser) = self.folder_browser_sheet(&p, cx) {
             return frame.child(browser);
@@ -878,6 +886,13 @@ impl LibraryPanel {
     }
 
     fn change_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accepting() {
+            return;
+        }
+        if self.inbox.open {
+            self.inbox.close();
+            cx.notify();
+        }
         if tab == self.tab {
             return;
         }
@@ -994,17 +1009,22 @@ impl LibraryPanel {
                         !busy && !o.is_default && !self.models.host.session_paths().is_guest(),
                         self.act(cx, |v, window, cx| v.guard(Next::Source(String::new()), window, cx)),
                     ))
-                    .child(status),
+                    .child(status)
+                    .child(self.review_control(p, cx)),
             )
-            .children(self.incoming_banner(p, cx))
             .children(o.source_problem.as_ref().map(|problem| {
+                let said = self.scope_host.session_paths().display_message(problem);
+                if o.unfinished_write {
+                    return self.unfinished_write(&said, busy, p, cx);
+                }
                 self.short_text_tipped(
                     "lib-source-problem",
-                    self.scope_host.session_paths().display_message(problem).into_owned(),
+                    said.into_owned(),
                     self.scope_host.session_paths().full_display(problem).into_owned().into(),
                     Some(p.error),
                     p,
                 )
+                .into_any_element()
             }))
             .children(o.removal_confirmation.as_ref().filter(|_| !self.models.host.session_paths().is_guest()).map(|pending| {
                 let token = pending.token.clone();
@@ -1029,6 +1049,32 @@ impl LibraryPanel {
                 ))
             })
             .children(offer)
+    }
+
+    /// What paused layout, in full: the way out is in the words, so they wrap,
+    /// and scroll past what a small window can spare.
+    fn unfinished_write(&self, said: &str, busy: bool, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let text = div().text_color(p.error).child(incoming::wrap(said)).debug_selector(|| "lib-source-problem-text".into());
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .child(ui::scroll("lib-source-problem-scroll", p, div().max_h(u(100.)).child(text)))
+            .debug_selector(|| "lib-source-problem".into());
+        div()
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap(u(6.))
+            .child(text)
+            // A pass finishes the write, then lays out.
+            .child(ui::button(
+                "lib-try-again",
+                p,
+                "Try again",
+                !busy,
+                self.act(cx, |v, _, cx| v.library.update(cx, |l, cx| l.sync_now(cx))),
+            ))
+            .into_any_element()
     }
 
     fn line(&self, id: String, text: (String, String), sel: Sel, flag: Option<&str>, p: &Palette, cx: &Context<Self>) -> AnyElement {

@@ -41,6 +41,11 @@ use serde_json::Value;
 pub mod cmd {
     pub const LIBRARY_INBOX: &str = "library_inbox";
     pub const LIBRARY_REVIEW: &str = "library_review";
+    /// The rows waiting in Review, for the status bar: `{"pending": n}`.
+    pub const LIBRARY_PENDING: &str = "library_pending";
+    /// With no arguments, the Accept all plan; with its `token` and the `ids`
+    /// shown, accepts them together.
+    pub const LIBRARY_BATCH: &str = "library_batch";
     pub const LIBRARY_OVERVIEW: &str = "library_overview";
     pub const LIBRARY_FOLDER_OVERVIEW: &str = "library_folder_overview";
     pub const LIBRARY_MOVE_FOLDER_RULES: &str = "library_move_folder_rules";
@@ -166,6 +171,8 @@ pub mod cmd {
         ENVIRONMENT_HOST_READ,
         LIBRARY_INBOX,
         LIBRARY_REVIEW,
+        LIBRARY_PENDING,
+        LIBRARY_BATCH,
         LIBRARY_OVERVIEW,
         LIBRARY_FOLDER_OVERVIEW,
         LIBRARY_MOVE_FOLDER_RULES,
@@ -620,7 +627,39 @@ pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window
     }
 }
 
-pub(crate) fn incoming(request: Option<&str>, cx: &mut App) {
+/// Library, open on Review: the status bar's Review button and a click on
+/// Review's desktop notice. A panel in the way goes only as Esc would take
+/// it (a sign-in running, text not saved, asks first).
+pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            let go = match &l.open {
+                None | Some(Open::Library(_) | Open::Properties(_)) => true,
+                Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+                Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
+            };
+            if !go {
+                return;
+            }
+            l.open(Panel::Library, window, cx);
+            if let Some(Open::Library(v)) = &l.open {
+                v.update(cx, |v, cx| v.show_incoming(cx));
+            }
+        });
+    }
+}
+
+/// Whether Library is up on Review.
+pub(crate) fn review_open(cx: &App) -> bool {
+    cx.try_global::<Layer>()
+        .and_then(|l| l.0.upgrade())
+        .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Library(v)) if v.read(cx).review_is_open()))
+}
+
+pub(crate) fn incoming(request: Option<&str>, pending: Option<usize>, cx: &mut App) {
+    if let Some(pending) = pending {
+        crate::library::signal::set(pending, cx);
+    }
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| {
             l.library_request = request.map(str::to_owned);
@@ -829,6 +868,8 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.update(cx, |v, cx| v.drive_guest_place(name, path, window, cx))
         }
         ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
+        ("library-accept-all", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept_all(rest == "open", cx)),
+        ("library-saved", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_saved(cx)),
         ("library-overview" | "library-problems", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
             true

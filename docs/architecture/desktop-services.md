@@ -82,6 +82,15 @@ than 32 threads wait in all; a notification that finds no room goes out
 unwaited, and a click on it only brings Luna up. Linux shows it and reports
 no click.
 
+Library review's notice (`review: true`, window crate `library/signal.rs`)
+goes out once per stretch in which Review has rows, 30 seconds into it,
+while the window is not active and Review has not been opened. Its click
+carries no chat: the window comes up and opens Library on Review
+(`Request::OpenReview`). On Windows the toast also has an **Open Review**
+button (action `open-review`), the one button that counts as a click; on
+macOS the notification asks for the same action and a body click does the
+same; Linux shows the notice without a click, as above.
+
 **Single instance.** One window per identifier and data dir, which is one
 core's: the test build runs beside the Luna in use, and so does a copy of
 Luna in another folder. The hand-over is focus only: a second launch tells

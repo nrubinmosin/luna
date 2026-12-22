@@ -35,6 +35,13 @@ struct Row {
     blob_bytes: Option<usize>,
 }
 impl Row {
+    /// Whether This PC's copy is no longer the one the edit was made from.
+    fn conflicts(&self, current: &Manifest) -> bool {
+        (!self.first_source && current.source != self.op.source)
+            || current.digest_of(self.op.original()) != self.op.base
+            || self.op.from.is_some() && current.items.contains_key(&self.op.key)
+    }
+
     fn item_label(&self, loaded: bool) -> String {
         let mut label = match &self.op.from {
             Some(from) => format!("{} → {}", escaped(from), escaped(&self.op.key)),
@@ -85,10 +92,15 @@ fn now() -> u64 {
 fn updated(q: &Queue) {
     let request =
         q.pending.values().find_map(|r| r.prompt.as_ref().map(|p| format!("{} • {} • {}", r.name, escaped(&r.op.key), escaped(&p.caller))));
-    crate::emit::to_ui("library://incoming", json!({"request":request}));
+    crate::emit::to_ui("library://incoming", json!({"request":request,"pending":q.count()}));
 }
 
 impl Queue {
+    /// The rows Review lists: pending edits and layouts waiting to be confirmed.
+    fn count(&self) -> usize {
+        self.pending.len() + self.layouts.values().filter(|l| !l.approved).count()
+    }
+
     fn load(vault: &Vault) -> Result<Self> {
         let mut queue: Self = vault.get(JOURNAL)?;
         // An older inbox keyed outstanding decisions by item and counted
@@ -403,13 +415,13 @@ impl Queue {
             &current.source,
             current.excluded(row.op.original()),
             current.excluded(&row.op.key),
-            digest(current.items.get(row.op.original())),
-            digest(current.items.get(&row.op.key)),
+            current.digest_of(row.op.original()),
+            current.digest_of(&row.op.key),
         ))
     }
 
     fn decide(&mut self, dirs: &Dirs, vault: &Vault, id: &str, view: &str, accept: bool) -> Result<bool> {
-        let (root, current) = match verified_root(dirs)? {
+        let (root, current) = match recovered_root(dirs)? {
             Some(_) => {
                 let (root, current) = source(dirs)?;
                 (Some(root), current)
@@ -481,7 +493,7 @@ impl Queue {
             let item = row.item_label(loaded);
             let mut shown = json!({
                 "id":id,"target":row.name,"item":item,
-                "conflict":(!row.first_source && current.source!=row.op.source) || digest(ours)!=row.op.base || row.op.from.is_some() && current.items.contains_key(&row.op.key),
+                "conflict":row.conflicts(current),
                 "ageSeconds":now().saturating_sub(row.at)/1000,
             });
             if window {
@@ -692,6 +704,11 @@ fn update<T>(work: impl FnOnce(&Dirs, &Vault, &mut Queue) -> Result<T>) -> Resul
         queue.forget_removed(registered);
     }
     queue.expire(now());
+    // A batch the core's exit cut short is settled before anything reads
+    // the inbox for a decision.
+    if let Err(error) = batch::settle(&dirs, &vault, &mut queue) {
+        crate::log::warn("library", &format!("Cannot settle an interrupted Review batch: {error}"));
+    }
     if loaded != hash(&queue) {
         queue.commit(&vault)?;
         updated(&queue);
@@ -788,6 +805,20 @@ pub(crate) fn page(id: &str, view: &str, index: usize) -> std::result::Result<Va
     read_list(true, Some((id, view, index)))
 }
 
+/// How many rows wait in Review, for the main window's status bar: read from
+/// the inbox alone, without the Library.
+pub(crate) fn pending() -> std::result::Result<Value, String> {
+    if crate::core_volume::root().is_some() {
+        return Err(INVALID.into());
+    }
+    let _guard = super::super::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let count = || -> Result<usize> {
+        let Some(vault) = Vault::existing(&Dirs::current())? else { return Ok(0) };
+        Ok(Queue::load(&vault)?.count())
+    };
+    count().map(|n| json!({"pending":n})).map_err(|e| e.to_string())
+}
+
 pub(crate) fn review(id: &str, view: &str, accept: bool) -> std::result::Result<Value, String> {
     let applied = update(|dirs, vault, q| q.decide(dirs, vault, id, view, accept)).map_err(|e| e.to_string())?;
     if applied {
@@ -828,6 +859,10 @@ pub(crate) fn request(caller: &str, id: &str, accept: bool) -> std::result::Resu
     }
     Ok(json!({"requested":id,"status":"Waiting for an operator click in Library. No change has been applied.","timeoutSeconds":TTL/1000}))
 }
+
+#[path = "batch.rs"]
+mod batch;
+pub(crate) use batch::{accept as accept_all, files as batch_files, plan as batch_plan};
 
 #[cfg(test)]
 #[path = "tests.rs"]
@@ -895,9 +930,22 @@ pub(crate) struct Cursor {
 use std::sync::atomic::{AtomicU64, Ordering};
 static CONNECTED: AtomicU64 = AtomicU64::new(0);
 pub(super) fn before_layout(dirs: &Dirs) {
+    // An interrupted replacement is finished, and an interrupted batch's
+    // rows settled, before account layout reads any of the source, whether
+    // or not an environment is connected. Layout holds the Library lock.
+    let settled = Vault::existing(dirs).and_then(|vault| {
+        let Some(vault) = vault else { return Ok(()) };
+        let mut queue = Queue::load(&vault)?;
+        if batch::settle(dirs, &vault, &mut queue)? {
+            updated(&queue);
+        }
+        Ok(())
+    });
+    if let Err(error) = settled {
+        // Layout then asks `unfinished` whether it may go on.
+        crate::log::warn("library", &format!("Cannot finish an interrupted Library write: {error}"));
+    }
     if CONNECTED.load(Ordering::Relaxed) != 0 {
-        // If a checked replacement was interrupted, finish it before
-        // account layout reads any of the source.
         let _ = source(dirs);
         changed();
     }

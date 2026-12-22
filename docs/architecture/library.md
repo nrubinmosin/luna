@@ -820,6 +820,88 @@ environments are unavailable.
 An excluded item gets its own diagnostic and cannot be accepted.
 Other items stay reviewable.
 
+Accept all (`exchange/batch.rs`) builds a plan under the Library lock from
+the inbox and a full scan of This PC's source: each pending row either
+qualifies or stays with a reason. A row stays when single Accept would want
+more than a click: an exclusion on This PC (with the scan's reason), a
+second row for the same item by either name (case folded; "Two names
+differ only in case." where the names differ), a pending session request,
+a conflict (the `conflict` test of the row view), a binary file among the
+changed ones, or an unreadable submission. Unapproved environment layouts
+always stay. A new name differing only in case from an item on This PC
+stays too. The plan reads each staged version once, by digest, and keeps
+what it needs of it (`Facts`: file names, digests, sizes, which are text),
+never the content. The qualifying rows are then checked together, again
+after each hold until none is held: `in_order` puts them in an order that
+keeps the Library within the limits its scan goes by after every single
+write (those that take no room first), holds the ones with no room, and
+takes 200 a batch; and
+`LayoutCheck` (`overview.rs`) runs the pass's own `units` and
+`removal_kinds` over the Library as the batch would leave it, so edits that
+would make layout stop to confirm removal where it would not stop now are
+held, removals first. Reach, blank instructions and the ledger's copies
+count as a pass counts them. The plan's token hashes the source revision,
+`LayoutCheck::fingerprint` (settings, accounts, ledger) and every row's
+view and reason, so any change to the inbox, This PC's copies, the reach
+or the layout gives another token. Each unit lists its first 100 files, all
+units together at most 1 MiB of paths, and counts the rest by what is done
+to them; the window asks for the next ones by the unit's view
+(`batch::files`, the `from` form of `library_batch`). The plan names at
+most 500 held rows and counts the others (`heldMore`). Accepting takes the token and the shown ids, recomputes
+the plan and refuses with "Review changed. Refresh the list before
+accepting." on any difference. It then writes the previous versions into
+`library-conflicts/Review batch <local time>/` at their Library paths,
+with `Added files.txt` listing additions (never a path a saved file has,
+case folded, so a case-only rename's restore keeps its file), and a
+journal (`batch.json`: each row's id, item, the name it moves from and new
+digest) before any
+Library write. A batch goes forward only. Each row goes through the same
+`replace` as single Accept and is resolved and committed to the inbox
+before the next is written; a write that stopped partway is finished by
+`recover` and counts as written. A failure stops the batch: the rows
+written stay accepted and are named in the error, the rest stay pending,
+and nothing is undone. Where the stop could not be recorded (recovery
+failed, the inbox write failed, the core exited), the journal stays;
+`batch::settle`, run by every inbox update and before every layout whether
+or not an environment is connected, finishes the interrupted write and
+resolves each journaled row whose item is `installed`: its new digest, under
+the exact spelling its folder lists, with the old name gone. A disk that
+folds case opens an unrenamed folder under the new name, so content alone
+does not tell. The answer to an accepted batch always carries the count, the
+archive and what reversing each written edit takes (the same additions
+`Added files.txt` lists); a stop, a failed inbox save or a failed layout
+adds its `error` to them (`batch::outcome`), and only a batch that wrote
+nothing is an error alone. A batch lays out once.
+
+A write to this Library that was cut short is settled before anything
+judges the source (`exchange/recovery.rs`): `recovered_root` checks that
+the root is the one the ledger is bound to, runs `recover`, and only then
+checks the inventory, which may lack just the item the write set aside.
+`recover` finishes the write or, where that fails, puts the previous
+version back under its name while that is free. A write with nothing set
+aside, such as a new item's, is dropped, and its edit stays in Review.
+Recovery never makes a missing `skills` or `instructions` folder: its
+absence stays the inventory's to report, and the write waits for it.
+
+Only a write that can neither finish nor go back, with its previous version
+still set aside, pauses layout. `overview_for` then lays nothing out and
+reports it as its `source_problem`, ahead of what the inventory lacks and
+with `unfinishedWrite` set, on a look as on a pass; a source replacement
+can still be confirmed, since recovery needs it. The message
+(`recovery::unfinished`) names the item, the reason (what is in the way at
+its name, or the last try's error), what to do and where the previous
+version is. The window puts **Try again** beside it, which runs an ordinary
+pass; so does each later pass. Put back by hand, moved out of the way or
+repaired, it no longer pauses anything.
+
+Known residual: the record of the write is bound to the source it was made
+in. With another library folder selected it matches nothing, so layout goes
+on there, but every inbox decision and exchange is refused ("The Library
+changed.") until the first folder is selected again and the write settled.
+
+`library_pending` reads the row count from the inbox alone, and the
+`library://incoming` event carries it as `pending`.
+
 Resolving or superseding a submission archives its bytes before the
 host acknowledges it. Both sides retain archives by content hash.
 The host sweeps only temporary submissions and index rows once the

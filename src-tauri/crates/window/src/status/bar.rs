@@ -61,6 +61,8 @@ impl StatusBar {
         .detach();
         let vitals = models.status.clone();
         cx.observe(&vitals, |_, _, cx| cx.notify()).detach();
+        let signal = crate::library::signal::entity(cx);
+        cx.observe(&signal, |_, _, cx| cx.notify()).detach();
         StatusBar { models, vitals, renders: 0, more: None }
     }
 
@@ -229,6 +231,20 @@ impl Render for StatusBar {
                 .tip(tips, &p, vec![format!("{} helpers waiting for you", helpers.waiting).into()])
                 .child(pill)
         });
+        // Library Review's rows waiting on This PC, beside the activity,
+        // whichever pane has focus: one click opens This PC's Review. Gone
+        // at zero.
+        let pending = crate::library::signal::count(cx);
+        let review_label = (pending > 0).then(|| format!("Review {pending}"));
+        let mut review = review_label.as_ref().map(|label| {
+            div()
+                .id("status-review")
+                .selector(|| "status-review".into())
+                .flex_none()
+                .on_click(|_, window, cx| crate::panels::open_review(window, cx))
+                .tip(tips, &p, vec![format!("{pending} pending review item{} in Library", if pending == 1 { "" } else { "s" }).into()])
+                .child(field(&p, true, None, label.clone()))
+        });
         // The narrow bar can budget the dots and their gaps directly.
         let chat_count_overhead = if narrow { COUNT_DOT + COUNT_GAP } else { 18. };
         let counts_w = [&work_label, &wait_label]
@@ -238,12 +254,14 @@ impl Render for StatusBar {
             .map(|label| label.chars().count() as f32 * CELL + chat_count_overhead)
             .sum::<f32>()
             + chip_w(&helper_work_label)
-            + helper_wait_label.as_deref().map_or(0., chip_w);
-        let count_slots = 3
+            + helper_wait_label.as_deref().map_or(0., chip_w)
+            + review_label.as_deref().map_or(0., chip_w);
+        let mut count_slots = 3
             + usize::from(grouped)
             + usize::from(idle.is_some())
             + usize::from(background.is_some())
-            + usize::from(waiting_helpers.is_some());
+            + usize::from(waiting_helpers.is_some())
+            + usize::from(review.is_some());
 
         // The update, the CLIs' downloads, the power rule, in the order of
         // how rarely they speak.
@@ -321,9 +339,26 @@ impl Render for StatusBar {
         }
 
         // What a narrow window leaves out of the bar: the list under "…".
-        let base = 2. * pad + counts_w + power_action_w + target_w;
+        let mut base = 2. * pad + counts_w + power_action_w + target_w;
         let hide_activity = narrow || base + reserve + full_power_width + overflow_w + gap * (count_slots + chips.len() + 2) as f32 > width;
-        let hidden = if hide_activity { std::mem::take(&mut chips) } else { Vec::new() };
+        let mut hidden = if hide_activity { std::mem::take(&mut chips) } else { Vec::new() };
+        // A bar that would leave the power chip less than its shortest
+        // beside Review N lists Review under "…" with the activity, worked
+        // out as `fixed` is below.
+        if let Some(label) = review_label.as_deref() {
+            let more = !hidden.is_empty();
+            let shown = if more { chip_w("…") } else { reserve };
+            let gaps = (count_slots + chips.len() + usize::from(more) + 2) as f32;
+            let gap = if narrow { gap.min(((width - base - shown - overflow_w - full_power_width) / gaps).max(1.)) } else { gap };
+            if width - (base + shown + gap * gaps) - overflow_w - 18. < 32. {
+                base -= chip_w(label);
+                count_slots -= 1;
+                hidden.append(&mut chips);
+                if let Some(review) = review.take() {
+                    hidden.insert(0, review.into_any_element());
+                }
+            }
+        }
         if !hidden.is_empty() {
             reserve = chip_w("…");
         }
@@ -427,6 +462,7 @@ impl Render for StatusBar {
             .children(background)
             .child(working_helpers)
             .children(waiting_helpers)
+            .children(review)
             .child(div().flex_1().min_w_0())
             .child(
                 div()

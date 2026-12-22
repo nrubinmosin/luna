@@ -105,20 +105,29 @@ pub struct Notice {
     pub chat_id: Option<String>,
     /// With the system's notification sound (the page's sound setting).
     pub sound: bool,
+    /// Library review's notice (library/signal.rs): a click, or its Open
+    /// Review button, opens Review.
+    pub review: bool,
 }
+
+/// The action of a Library review notice's Open Review button.
+pub const OPEN_REVIEW: &str = "open-review";
 
 /// Display-time authority for a toast to open its chat.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToastClick {
     pub origin: crate::identity::Binding,
     pub chat_id: Option<String>,
+    /// It opens Library Review rather than a chat.
+    pub review: bool,
 }
 
 impl ToastClick {
     pub fn activation(self, dispatch: impl Fn(Self)) -> impl Fn(Option<&str>) {
         move |action| {
-            // Windows names no action for the toast body, only for buttons.
-            if action.is_none() {
+            // Windows names no action for the toast body, only for buttons;
+            // of those, only Review's own is a way in.
+            if action.is_none() || self.review && action == Some(OPEN_REVIEW) {
                 dispatch(self.clone());
             }
         }
@@ -222,6 +231,8 @@ pub enum Request {
     Quit,
     /// Read the desktop's motion preference again.
     RefreshMotion,
+    /// Library Review, open in the window: a click on its notice.
+    OpenReview,
 }
 
 /// The commands of the desktop's the window names, beside `cmd::ALL` and
@@ -445,6 +456,11 @@ pub(crate) fn on_request(request: Request, host: &dyn Host, cx: &mut App) {
         // Once the chat list is written (workspace.rs `quit`).
         Request::Quit => crate::workspace::quit(cx),
         Request::RefreshMotion => cx.set_reduce_motion(host.reduce_motion()),
+        Request::OpenReview => {
+            if let Some(handle) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::root::LunaWindow>()) {
+                let _ = handle.update(cx, |_, window, cx| crate::panels::open_review(window, cx));
+            }
+        }
     }
 }
 
@@ -871,6 +887,7 @@ mod tests {
             body: "“chat” needs your input".into(),
             chat_id: Some("c1".into()),
             sound: true,
+            review: false,
         };
         host.notify(notice.clone()).unwrap();
         assert_eq!(*host.desktop.notices.lock().unwrap(), vec![notice]);
