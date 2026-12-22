@@ -622,8 +622,8 @@ license texts are in `third-party-licenses/installer/tauri-nsis-template/`
 and its entry in `components.json` puts them in the installed
 `THIRD-PARTY-NOTICES.txt`.
 
-Compared with Tauri's template (0.21 takes over none of 0.19 to 0.20's
-names: it is installed fresh. In `.onInit` it refuses to install while
+Compared with Tauri's template (0.21 introduced its own exe name and
+registry keys and is installed fresh. In `.onInit` it refuses to install while
 0.20's uninstall record names an exe that is there (they would share the
 shortcut and the AUMID), and refuses an update, `/UPDATE`, unless its own
 uninstall key and `rm-luna.exe` in the folder are there, as when a 0.20
@@ -638,7 +638,7 @@ no file, so that that folder is this install's data folder
 | --- | --- | --- |
 | Product, identifier, publisher, exe | `Luna`, `rm.luna`, `luna`, `luna.exe` | the same, but the exe: `rm-luna.exe` |
 | Mode | per user (`currentUser`), `RequestExecutionLevel user` | the same |
-| Folder | `%LOCALAPPDATA%\Luna`, or `HKCU\Software\luna\Luna`'s last one, or `/D=` | `%LOCALAPPDATA%\rm-luna` (the data dir's fallback too), or `HKCU\Software\rm.luna`'s last one (its default value; the installer's language beside it), or `/D=` |
+| Folder | `%LOCALAPPDATA%\Luna`, or `HKCU\Software\luna\Luna`'s last one, or `/D=` | `/D=` first, then the default value of `HKCU\Software\rm.luna`, the uninstall entry's `InstallLocation`, or `%LOCALAPPDATA%\rm-luna`, in that order. Automatic candidates need both install executables, a path free of links and junctions, and Luna's product and company names in the exe's version resource. When the uninstall entry exists, its version must match the exe's. The fresh default is `%LOCALAPPDATA%\Luna`, and the data fallback is `%LOCALAPPDATA%\rm-luna`. |
 | Uninstall key | `HKCU\…\Uninstall\Luna`, its values DisplayName, DisplayIcon, DisplayVersion, Publisher, InstallLocation, UninstallString, NoModify, NoRepair, EstimatedSize, MainBinaryName | `HKCU\…\Uninstall\rm.luna`, the same values (DisplayName still Luna); EstimatedSize counts the exe, uninstaller and notices, not the folder, which is the data folder too |
 | Shortcuts | `%APPDATA%\…\Start Menu\Programs\Luna.lnk` with AUMID `rm.luna`; a desktop one on a passive or silent first install, or from the finish page | the same |
 | Command line | `/S`, `/P`, `/UPDATE`, `/R`, `/ARGS`, `/NS`, `/D=` | the same |
@@ -676,6 +676,10 @@ held for the install stays up, its sessions stopped, until a 0.20 window
 comes back (which calls the update off and resumes them) or it has had no
 window and no session for ten minutes. The switch is by hand
 ([updates](../user-guide/updates.md#switching-from-020)).
+The same applies after the fresh-install default returns to
+`%LOCALAPPDATA%\Luna`. The directory page disables **Install** for a
+folder that still holds 0.20 leftovers. The pre-install hook repeats the
+check before writing files or changing permissions.
 
 **What a partial install leaves, accepted.** The setup's checks of NSIS's
 error flag (the table above) stop it before the restart, not undo what

@@ -107,21 +107,34 @@ fn sources_here(data: &Path) -> Option<Sources> {
     }
 }
 
-/// Whether this exe is an installed Luna: its folder is the one the
-/// installer puts this build in for this user (the folder it keeps under
-/// `HKCU\Software\<identifier>`, else `LOCALAPPDATA\rm-luna`, as
-/// installer.nsi chooses), with the uninstaller beside it.
+/// Whether this exe is an installed Luna, using the folder the installer
+/// keeps under `HKCU\Software\<identifier>` when there is one.
 #[cfg(windows)]
 fn installed(app_local: Option<&Path>) -> bool {
-    let id = if crate::paths::is_test() { crate::identity::TEST.identifier } else { crate::identity::RELEASE.identifier };
+    let test = crate::paths::is_test();
+    let id = if test { crate::identity::TEST.identifier } else { crate::identity::RELEASE.identifier };
     let Some(exe_dir) = crate::paths::exe_dir() else { return false };
-    let Some(install) = registered_install(id).or_else(|| app_local.map(|l| l.join(crate::paths::APP_DIR))) else { return false };
-    is_install(&exe_dir, &install)
+    let registered = registered_install(id);
+    is_installed(&exe_dir, registered.as_deref(), app_local.filter(|_| !test))
+}
+
+/// Without a registration, check both defaults for an install with the
+/// current exe name. A 0.20 install in Luna had its own uninstall.exe
+/// alongside luna.exe.
+#[cfg(any(windows, test))]
+fn is_installed(exe_dir: &Path, registered: Option<&Path>, app_local: Option<&Path>) -> bool {
+    if let Some(install) = registered {
+        return is_install(exe_dir, install);
+    }
+    app_local.is_some_and(|base| {
+        [crate::paths::WINDOWS_INSTALL_DIR, "rm-luna"].into_iter().any(|name| is_install(exe_dir, &base.join(name)))
+            && exe_dir.join("rm-luna.exe").is_file()
+    })
 }
 
 /// Whether `dir` is `install`, with the installer's uninstaller in it: a
 /// copy run from anywhere else is no install, whatever it finds there.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn is_install(dir: &Path, install: &Path) -> bool {
     crate::paths::same_dir(dir, install) && dir.join("uninstall.exe").is_file()
 }
@@ -692,16 +705,20 @@ mod tests {
     /// The installer's folder with its uninstaller is an install; a copy
     /// elsewhere, or that folder without one, is not.
     #[test]
-    fn only_the_install_folder_with_its_uninstaller_is_an_install() {
+    fn installer_import_recognizes_both_defaults_and_prefers_registration() {
         let tmp = scratch("install");
-        let (install, portable) = (tmp.join("Luna"), tmp.join("portable"));
-        fs::create_dir_all(&install).unwrap();
-        fs::create_dir_all(&portable).unwrap();
-        assert!(!is_install(&install, &install), "no uninstaller");
-        fs::write(install.join("uninstall.exe"), b"").unwrap();
-        fs::write(portable.join("uninstall.exe"), b"").unwrap();
-        assert!(is_install(&install, &install));
-        assert!(!is_install(&portable, &install), "a copy elsewhere");
+        let registered = tmp.join("custom");
+        for dir in [tmp.join("Luna"), tmp.join("rm-luna"), registered.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("luna.exe"), b"").unwrap();
+            assert!(!is_installed(&dir, Some(&dir), Some(&tmp)), "no uninstaller");
+            fs::write(dir.join("uninstall.exe"), b"").unwrap();
+            assert!(!is_installed(&dir, None, Some(&tmp)), "only the old exe");
+            fs::write(dir.join("rm-luna.exe"), b"").unwrap();
+            assert_eq!(is_installed(&dir, None, Some(&tmp)), dir != registered);
+            assert_eq!(is_installed(&dir, Some(&registered), Some(&tmp)), dir == registered);
+            assert!(!is_installed(&dir, None, None), "no release defaults for a test build");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

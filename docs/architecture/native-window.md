@@ -802,14 +802,14 @@ host reads it from these profiles alone (`import::sources`, `read_old`):
   Where this store is there at all, it is the one: with a list, with none,
   or with one that does not read. A portable exe in a folder it cannot
   write to has `LOCALAPPDATA\rm-luna` for its data dir (paths.rs `data_dir`)
-  and so reads the installed Luna's store: it shares that data dir, and
-  everything else in it, with the installed Luna on purpose.
+  and shares that data dir with any release install that also uses it.
 - Only where it is surely not there (the profile, or a folder on the way
   down, not found), `LOCALAPPDATA\rm.luna` (Tauri's `app_local_data_dir`,
   0.6.31), then, only for an installed Luna (`import::installed`: the exe's
-  folder is the one the installer puts it in for this user,
-  `HKCU\Software\rm.luna`'s or else `LOCALAPPDATA\rm-luna`, with
-  `uninstall.exe` beside it), `LOCALAPPDATA\ai.sprouter.luna` (up to
+  folder matches the registration in `HKCU\Software\rm.luna` and contains
+  `uninstall.exe`. Without a registration, either default folder,
+  `LOCALAPPDATA\Luna` or `LOCALAPPDATA\rm-luna`, qualifies if it contains
+  both `rm-luna.exe` and `uninstall.exe`), `LOCALAPPDATA\ai.sprouter.luna` (up to
   0.6.30): the first that holds a `luna.chats`, else the first that is
   there. These hold a list only for a Luna last started on 0.6.31 or
   before: the WebView window of 0.6.32 to 0.19 moved the store at

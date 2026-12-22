@@ -1388,23 +1388,36 @@ text: the refusal sits in `.onInit`, after the reads of both records and
 the exe's check, and `.onInit` itself holds no write, delete, folder,
 `Exec`, mutex or `SetOutPath`; `.onInit` runs before any section.
 
-The directory page refuses a drive root or a path through a link or junction
-(`.onVerifyInstDir`) before `SetOutPath` creates the folder. The pre-install
-hook, which `installer.nsi` runs after `SetOutPath` and before any
-file is copied or anything installed runs, checks that again, refuses a
-non-empty folder that is not a Luna install (`rm-luna.exe` and `uninstall.exe`,
-or a repair: the uninstall key's `InstallLocation` this folder and its
-`DisplayVersion` the setup's own),
-reads the user's SID (`whoami /user`), deletes any `core/private-verified`
-marker, and with icacls by SID gives the folder a protected DACL (user,
-`S-1-5-18`, `S-1-5-32-544`), makes the user owner, and resets everything in it
-to inherit. Any icacls failure stops the installation.
+Setup checks each remembered install folder for links, junctions and both
+install executables before choosing it. It checks the exe's product and
+company names and matches its version against the uninstall entry when
+that entry exists. The directory page and the install
+section refuse a drive root or a path through a link or junction before
+`SetOutPath` creates the folder, even when silent or passive setup skips the
+page. The pre-install hook, which runs before any file is copied or anything
+installed runs, checks again and refuses a non-empty folder without both
+executables. A repair can reuse an incomplete install when the user chooses
+the folder with `/D=` or changes it on the directory page, and the uninstall
+entry's `InstallLocation` and `DisplayVersion` match. The hook leaves
+permissions and ownership in place for an existing automatic destination.
+For a folder Setup creates or the user explicitly chooses, it reads the
+user's SID (`whoami /user`), deletes any `core/private-verified` marker,
+and with icacls by SID gives the folder a protected DACL (user,
+`S-1-5-18`, `S-1-5-32-544`) and makes the user owner. Only an explicitly
+chosen folder has its existing contents reset to inherit and reowned.
+Any icacls failure stops the installation.
+
+The fresh-install default, `%LOCALAPPDATA%\Luna`, also held 0.20 and
+earlier installs. The directory page disables **Install** for a folder
+that still holds their files. The pre-install hook repeats the check in
+all modes and refuses with exit code 2. Passive setup shows the refusal
+in a dialog. Silent mode writes the refusal to the parent console if it
+can attach. Uninstall cleanup uses the uninstaller's
+own install folder and, when needed, the separate `%LOCALAPPDATA%\rm-luna`
+data fallback.
 
 Residuals:
 
-- **Silent mode creates an empty folder through a rejected junction.** A
-  silent install never calls `.onVerifyInstDir`; the hook refuses the path, but
-  only after `SetOutPath` has made the empty folder at the junction's target.
 - **A legacy reinstall ran old code first.** Through 0.19, an ordinary
   reinstall the user asked to uninstall first ran the old install's
   `uninstall.exe`, whose pre-uninstall step runs the old `luna.exe

@@ -119,9 +119,9 @@ at the first start of 0.20.1 the same way, a setting 0.20.0 still had at
 its default counting as unchanged. On Windows it reads the list from Luna's data folder
 (its `webview` folder), where every 0.6.32 to 0.19 kept it; that is the
 folder beside Luna's exe, or `%LOCALAPPDATA%\rm-luna` where Luna could not
-write beside it. A portable copy in a folder it cannot write to therefore
-uses `%LOCALAPPDATA%\rm-luna` too: it reads the installed Luna's list and
-shares all its other state with it, on purpose. Only if there is none there at all, it reads the one a
+write beside it. A portable copy in a folder it cannot write to also uses
+that fallback. It shares the chat list and other state with any install
+that keeps its data there. Only if there is none there at all, it reads the one a
 Luna last started on 0.6.31 or before left in `%LOCALAPPDATA%\rm.luna`, as
 0.19 itself took it for any copy (the test build reads its own,
 `rm.luna.test`); then, only for the Luna the installer put in place for you,

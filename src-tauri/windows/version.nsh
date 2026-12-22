@@ -221,16 +221,69 @@ Function LunaSemverCompare
   Pop $0
 FunctionEnd
 
-; The version of the Luna installed in $INSTDIR, read from what that folder
-; holds: $R0 the version ("" when nothing installed reads), $R1 1 when it
-; is the whole SemVer version and 0 when only its numbers could be told.
-; First the exe's own ProductVersion string, which the build writes from
-; Cargo.toml's version, pre-release included, taken where its numbers are
-; those of the exe's numeric version; else the uninstall key's
-; DisplayVersion, where the key's InstallLocation is this folder and its
-; numbers are the exe's (a key another install wrote, or one left from an
-; older exe, is not this folder's); else the exe's numbers alone. No exe:
-; nothing installed here, whatever the key says.
+; Read one version string from the resource and translation already found.
+!macro LunaExeVersionString NAME OUT
+  StrCpy $4 "$6\${NAME}"
+  System::Call 'version::VerQueryValueW(p r8, w r4, *p .r2, *i .r3) i .r1'
+  ${If} $1 <> 0
+  ${AndIf} $3 > 0
+  ${AndIf} $3 < ${NSIS_MAX_STRLEN}
+    System::Call '*$2(&w$3 .${OUT})'
+  ${EndIf}
+!macroend
+
+; The exe's ProductVersion, ProductName and CompanyName in $R0, $R1 and
+; $R2, using its first version resource translation. Missing values are empty.
+Function LunaExeVersionStrings
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $8
+  StrCpy $5 "$INSTDIR\${MAINBINARYNAME}.exe"
+  StrCpy $R0 ""
+  StrCpy $R1 ""
+  StrCpy $R2 ""
+  System::Call 'version::GetFileVersionInfoSizeW(w r5, p 0) i .r0'
+  ${If} $0 > 0
+    System::Alloc $0
+    Pop $8
+    System::Call 'version::GetFileVersionInfoW(w r5, i 0, i r0, p r8) i .r1'
+    ${If} $1 <> 0
+      System::Call 'version::VerQueryValueW(p r8, w "\VarFileInfo\Translation", *p .r2, *i .r3) i .r1'
+      ${If} $1 <> 0
+      ${AndIf} $3 >= 4
+        System::Call '*$2(&i2 .r3, &i2 .r4)'
+        IntOp $3 $3 & 0xFFFF
+        IntOp $4 $4 & 0xFFFF
+        IntFmt $3 "%04x" $3
+        IntFmt $4 "%04x" $4
+        StrCpy $6 "\StringFileInfo\$3$4"
+        !insertmacro LunaExeVersionString ProductVersion R0
+        !insertmacro LunaExeVersionString ProductName R1
+        !insertmacro LunaExeVersionString CompanyName R2
+      ${EndIf}
+    ${EndIf}
+    System::Free $8
+  ${EndIf}
+  Pop $8
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; The version of the Luna installed in $INSTDIR: $R0 the version ("" when
+; nothing installed reads), $R1 1 for the whole SemVer version or 0 for
+; numbers alone. Prefer the exe's ProductVersion when its numbers match
+; the numeric resource, then the uninstall entry's version when the
+; folder and numbers match, then the numeric resource alone.
 Function LunaInstalledVersion
   Push $0
   Push $1
@@ -241,6 +294,7 @@ Function LunaInstalledVersion
   Push $6
   Push $7
   Push $8
+  Push $R2
   StrCpy $5 "$INSTDIR\${MAINBINARYNAME}.exe"
   StrCpy $R0 ""
   StrCpy $R1 0
@@ -259,33 +313,8 @@ Function LunaInstalledVersion
   ${If} $6 == ""
     Goto done
   ${EndIf}
-  ; Its ProductVersion string, in the language and code page its version
-  ; resource lists first.
-  StrCpy $7 ""
-  System::Call 'version::GetFileVersionInfoSizeW(w r5, p 0) i .r0'
-  ${If} $0 > 0
-    System::Alloc $0
-    Pop $8
-    System::Call 'version::GetFileVersionInfoW(w r5, i 0, i r0, p r8) i .r1'
-    ${If} $1 <> 0
-      System::Call 'version::VerQueryValueW(p r8, w "\VarFileInfo\Translation", *p .r2, *i .r3) i .r1'
-      ${If} $1 <> 0
-      ${AndIf} $3 >= 4
-        System::Call '*$2(&i2 .r3, &i2 .r4)'
-        IntOp $3 $3 & 0xFFFF
-        IntOp $4 $4 & 0xFFFF
-        IntFmt $3 "%04x" $3
-        IntFmt $4 "%04x" $4
-        System::Call 'version::VerQueryValueW(p r8, w "\StringFileInfo\$3$4\ProductVersion", *p .r2, *i .r3) i .r1'
-        ${If} $1 <> 0
-        ${AndIf} $3 > 0
-        ${AndIf} $3 < ${NSIS_MAX_STRLEN}
-          System::Call '*$2(&w$3 .r7)'
-        ${EndIf}
-      ${EndIf}
-    ${EndIf}
-    System::Free $8
-  ${EndIf}
+  Call LunaExeVersionStrings
+  StrCpy $7 $R0
   ${If} $7 != ""
     StrCpy $R0 $7
     Call LunaSemverParts
@@ -312,6 +341,7 @@ Function LunaInstalledVersion
   StrCpy $R0 $6
   StrCpy $R1 0
   done:
+  Pop $R2
   Pop $8
   Pop $7
   Pop $6

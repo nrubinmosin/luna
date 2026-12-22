@@ -494,11 +494,11 @@ built with `cargo xwin build`; the setup lands at
   pre-release version (`x.y.z-pre`) names the setup in full and gives its
   version resource `x.y.z.0`. The script is adapted from Tauri's template,
   which its header credits and `third-party-licenses/` carries the license
-  of. Cargo's `luna.exe` is installed as `rm-luna.exe`; the setup's names
-  are those of Luna's identifier, `rm.luna` (the uninstall key, the key
-  that keeps the install folder) and `rm-luna` (the default folder), not
-  those 0.19 to 0.20 had, so 0.21 is installed fresh
-  ([updates](user-guide/updates.md#switching-from-020)).
+  of. Cargo's `luna.exe` is installed as `rm-luna.exe`. The setup uses
+  `rm.luna` for the uninstall key and the key that keeps the install folder.
+  `DEFAULTINSTALLDIR` is the fresh-install default, `%LOCALAPPDATA%\Luna`.
+  `LOCALDIR` names the separate data fallback, `%LOCALAPPDATA%\rm-luna`,
+  used by the uninstaller when the install folder is unwritable.
 
 It is never run on the development machine: an install writes the
 registry and the Start menu. The script is checked by compiling it, and by

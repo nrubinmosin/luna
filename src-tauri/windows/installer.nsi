@@ -1,6 +1,6 @@
 ; Luna's installer, made without Tauri's bundler (scripts/build-windows.ps1
 ; -Installer), from Tauri's NSIS template: per user into
-; %LOCALAPPDATA%\rm-luna (or wherever the last install went), its uninstall
+; %LOCALAPPDATA%\Luna (or wherever the last install went), its uninstall
 ; key and install-location key in HKCU, the Start-menu shortcut with the
 ; AUMID toasts go out under, and the command line Luna's updater passes,
 ; `/P /UPDATE /R /ARGS ...` (docs/architecture/desktop-services.md,
@@ -78,12 +78,14 @@ SetCompressor /SOLID lzma
 ; luna.exe and lets no other profile have an exe of that name, so Luna
 ; could have no profile of its own with G-SYNC off (desktop/gsync.rs). Nor
 ; may it end in -core, which the core's copy of the exe adds (corelink.rs
-; `core_exe`). LOCALDIR, the default folder, is the one Luna falls back to
-; for its data where the exe's folder cannot hold it (paths.rs `APP_DIR`).
+; `core_exe`). LOCALDIR is where Luna falls back to for its data where the
+; exe's folder cannot hold it (paths.rs `APP_DIR`).
 !define PRODUCTNAME "Luna"
 !define MANUFACTURER "luna"
 !define BUNDLEID "rm.luna"
 !define MAINBINARYNAME "rm-luna"
+!define DEFAULTINSTALLDIR "Luna"
+!define PREVIOUSINSTALLDIR "rm-luna"
 !define LOCALDIR "rm-luna"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${BUNDLEID}"
 ; Where the last install went (its default value) and the installer's
@@ -96,6 +98,10 @@ Var PassiveMode
 Var UpdateMode
 Var NoShortcutMode
 Var OldMainBinaryName
+; The starting folder when Setup chose it. Empty when /D= supplied it.
+Var LunaAutomaticDir
+; 1 when Setup created the new default itself.
+Var LunaCreatedInstallDir
 Var DeleteAppDataCheckbox
 Var DeleteAppDataCheckboxState
 ; $CMDLINE up to the updater's " /ARGS", and what follows it (SplitCmdLine).
@@ -137,6 +143,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Choose an empty folder or the folder of your existing Luna installation."
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 ; The details stay up after the install, for whoever has to tell what failed.
@@ -388,6 +395,45 @@ Function SplitCmdLine
   Pop $0
 FunctionEnd
 
+; Try the candidate in $4. Leave $R2 at 0 unless this is an eligible
+; destination for an automatic install.
+Function LunaExistingInstallDir
+  StrCpy $R2 0
+  ${IfThen} $4 == "" ${|} Return ${|}
+  StrCpy $INSTDIR $4
+  Call LunaPathProblem
+  ${If} $R9 == ""
+    Call LunaHasAutomaticInstall
+  ${EndIf}
+FunctionEnd
+
+Function LunaSelectInstallDir
+  ReadRegStr $4 SHCTX "${PRODUCTKEY}" ""
+  Call LunaExistingInstallDir
+  ${If} $R2 = 1
+    Return
+  ${EndIf}
+
+  ReadRegStr $4 SHCTX "${UNINSTKEY}" "InstallLocation"
+  StrCpy $5 $4 1
+  StrCpy $6 $4 1 -1
+  ${If} $5 == '"'
+  ${AndIf} $6 == '"'
+    StrCpy $4 $4 -1 1
+  ${EndIf}
+  Call LunaExistingInstallDir
+  ${If} $R2 = 1
+    Return
+  ${EndIf}
+
+  StrCpy $4 "$LOCALAPPDATA\${PREVIOUSINSTALLDIR}"
+  Call LunaExistingInstallDir
+  ${If} $R2 = 1
+    Return
+  ${EndIf}
+  StrCpy $INSTDIR "$LOCALAPPDATA\${DEFAULTINSTALLDIR}"
+FunctionEnd
+
 Function .onInit
   Call SplitCmdLine
   ; NSIS copies the command line into a string of NSIS_MAX_STRLEN units, its
@@ -413,13 +459,10 @@ Function .onInit
     StrCpy $UpdateMode 1
   ${EndIf}
   !insertmacro SetContext
-  ; No /D=: where the last install went, else the per-user default.
+  ; NSIS has already set $INSTDIR when /D= was passed.
   ${If} $INSTDIR == "${PLACEHOLDER_INSTALL_DIR}"
-    StrCpy $INSTDIR "$LOCALAPPDATA\${LOCALDIR}"
-    ReadRegStr $4 SHCTX "${PRODUCTKEY}" ""
-    ${If} $4 != ""
-      StrCpy $INSTDIR $4
-    ${EndIf}
+    Call LunaSelectInstallDir
+    StrCpy $LunaAutomaticDir $INSTDIR
   ${EndIf}
   ; Refused before anything is changed. A 0.20 Luna still installed, its
   ; exe where its record says (InstallLocation is quoted): this Luna would
@@ -554,10 +597,23 @@ Function LunaNextSetup
 FunctionEnd
 
 Section Install
-  SetOutPath $INSTDIR
   ; Before anything is changed, a running Luna stopped included, and one
   ; setup at a time from here through the registry's record.
   Call LunaOneSetupAtATime
+  ; SetOutPath creates directories even when a junction is on the path.
+  ; Check here as well as on the directory page, which /P and /S skip.
+  Call LunaPathProblem
+  ${If} $R9 != ""
+    !insertmacro LunaRefuse
+  ${EndIf}
+  Call LunaInstallDirWasChosen
+  ${If} $R2 = 0
+    ; Only a successful creation here entitles Setup to claim an automatic
+    ; destination. Inheritable ACL changes could affect an existing tree.
+    System::Call 'kernel32::CreateDirectoryW(w d, p 0) i .R0'
+    StrCpy $LunaCreatedInstallDir $R0
+  ${EndIf}
+  SetOutPath $INSTDIR
   ${If} $UpdateMode = 1
     Call LunaRefuseDowngrade
   ${EndIf}
