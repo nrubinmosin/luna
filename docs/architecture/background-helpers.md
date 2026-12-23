@@ -118,7 +118,7 @@ and live checks remain the oracle for those behaviors.
 - Busy is the process running, not stdout open: a job the turn left may have
   inherited the pipe, so `OutReader` reads on its own thread and the turn ends
   with the process once the reader got through what the CLI wrote (it ended, or
-  sat 500 ms with nothing, 30 s at most). An event is checked under the lock
+  sat 500 ms in one read, 30 s at most). An event is checked under the lock
   against the turn being over.
 - A turn about to start takes the helper's run under the same lock that found
   it free (`claim`), so text arriving before the process is up queues. In that
