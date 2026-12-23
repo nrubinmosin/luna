@@ -104,12 +104,25 @@ fn claude_inputs(id: &str, launch: &Launch, model: &str) -> Arc<Read> {
                 if let Some(window) = launch.claude_window.filter(|_| name == compact::AUTO_COMPACT_WINDOW_ENV) {
                     return Some(window.to_string());
                 }
-                std::env::var(name).ok()
+                inherited(name)
             },
             parse(legacy),
         );
         Read { stamp, inputs, at: Instant::now() }
     })
+}
+
+/// A variable the CLI inherits from Luna's environment.
+#[cfg(not(test))]
+fn inherited(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// A test inherits none: a CLI session that runs the tests has its own set,
+/// which would move every figure.
+#[cfg(test)]
+fn inherited(_: &str) -> Option<String> {
+    None
 }
 
 #[cfg(test)]

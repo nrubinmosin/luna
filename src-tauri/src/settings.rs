@@ -580,6 +580,10 @@ pub fn set_copy_on_select(value: CopyOnSelect) -> Result<CopyOnSelect, String> {
 }
 
 fn file() -> PathBuf {
+    #[cfg(test)]
+    if let Some(data) = crate::library::test_data_dir() {
+        return data.join("settings.json");
+    }
     crate::paths::data_dir().join("settings.json")
 }
 

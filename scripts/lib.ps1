@@ -32,7 +32,22 @@ function Get-BuildStamp {
 # parameters first: hence names no caller would use for a variable of its own.
 function Invoke-Checked([string]$CheckedWhat, [scriptblock]$CheckedBlock) {
     & $CheckedBlock
-    if ($LASTEXITCODE) { throw "$CheckedWhat failed (exit $LASTEXITCODE)" }
+    if ($LASTEXITCODE) {
+        # 125 is docker's own: the container never started.
+        $hint = if ($LASTEXITCODE -eq 125) { "; $(Get-MountHint)" }
+        throw "$CheckedWhat failed (exit $LASTEXITCODE)$hint"
+    }
+}
+
+# What to do when Docker Desktop refused a mount. It asks to share each new
+# folder a script mounts unless a folder above it is shared; the main checkout
+# covers its worktrees in .claude/worktrees. A shared folder that is gone at
+# Docker Desktop's next start stops it ("Shared folder invalid"), so not a
+# worktree's or a temporary one.
+function Get-MountHint {
+    $common = git -C $RepoRoot rev-parse --path-format=absolute --git-common-dir 2>$null
+    $main = if ($common) { [IO.Path]::GetFullPath((Split-Path -Parent $common)) } else { $RepoRoot }
+    "if Docker refused a mount, add $main once under Docker Desktop's Settings > Resources > File sharing; it covers the worktrees in it"
 }
 
 # The base images the Dockerfiles in docker/ build on, one per FROM line:
@@ -139,6 +154,12 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
 # with the checkout read-only, so it leaves nothing behind there. Call it inside
 # Use-BuildLock.
 #
+# On Windows the script runs on a copy of the checkout in the container's own
+# file system, not on the bind mount: the mount answers a name no Windows file
+# can have (`C:\acc`, which tests use for a path that is not there) with
+# "Invalid argument" rather than "not found", and tests that pass on a Linux
+# host fail. The copy leaves out what git and the builds keep.
+#
 # Every checkout shares the target volume under the same /app path, and cargo goes
 # by file times: a checkout whose sources are older than the last build would pass
 # for up to date. So a script that builds the crate starts with
@@ -150,7 +171,17 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
 # one's tests and report them as its own. Use-BuildLock cannot promise that: off
 # Windows it stops at the user, and a Docker daemon may have several. This lock
 # goes with the container, however it ends.
-function Invoke-LinuxCargo([string]$What, [string]$Build, [string]$Image, [string]$Script) {
+#
+# A Windows checkout (-Copy) is not mounted as it is: its mount answers a name
+# Windows cannot hold with "Invalid argument" instead of "not found", which
+# tests then see. It is copied first into a volume of the run's own, mounted
+# read-only at /app like CI's checkout.
+$LinuxCheckoutCopy = @'
+set -e -o pipefail
+tar -C /checkout --exclude=./.git --exclude=./.claude/worktrees --exclude=./test-build --exclude=./src-tauri/target --exclude=./src-tauri/fuzz/target -cf - . | tar -C /app -xf -
+'@
+
+function Invoke-LinuxCargo([string]$What, [string]$Build, [string]$Image, [string]$Script, [string[]]$DockerArgs = @(), [bool]$Copy = $IsWindows) {
     $cmd = ConvertTo-BashScript @"
 set -e
 exec 9>/target/.linux-check.lock
@@ -158,20 +189,32 @@ flock -n 9 || { echo 'another Linux check is using these volumes; waiting for it
 cd /app/src-tauri
 $Script
 "@
-    # --init: the keeper's tests leave orphans to PID 1, and only a real init
-    # reaps them; otherwise they stay zombies and look alive to kill(pid, 0).
-    Invoke-Checked $What {
-        docker run --rm --init `
-          -e CI `
-          -e LUNA_BUILD=$Build `
-          -e LUNA_FLAVOR=test `
-          -e CARGO_TARGET_DIR=/target `
-          -v "${RepoRoot}:/app:ro" `
-          -v luna-linux-target:/target `
-          -v luna-linux-cargo-registry:/usr/local/cargo/registry `
-          -w /app `
-          $Image `
-          bash -c $cmd
+    $volume = if ($Copy) { "luna-checkout-$([guid]::NewGuid().ToString('n'))" }
+    $source = if ($volume) { $volume } else { $RepoRoot }
+    try {
+        if ($volume) {
+            Invoke-Checked "$What (copying the checkout)" {
+                docker run --rm -v "${RepoRoot}:/checkout:ro" -v "${volume}:/app" $Image bash -c (ConvertTo-BashScript $LinuxCheckoutCopy)
+            }
+        }
+        # --init: the keeper's tests leave orphans to PID 1, and only a real init
+        # reaps them; otherwise they stay zombies and look alive to kill(pid, 0).
+        Invoke-Checked $What {
+            docker run --rm --init `
+              -e CI `
+              -e LUNA_BUILD=$Build `
+              -e LUNA_FLAVOR=test `
+              -e CARGO_TARGET_DIR=/target `
+              @DockerArgs `
+              -v "${source}:/app:ro" `
+              -v luna-linux-target:/target `
+              -v luna-linux-cargo-registry:/usr/local/cargo/registry `
+              -w /app `
+              $Image `
+              bash -c $cmd
+        }
+    } finally {
+        if ($volume) { docker volume rm $volume | Out-Null }
     }
 }
 
@@ -226,6 +269,48 @@ function Use-BuildLock([scriptblock]$Body) {
         if ($held) { $lock.ReleaseMutex() }
         $lock.Dispose()
     }
+}
+
+# Removes $Shortcut if it points at $Exe: another checkout's test build may have
+# written its own under the name since this one did.
+function Remove-ShortcutOf([string]$Shortcut, [string]$Exe) {
+    if (-not (Test-Path -LiteralPath $Shortcut)) { return }
+    if ((New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut).TargetPath -eq $Exe) {
+        Remove-Item -LiteralPath $Shortcut -Force
+    }
+}
+
+# Removes a test build's $Shortcut whose build is not running: one a logoff or a
+# reboot left, having ended the watcher along with it.
+function Remove-LeftShortcut([string]$Shortcut) {
+    if (-not (Test-Path -LiteralPath $Shortcut)) { return }
+    $target = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut).TargetPath
+    if ([IO.Path]::GetFileName($target) -ne 'rm-luna-test.exe') { return }
+    if (Get-Process -Name rm-luna-test -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $target }) { return }
+    Remove-ShortcutOf $Shortcut $target
+}
+
+# Waits until no process runs $Exe, then removes $Shortcut if it still points
+# there. A test build that restarts itself starts the new window before
+# the old one is gone, and a second look a poll later covers the rest.
+function Remove-ShortcutAfter([string]$Shortcut, [string]$Exe, [int]$PollSeconds = 2) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($Exe)
+    $running = { [bool](Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) }
+    do {
+        do { Start-Sleep -Seconds $PollSeconds } while (& $running)
+        Start-Sleep -Seconds $PollSeconds
+    } while (& $running)
+    Remove-ShortcutOf $Shortcut $Exe
+}
+
+# Remove-ShortcutAfter in a hidden pwsh of its own, which outlives the script.
+# Started through the shell, so it holds none of the caller's output handles: a
+# caller that reads them would otherwise wait for the test build to exit.
+function Start-ShortcutRemoval([string]$Shortcut, [string]$Exe) {
+    $quoted = { param($Text) "'$($Text -replace "['\u2018\u2019\u201a\u201b]", '$0$0')'" }
+    $command = ". $(& $quoted (Join-Path $PSScriptRoot 'lib.ps1')); Remove-ShortcutAfter $(& $quoted $Shortcut) $(& $quoted $Exe)"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList '-NoProfile', '-EncodedCommand', $encoded
 }
 
 # Whether an account folder holds a login its CLI can start on, by the rule

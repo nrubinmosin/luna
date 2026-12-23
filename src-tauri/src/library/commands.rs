@@ -1792,9 +1792,12 @@ mod tests {
         let d = std::env::temp_dir().join(format!("luna-library-no-lock-{}", std::process::id()));
         std::fs::create_dir_all(d.join("inside")).unwrap();
         LOCK_AT.with(|l| *l.borrow_mut() = Some(d.clone()));
+        // Its own ledger and settings: another test would otherwise write the
+        // ones compared below.
+        DATA_AT.with(|p| *p.borrow_mut() = Some(d.join("data")));
         let dirs = Dirs::current();
         let ledger = std::fs::read(dirs.ledger()).ok();
-        let settings = std::fs::read(crate::paths::data_dir().join("settings.json")).ok();
+        let settings = std::fs::read(dirs.data.join("settings.json")).ok();
 
         let why = library_sync(None).err().expect("a sync is refused");
         assert!(why.starts_with("Nothing laid out: no lock on"), "{why}");
@@ -1803,7 +1806,7 @@ mod tests {
         assert!(library_new_skill("no-lock-skill".into()).is_err());
         assert!(!dirs.skills().join("no-lock-skill").exists());
         assert_eq!(std::fs::read(dirs.ledger()).ok(), ledger, "the ledger is as it was");
-        assert_eq!(std::fs::read(crate::paths::data_dir().join("settings.json")).ok(), settings, "and the settings");
+        assert_eq!(std::fs::read(dirs.data.join("settings.json")).ok(), settings, "and the settings");
 
         assert!(library_overview().is_ok(), "the overview still reads");
         let when = format!("in the no-lock test {}", std::process::id());
@@ -1812,6 +1815,7 @@ mod tests {
         assert!(log.contains(&format!("laying the library out {when}: Nothing laid out")), "said in the log");
 
         LOCK_AT.with(|l| *l.borrow_mut() = None);
+        DATA_AT.with(|p| *p.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

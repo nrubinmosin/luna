@@ -25,6 +25,13 @@ container arguments.
 git config core.hooksPath .githooks   # pre-commit and commit-msg hooks
 ```
 
+- In Docker Desktop, add the main checkout's folder once under Settings >
+  Resources > File sharing. It covers the worktrees in `.claude/worktrees`;
+  without it Docker Desktop asks about each worktree a script mounts. Share no
+  folder that will be removed (a worktree, a temporary folder): a shared folder
+  that is gone stops Docker Desktop at its next start with "Shared folder
+  invalid" until it is taken off the list.
+
 - The pre-commit hook refuses a commit on `master`, which changes only
   through pull requests (a commit there is usually a session outside its
   worktree; `--no-verify` when it is meant), and anything under
@@ -53,7 +60,9 @@ git config core.hooksPath .githooks   # pre-commit and commit-msg hooks
 The gate a change passes is [CI](#ci) on GitHub, not a run of the scripts
 below. `ci.yml` runs on each branch push. An agent commits with a proper
 message, pushes its branch ([CI](#ci)) and reads the result with
-`./scripts/ci-wait.ps1` (or `gh run list` and `gh run view`). The local
+`./scripts/ci-wait.ps1` (or `gh run list` and `gh run view`). ci-wait's exit
+code is how the run ended, which a pipe hides (`... | tail` exits 0); read it
+before piping, or look for the failed jobs in what it prints. The local
 scripts are for the test build, the live tests and the
 narrowest check needed while editing, not a full gate before every commit: every
 Docker build on one PC holds a machine-wide lock (`Use-BuildLock`), so
@@ -66,17 +75,17 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/gate.ps1 -Group scripts` | the PowerShell checks and commit-message tests on the host. Other groups are `rust`, `windows`, and `release`; `-Group scripts,rust` runs several |
 | `./scripts/check-changes.ps1` | validates changelog fragments and requires one for product changes on feature branches |
 | `./scripts/labels.ps1` | creates or updates the issue labels CONTRIBUTING.md lists; `-Prune` deletes every other label, `-DryRun` prints the `gh` calls instead. Needs `gh`, logged in |
-| `./scripts/gate.ps1 -Windows` | adds clippy over the Windows build |
-| `./scripts/windows-tests.ps1 -Build -Run` | the workspace unit tests and the vendored GPUI Windows crate tests cross-built as Windows executables (files named by cargo's JSON messages), copied to a folder of their own and run on this machine. `-Build` and `-Run` also work separately. `-Dir` selects the staging folder, which defaults to `test-build/windows-tests`. `-Build` writes only into a folder directly in `test-build/`. `-Filter checkout::tests,codex::trust::tests` runs tests matching either name fragment. Pass comma-separated fragments with `pwsh -File` or a string array from a PowerShell session. A filtered run fails if no tests pass. |
-| `./scripts/linux-check.ps1` | the workspace built for Linux and all its unit tests run there, the Unix code (`keeper/`, `procs/unix.rs`, parts of `pty/`) included, which the Windows build leaves out (`gate.ps1 -Group rust` and the macOS workflow compile it too). Checkout mounted read-only; caches in named volumes |
+| `./scripts/gate.ps1 -Windows` | adds clippy over the Windows build. The test builds below run no clippy, so this is the local check for a lint in Windows-only code |
+| `./scripts/windows-tests.ps1 -Build -Run` | the workspace unit tests and the vendored GPUI Windows crate tests cross-built as Windows executables (files named by cargo's JSON messages), copied to a folder of their own and run on this machine. `-Build` and `-Run` also work separately. `-Dir` selects the staging folder, which defaults to `test-build/windows-tests`. `-Build` writes only into a folder directly in `test-build/`. `-Filter checkout::tests,codex::trust::tests` runs tests matching either name fragment. Pass comma-separated fragments with `pwsh -File` or a string array from a PowerShell session. A filtered run fails if no tests pass. `-Package luna-docker-proxy,luna-window` builds the tests of the named crates alone, which holds the build lock for much less time (`gpui-pre-windows` only when named; `-p luna` still compiles the window and GPUI it depends on), and stages them into `test-build/windows-tests-package`, leaving the full set's executables; `-Run -Package` runs the named crates' alone, and fails for one with none there. The results go to the output stream, so `*> log` keeps them. |
+| `./scripts/linux-check.ps1` | the workspace built for Linux and all its unit tests run there, the Unix code (`keeper/`, `procs/unix.rs`, parts of `pty/`) included, which the Windows build leaves out (`gate.ps1 -Group rust` and the macOS workflow compile it too). Checkout mounted read-only, on Windows as a copy made before the build ([why](#linux-checks-on-windows)); caches in named volumes |
 | `./scripts/docker-proxy-test.ps1` | builds a per-run copy of the Linux sidecar under the build lock and exercises its API and approval socket against Docker Desktop with the pinned local env-luna image and Ryuk 0.12.0. Pulls Ryuk if absent and removes the test pull afterward. See [Docker API proxy](architecture/docker-proxy.md). |
 | `./scripts/docker-proxy-build-test.ps1` | exercises buildx 0.39.1, Compose 5.8.1, image ownership, notices and refused builds through the standalone proxy. Pulls the pinned Docker CLI image if needed and removes that pull and the labeled test resources afterward. |
-| `./scripts/test-build.ps1` | the test build, `test-build/rm-luna-test.exe` (below); `-Test` is the Windows tests |
+| `./scripts/test-build.ps1` | the test build, `test-build/rm-luna-test.exe` (below); `-Test` is the Windows tests; `-Run -Notifications` to check its notifications |
 | `./scripts/build-windows.ps1` | the release exe, `src-tauri/target/x86_64-pc-windows-msvc/release/luna.exe` (self-contained), built with `cargo xwin build`; `-Source <folder>` builds another tree and writes the same paths there (the local release builds a git export that way) |
 | `./scripts/build-windows.ps1 -Installer` | and the unsigned NSIS setup, made by makensis from `src-tauri/windows/installer.nsi`: `…/release/bundle/nsis/rm-luna_*_x64-setup.exe` ([below](#installer)) |
 | `./scripts/build-linux-core.ps1 -Out <directory>` | the Linux x86-64 release core and its build fingerprint, from the pinned Debian 13 Rust image. Its output path must have no links or junctions. Release builds get a fresh anonymous target volume, removed with the build container. A separate Debian 13 runtime container loads the exe as an unprivileged user with no network or capabilities and checks its fingerprint |
 | `sh scripts/macos-app.sh <exe> <version> <out-dir>` | `Luna.app` from a macOS build of the exe, with an ad-hoc seal (`codesign -s -`, no identity) where `codesign` is there; on a Mac (`LUNA_APP_DRY_RUN=1` elsewhere, as `scripts/macos-app.test.sh` in the gate does). No workflow runs it yet |
-| `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <part of a name>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
+| `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <parts of names>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Size 683x400` at those window sizes; `-Cpus 4` holds its containers to that many CPUs; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
 | `./scripts/fuzz.ps1` | the fuzz targets over the transcript readers, built and run in `docker/fuzz.Dockerfile`'s image; `-Seconds`, `-Reproduce <file>`, `-Minimize` (see [testing.md](testing.md#fuzzing)) |
 | `./scripts/live-tests.ps1` | the live suite on real CLIs and throwaway accounts (`scripts/test-accounts.ps1`); never run by CI, see [testing.md](testing.md). It runs the test build's managed CLIs, found through their `state.json` record, or else the matching `.exe` on `PATH` (`scripts/live-tests-lib.ps1`, tested on made-up trees by `scripts/live-tests-lib.test.ps1`, a step of the gate) |
 | `./scripts/release.ps1` | bump the version and collect changelog fragments, or tag a release for the workflow (see [releasing.md](releasing.md)) |
@@ -110,6 +119,23 @@ runner removes fixture containers and the image only by their recorded IDs.
 Docker has no ID-conditional volume removal, so it reports and leaves the
 disposable named volumes in place. Its host evidence stays in
 `test-build/provision-*`.
+
+### Linux checks on Windows
+
+A bind mount of a Windows folder answers a name Windows cannot hold, such as
+`C:\acc`, with "Invalid argument" instead of "not found", and tests that pass in
+CI fail. So on Windows `Invoke-LinuxCargo` (gate.ps1, linux-check.ps1,
+`gpui-shots.ps1 -Fit`) first copies the checkout, without `.git`, `test-build`,
+the target folders and other worktrees, into a volume of the run's own, which
+the build mounts read-only at `/app`, as CI mounts its checkout, and which the
+run removes. CI and other hosts mount the checkout itself. A run killed outright
+may leave its volume, named `luna-checkout-*`, for `docker volume rm`.
+
+cargo reports errors on stderr, which `| Select-Object` does not take:
+`linux-check.ps1` puts both streams of its run into one for that. A formatting
+check needs no build: `gate.ps1 -Group rust` runs `cargo fmt --check` first,
+and since the checkout is read-only there, `cargo fmt` itself is run in a
+container of its own.
 
 Write release notes in `changes/<slug>.md` with a lowercase slug and a
 `###` heading such as `### Fixed`, followed by bullets. Use `### None` with
@@ -159,6 +185,13 @@ Test only on the test build, never on the Luna in use
   gives the throwaway account its own fresh sign-in under
   `test-build/accounts`. See the Claude Code and Codex sign-in steps in
   [Testing](testing.md#accounts).
+- `-Notifications` (with `-Run`) makes the "Luna Test" Start menu shortcut
+  that Windows needs to show the test build's toasts, and a hidden `pwsh`
+  removes it once that test build has exited; so does the script itself when
+  the start fails or is interrupted. A logoff or a reboot ends that `pwsh` with
+  the shortcut left, which the next run of `test-build.ps1`, with any switches,
+  removes. Without `-Notifications`, `-Run` writes nothing else outside
+  `test-build/`.
 - `-DevCaller` sets `LUNA_DEV_TOKEN` (+ `LUNA_DEV_FOLDER`, `LUNA_DEV_ACCOUNT`),
   registering a caller `dev` whose spawns are top-level chats.
 - Drive its UI only with the [test driver file](#native-window-shots) or messages
@@ -196,6 +229,11 @@ it. The macOS workflow (`.github/workflows/gpui.yml`) runs the same harness.
 `-Fit` runs the fit check ([below](#fit-on-small-screens)) in the Linux
 image, then shoots every scene at each of its sizes into
 `test-build/shots/gpui/fit/<scene>-<theme>-<w>x<h>.png`, to look at.
+
+Up to four of the harness run at once (`--part N/OF` gives each its share of the
+scenes), at about 5 s a shot each. `-Scenes` takes several parts of names
+(`-Scenes peek,title`). `-Size 683x400` shoots at a window size of your own, in
+logical pixels, and `-Cpus` caps the build's and the fit check's containers.
 
 The same exe runs the terminal's burst bench:
 `test-build/luna-window-shots.exe --bench 60 test-build/bench.json` feeds a
@@ -298,6 +336,12 @@ scene, size, selector and how (`KNOWN`), with why: anything else fails the
 test, and so does an entry in reach, so the list only shrinks as the window
 is fixed. Button labels stay on one line (`whitespace_nowrap` in both button
 faces), so a row too narrow for its buttons shows as one past its edge.
+
+The check is sixteen tests, `..._on_small_screens_00` to `_15`, each with a
+sixteenth of the scenes, in their order, at every size, so that cargo runs them
+side by side. Each wheel event costs a frame, so once one notch of 40 px has
+moved a control by all of it and left its view as it was, the rest but the last
+go as one event.
 
 Selectors are recorded only in debug builds, so CI's Linux and macOS jobs run
 it with the crate's other tests (the Windows tests are release builds);

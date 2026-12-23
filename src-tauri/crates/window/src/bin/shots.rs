@@ -1,14 +1,15 @@
-//! `luna-window-shots [--size WxH] [--scale PCT] OUT [FILTER]`: the window's
-//! demo scenes as PNGs in OUT, those whose name contains FILTER when one is
-//! given, at WxH and at the window scale PCT (one of its steps) when asked
-//! (src/shots.rs).
+//! `luna-window-shots [--size WxH] [--scale PCT] [--part N/OF] OUT [FILTER...]`:
+//! the window's demo scenes as PNGs in OUT, those whose name contains a FILTER
+//! when any is given, at WxH and at the window scale PCT (one of its steps)
+//! when asked; with `--part`, the Nth (from 0) of OF shares of them, for runs
+//! side by side (src/shots.rs).
 //! `luna-window-shots --bench SECS OUT.json`: the terminal's burst bench
 //! (src/term/bench), its summary in OUT.json.
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(first) = args.next() else {
-        eprintln!("usage: luna-window-shots [--size WxH] [--scale PCT] OUT [FILTER] | --bench SECS OUT.json");
+        eprintln!("usage: luna-window-shots [--size WxH] [--scale PCT] [--part N/OF] OUT [FILTER...] | --bench SECS OUT.json");
         std::process::exit(2);
     };
     if first == "--bench" {
@@ -20,10 +21,10 @@ fn main() {
         return;
     }
     fn usage() -> ! {
-        eprintln!("usage: luna-window-shots [--size WxH] [--scale PCT] OUT [FILTER]");
+        eprintln!("usage: luna-window-shots [--size WxH] [--scale PCT] [--part N/OF] OUT [FILTER...]");
         std::process::exit(2);
     }
-    let (mut size, mut scale, mut next) = (None, None, Some(first));
+    let (mut size, mut scale, mut part, mut next) = (None, None, None, Some(first));
     let out = loop {
         match next.take() {
             Some(flag) if flag == "--size" => {
@@ -36,6 +37,14 @@ fn main() {
             Some(flag) if flag == "--scale" => {
                 scale = Some(args.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or_else(|| usage()));
             }
+            Some(flag) if flag == "--part" => {
+                let p = args.next().and_then(|s| {
+                    let (n, of) = s.split_once('/')?;
+                    let (n, of) = (n.parse::<usize>().ok()?, of.parse::<usize>().ok()?);
+                    (n < of).then_some((n, of))
+                });
+                part = Some(p.unwrap_or_else(|| usage()));
+            }
             Some(out) => break out,
             None => usage(),
         }
@@ -46,5 +55,5 @@ fn main() {
         eprintln!("shots: cannot make {}: {e}", out.display());
         std::process::exit(2);
     }
-    luna_window::shots(out, args.next().unwrap_or_default(), size, scale);
+    luna_window::shots(out, args.collect(), size, scale, part);
 }

@@ -146,6 +146,14 @@ struct Locked {
 thread_local! {
     /// Where this test's lock file is, in place of the one beside the ledger.
     static LOCK_AT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// The data folder of this test's library and settings, in place of the
+    /// one every test of the process shares and writes.
+    static DATA_AT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_data_dir() -> Option<PathBuf> {
+    DATA_AT.with(|p| p.borrow().clone())
 }
 
 fn lock_path() -> PathBuf {
@@ -267,6 +275,8 @@ impl Dirs {
     }
     fn for_source(source: Option<&str>) -> Dirs {
         let data = crate::paths::data_dir();
+        #[cfg(test)]
+        let data = test_data_dir().unwrap_or(data);
         let source = if crate::core_volume::root().is_some() { None } else { source };
         let root = source.map(PathBuf::from).unwrap_or_else(|| crate::core_volume::root().unwrap_or(&data).join("library"));
         Dirs { root, data, is_default: source.is_none() }

@@ -186,6 +186,20 @@ $script:calls = @()
 $script:replies = @{}
 function Get-CiNow { $script:clock }
 function Start-CiSleep([int]$Seconds) { $script:sleeps += $Seconds; $script:clock = $script:clock.AddSeconds($Seconds) }
+# The real call, before the replacement below: `gh` is a program here that
+# writes to both streams, as gh does beside its JSON.
+Check 'what gh says on stderr beside a successful answer is not part of it' {
+    $exit = 0
+    function gh { pwsh -NoProfile -Command "[Console]::Error.WriteLine('hint: try gh event listen'); '{`"status`":`"completed`"}'; exit $exit" }
+    $r = Invoke-Gh @('run', 'view', '1')
+    Assert-Equal $r.Code 0
+    Assert-Equal (($r.Out -join "`n") | ConvertFrom-Json).status 'completed'
+    $exit = 1
+    $r = Invoke-Gh @('run', 'view', '1')
+    Assert-Equal $r.Code 1
+    if (($r.Out -join "`n") -notmatch 'hint: try') { throw "a failed call lost what gh said: $($r.Out)" }
+}
+
 function Invoke-Gh([string[]]$GhArgs) {
     $line = $GhArgs -join ' '
     $script:calls += $line

@@ -529,31 +529,50 @@ fn scroll_to(cx: &mut VisualTestContext, selector: &'static str, size: Size<Pixe
         let view = view_of(clips::of(selector), size);
         Some((cuts(b, view).iter().sum::<f32>(), b, view))
     };
-    for _ in 0..WHEELS {
+    let mut notches = WHEELS;
+    // The way the last event went, where it moved the control by all of it and
+    // left its view as it was: the notches that follow that way are alike.
+    let mut alike = None;
+    while notches > 0 {
         let Some((before, b, view)) = hidden(cx) else { return };
         let [left, top, right, bottom] = cuts(b, view);
+        // A notch along an axis, and how many of them bring the control in:
+        // one where the view cannot hold it (no room, or cut on both sides).
         let step = |before: f32, after: f32, room: Pixels| {
-            let room = f32::from(room).clamp(1., WHEEL);
-            if after > SLACK {
-                -room
+            let room = f32::from(room);
+            let (cut, sign) = if after > SLACK {
+                (after, -1.)
             } else if before > SLACK {
-                room
+                (before, 1.)
             } else {
-                0.
-            }
+                return (0., 0);
+            };
+            let fits = room >= 1. && (before <= SLACK || after <= SLACK);
+            let room = room.clamp(1., WHEEL);
+            (sign * room, if fits { ((cut - SLACK) / room).ceil() as usize } else { 1 })
         };
-        let dy = step(top, bottom, view.size.height - b.size.height);
-        let dx = step(left, right, view.size.width - b.size.width);
-        let delta = if dy != 0. {
-            point(px(0.), px(dy))
+        let (dy, down) = step(top, bottom, view.size.height - b.size.height);
+        let (dx, across) = step(left, right, view.size.width - b.size.width);
+        let (notch, away, way) = if dy != 0. {
+            (point(px(0.), px(dy)), down, (true, dy > 0.))
         } else if dx != 0. {
-            point(px(dx), px(0.))
+            (point(px(dx), px(0.)), across, (false, dx > 0.))
         } else {
             return;
         };
+        // A frame is drawn for each event, so notches known to be alike go as
+        // one, all but the last: that one is sent from where the control then
+        // is, as each would have been.
+        let count = if alike == Some(way) { away.saturating_sub(1).clamp(1, notches) } else { 1 };
+        let delta = point(notch.x * count as f32, notch.y * count as f32);
         if !wheel(cx, &wheel_points(b, view), delta, |cx| hidden(cx).is_some_and(|(after, _, _)| after < before)) {
             return;
         }
+        notches -= count;
+        let all = |moved: Pixels, sent: Pixels| f32::from(moved - sent).abs() < 0.5;
+        alike = hidden(cx)
+            .filter(|&(_, now, seen)| seen == view && all(now.left() - b.left(), delta.x) && all(now.top() - b.top(), delta.y))
+            .map(|_| way);
     }
 }
 
@@ -879,16 +898,83 @@ fn demo_scenes_do_not_render_docker_engine_paths() {
     }
 }
 
+/// The scenes the fit check opens: the light ones but the kit's.
+fn fit_scenes() -> Vec<Scene> {
+    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && !s.name.starts_with("kit")).collect();
+    assert!(scenes.len() > 40, "the scenes are all there");
+    scenes
+}
+
+/// The check itself, in parts that cargo runs side by side: test `n` takes
+/// the `n`th of `SHARDS` runs of scenes, at every size. A run keeps the order
+/// of the scenes: what one leaves behind in the app can decide what a later
+/// one draws.
+macro_rules! fit_shards {
+    ($($test:ident $n:literal),* $(,)?) => {
+        const SHARDS: usize = [$($n),*].len();
+        // Numbered from 0 on, or a scene is left to no test.
+        const _: () = {
+            let numbers = [$($n),*];
+            let mut i = 0;
+            while i < SHARDS {
+                assert!(numbers[i] == i);
+                i += 1;
+            }
+        };
+        $(
+            #[cfg(debug_assertions)]
+            #[gpui::test]
+            fn $test(cx: &mut TestAppContext) {
+                every_control_is_in_reach(cx, $n);
+            }
+        )*
+    };
+}
+
+fit_shards!(
+    every_control_of_every_scene_is_in_reach_on_small_screens_00 0,
+    every_control_of_every_scene_is_in_reach_on_small_screens_01 1,
+    every_control_of_every_scene_is_in_reach_on_small_screens_02 2,
+    every_control_of_every_scene_is_in_reach_on_small_screens_03 3,
+    every_control_of_every_scene_is_in_reach_on_small_screens_04 4,
+    every_control_of_every_scene_is_in_reach_on_small_screens_05 5,
+    every_control_of_every_scene_is_in_reach_on_small_screens_06 6,
+    every_control_of_every_scene_is_in_reach_on_small_screens_07 7,
+    every_control_of_every_scene_is_in_reach_on_small_screens_08 8,
+    every_control_of_every_scene_is_in_reach_on_small_screens_09 9,
+    every_control_of_every_scene_is_in_reach_on_small_screens_10 10,
+    every_control_of_every_scene_is_in_reach_on_small_screens_11 11,
+    every_control_of_every_scene_is_in_reach_on_small_screens_12 12,
+    every_control_of_every_scene_is_in_reach_on_small_screens_13 13,
+    every_control_of_every_scene_is_in_reach_on_small_screens_14 14,
+    every_control_of_every_scene_is_in_reach_on_small_screens_15 15,
+);
+
+/// A scene the lists name and no shard opens would have its entries checked
+/// by none.
+#[test]
+fn the_fit_lists_name_scenes_that_are_checked() {
+    let scenes = fit_scenes();
+    let known = KNOWN.iter().flat_map(|k| match k.scenes {
+        Scenes::Every => &[][..],
+        Scenes::Only(names) => names,
+    });
+    for name in known.copied().chain(SCROLL_AWAY.iter().map(|&(scene, _, _)| scene)) {
+        assert!(scenes.iter().any(|s| s.name == name), "{name} is no scene the fit check opens");
+    }
+}
+
 #[cfg(debug_assertions)]
-#[gpui::test]
-fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppContext) {
+fn every_control_is_in_reach(cx: &mut TestAppContext, shard: usize) {
     // A sign-in terminal's parser has a thread of its own.
     cx.executor().allow_parking();
     let mut problems = Vec::new();
     let mut known_seen = BTreeSet::new();
     let mut scrolled_away = BTreeSet::new();
-    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && !s.name.starts_with("kit")).collect();
-    assert!(scenes.len() > 40, "the scenes are all there");
+    let mut scenes = fit_scenes();
+    let count = scenes.len();
+    scenes.truncate(count * (shard + 1) / SHARDS);
+    scenes.drain(..count * shard / SHARDS);
     for scene in &scenes {
         let acts =
             scene.act.is_some() || scene.window_act.is_some() || scene.menu.is_some() || scene.click.is_some() || !scene.drive.is_empty();
@@ -970,7 +1056,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
     for (i, k) in KNOWN.iter().enumerate() {
         let names: Vec<&str> = match k.scenes {
             Scenes::Every => scenes.iter().map(|s| s.name).collect(),
-            Scenes::Only(names) => names.to_vec(),
+            Scenes::Only(names) => names.iter().copied().filter(|n| scenes.iter().any(|s| s.name == *n)).collect(),
         };
         for &scene in &names {
             for &selector in k.selectors {
@@ -981,7 +1067,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
         }
     }
     for &(scene, face, _) in SCROLL_AWAY {
-        if !scrolled_away.contains(face) {
+        if scenes.iter().any(|s| s.name == scene) && !scrolled_away.contains(face) {
             problems.push(format!("{scene}: {face} never scrolled out of view at any size, so its list's closing was not checked"));
         }
     }
