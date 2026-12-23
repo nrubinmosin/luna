@@ -1,0 +1,103 @@
+/* Layout only, on top of ../library-clarity/library.css. Every control comes from ../ui-polish/kit.css. */
+.pop{position:absolute!important;z-index:90}.pop>.menu{position:static!important;min-width:180px;max-height:none}
+.pop .mi b{font-weight:700}.pop .mi small{margin-left:auto;padding-left:14px}
+.scrim.up{z-index:60}
+.alert{margin-bottom:0}.alert .btn{flex:none}.alert+.alert{margin-top:6px}
+.path{overflow-wrap:anywhere}
+/* the page redraws on each click, so the kit would fill every meter again: off here, as in library.css */
+.meter i{animation:none}
+.board.two-panes{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:8px;place-items:stretch}
+.board .pane{border-radius:10px;background:var(--term);box-shadow:var(--cardsh);padding:10px 12px;color:var(--dim)}
+
+/* New chat */
+.nc{width:900px;height:calc(100% - 20px)}
+.nc.fold{height:auto}
+.nc .db{display:flex;flex-direction:column;gap:8px;padding:8px 12px 4px}
+.nc .say{margin:0}
+.nc .where{display:flex;align-items:center;gap:10px;flex:none}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:1 1 150px;min-height:116px}
+.nc.fold .pair{flex:none;height:210px}
+.pick{display:flex;flex-direction:column;min-height:0;min-width:0}
+.pick>.h{display:flex;align-items:center;gap:8px;min-height:24px;padding:0 2px 3px;font-weight:700}
+.pick>.list{width:auto;flex:1;min-height:0;padding:3px}
+.ln2{display:flex;align-items:center;gap:8px;width:100%;padding:3px 8px;border-radius:5px;min-height:24px}
+.ln2>span,.ln2>b{white-space:nowrap}.ln2 .e{overflow:hidden;text-overflow:ellipsis;min-width:0}
+.ln2 .r{margin-left:auto;color:var(--text2);flex:none}.ln2 .p{color:var(--text2)}
+.ln2:hover:not(.on){background:var(--raise)}
+.ln2.on{background:linear-gradient(var(--sel1),var(--sel2));color:#fbf1c7;text-shadow:0 1px 0 rgba(0,0,0,.45);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),inset 0 -1px 2px rgba(0,0,0,.28)}
+.ln2.on .r,.ln2.on .p,.ln2.on .bad,.ln2.on .warn{color:#fbf1c7}
+.ln2 .badge{width:88px;text-align:center}
+.ln2:focus-visible{outline:2px solid var(--ring);outline-offset:1px}
+.lnw{display:flex;align-items:center;border-radius:5px}.lnw .ln2{flex:1;min-width:0}.lnw .x{flex:none;margin-left:2px}
+.under{padding:4px 2px 0;min-height:24px}
+.how{margin:0;flex:none}
+.hw{display:grid;grid-template-columns:104px minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:4px 10px;min-height:31px;position:relative}
+.hw+.hw::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.hw>.l{font-weight:700}.hw>.hc{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;min-width:0}
+.hw>.hs{color:var(--text2);text-align:right;display:flex;gap:10px;justify-content:flex-end;align-items:center}
+.sel{min-width:0;max-width:100%}.sel .m{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sel>b,.sel>span{white-space:nowrap}
+.blank{flex:1;display:grid;place-content:center;justify-items:center;gap:10px;text-align:center;min-height:170px;font-size:15px}.blank .btn,.blank .lk{font-size:12px}
+.blank .fx{justify-content:center}
+
+/* list and page: Accounts, Settings, Environments */
+.al{margin-bottom:6px}.page>.hint{margin-bottom:8px}
+.it .mini{position:absolute;right:8px;top:9px;width:46px;height:7px}
+.it.on .mini{background:#1d2021}
+.it.has b{padding-right:60px}
+.gh .lk{margin-left:auto}
+.lim{display:grid;grid-template-columns:96px minmax(60px,1fr) 44px 190px;gap:5px 10px;align-items:center;padding:5px 10px 7px}
+.lim .pc{text-align:right;font-weight:700}.lim .w{color:var(--text2);white-space:nowrap}
+.card>h3{min-height:28px}.card>h3 .hint{margin:0;font-weight:400}
+.card>h3 .btn,.card>h3 .lk{color:var(--text)}
+.hr .fx{justify-content:flex-end}
+.hr .t{font-weight:700}
+.hr .d .bad,.hr .d .warn{font-weight:700}
+.say .btn,.say .sel{vertical-align:middle}
+.say .dd{margin:0 2px}
+.page .alert{margin:4px 0 8px;font-weight:400;flex-wrap:wrap;flex:none}
+.page .alert b{display:inline}
+.ver{display:grid;grid-template-columns:110px minmax(0,1fr) auto;gap:2px 10px;align-items:center;padding:6px 10px;position:relative}
+.ver+.ver::before{content:"";position:absolute;left:10px;right:10px;top:0;height:1px;background:linear-gradient(90deg,transparent,var(--fade) 20%,var(--fade) 80%,transparent)}
+.ver .d{color:var(--text2)}
+.dlg p:last-child{margin-bottom:0}
+.dlg.max{width:920px;height:calc(100% - 24px)}
+.dlg.max .db{display:flex;flex-direction:column;min-height:0}
+.dlg.max .ed{margin:0;flex:1;min-height:0}
+.termbox{height:190px;padding:10px 12px;white-space:pre-wrap;overflow:auto;background:var(--term);border-radius:6px;box-shadow:inset 0 2px 6px var(--sh2),0 0 0 1px var(--wr);margin-bottom:8px}
+.steps{color:var(--text2);margin-left:6px}
+.opt2{display:flex;gap:4px;align-items:flex-start;width:100%;padding:4px 2px}.opt2 .rd{margin-top:2px;pointer-events:none}.opt2 .d{color:var(--text2);display:block}
+.pst{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 10px;padding:4px 10px}.pst .v{grid-column:1/3;color:var(--text2);padding-left:22px;overflow-wrap:anywhere}
+.prog{width:180px;display:inline-block;vertical-align:middle}
+@container win (max-width:800px){
+ .nc{height:calc(100% - 10px)}.dlg{max-width:calc(100% - 10px)}
+ .nc .db{padding:6px 8px;gap:6px}
+ .pair{gap:8px;flex:none;height:152px}.nc.fold .pair{height:152px}
+ .ln2 .badge{width:auto}.ln2{padding:3px 6px;gap:6px}
+ .hw{grid-template-columns:84px minmax(0,1fr);padding:4px 8px}.hw>.hs{grid-column:2;justify-content:flex-start;text-align:left}
+ .lim{grid-template-columns:84px minmax(40px,1fr) 40px auto;gap:4px 8px}
+ .ver{grid-template-columns:84px minmax(0,1fr) auto}
+ .it .mini{width:80px}.it.has b{padding-right:96px}
+}
+
+/* Contrast (ADR-0036: 7:1 for text, 4.5:1 on a fill, 3:1 for dots, meters and the edges of what is ticked, switched or typed in).
+   Where kit.css and library.css fall short of it here; the README has the numbers. */
+.win .say b{color:var(--text)}
+.win :is(.sel .car,.gut,.pane,.dim){color:var(--text2)}.win .in::placeholder{color:var(--text2)}
+/* a yellow or green word is a dot and a word in the text color, as a red one is */
+.win :is(.warn,.good){color:var(--text)}
+.win :is(.warn,.good)::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--matt);margin-right:5px}.win .good::before{background:var(--mok)}
+.win :is(.ln2.on,.it.on,.menu .mi:hover) :is(.bad,.warn,.good)::before{box-shadow:0 0 0 1.5px #fbf1c7}
+/* the lit row starts from the deeper blue the window's menu line has */
+.win :is(.mi small,.menu .sub){color:var(--text)}.win .mi:hover small{color:#fbf1c7}
+.win :is(.it.on,.ln2.on,.mi:hover){background:linear-gradient(color-mix(in srgb,var(--sel1) 45%,var(--sel2)),var(--sel2))}
+/* the gels: a little less light where the words are */
+[data-theme=dark] .win .btn:not(.on,.danger){--n3:#665c54;--nsp:.2}
+.win .seg .btn.on{--c3:color-mix(in srgb,#83a598 55%,#076678);--sp:.24}
+/* off: a plain faint gray whatever it is for, as in the window */
+.win .btn[disabled]{opacity:1;background:var(--tint);color:var(--dim);box-shadow:0 0 0 1px var(--fade);text-shadow:none}.win .btn[disabled]::before,.win .btn[disabled]::after{display:none}
+[data-theme=light] .win .meter{--track:#d5c4a1}
+[data-theme=light] .win{--mok:#5b570a;--matt:#8f3f0a;--merr:#9d0006}
+.win .it.on .mini{--mok:#b8bb26;--matt:#fabd2f;--merr:#fb4934}
+.win{--edge:#928374}[data-theme=light] .win{--edge:#7c6f64}
+.win :is(.cb,.rd,.tog):not(.on),.win :is(.in,.sel){box-shadow:inset 0 1px 3px var(--sh2),0 0 0 1px var(--edge)}
