@@ -92,7 +92,29 @@ Before resuming work, each guest checks the settings it receives from
 accounts, copy-on-select and shared library choices also reach running
 guests. Account locations, trust, folder paths and power settings stay
 local. Edit an environment's folder skill settings from its group in
-**Library → Placement → Where**. If **Attach** reports that the guest needs **Update** or
+**Library → Placement → Where**.
+
+**This PC** owns what it sends. In an environment's `settings.json`
+(`/home/agent/.luna/settings.json`), these are overwritten by every delivery,
+so change them on **This PC**:
+
+- `agentBlockedAccounts`, `maxHelpers`, `delegateAutoCompactTokens` and
+  `copyOnSelect`
+- in `library`: `skills` (which accounts get each skill), `instructions`,
+  `noInstructions`, `audience` and `runsOn`
+- `keepAwake`, which is always off in an environment
+
+The rest stays as the environment has it, its folder rules
+(`library.folders`), `accountsRoot` and `codexTrustedRoots` among them.
+Nothing written by hand is combined with what **This PC** sends: a skill
+placed in the environment's own `library.skills` is removed, or takes This
+PC's accounts. When a delivery drops or changes a value set in the
+environment, its log (`/home/agent/.luna/luna.log`) gets one line naming the
+settings and entries, such as `library.skills "deploy"`, without their
+values. A change made on **This PC** writes no such line. `keepAwake` is not
+reported.
+
+If **Attach** reports that the guest needs **Update** or
 **Refresh**, choose the one the environment's row offers. Luna can check an
 older crashed guest without starting helpers. Signs of unfinished sessions or unexpected
 processes still prevent maintenance.

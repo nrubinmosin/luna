@@ -71,6 +71,15 @@ cannot complete a pending edit. The first guest settings write supplies
 `/home/agent/projects` as a default under the settings lock. Later seed
 and live delivery preserve an existing roots list, including an empty one.
 
+This PC owns what a delivery carries (`environments/seed.rs` `Shared`): a
+value written in the environment is replaced, never combined. The guest keeps
+the last delivery it applied in `guest-settings.json`, written after
+`settings.json`. A value the delivery drops or changes that the kept one did
+not carry was set in the environment, and the guest log gets one `WARN` line
+per delivery naming the settings and entries, never their values. With no kept
+delivery, the defaults stand for it. A guest that stops between the two
+writes can name, at the next delivery, a value This PC had sent.
+
 ## Guest control
 
 The native core starts `environments/monitor.rs` before publishing its
