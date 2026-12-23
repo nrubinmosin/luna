@@ -288,13 +288,17 @@ impl OutReader {
     }
 
     fn read_bounded_lines(&self, mut out: impl std::io::Read, max: impl Fn() -> usize, mut on_line: impl FnMut(Option<&[u8]>) -> bool) {
-        let reading = |since| *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = since;
+        let reading = || self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = vec![0u8; 64 * 1024];
         let mut line = Vec::new();
         loop {
-            reading(Some(std::time::Instant::now()));
+            {
+                // The clock under the lock: a wait for it is no time in the read.
+                let mut since = reading();
+                *since = Some(std::time::Instant::now());
+            }
             let n = out.read(&mut buf).unwrap_or(0);
-            reading(None);
+            *reading() = None;
             if n == 0 {
                 break;
             }
