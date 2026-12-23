@@ -193,8 +193,9 @@ using different settings and checks the files on both targets.
 The test starts the stopped environment from New chat, picks
 `/home/agent/projects` and opens Claude Code there. It sets `sandbox_mode =
 "danger-full-access"` in the fake Codex account, since Docker blocks Codex's
-sandboxes, makes a subfolder with **Browse → New folder** and opens Codex there. The fake Codex checks its
-individual project-hook grant in both the chat and its helper.
+sandboxes, makes a subfolder with **Browse → New folder** and opens Codex
+there. The fake Codex checks its individual project-hook grant in both the
+chat and its helper.
 The providers exercise regular and login shells for the image toolchain.
 The driver pastes a PNG and a file through `LUNA_TEST_CLIPBOARD`. The fake
 opens each path it receives and checks the content. A guest chat uses MCP
