@@ -8,7 +8,7 @@ use crate::panels::ask;
 use crate::scale::u;
 use crate::selector::Selector;
 use gpui::{App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::rc::Rc;
@@ -241,7 +241,7 @@ impl Render for Browser {
                     .flex()
                     .gap(u(4.))
                     .items_center()
-                    .child(ui::field(&p, Input::new(name).appearance(false)).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
+                    .child(ui::field(&p, name, true).flex_1().min_w_0().selector(|| "guest-folder-name".into()))
                     .child(ui::button("guest-folder-create", &p, "Create folder", idle, self.act(cx, |v, _, cx| v.create(cx))))
                     .child(ui::button(
                         "guest-folder-cancel",
@@ -269,7 +269,7 @@ impl Render for Browser {
                 .flex()
                 .gap(u(4.))
                 .items_center()
-                .child(ui::field(&p, Input::new(&self.field).appearance(false)).flex_1().min_w_0())
+                .child(ui::field(&p, &self.field, true).flex_1().min_w_0())
                 .child(ui::button(
                     "guest-folder-go",
                     &p,

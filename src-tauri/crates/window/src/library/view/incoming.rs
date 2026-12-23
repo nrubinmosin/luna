@@ -843,7 +843,7 @@ impl LibraryPanel {
                     .selector(move || selector.clone())
                     .focusable()
                     .tab_stop(true)
-                    .focus(|style| style.bg(p.raise))
+                    .ring_inside(p, ui::R)
                     .tip(self.tips, p, vec![row.item.clone().into(), subtitle.into()])
                     .on_click({
                         let act = self.act(cx, move |v, _, cx| v.open_edit(&open, cx));

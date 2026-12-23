@@ -5,8 +5,8 @@ use crate::chat_ids::ChatId;
 use crate::dialogs::rows::HelperCounts;
 use crate::host::cmd;
 use crate::kit::{
-    Button, Gel, H, Line, MenuItem, PANE_MENU_ROW_H, Tipped, capsule_gel, head, helper_pills, key_target, menu_with_scroll, status_chip,
-    status_dot, tab_controls,
+    Button, Gel, H, H_PILL, Line, MenuItem, PANE_MENU_ROW_H, R, Tipped, capsule_gel, capsule_soft, field, flat_key_target, head,
+    helper_pills, key_target, menu_with_scroll, status_chip, status_dot, tab_controls,
 };
 use crate::scale::{self, u};
 use crate::selector::Selector;
@@ -18,7 +18,6 @@ use gpui::{
     AnyElement, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px,
 };
-use gpui_component::input::Input;
 use serde::Deserialize;
 use serde_json::json;
 use std::rc::Rc;
@@ -81,6 +80,16 @@ impl BarLook {
         self.width < 340.
     }
 
+    /// Where every pill is short of room: its ends and the gaps give some up
+    /// before its text does.
+    fn narrow(self) -> bool {
+        self.width <= 420.
+    }
+
+    fn trim(self, pill: Div) -> Div {
+        pill.when(self.narrow(), |d| d.px(u(6.)))
+    }
+
     fn shows(self, key: &str, renaming: bool) -> bool {
         if renaming {
             return false;
@@ -107,10 +116,6 @@ struct Detail<'a> {
 
 fn text(label: &str) -> Div {
     div().min_w_0().truncate().child(label.replace(['\n', '\r', '\t'], " "))
-}
-
-fn pane_pill(p: &Palette, gel: Gel, raised: bool, content: impl IntoElement) -> Div {
-    capsule_gel(p, gel, gel.text, false, raised, content).h(u(19.)).text_size(u(11.))
 }
 
 /// This is the size and position of the bar as last laid out, so an open
@@ -242,14 +247,14 @@ impl Board {
         p: &Palette,
         key: &str,
         source: (&super::Place, &crate::Models),
-        compact: bool,
+        look: BarLook,
         counts: HelperCounts,
         tab_stops: bool,
     ) -> Vec<AnyElement> {
         let (place, owner) = source;
-        let (working, waiting) = counts.labels(compact);
+        let (working, waiting) = counts.labels(look.compact());
         let (working_tip, waiting_tip) = counts.labels(false);
-        let (working, waiting) = helper_pills(p, text(&working), waiting.as_deref().map(text), false);
+        let (working, waiting) = helper_pills(p, text(&working), waiting.as_deref().map(text));
         [("helpers", (counts.working > 0).then_some((working, working_tip))), ("helpers-waiting", waiting.zip(waiting_tip))]
             .into_iter()
             .filter_map(|(suffix, pill)| pill.map(|(face, tip)| (suffix, face, tip)))
@@ -259,13 +264,12 @@ impl Board {
                 let opener = crate::dialogs::pane_opener(&anchor, place);
                 let place = place.clone();
                 let owner = owner.clone();
-                face.h(u(19.))
-                    .text_size(u(11.))
+                look.trim(face)
                     .max_w(u(128.))
                     .id(SharedString::from(selector.clone()))
                     .selector(move || selector.clone())
                     .cursor_pointer()
-                    .map(|control| key_target(control, p).tab_stop(tab_stops))
+                    .map(|control| key_target(control, p, H_PILL / 2.).tab_stop(tab_stops))
                     .tip(self.tips, p, vec![tip.into()])
                     .child(crate::dialogs::opener(crate::dialogs::BOARD, opener.clone()))
                     .on_click(move |_, window, cx| {
@@ -310,14 +314,13 @@ impl Board {
             .map(|(target, _)| target);
         // Allow for the label before deciding which details fit on the bar.
         let look = BarLook { width: look.width - if target.is_some() { 112. } else { 0. }, ..look };
+        // The name being typed takes the room of the helpers' words.
+        let pills_look = BarLook { width: if renaming { look.width.min(760.) } else { look.width }, ..look };
         let title = target.map_or_else(|| chat.name.clone(), |t| format!("{t} · {}", chat.name));
         let name = match editor {
-            Some(r) => div()
-                .debug_selector(|| format!("{key}-rename"))
-                .flex_1()
-                .min_w(u(40.))
-                .child(Input::new(&r.input).h(u(22.)))
-                .into_any_element(),
+            Some(r) => {
+                div().debug_selector(|| format!("{key}-rename")).flex_1().min_w(u(40.)).child(field(p, &r.input, true)).into_any_element()
+            }
             None => text(&title)
                 .flex_shrink(2.)
                 .min_w(u(20.))
@@ -376,7 +379,7 @@ impl Board {
         ];
         let detail_pills = details.iter().filter(|d| !d.label.is_empty() && look.shows(d.key, renaming)).map(|d| {
             let selector = format!("{key}-{}", d.key);
-            pane_pill(p, d.gel, false, text(d.label))
+            look.trim(if d.key == "ctx" { capsule_soft(p, text(d.label)) } else { capsule_gel(d.gel, false, text(d.label)) })
                 .flex_shrink(1.)
                 .min_w(u(30.))
                 .max_w(u(d.cap))
@@ -410,7 +413,7 @@ impl Board {
                 let tip_id = SharedString::from(format!("folder-tip:{label}\n{}", path.unwrap_or_default()));
                 let tips = std::iter::once(label.into()).chain(path.map(|path| paths.full_display(path).into_owned().into())).collect();
                 let tip = div().id(tip_id).absolute().inset_0().tip(self.tips, p, tips);
-                pane_pill(p, neutral, true, content)
+                look.trim(capsule_gel(neutral, true, content))
                     .flex_shrink(1.)
                     .min_w(u(if worktree { 46. } else { 32. }))
                     .max_w(u(FOLDER_MAX))
@@ -419,18 +422,18 @@ impl Board {
                     .child(tip)
                     .when(!paths.is_guest(), |d| {
                         d.cursor_pointer()
-                            .map(|control| key_target(control, p).tab_stop(tab_stops))
+                            .map(|control| key_target(control, p, H_PILL / 2.).tab_stop(tab_stops))
                             .on_click(cx.listener(move |b, _, _, cx| b.open_launch_folder(key.clone(), shown.clone(), cx)))
                     })
             });
         let control = |suffix: &str| {
             let key = format!("{key}-{suffix}");
-            key_target(div().flex_none().id(SharedString::from(key.clone())).selector(move || key.clone()).cursor_pointer(), p)
+            div().flex_none().id(SharedString::from(key.clone())).selector(move || key.clone()).cursor_pointer()
         };
         let draft = live.draft_tag().map(|tag| tag.replace(" · ", ", "));
         let show_minimize = matches!(at, MenuAt::Pane(_)) && look.shows("unseat", renaming);
         let show_close = matches!(at, MenuAt::Pane(_));
-        let (button_w, gap, pad) = if look.width < 190. { (18., 3., 4.) } else { (H, 5., 5.) };
+        let (button_w, gap, pad) = if look.width < 190. { (18., 3., 4.) } else { (H, if look.narrow() { 3. } else { 5. }, 5.) };
         let mut bar = div()
             .id(SharedString::from(format!("{key}-bar")))
             .tab_group()
@@ -453,14 +456,13 @@ impl Board {
                     .tip(self.tips, p, vec![status.word().into()])
                     .into_any_element()
             } else if status == Status::Working {
-                let info = Gel::info(p);
-                capsule_gel(p, info, info.text, false, false, "WORKING").into_any_element()
+                look.trim(capsule_gel(Gel::info(p), false, "WORKING")).into_any_element()
             } else {
-                status_chip(p, status).into_any_element()
+                look.trim(status_chip(p, status)).into_any_element()
             })
             .children(draft.as_ref().filter(|_| look.shows("draft", renaming)).map(|label| {
                 let gel = Gel::attention(p);
-                pane_pill(p, gel, false, text(label))
+                look.trim(capsule_gel(gel, false, text(label)))
                     .flex_shrink(1.)
                     .min_w(u(30.))
                     .max_w(u(82.))
@@ -468,12 +470,12 @@ impl Board {
                     .tip(self.tips, p, live.draft_tip())
             }))
             .child(name)
-            .children(self.helpers(p, &key, (place, &owner), look.compact() || renaming, counts, tab_stops))
+            .children(self.helpers(p, &key, (place, &owner), pills_look, counts, tab_stops))
             .children(folder_pill)
             .children(detail_pills)
-            .child(div().flex_1().min_w_0())
             .child(
-                control("menu")
+                key_target(control("menu"), p, R)
+                    .ml_auto()
                     .tab_stop(tab_stops)
                     .tip(self.tips, p, vec!["Pane menu".into()])
                     .on_click(cx.listener(move |this, click: &gpui::ClickEvent, window, cx| {
@@ -494,7 +496,7 @@ impl Board {
             );
         if let (MenuAt::Pane(i), true) = (at, show_minimize) {
             bar = bar.child(
-                control("unseat")
+                flat_key_target(control("unseat"), p, R)
                     .tab_stop(tab_stops)
                     .tip(self.tips, p, vec!["Minimize (take off the board)".into()])
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -506,7 +508,7 @@ impl Board {
         if show_close {
             let id = place.clone();
             bar = bar.child(
-                control("delete")
+                flat_key_target(control("delete"), p, R)
                     .tab_stop(tab_stops)
                     .tip(self.tips, p, vec!["Close chat".into()])
                     .on_click(cx.listener(move |b, _, window, cx| b.ask_delete(&id, window, cx)))

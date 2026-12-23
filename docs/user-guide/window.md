@@ -201,7 +201,7 @@ open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
 then move away to close it. A steady green dot marks a working chat.
 Yellow means waiting for you, aqua means busy in the background, and a
-plain dot means resting.
+hollow ring means resting.
 
 A chat row shows its account, any draft in its composer, and its pane
 number. With one pane, the number is its place in the focused target's list (what

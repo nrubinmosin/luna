@@ -2452,19 +2452,28 @@ requests no frames. The terminal and editor carets are steady too. The
 shots set `reduce_motion` and catch each change at its end.
 
 The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
-tokens: the control's height (22; 16 for a small one), the radius ladder,
-the shadows (a card's, a well's, a dialog's, a menu's, under a bar) and the
+tokens: the heights (a control's 22, a small button's 20, a capsule's 19, a
+badge's 16), the radius ladder, the shadows (a card's, a well's, a dialog's,
+a menu's, under a bar), the focus ring (`Ringed`) and the
 `Gel`: the Aqua lozenge's colors for each use (neutral, the blue gel for
 what is chosen or main, the red one, the status fills, Claude Code's
 orange, Codex's gray). `glow.rs` paints a gel as the recipe has it: a body
 at 95% that is deep at its top edge, steps to a deeper band at the half and
 lightens toward the bottom (the silhouette painted twice, under a mask of
 each half, which gpui's two-stop gradients need), a white gloss capsule over
-the upper half, a caustic pooled inside the bottom edge, a rim one shade
-darker and a tight drop shadow beside one tinted with the gel's own color.
+the upper half, a caustic pooled inside the bottom edge (an ellipse of light
+drawn as columns that each fade upward, since gpui has no radial gradient), a
+rim one shade darker round the outside and a tight drop shadow beside one
+tinted with the gel's own color. The numbers are the mockups' CSS, and three
+things of CSS's are not gpui's, which `paint::shadow`, `paint::stack` and
+glow.rs's `drop_shadows` settle: a blur radius is twice the standard
+deviation gpui takes, the first shadow listed is the topmost, and a spread
+grows the corners it rounds. What still differs from the mockups, and why, is
+listed in [docs/design/ui-polish](../design/ui-polish/README.md).
 The components: `Button` (plain, the gel, the red gel, flat, on, disabled,
-small) and `Segmented` (flat segments in a well, the chosen one a gel that
-pops); `check`, `radio` and `switch`, drawn, never a font's glyph;
+small), `link` (an action in a line of text: bold words in the text's color over
+a line in the accent, on a shade of their own under the pointer) and `Segmented`
+(flat segments in a well, the chosen one a gel that pops); `check`, `radio` and `switch`, drawn, never a font's glyph;
 `stepper`; `Dropdown`, a sunken field with the choice and a caret whose list
 is a `menu`; `menu`, a rounded window whose hover changes the selection
 background and text color together, with a tick, a heading and a fade
@@ -2474,11 +2483,13 @@ source list of the sidebar, Settings' pages, the Library and the new-chat
 dialog's folders, whose chosen row is Snow Leopard's selection bar (a blue
 gradient, a lighter line along its top, inset 2 px from the list's edges,
 gray while the window is not the active one: `Palette::active`); `field` and
-`well`, sunken; `capsule`, `badge` and `dot`; `frame` with its close box and
-`Confirm`'s sheet; `card`, `alert`, `meter`, `section`, `note`, `row`, the
+`well`, sunken; `capsule`, `badge` and `dot`, and `tag`, a flat quiet capsule
+that names a kind where a gel would claim a status; `frame` with its close box and
+`Confirm`'s sheet; `card`, `alert`, `marked` (a colored dot before words that say
+what is wrong, which red or yellow words could not say at 7:1), `meter`, `section`, `note`, `row`, the
 tooltips (`tip`) and the window's controls (`window_controls`:
 `native_controls()`, the seam that selects AppKit's traffic lights;
-`control`, one button, a clear glyph, a rounded tonal step under the
+`control`, one button, a thin glyph, a rounded tonal step under the
 pointer and the red accent on close). Layout tooltips and scale help use
 the primary modifier from `keys.rs`, shared with their bindings. `scroll` is the Aqua
 scrollbar of every scrolling area the window has: an inset well for a
@@ -2488,8 +2499,10 @@ sidebar reserves that gutter while its scrollbar is visible. Long
 menus and drop-downs use the same scrollbar. The wheel scrolls as gpui's
 own does and a handle can be kept with `.tracked`.
 A test (`kit::tests`) refuses a gradient or a shadow built outside the kit,
-and the `kit` shot shows every part at once in both themes
-(`kit/gallery.rs`, the shots' build only).
+and the `kit` shots show every part in every state in both themes: `kit` the
+controls at rest, `kit-states` each under the pointer, held, with the keyboard
+and off (`glow::posed` holds them so), `kit-surfaces` the frames, cards, lists,
+menus and scrollbars (`kit/gallery.rs`, the shots' build only).
 
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static

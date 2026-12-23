@@ -5,18 +5,26 @@
 //! ruled off: a tonal step, a soft shadow, an inset well or a fade line
 //! says where one thing ends.
 
+use super::badge::dot;
 use super::button::{Button, OnClick, close_box, id_of};
-use super::paint::{H, R_CARD, R_FRAME, R_WELL, card_shadow, cast, fade, head, hovered, scrim, sunk, sunk_deep, under_bar, vgrad};
+use super::paint::{
+    H, R_CARD, R_FRAME, R_WELL, alert_shadow, card_shadow, cast, fade, fade_line, fill_edge, head, hover_glow, meter_fill, ring, scrim,
+    sunk, sunk_deep, sunk_track, under_bar, vgrad,
+};
 use super::tip::Tipped;
 use crate::SessionPaths;
+use crate::glow::{Look, drawn, posed_lit};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, BoxShadow, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled,
-    div, hsla, point, px, relative,
+    AnyElement, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
+    Styled, div, hsla, relative,
 };
+use gpui_component::input::{Input, InputState};
 use std::borrow::Cow;
+use std::rc::Rc;
 
 impl SessionPaths {
     const HOME: &str = "/home/agent";
@@ -131,10 +139,7 @@ pub(crate) fn frame_with_close_focus(
     body: impl IntoElement,
     focus: &gpui::FocusHandle,
 ) -> Stateful<Div> {
-    let focus_color = p.raise;
-    let close = close_box(format!("{id}-close"), p, move |window, cx| close(window, cx))
-        .track_focus(focus)
-        .focus_visible(move |s| s.bg(focus_color));
+    let close = close_box(format!("{id}-close"), p, move |window, cx| close(window, cx)).track_focus(focus);
     frame_parts(p, id, div().truncate().font_weight(FontWeight::BOLD).child(title.into()), width, close, body)
 }
 
@@ -150,10 +155,10 @@ fn frame_parts(
         .flex()
         .flex_none()
         .items_center()
-        .gap(u(6.))
-        .h(u(30.))
-        .pl(u(12.))
-        .pr(u(6.))
+        .gap(u(8.))
+        .h(u(34.))
+        .pl(u(14.))
+        .pr(u(8.))
         .bg(head(p))
         .rounded_t(u(R_FRAME))
         .text_color(p.title_fg)
@@ -263,6 +268,15 @@ pub fn note(p: &Palette, text: impl Into<SharedString>) -> Div {
     div().text_color(p.text_dim).child(text.into())
 }
 
+/// Words that say what is wrong, or wants a look: a dot in the tone's color
+/// before them and the words in the text's, since neither red nor yellow
+/// words can be read at 7:1.
+pub fn marked(p: &Palette, tone: Tone, words: impl IntoElement) -> Div {
+    let dot = dot(meter_fill(p, tone_fill(p, tone)), 8.);
+    // Level with the first line, where the words wrap.
+    div().flex().items_start().min_w_0().gap(u(6.)).text_color(p.text).child(dot.mt(u(5.5))).child(words)
+}
+
 /// What a line in a status fill says: trouble, a question, or Luna at work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
@@ -272,6 +286,15 @@ pub enum Tone {
     Done,
 }
 
+fn tone_fill(p: &Palette, tone: Tone) -> Hsla {
+    match tone {
+        Tone::Trouble => p.error,
+        Tone::Attention => p.attention,
+        Tone::Working => p.info,
+        Tone::Done => p.ok,
+    }
+}
+
 /// A line in a status fill, dark text on it, a white gloss over its top.
 pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
     let text: SharedString = text.into();
@@ -279,43 +302,28 @@ pub fn alert(p: &Palette, tone: Tone, text: impl Into<SharedString>) -> Div {
 }
 
 pub(crate) fn alert_content(p: &Palette, tone: Tone, content: impl IntoElement) -> Div {
-    let fill = match tone {
-        Tone::Trouble => p.error,
-        Tone::Attention => p.attention,
-        Tone::Working => p.info,
-        Tone::Done => p.ok,
-    };
-    let gloss =
-        div().absolute().top_0().left_0().size_full().rounded(u(R_WELL)).bg(vgrad(hsla(0., 0., 1., 0.5), 0., hsla(0., 0., 1., 0.06), 0.55));
-    let lift = BoxShadow {
-        color: hsla(0., 0., 0., if p.dark { 0.3 } else { 0.22 }),
-        offset: point(px(0.), u(2.)),
-        blur_radius: u(6.),
-        spread_radius: px(0.),
-        inset: false,
-    };
+    let fill = tone_fill(p, tone);
+    let over = |ground| div().absolute().top_0().left_0().size_full().rounded(u(R_WELL)).bg(ground);
+    let gloss = over(vgrad(hsla(0., 0., 1., 0.5), 0., hsla(0., 0., 1., 0.06), 0.55));
+    let shade = over(vgrad(hsla(0., 0., 0., 0.), 0.55, hsla(0., 0., 0., 0.08), 1.));
     div()
         .relative()
         .px(u(10.))
-        .py(u(5.))
+        .py(u(6.))
         .rounded(u(R_WELL))
         .bg(fill)
         .text_color(p.on_status)
         .font_weight(FontWeight::BOLD)
-        .shadow(vec![lift])
+        .shadow(alert_shadow(p))
         .child(gloss)
+        .child(shade)
         .child(div().relative().min_w_0().child(content))
 }
 
 /// A setting's row: its name and what it does on the left, its control on
 /// the right, and anything more under both. A tonal step under the pointer.
 pub fn row(p: &Palette, label: impl Into<SharedString>, desc: Option<SharedString>, control: impl IntoElement) -> Div {
-    row_parts(
-        p.raise,
-        div().font_weight(FontWeight::BOLD).child(label.into()),
-        desc.map(|d| div().text_color(p.text_dim).child(d)),
-        control,
-    )
+    row_parts(p, div().font_weight(FontWeight::BOLD).child(label.into()), desc.map(|d| div().text_color(p.text_dim).child(d)), control)
 }
 
 /// A setting's description wraps beside its control. A label that runs
@@ -329,65 +337,101 @@ pub fn setting_row(
     control: impl IntoElement,
 ) -> Stateful<Div> {
     let label = label.into();
+    let lit = p.text_dim;
     row_parts(
-        p.settings_hover(),
+        p,
         div().truncate().font_weight(FontWeight::BOLD).child(label.clone()),
-        Some(div().text_color(p.settings_text()).child(desc.into())),
+        // Muted, and a step clearer on the lit row, where the muted gray
+        // would read badly.
+        Some(div().text_color(if posed_lit() { lit } else { p.muted() }).group_hover(ROW, move |s| s.text_color(lit)).child(desc.into())),
         control,
     )
-    .items_center()
     .id(id_of(id))
     .tip(tips, p, vec![label])
 }
 
-fn row_parts(hover: Hsla, label: Div, desc: Option<Div>, control: impl IntoElement) -> Div {
+/// A `setting_row` that follows another in its card, a fade line between
+/// the two.
+pub fn next_setting_row(
+    id: &str,
+    p: &Palette,
+    tips: bool,
+    label: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    control: impl IntoElement,
+) -> Stateful<Div> {
+    let line = fade_line(p).absolute().top_0().left(u(10.)).right(u(10.)).group_hover(ROW, |s| s.opacity(0.));
+    setting_row(id, p, tips, label, desc, control).child(line)
+}
+
+/// The group a row's parts light with.
+const ROW: &str = "kit-row";
+
+fn row_parts(p: &Palette, label: Div, desc: Option<Div>, control: impl IntoElement) -> Div {
+    let hover = p.raise;
     div()
+        .group(ROW)
+        .relative()
         .flex()
-        .items_start()
-        .gap(u(12.))
+        .items_center()
+        .gap(u(20.))
+        .min_h(u(42.))
         .px(u(10.))
-        .py(u(5.))
+        .py(u(8.))
         .rounded(u(R_WELL))
+        .when(posed_lit(), |d| d.bg(hover))
         .hover(move |s| s.bg(hover))
-        .child(div().flex().flex_col().flex_1().min_w_0().child(label).children(desc))
-        .child(div().flex_none().flex().items_center().gap(u(4.)).child(control))
+        .child(div().flex().flex_col().flex_1().min_w_0().gap(u(1.)).child(label).children(desc))
+        .child(div().flex_none().flex().items_center().gap(u(6.)).child(control))
 }
 
-/// The account pill's dark inset track in both themes.
+/// The account pill's track: dark in both themes, with the bright fills, so
+/// that it reads on the gel of either provider.
 pub fn account_meter(p: &Palette, used: f32, fill: Hsla) -> Div {
-    meter(p, Some(used), fill).bg(p.on_status)
+    track(p, Some(used), fill).bg(p.on_status).shadow(vec![super::paint::shadow(0., 1., 2., 0., hsla(0., 0., 0., 0.6), true)])
 }
 
-/// A sunken track filled to `used` (0 to 1), in `fill`.
+/// A sunken track filled to `used` (0 to 1), in the status color `fill`.
 pub fn meter(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
-    let h = u(8.);
     // The track is clearly sunken: bg0_h in the dark theme, bg2 in the light.
-    let track_bg = if p.dark { p.well } else { p.raise };
-    let track = div().relative().h(h).min_w(h).flex_1().rounded(h / 2.).overflow_hidden().bg(track_bg).shadow(sunk(p));
+    track(p, used, meter_fill(p, fill)).bg(if p.dark { p.well } else { p.raise }).shadow(sunk_track(p))
+}
+
+fn track(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
+    let h = u(8.);
+    let track = div().relative().h(h).min_w(h).flex_1().rounded(h / 2.).overflow_hidden();
     track.children(used.filter(|&f| f > 0.).map(|f| {
         // GPUI clips children to a rectangle. A fill at least as wide as
         // its height rounds to the same radius as the track's end.
         let shine =
             div().absolute().top_0().left_0().size_full().rounded(h / 2.).bg(vgrad(hsla(0., 0., 1., 0.45), 0., hsla(0., 0., 1., 0.), 0.6));
-        div().relative().h_full().w(relative(f.min(1.))).min_w(h).rounded(h / 2.).bg(fill).child(shine)
+        div().relative().h_full().w(relative(f.min(1.))).min_w(h).rounded(h / 2.).bg(fill).shadow(fill_edge(p)).child(shine)
     }))
 }
 
-/// A field to type in: a sunken, rounded well round `input`, which is
-/// drawn without its own frame (gpui-component's `appearance(false)`).
-pub fn field(p: &Palette, input: impl IntoElement) -> Div {
-    let hover = hovered(p);
+/// A field to type in: a sunken, rounded well round the text of `input`,
+/// lit under the pointer and ringed while it has the keyboard.
+pub fn field(p: &Palette, input: &Entity<InputState>, enabled: bool) -> Div {
+    let state = input.clone();
+    let look = Look::Well { well: p.well, sunk: sunk(p), glow: hover_glow(p), ring: ring(p) };
+    let face = drawn(look, u(R_WELL)).focus(Rc::new(move |window, cx| state.focus_handle(cx).is_focused(window)));
     div()
+        .relative()
         .flex()
         .items_center()
         .min_w_0()
         .h(u(H))
         .px(u(8.))
         .rounded(u(R_WELL))
-        .bg(p.well)
-        .shadow(sunk(p))
-        .hover(move |s| s.shadow(hover))
-        .child(div().flex_1().min_w_0().child(input))
+        // Its face keeps where it stands under the field's own id.
+        .child(div().id(("field", input.entity_id())).absolute().inset_0().child(face.when(enabled, |f| f.hover())))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).appearance(false).disabled(!enabled).px_0().text_size(crate::scale::text())),
+        )
 }
 
 /// A reading in a sunken, rounded well, a control's height: what the

@@ -43,9 +43,9 @@ pub struct LunaWindow {
     pub(crate) dialogs: Entity<DialogLayer>,
     _attachment: Vec<Subscription>,
     reported_notices: Vec<(usize, &'static str)>,
-    /// The kit's every part over all of it, for the `kit` shot.
+    /// A page of the kit's parts over all of it, for the `kit` shots.
     #[cfg(feature = "shots")]
-    pub(crate) gallery: bool,
+    pub(crate) gallery: Option<crate::kit::gallery::Page>,
 }
 
 /// Dark, as GPUI names the system's appearances.
@@ -107,7 +107,7 @@ impl LunaWindow {
             _attachment: attachment,
             reported_notices: Vec::new(),
             #[cfg(feature = "shots")]
-            gallery: false,
+            gallery: None,
         };
         crate::library::signal::watch(&this.models, cx);
         this.follow_focus(cx);
@@ -333,7 +333,7 @@ impl Render for LunaWindow {
         let overlays =
             div().absolute().top(px(1.)).left(px(1.)).right(px(1.)).bottom(px(1.)).child(self.panels.clone()).child(self.dialogs.clone());
         #[cfg(feature = "shots")]
-        let overlays = overlays.when(self.gallery, |d| d.child(crate::kit::gallery::gallery(&p)));
+        let overlays = overlays.children(self.gallery.map(|page| crate::kit::gallery::gallery(&p, page, window, cx)));
         div()
             .id("luna-window")
             .key_context(CONTEXT)

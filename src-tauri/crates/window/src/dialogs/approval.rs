@@ -462,9 +462,9 @@ fn name(s: &str) -> String {
     }
 }
 
-/// `s` as a name on a ground of its own, which none of Luna's words have.
+/// `s` as a name in a tag, which none of Luna's words here have.
 fn chip(p: &Palette, s: &str) -> Div {
-    div().min_w_0().truncate().px(u(5.)).rounded(u(ui::R_SMALL)).bg(p.raise).child(name(s))
+    ui::tag(p, div().min_w_0().truncate().child(name(s))).flex_shrink(1.).min_w_0()
 }
 
 /// A session by its name, and the id that name may not be trusted without.

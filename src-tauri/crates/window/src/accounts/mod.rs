@@ -90,7 +90,7 @@ fn badge(p: &Palette, provider: Provider) -> Div {
         Provider::Claude => Gel::claude(p),
         Provider::Codex => Gel::codex(p),
     };
-    ui::capsule_gel(p, gel, gel.text, false, false, provider.label())
+    ui::capsule_gel(gel, false, provider.label())
 }
 
 fn label(id: impl Into<SharedString>, p: &Palette, text: impl Into<SharedString>, path: bool, tips: bool) -> Stateful<Div> {

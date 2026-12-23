@@ -1133,14 +1133,15 @@ impl NewChat {
                 .flex()
                 .gap(u(4.))
                 .child("just for this chat:")
-                .child(link(
+                .child(ui::link(
                     "newchat-boxes-back",
                     p,
                     if kept { "back to this folder's start" } else { "back to the default" },
+                    true,
                     self.act(cx, |v, _, cx| v.boxes_back(cx)),
                 ))
                 .child("·")
-                .child(link("newchat-boxes-keep", p, "keep for this folder", self.act(cx, |v, _, cx| v.keep_for_folder(cx))))
+                .child(ui::link("newchat-boxes-keep", p, "keep for this folder", true, self.act(cx, |v, _, cx| v.keep_for_folder(cx))))
         };
         div().flex().flex_col().gap(u(2.)).child(row).child(div().flex().justify_end().text_color(p.text_dim).text_size(u(11.)).child(said))
     }
@@ -1185,12 +1186,10 @@ impl NewChat {
         if self.picked_for(field).is_some() {
             let back = format!("back to {}", said.map_or_else(|| self.unset(field), |s| s.value));
             let id = format!("newchat-back-{field}");
-            return div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link(
-                &id,
-                p,
-                back,
-                self.act(cx, move |v, _, cx| v.pick(field, None, cx)),
-            ));
+            // A long value wraps under the control it is about.
+            let link = ui::link(id, p, back, true, self.act(cx, move |v, _, cx| v.pick(field, None, cx)));
+            let link = link.flex_shrink(1.).min_w_0().whitespace_normal();
+            return div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link);
         }
         let provider = self.provider();
         let line = match said {
@@ -1440,21 +1439,6 @@ impl NewChat {
     fn field(&self, label: &'static str, control: AnyElement, origin: Option<Div>) -> Div {
         div().flex().flex_col().gap(u(3.)).child(div().font_weight(gpui::FontWeight::BOLD).child(label)).child(control).children(origin)
     }
-}
-
-/// A word to click in a line of notes: "back to …", "keep for this folder".
-fn link(id: &str, p: &Palette, label: impl Into<SharedString>, on_click: OnClick) -> gpui::Stateful<Div> {
-    let selector = id.to_owned();
-    div()
-        .id(SharedString::from(id.to_owned()))
-        .selector(move || selector.clone())
-        .text_color(p.text)
-        .font_weight(gpui::FontWeight::BOLD)
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_click(window, cx)
-        })
-        .child(label.into())
 }
 
 #[cfg(test)]

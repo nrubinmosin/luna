@@ -212,13 +212,13 @@ impl PropertiesPanel {
         if data.children.len() > 3 {
             let label =
                 if self.children_open { "Show fewer".into() } else { format!("{} more…", data.child_count.max(data.children.len()) - 3) };
-            children = children.child(
-                Button::new("props-children", label)
-                    .flat()
-                    .small()
-                    .on_click_rc(action(cx, |panel, _, _| panel.children_open = !panel.children_open))
-                    .render(p),
-            );
+            children = children.child(ui::link(
+                "props-children",
+                p,
+                label,
+                true,
+                action(cx, |panel, _, _| panel.children_open = !panel.children_open),
+            ));
         }
         if self.children_open && data.child_count > data.children.len() {
             children = children.child(format!("{} total · showing {}", data.child_count, data.children.len()));
@@ -232,9 +232,13 @@ impl PropertiesPanel {
         .on_click_rc(action(cx, |panel, _, _| panel.constraints_open = !panel.constraints_open))
         .render(p);
         let id = property_identifier(&self.id);
-        let provider_color = provider
-            .map(|provider| if provider == crate::Provider::Claude { gpui::rgb(crate::theme::gb::BRIGHT_ORANGE).into() } else { p.info });
-        let provider_dot = provider_color.map(|color| ui::dot(p, color, 8.).into_any_element());
+        let provider_gel = match provider {
+            Some(crate::Provider::Claude) => ui::Gel::claude(p),
+            Some(crate::Provider::Codex) => ui::Gel::codex(p),
+            None => ui::Gel::neutral(p),
+        };
+        let provider_color = provider.map(|_| provider_gel.c2);
+        let provider_dot = provider_color.map(|color| ui::dot(color, 8.).into_any_element());
         card(p, "Identity")
             .child(view.row("title", "Title", self.title(), None))
             .child(view.row("luna-id", "Luna ID", id, Some(self.copy_button("luna-id", id, p, cx))))
@@ -256,10 +260,10 @@ impl PropertiesPanel {
             .child(view.row_element(
                 "Account",
                 match account {
-                    Some(account) => view.pill("account", account, provider_color.unwrap_or(p.info)),
+                    Some(account) => view.pill("account", account, provider_gel),
                     None => div().child(view.value("account", "Unavailable — the session is unknown")),
                 },
-                None,
+                account.map(|account| self.copy_button("account", account, p, cx)),
             ))
             .child(view.row(
                 "model",
@@ -281,7 +285,7 @@ impl PropertiesPanel {
             .child(view.row_element(
                 "Role",
                 match role {
-                    Some(role) => view.pill("role", role, p.ok),
+                    Some(role) => div().flex().child(ui::tag(p, role.to_owned())),
                     None => div().child(view.value("role", "Unavailable — the session is unknown")),
                 },
                 None,
@@ -324,16 +328,17 @@ impl PropertiesPanel {
             .child(div().min_w_0().flex_1().child(view.value(key, &title)))
             .children(target.status.as_deref().map(|status| {
                 let fill = if status == "working" { p.ok } else { p.attention };
-                view.pill(&format!("{key}-status"), status, fill)
+                view.pill(&format!("{key}-status"), status, ui::Gel::of_fill(p, fill))
             }))
             .child(
-                Button::new(format!("props-{key}"), "Open")
-                    .small()
-                    .flat()
-                    .enabled(id != "[redacted]")
-                    .on_click(move |window, cx| super::properties_from_pane(owner.clone(), &id, window, cx))
-                    .render(p)
-                    .tip(self.tips, p, vec![format!("Properties for {}", target.title).into()]),
+                ui::link(
+                    format!("props-{key}"),
+                    p,
+                    "Open",
+                    id != "[redacted]",
+                    Rc::new(move |window, cx| super::properties_from_pane(owner.clone(), &id, window, cx)),
+                )
+                .tip(self.tips, p, vec![format!("Properties for {}", target.title).into()]),
             )
             .into_any_element()
     }
@@ -457,11 +462,13 @@ impl PropertiesPanel {
         let transcript_actions = data.transcript.as_deref().map(|path| {
             let open = Path::new(path).is_absolute().then(|| {
                 let path = path.to_owned();
-                Button::new("props-open-transcript", "Open in viewer")
-                    .flat()
-                    .small()
-                    .on_click_rc(action(cx, move |panel, window, cx| panel.open_transcript(path.clone(), window, cx)))
-                    .render(p)
+                ui::link(
+                    "props-open-transcript",
+                    p,
+                    "Open in viewer",
+                    true,
+                    action(cx, move |panel, window, cx| panel.open_transcript(path.clone(), window, cx)),
+                )
             });
             div()
                 .flex()
@@ -503,7 +510,6 @@ impl PropertiesPanel {
         };
         let dot = tools.map(|configured| {
             ui::dot(
-                p,
                 if last.is_some() {
                     p.ok
                 } else if configured {
@@ -529,7 +535,6 @@ impl PropertiesPanel {
                         "Needs sign-in" => p.attention,
                         _ => p.surface,
                     };
-                    let failed = server.status == "Failed";
                     let content = div()
                         .flex()
                         .flex_col()
@@ -537,13 +542,12 @@ impl PropertiesPanel {
                         .child(if fill == p.surface {
                             div().w_full().child(view.value(&format!("server-status-{i}"), &server.status))
                         } else {
-                            view.pill(&format!("server-status-{i}"), &server.status, fill)
+                            view.pill(&format!("server-status-{i}"), &server.status, ui::Gel::of_fill(p, fill))
                         })
                         .child(div().w_full().child(view.value(&format!("server-count-{i}"), &count)))
-                        .children(server.reason.as_ref().map(|reason| {
-                            let text = view.value(&format!("server-reason-{i}"), reason);
-                            div().w_full().child(if failed { text.color(ui::paint::menu_danger_text(p)) } else { text })
-                        }));
+                        .children(
+                            server.reason.as_ref().map(|reason| div().w_full().child(view.value(&format!("server-reason-{i}"), reason))),
+                        );
                     section = section.child(view.row_element(&server.name, content, None));
                 }
                 section
@@ -598,15 +602,17 @@ impl PropertiesPanel {
                 let action_id = format!("props-library-entry-{i}");
                 let button = if item.kind == Constraints {
                     Some(
-                        Button::new(action_id, "Show")
-                            .small()
-                            .flat()
-                            .on_click_rc(action(cx, |panel, _, cx| {
+                        ui::link(
+                            action_id,
+                            p,
+                            "Show",
+                            true,
+                            action(cx, |panel, _, cx| {
                                 panel.constraints_open = true;
                                 panel.go_to(0, cx);
-                            }))
-                            .render(p)
-                            .into_any_element(),
+                            }),
+                        )
+                        .into_any_element(),
                     )
                 } else if self.scope.session_paths().is_guest() {
                     // A guest receipt cannot address the Library on This PC.
@@ -614,16 +620,12 @@ impl PropertiesPanel {
                 } else {
                     selection.map(|sel| {
                         let scope = self.scope.clone();
-                        Button::new(action_id, "Open")
-                            .small()
-                            .flat()
-                            .on_click(move |window, cx| {
-                                if scope.ensure_current().is_ok() {
-                                    super::select_library_entry(sel.clone(), window, cx);
-                                }
-                            })
-                            .render(p)
-                            .into_any_element()
+                        let open: ui::OnClick = Rc::new(move |window, cx| {
+                            if scope.ensure_current().is_ok() {
+                                super::select_library_entry(sel.clone(), window, cx);
+                            }
+                        });
+                        ui::link(action_id, p, "Open", true, open).into_any_element()
                     })
                 };
                 section = section.child(view.row(&format!("library-{i}"), label, value, button));
@@ -807,7 +809,7 @@ impl Rows<'_> {
     }
 
     fn row_element(&self, label: &str, value: impl IntoElement, action: Option<AnyElement>) -> Div {
-        let (p, raise) = (self.p, self.p.settings_hover());
+        let (p, raise, lit) = (self.p, self.p.raise, self.p.text_dim);
         div().flex().flex_col().child(ui::fade(p)).child(
             div()
                 .flex()
@@ -816,13 +818,15 @@ impl Rows<'_> {
                 .px(u(4.))
                 .py(u(1.))
                 .min_w_0()
+                .group("props-row")
                 .hover(move |d| d.bg(raise))
                 .child(
                     div()
                         .id(SharedString::from(format!("props-label-{label}")))
+                        .group_hover("props-row", move |s| s.text_color(lit))
                         .w(u(139.))
                         .flex_none()
-                        .text_color(p.settings_text())
+                        .text_color(p.muted())
                         .truncate()
                         .tip(self.tips, p, vec![label.to_owned().into()])
                         .child(label.to_owned()),
@@ -840,7 +844,7 @@ impl Rows<'_> {
     }
 
     fn value(&self, key: &str, value: &str) -> PropertyValue {
-        PropertyValue { key: format!("props-value-{}-{key}", self.namespace).into(), value: value.to_owned(), color: None }
+        PropertyValue { key: format!("props-value-{}-{key}", self.namespace).into(), value: value.to_owned() }
     }
 
     fn reading(&self, key: &str, value: &str) -> AnyElement {
@@ -857,13 +861,16 @@ impl Rows<'_> {
         }
     }
 
-    fn pill(&self, key: &str, value: &str, fill: gpui::Hsla) -> Div {
-        div()
-            .w(u((value.len() as f32 * 7. + 20.).clamp(48., 240.)))
-            .max_w_full()
-            .rounded_full()
-            .bg(fill)
-            .child(self.value(key, value).color(self.p.on_status))
+    fn pill(&self, key: &str, value: &str, gel: ui::Gel) -> Div {
+        let (id, value) = (format!("props-pill-{key}"), ui::text::visible(value));
+        let words = div().min_w_0().truncate().child(value.clone());
+        let pill = ui::capsule_gel(gel, false, words)
+            .flex_shrink(1.)
+            .min_w_0()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id)
+            .tip(self.tips, self.p, vec![value.into()]);
+        div().flex().min_w_0().child(pill)
     }
 }
 
@@ -871,14 +878,6 @@ impl Rows<'_> {
 struct PropertyValue {
     key: SharedString,
     value: String,
-    color: Option<gpui::Hsla>,
-}
-
-impl PropertyValue {
-    fn color(mut self, color: gpui::Hsla) -> Self {
-        self.color = Some(color);
-        self
-    }
 }
 
 impl RenderOnce for PropertyValue {
@@ -888,15 +887,7 @@ impl RenderOnce for PropertyValue {
         let state = window.use_keyed_state(self.key, cx, |window, cx| {
             TextareaState::new(window, cx).soft_wrap(true).auto_grow(1, 200).default_value(self.value)
         });
-        Textarea::new(&state)
-            .readonly(true)
-            .appearance(false)
-            .bordered(false)
-            .xsmall()
-            .w_full()
-            .text_size(u(12.))
-            .line_height(u(16.))
-            .when_some(self.color, |value, color| value.text_color(color))
+        Textarea::new(&state).readonly(true).appearance(false).bordered(false).xsmall().w_full().text_size(u(12.)).line_height(u(16.))
     }
 }
 

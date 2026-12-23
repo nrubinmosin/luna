@@ -12,7 +12,7 @@ use super::{
 };
 use crate::desktop::{Pick, PickKind};
 use crate::host::Attachment;
-use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
+use crate::kit::{self as ui, Confirm, OnClick, Ringed, Tipped, Tone};
 use crate::models::{DeliveryChanged, Models, NewEpoch};
 use crate::panels::{PanelLayer, Save, ask, cmd};
 use crate::scale::u;
@@ -23,7 +23,7 @@ use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, relative,
 };
-use gpui_component::input::{Editor, Input, InputEvent, InputState};
+use gpui_component::input::{Editor, InputEvent, InputState};
 use gpui_component::text::{FrontmatterPlugin, MarkdownExtensions, TextView};
 use serde_json::json;
 use std::rc::Rc;
@@ -767,7 +767,6 @@ impl LibraryPanel {
             )
             .focusable()
             .tab_stop(true)
-            .focus(|style| style.bg(p.raise))
             .when(next.is_none(), |d| d.tip(self.tips, p, vec![ONE_PLACE.into()]))
         })
     }
@@ -809,7 +808,7 @@ impl LibraryPanel {
                     }
                 }),
             )
-            .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
+            .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true))
         }))
     }
 }
@@ -1108,14 +1107,14 @@ impl LibraryPanel {
                 if o.unfinished_write {
                     return self.unfinished_write(&said, busy, p, cx);
                 }
-                self.short_text_tipped(
+                let said = self.short_text_tipped(
                     "lib-source-problem",
                     said.into_owned(),
                     self.scope_host.session_paths().full_display(problem).into_owned().into(),
-                    Some(p.error),
+                    None,
                     p,
-                )
-                .into_any_element()
+                );
+                ui::marked(p, Tone::Trouble, said).into_any_element()
             }))
             .children(o.removal_confirmation.as_ref().filter(|_| !self.models.host.session_paths().is_guest()).map(|pending| {
                 let token = pending.token.clone();
@@ -1124,7 +1123,7 @@ impl LibraryPanel {
                     .items_center()
                     .gap(u(6.))
                     .child(ui::badge(p, Some(p.attention), if pending.replacement { "Source changed" } else { "Paused" }))
-                    .child(self.short_text("lib-paused-message", pending.message.clone(), Some(p.attention), p))
+                    .child(self.short_text("lib-paused-message", pending.message.clone(), None, p))
                     .child(ui::button(
                         "lib-confirm-layout",
                         p,
@@ -1143,14 +1142,11 @@ impl LibraryPanel {
     }
 
     /// What paused layout, in full: the way out is in the words, so they wrap,
-    /// and scroll past what a small window can spare.
+    /// and scroll past what a small window can spare, five lines of them.
     fn unfinished_write(&self, said: &str, busy: bool, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        let text = div().text_color(p.error).child(incoming::wrap(said)).debug_selector(|| "lib-source-problem-text".into());
-        let text = div()
-            .flex_1()
-            .min_w_0()
-            .child(ui::scroll("lib-source-problem-scroll", p, div().max_h(u(100.)).child(text)))
-            .debug_selector(|| "lib-source-problem".into());
+        let text = div().child(incoming::wrap(said)).debug_selector(|| "lib-source-problem-text".into());
+        let text = div().flex_1().min_w_0().child(ui::scroll("lib-source-problem-scroll", p, div().max_h(u(95.)).child(text)));
+        let text = ui::marked(p, Tone::Trouble, text).flex_1().debug_selector(|| "lib-source-problem".into());
         div()
             .flex()
             .flex_none()
@@ -1202,7 +1198,7 @@ impl LibraryPanel {
             .selector(move || selector.clone())
             .focusable()
             .tab_stop(true)
-            .focus(|style| style.bg(p.raise))
+            .ring_inside(p, ui::R)
             .tip(self.tips, p, [label, details].into_iter().chain(only.map(str::to_owned)).map(Into::into).collect())
             .children(flag.map(|f| ui::badge(p, Some(p.attention), f.to_owned())))
             .on_click({
@@ -1376,13 +1372,13 @@ impl LibraryPanel {
             !busy && !field.read(cx).value().trim().is_empty(),
             self.act(cx, move |v, w, cx| v.create(skill, w, cx)),
         )
-        .when(!busy && !field.read(cx).value().trim().is_empty(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)));
+        .when(!busy && !field.read(cx).value().trim().is_empty(), |d| d.focusable().tab_stop(true));
         let body = div()
             .flex()
             .flex_col()
             .p(u(10.))
             .gap(u(8.))
-            .child(div().flex().items_center().gap(u(8.)).child("Name").child(ui::field(p, Input::new(field).appearance(false)).flex_1()))
+            .child(div().flex().items_center().gap(u(8.)).child("Name").child(ui::field(p, field, true).flex_1()))
             .child(choice_row(p, "Written for").children(Role::ALL.map(|role| {
                 let next = setup.audience.flipped(role);
                 ui::check(
@@ -1398,7 +1394,7 @@ impl LibraryPanel {
                         }
                     }),
                 )
-                .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
+                .when(!busy && next.is_some(), |d| d.focusable().tab_stop(true))
             })))
             .child(choice_row(p, "Runs on").children(self.place_boxes("lib-create-runs", setup.runs_on, busy, p, cx, |v, next, cx| {
                 if let Some(setup) = v.creation.as_mut() {
@@ -1427,7 +1423,7 @@ impl LibraryPanel {
                     .read(cx)
                     .error
                     .as_ref()
-                    .map(|error| self.short_text("lib-create-error", error.clone(), Some(p.error), p).flex_none()),
+                    .map(|error| ui::marked(p, Tone::Trouble, self.short_text("lib-create-error", error.clone(), None, p)).flex_none()),
             )
             .child(
                 div()
@@ -1584,9 +1580,7 @@ impl LibraryPanel {
                                     }
                                 }),
                             )
-                            .when((loaded || doc.error.is_some()) && !saving, |d| {
-                                d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))
-                            }),
+                            .when((loaded || doc.error.is_some()) && !saving, |d| d.focusable().tab_stop(true)),
                         ),
                 )
             })
@@ -1705,7 +1699,7 @@ impl LibraryPanel {
             && renamed == entry
         {
             return row
-                .child(div().w(u(240.)).child(ui::field(p, Input::new(field).appearance(false))))
+                .child(div().w(u(240.)).child(ui::field(p, field, true)))
                 .child(ui::primary("lib-rename-ok", p, "Rename", !busy, self.act(cx, |v, window, cx| v.commit_rename(window, cx))))
                 .child(ui::button(
                     "lib-rename-cancel",
@@ -1796,17 +1790,18 @@ impl LibraryPanel {
                     .flex()
                     .items_center()
                     .gap(u(6.))
-                    .child(ui::badge(p, None, kind))
+                    .child(ui::tag(p, kind))
                     .child(self.short_text("lib-file-reach", reach, Some(p.text_dim), p))
                     .child(
-                        ui::Button::new("lib-open-placement", "Open Placement")
-                            .small()
-                            .flat()
-                            .on_click_rc(self.act(cx, move |v, w, cx| v.guard(target.clone(), w, cx)))
-                            .render(p)
-                            .focusable()
-                            .tab_stop(true)
-                            .focus(|style| style.bg(p.raise)),
+                        ui::link(
+                            "lib-open-placement",
+                            p,
+                            "Open Placement",
+                            true,
+                            self.act(cx, move |v, w, cx| v.guard(target.clone(), w, cx)),
+                        )
+                        .focusable()
+                        .tab_stop(true),
                     ),
             )
             .when_some(file.problem, |d, problem| d.child(ui::alert(p, Tone::Attention, problem.to_owned())))
@@ -1832,6 +1827,7 @@ impl LibraryPanel {
                             .debug_selector(|| "lib-runs-on".into())
                             .track_focus(&self.runs_focus)
                             .rounded(u(4.))
+                            // Not only for the keyboard: a click on **Runs on** lands here.
                             .focus(|style| style.bg(p.raise))
                             .children(self.place_boxes("lib-runs-on", file.runs_on, busy, p, cx, move |v, next, cx| {
                                 v.library.update(cx, |l, cx| l.set_runs_on(&placed, next, cx)).detach()
@@ -1856,9 +1852,8 @@ impl LibraryPanel {
                     .items_center()
                     .gap(u(6.))
                     .child(self.short_text("lib-system-name", s.name.clone(), None, p).font_weight(FontWeight::BOLD))
-                    .child(ui::badge(
+                    .child(ui::tag(
                         p,
-                        None,
                         match s.name.as_str() {
                             "environment" => "Environment text",
                             "note" => "Note",

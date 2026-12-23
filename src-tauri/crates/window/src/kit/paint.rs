@@ -13,17 +13,20 @@
 use crate::scale::u;
 use crate::theme::{Palette, gb};
 use gpui::{
-    Background, BoxShadow, Div, Hsla, ParentElement, Pixels, Styled, div, hsla, linear_color_stop, linear_gradient, point, px, rgb,
+    Background, BoxShadow, Div, Hsla, InteractiveElement, ParentElement, Pixels, Styled, div, hsla, linear_color_stop, linear_gradient,
+    point, px, rgb,
 };
 
 /// A control's height: a button, a field, a menu's line.
 pub const H: f32 = 22.;
-/// A small control's: a button in a row, a badge.
-pub const H_SMALL: f32 = 16.;
-/// A control's rounding, and a selection bar's.
-pub const R: f32 = 5.;
+/// A small button's: one in a row of text.
+pub const H_SMALL: f32 = 20.;
+/// A capsule's.
+pub const H_PILL: f32 = 19.;
 /// A badge's.
-pub const R_SMALL: f32 = 4.;
+pub const H_BADGE: f32 = 16.;
+/// A control's rounding, a badge's and a selection bar's.
+pub const R: f32 = 5.;
 /// An inner well's, a row's, a header's: the step under a card's.
 pub const R_WELL: f32 = 6.;
 /// A menu's and a tooltip's.
@@ -77,6 +80,9 @@ pub struct Gel {
     pub gh: f32,
     /// The caustic pooled inside the bottom.
     pub gl: f32,
+    /// A mark's or a toggle's: a shallower caustic with no pool under it, and
+    /// a gloss inset further from the sides.
+    pub mark: bool,
 }
 
 impl Gel {
@@ -84,7 +90,7 @@ impl Gel {
     /// light text and a short, faint gloss that ends above the text.
     fn new(c1: Hsla, c2: Hsla, c2s: Option<Hsla>, c3: Hsla, rim: Hsla, text: Hsla, bright: bool) -> Gel {
         let (sp, gh, gf) = if bright { (0.8, 0.5, 0.3) } else { (0.36, 0.3, 0.1) };
-        Gel { c1, c2, c2s: c2s.unwrap_or_else(|| mix(c2, black(), 0.12)), c3, rim, text, sp, gf, gh, gl: 0.45 }
+        Gel { c1, c2, c2s: c2s.unwrap_or_else(|| mix(c2, black(), 0.12)), c3, rim, text, sp, gf, gh, gl: 0.45, mark: false }
     }
 
     /// The plain control: gray in Gruvbox's grays, lighter and darker by
@@ -106,6 +112,12 @@ impl Gel {
     pub fn primary(p: &Palette) -> Gel {
         let blue = c(gb::FADED_BLUE);
         Gel::new(mix(blue, black(), 0.28), blue, None, c(gb::BRIGHT_BLUE), c(gb::DARK0_H), p.sel_fg, false)
+    }
+
+    /// The same blue on a face too small for a button's gloss: a box, a
+    /// radio or a toggle that is on.
+    pub fn mark(p: &Palette) -> Gel {
+        Gel { sp: 0.5, gf: 0.28, gh: 0.42, gl: 0.6, mark: true, ..Gel::primary(p) }
     }
 
     /// What destroys.
@@ -155,6 +167,17 @@ impl Gel {
             let rgb = color.to_rgb();
             let gray = 0.213 * rgb.r + 0.715 * rgb.g + 0.072 * rgb.b;
             *color = mix(*color, gpui::Rgba { r: gray, g: gray, b: gray, a: rgb.a }.into(), 0.65);
+        }
+        self
+    }
+
+    /// The body and the rim `by` times as bright (CSS's `brightness`), for a
+    /// face under the pointer or held.
+    pub fn lit(mut self, by: f32) -> Self {
+        for color in [&mut self.c1, &mut self.c2, &mut self.c2s, &mut self.c3, &mut self.rim] {
+            let c = color.to_rgb();
+            let ch = |v: f32| (v * by).min(1.);
+            *color = gpui::Rgba { r: ch(c.r), g: ch(c.g), b: ch(c.b), a: c.a }.into();
         }
         self
     }
@@ -233,6 +256,32 @@ pub fn scrim(p: &Palette) -> Hsla {
     if p.dark { c(gb::DARK0_H).opacity(0.62) } else { c(gb::DARK1).opacity(0.38) }
 }
 
+/// A quiet tag's ground: a hair of the text's color over whatever it is on,
+/// so thin in the dark theme that `text_dim` keeps its 7:1 there.
+pub fn tint(p: &Palette) -> Hsla {
+    if p.dark { c(gb::LIGHT0).opacity(0.03) } else { c(gb::DARK1).opacity(0.07) }
+}
+
+/// What a link darkens its ground by under the pointer: a step on a card, a
+/// region and a lit row alike, over which `text` keeps its 7:1.
+pub fn link_shade(p: &Palette) -> Hsla {
+    if p.dark { black().opacity(0.45) } else { c(gb::DARK1).opacity(0.12) }
+}
+
+/// A meter's fill for the status color `fill`: the color itself in the dark
+/// theme, a deeper shade of it in the light one, where the bright hues do not
+/// step off the track.
+pub fn meter_fill(p: &Palette, fill: Hsla) -> Hsla {
+    let same = |a: Hsla| a.to_rgb() == fill.to_rgb();
+    match () {
+        () if p.dark => fill,
+        () if same(p.ok) => c(gb::FADED_GREEN),
+        () if same(p.attention) => c(gb::FADED_YELLOW),
+        () if same(p.error) => c(gb::NEUTRAL_RED),
+        () => fill,
+    }
+}
+
 /// The shade and light the mockups' surfaces cast, by theme.
 struct Light {
     /// Highlight along a card's top edge.
@@ -266,29 +315,40 @@ fn light(p: &Palette) -> Light {
     }
 }
 
-fn shadow(x: f32, y: f32, blur: f32, spread: f32, color: Hsla, inset: bool) -> BoxShadow {
-    BoxShadow { color, offset: point(u(x), u(y)), blur_radius: u(blur), spread_radius: u(spread), inset }
+/// A shadow in CSS's terms. gpui takes a blur radius for the standard
+/// deviation of the blur, which in CSS is half the radius: a shadow handed
+/// over as the mockups write it would come out twice as soft.
+pub(crate) fn shadow(x: f32, y: f32, blur: f32, spread: f32, color: Hsla, inset: bool) -> BoxShadow {
+    BoxShadow { color, offset: point(u(x), u(y)), blur_radius: u(blur / 2.), spread_radius: u(spread), inset }
+}
+
+/// Shadows listed as CSS lists them, the topmost first, in the order gpui
+/// paints them, the topmost last.
+fn stack<const N: usize>(mut listed: [BoxShadow; N]) -> Vec<BoxShadow> {
+    listed.reverse();
+    listed.into()
 }
 
 /// A source list's surface, lifted further while it opens across the board.
 pub fn source_list_shadow(p: &Palette, reveal: f32) -> Vec<BoxShadow> {
     let l = light(p);
-    vec![
+    stack([
         shadow(0., 1., 0., 0., l.hi, true),
         shadow(0., 1. + reveal, 2. + 4. * reveal, 0., l.sh1, false),
         shadow(0., 14. * reveal, 30. * reveal, 0., l.sh2.opacity(reveal), false),
-    ]
+    ])
 }
 
 /// A card or a pane lifted off its region: a highlight along its top edge,
 /// a close shadow and a long soft one.
 pub fn card_shadow(p: &Palette) -> Vec<BoxShadow> {
     let l = light(p);
-    if p.dark {
-        vec![shadow(0., 1., 2., 0., l.sh1, false), shadow(0., 8., 18., -10., l.sh2, false), shadow(0., 1., 0., 0., l.hi, true)]
+    let (near, far) = if p.dark {
+        (shadow(0., 1., 2., 0., l.sh1, false), shadow(0., 8., 18., -10., l.sh2, false))
     } else {
-        vec![shadow(0., 1., 3., 0., l.sh1, false), shadow(0., 10., 20., -8., l.sh2, false), shadow(0., 1., 0., 0., l.hi, true)]
-    }
+        (shadow(0., 1., 3., 0., l.sh1, false), shadow(0., 10., 20., -8., l.sh2, false))
+    };
+    stack([shadow(0., 1., 0., 0., l.hi, true), near, far])
 }
 
 /// A sunken thing: a field, a track, a well, a checkbox off. An inset shadow
@@ -296,27 +356,84 @@ pub fn card_shadow(p: &Palette) -> Vec<BoxShadow> {
 /// in the light theme).
 pub fn sunk(p: &Palette) -> Vec<BoxShadow> {
     let l = light(p);
-    vec![shadow(0., 1., 3., 0., l.sh2, true), shadow(0., 1., 0., 0., l.hi, false), shadow(0., 0., 0., 1., l.wr, false)]
+    stack([shadow(0., 1., 3., 0., l.sh2, true), shadow(0., 1., 0., 0., l.hi, false), shadow(0., 0., 0., 1., l.wr, false)])
+}
+
+/// A meter's track, deeper for its height.
+pub fn sunk_track(p: &Palette) -> Vec<BoxShadow> {
+    let l = light(p);
+    stack([shadow(0., 2., 3., 0., l.sh2, true), shadow(0., 1., 0., 0., l.hi, false), shadow(0., 0., 0., 1., l.wr, false)])
 }
 
 /// A larger sunken area: an editor, a list to scroll, the region a source
 /// list sits in.
 pub fn sunk_deep(p: &Palette) -> Vec<BoxShadow> {
     let l = light(p);
-    vec![shadow(0., 2., 6., 0., l.sh2, true), shadow(0., 0., 0., 1., l.wr, false)]
+    stack([shadow(0., 2., 6., 0., l.sh2, true), shadow(0., 0., 0., 1., l.wr, false)])
 }
 
-/// A well under the pointer: its own glow.
-pub fn hovered(p: &Palette) -> Vec<BoxShadow> {
-    let l = light(p);
-    let glow = hover_glow(p);
-    vec![
-        shadow(0., 1., 3., 0., l.sh2, true),
-        shadow(0., 1., 0., 0., l.hi, false),
-        shadow(0., 0., 0., 1., l.wr, false),
-        shadow(0., 0., 8., 0., glow, false),
-    ]
+/// A tag's: a hint of a well.
+pub fn sunk_tag(p: &Palette) -> Vec<BoxShadow> {
+    vec![shadow(0., 1., 2., 0., light(p).sh1, true)]
 }
+
+/// The edge of a meter's fill: a lit line along its top and a soft shade
+/// round it.
+pub fn fill_edge(p: &Palette) -> Vec<BoxShadow> {
+    stack([shadow(0., 1., 0., 0., white().opacity(0.45), true), shadow(0., 0., 2., 0., light(p).sh2, false)])
+}
+
+/// An alert's: a lit line along its top, a soft shadow under it.
+pub fn alert_shadow(p: &Palette) -> Vec<BoxShadow> {
+    stack([shadow(0., 1., 0., 0., white().opacity(0.5), true), shadow(0., 2., 6., 0., light(p).sh1, false)])
+}
+
+/// The lit top line and shaded bottom of a selection bar, `active` or gray.
+pub fn bar_edges(active: bool) -> Vec<BoxShadow> {
+    let (top, bottom, inner) = if active { (0.4, 0.28, 0.1) } else { (0.3, 0.2, 0.) };
+    stack([
+        shadow(0., 1., 0., 0., white().opacity(top), true),
+        shadow(0., -1., 2., 0., black().opacity(bottom), true),
+        shadow(0., 2., 5., 0., black().opacity(inner), true),
+    ])
+}
+
+/// The keyboard's focus: a ring in Gruvbox's blue and its glow.
+pub fn ring(p: &Palette) -> (Hsla, Hsla) {
+    let blue = c(if p.dark { gb::BRIGHT_BLUE } else { gb::FADED_BLUE });
+    (blue, blue.opacity(if p.dark { 0.55 } else { 0.42 }))
+}
+
+/// How far the focus ring stands out of a face.
+const RING: f32 = 3.;
+
+/// What the keyboard is on, ringed. gpui paints a shadow under the whole
+/// element, so a face that covers its element has the ring round it, and one
+/// that lets its ground through has it inside its edge.
+pub trait Ringed: InteractiveElement + Styled + Sized {
+    /// Round an opaque face of rounding `radius`.
+    fn ring_round(self, p: &Palette, radius: f32) -> Self {
+        let (ring, glow) = ring(p);
+        // gpui gives a spread shadow the element's own rounding.
+        ringed(self, radius + RING, stack([shadow(0., 0., 0., RING, ring, false), shadow(0., 0., 10., 4., glow, false)]))
+    }
+
+    /// Inside the edge of one with no face at rest.
+    fn ring_inside(self, p: &Palette, radius: f32) -> Self {
+        let (ring, glow) = ring(p);
+        ringed(self, radius, stack([shadow(0., 0., 0., 1.5, ring, true), shadow(0., 0., 4., 1.5, glow, true)]))
+    }
+}
+
+fn ringed<E: InteractiveElement + Styled>(e: E, radius: f32, ring: Vec<BoxShadow>) -> E {
+    #[cfg(feature = "shots")]
+    if crate::glow::pose() == Some(crate::glow::Pose::Focus) {
+        return e.rounded(u(radius)).shadow(ring);
+    }
+    e.focus_visible(move |s| s.rounded(u(radius)).shadow(ring))
+}
+
+impl<E: InteractiveElement + Styled> Ringed for E {}
 
 /// What lights up under the pointer round a well or a mark.
 pub fn hover_glow(p: &Palette) -> Hsla {
@@ -327,7 +444,7 @@ pub fn hover_glow(p: &Palette) -> Hsla {
 /// highlight along its top.
 pub fn cast(p: &Palette) -> Vec<BoxShadow> {
     let l = light(p);
-    vec![shadow(0., 18., 44., 0., l.sh2, false), shadow(0., 2., 6., 0., l.sh1, false), shadow(0., 1., 0., 0., l.hi, true)]
+    stack([shadow(0., 1., 0., 0., l.hi, true), shadow(0., 2., 6., 0., l.sh1, false), shadow(0., 18., 44., 0., l.sh2, false)])
 }
 
 /// A menu's, a tooltip's: a rounded window with a soft ring in the light
@@ -335,33 +452,68 @@ pub fn cast(p: &Palette) -> Vec<BoxShadow> {
 pub fn menu_shadow(p: &Palette) -> Vec<BoxShadow> {
     let l = light(p);
     let rim = if p.dark { hsla(0., 0., 0., 0.) } else { c(gb::DARK4).opacity(0.4) };
-    vec![
-        shadow(0., 0., 0., 1., rim, false),
-        shadow(0., 12., 26., 0., l.sh2, false),
-        shadow(0., 1., 3., 0., l.sh1, false),
+    stack([
         shadow(0., 1., 0., 0., l.hi, true),
-    ]
+        shadow(0., 0., 0., 1., rim, false),
+        shadow(0., 1., 3., 0., l.sh1, false),
+        shadow(0., 12., 26., 0., l.sh2, false),
+    ])
 }
 
 /// The soft shadow under a bar: its title bar, a header, the status bar's
 /// edge, in place of a rule.
 pub fn under_bar(p: &Palette) -> Vec<BoxShadow> {
     let l = light(p);
-    vec![shadow(0., 4., 10., -6., l.sh2, false), shadow(0., 1., 0., 0., l.hi, true)]
+    stack([shadow(0., 1., 0., 0., l.hi, true), shadow(0., 4., 10., -6., l.sh2, false)])
 }
 
-/// A hairline that fades out at both ends: the only line in the kit.
+/// A hairline that fades out at both ends, the only line in the kit, with
+/// the space it takes between two things.
 pub fn fade(p: &Palette) -> Div {
+    fade_line(p).mx(u(8.)).my(u(4.))
+}
+
+/// The line alone.
+pub fn fade_line(p: &Palette) -> Div {
     let color = light(p).fade;
     let clear = color.opacity(0.);
     let half = |from: f32, to: f32, left: bool| {
         let (a, b) = if left { (clear, color) } else { (color, clear) };
         div().flex_1().h_full().bg(linear_gradient(90., linear_color_stop(a, from), linear_color_stop(b, to)))
     };
-    div().flex().flex_none().h(px(1.)).mx(u(8.)).my(u(4.)).child(half(0., 0.4, true)).child(half(0.6, 1., false))
+    div().flex().flex_none().h(px(1.)).child(half(0., 0.4, true)).child(half(0.6, 1., false))
 }
 
 /// The rounding of a control, at the window's scale.
 pub fn r() -> Pixels {
     u(R)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The mockups' shadows are CSS's, whose blur is twice the deviation gpui
+    /// takes and whose first one lies on top, where gpui paints its last.
+    #[test]
+    fn shadows_are_handed_to_gpui_in_its_own_terms() {
+        assert_eq!(shadow(0., 2., 6., 1., black(), false).blur_radius, u(3.));
+        for p in [Palette::dark(), Palette::light()] {
+            let well = sunk(&p);
+            assert_eq!(well.first().unwrap().spread_radius, u(1.), "the soft ring lies under the lit lip");
+            assert!(well.last().unwrap().inset, "the shade inside the well lies on top");
+        }
+    }
+
+    #[test]
+    fn a_meters_fill_steps_off_its_track() {
+        use crate::theme::contrast;
+        for p in [Palette::dark(), Palette::light()] {
+            let track = if p.dark { p.well } else { p.raise };
+            for fill in [p.ok, p.attention, p.error] {
+                let ratio = contrast(meter_fill(&p, fill), track);
+                assert!(ratio >= 2., "{ratio:.2}:1, dark={}", p.dark);
+            }
+        }
+    }
 }

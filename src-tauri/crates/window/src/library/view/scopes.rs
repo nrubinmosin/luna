@@ -180,9 +180,8 @@ impl LibraryPanel {
                             .max_w(relative(0.65))
                             .font_weight(FontWeight::BOLD),
                     )
-                    .child(ui::badge(
+                    .child(ui::tag(
                         p,
-                        Some(p.info),
                         match &self.scope {
                             Scope::All => "Every account",
                             Scope::Provider(_) => "Provider",
@@ -254,7 +253,6 @@ impl LibraryPanel {
         .render_tipped(page.palette, self.tips, rows)
         .focusable()
         .tab_stop(true)
-        .focus(|style| style.bg(page.palette.raise))
         .tip(self.tips, page.palette, vec![caption])
     }
 
@@ -425,7 +423,7 @@ impl LibraryPanel {
                             .on_click_rc(self.act(page.cx, move |v, _, cx| v.widen_folder(place.clone(), &path, cx)))
                             .render(p)
                             .tip(self.tips, p, vec![label.into()])
-                            .when(!page.busy, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
+                            .when(!page.busy, |d| d.focusable().tab_stop(true)),
                     ),
                 )
             })
@@ -508,7 +506,7 @@ impl LibraryPanel {
                             .detach();
                         }),
                     )
-                    .when(!page.busy, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
+                    .when(!page.busy, |d| d.focusable().tab_stop(true)),
                 )
             })
             .child(div().flex_1())
@@ -546,7 +544,7 @@ impl LibraryPanel {
                     .selector(move || selector.clone())
                     .focusable()
                     .tab_stop(true)
-                    .focus(|style| style.bg(p.raise))
+                    .ring_inside(p, ui::R)
                     .tip(self.tips, p, vec![label.into(), summary.into()])
                     .on_click({
                         let act = self.act(cx, move |v, _, cx| v.pick_scope(scope.clone(), cx));
@@ -606,7 +604,7 @@ impl LibraryPanel {
                         v.library.update(cx, |l, cx| l.inherit_account_files(chosen.clone(), scope.clone(), cx));
                     }),
                 )
-                .when(!page.busy && !own.is_empty(), |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
+                .when(!page.busy && !own.is_empty(), |d| d.focusable().tab_stop(true))
                 .tip(self.tips, p, vec![inherited_label.into()]),
             );
         }
@@ -631,14 +629,15 @@ impl LibraryPanel {
             let held = on && left.is_none();
             let edit = file.name().map(|name| {
                 let selected = Sel::Instructions(name.to_owned());
-                ui::Button::new(format!("lib-instructions-edit-{i}"), "Edit")
-                    .small()
-                    .flat()
-                    .on_click_rc(self.act(cx, move |v, w, cx| v.select(selected.clone(), w, cx)))
-                    .render(p)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus(|style| style.bg(p.raise))
+                ui::link(
+                    format!("lib-instructions-edit-{i}"),
+                    p,
+                    "Edit",
+                    true,
+                    self.act(cx, move |v, w, cx| v.select(selected.clone(), w, cx)),
+                )
+                .focusable()
+                .tab_stop(true)
             });
             let radio = ui::radio(
                 &format!("lib-instructions-choice-{i}"),
@@ -654,7 +653,7 @@ impl LibraryPanel {
             )
             .flex_1()
             .min_w_0()
-            .when(!page.busy, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise)))
+            .when(!page.busy, |d| d.focusable().tab_stop(true))
             .tip(self.tips, p, tip);
             div().flex().gap(u(5.)).items_center().child(radio).children(edit)
         }));
@@ -682,7 +681,7 @@ impl LibraryPanel {
                                 can_create,
                                 self.act(page.cx, move |v, w, cx| v.start_creation(skill, true, w, cx)),
                             )
-                            .when(can_create, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
+                            .when(can_create, |d| d.focusable().tab_stop(true)),
                         )
                     }),
             )
@@ -692,7 +691,7 @@ impl LibraryPanel {
                     if page.place.guest() {
                         "Skills follow the environment's accounts and project folder."
                     } else {
-                        "Skills follow the account and project folder. Role chips open the file's session roles."
+                        "Skills follow the account and project folder. The roles beside one open its file."
                     }
                 } else {
                     "Luna adds these files when it starts a session of one of their roles."
@@ -728,14 +727,15 @@ impl LibraryPanel {
                 )
                 .child(self.short_text(format!("lib-reach-summary-{key}"), forbidden, Some(p.text_dim), p))
                 .child(
-                    ui::Button::new(format!("lib-entry-runs-on-{key}"), "Runs on")
-                        .small()
-                        .flat()
-                        .on_click_rc(self.act(cx, move |v, w, cx| v.guard(Next::RunsOn(file.clone()), w, cx)))
-                        .render(p)
-                        .focusable()
-                        .tab_stop(true)
-                        .focus(|style| style.bg(p.raise)),
+                    ui::link(
+                        format!("lib-entry-runs-on-{key}"),
+                        p,
+                        "Runs on",
+                        true,
+                        self.act(cx, move |v, w, cx| v.guard(Next::RunsOn(file.clone()), w, cx)),
+                    )
+                    .focusable()
+                    .tab_stop(true),
                 );
         }
         let own_folder_reach = page.folder.filter(|f| !f.ignored).and_then(|folder| folder.skills.get(name));
@@ -770,24 +770,16 @@ impl LibraryPanel {
         let toggle = self.reach_action(&entry, path.clone(), Some(next_reach), page);
         let file = select_entry(&entry);
         let roles = Role::ALL.into_iter().filter(|role| placed.audience.has(*role)).map(Role::label).collect::<Vec<_>>().join(", ");
-        let file_label = if placed.audience.every() { div().child("File") } else { ui::badge(p, Some(p.info), roles.clone()) };
-        let link = ui::Button::new(format!("lib-entry-{key}"), file_label)
-            .small()
-            .flat()
-            .on_click_rc(self.act(cx, move |v, w, cx| v.select(file.clone(), w, cx)))
-            .render(p)
+        let file_label = if placed.audience.every() { "File".into() } else { roles.clone() };
+        let link = ui::link(format!("lib-entry-{key}"), p, file_label, true, self.act(cx, move |v, w, cx| v.select(file.clone(), w, cx)))
             .focusable()
             .tab_stop(true)
-            .focus(|style| style.bg(p.raise))
             .tip(self.tips, p, vec![format!("Edit {name} · {roles}").into()]);
         let mut line = div()
             .flex()
             .items_center()
             .gap(u(5.))
-            .child(
-                ui::check(&format!("lib-place-{key}"), p, "", on, enabled, toggle)
-                    .when(enabled, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
-            )
+            .child(ui::check(&format!("lib-place-{key}"), p, "", on, enabled, toggle).when(enabled, |d| d.focusable().tab_stop(true)))
             .child(
                 self.short_text(format!("lib-name-{key}"), name.to_owned(), None, p)
                     .flex_none()
@@ -795,22 +787,13 @@ impl LibraryPanel {
                     .font_weight(FontWeight::BOLD),
             )
             .when(!page.place.guest(), |d| d.child(link))
-            .when(page.place.guest() && !placed.audience.every(), |d| d.child(ui::badge(p, Some(p.info), roles)));
+            .when(page.place.guest() && !placed.audience.every(), |d| d.child(ui::tag(p, roles)));
         if path.is_none() {
             line = line.child(self.short_text(format!("lib-reach-summary-{key}"), summary.clone(), Some(p.text_dim), p));
         }
         if path.is_none() && own.is_some() && enabled && (self.scope != Scope::All || !on) {
             let action = self.reach_action(&entry, path.clone(), Some(change_reach(reach, &scope, None)), page);
-            line = line.child(
-                ui::Button::new(format!("lib-inherit-{key}"), "Use inherited")
-                    .small()
-                    .flat()
-                    .on_click_rc(action)
-                    .render(p)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus(|style| style.bg(p.raise)),
-            );
+            line = line.child(ui::link(format!("lib-inherit-{key}"), p, "Use inherited", true, action).focusable().tab_stop(true));
         }
         let mut descendants = Scope::all(o).into_iter().filter(|s| *s != scope && s.ancestors().any(|parent| parent == scope)).peekable();
         if path.is_none() && enabled && own == Some(true) && descendants.peek().is_some() {
@@ -838,19 +821,20 @@ impl LibraryPanel {
                 .map(|(scope, _)| {
                     let path = decides.map(|f| f.path.clone());
                     let place = page.place.clone();
-                    ui::Button::new(format!("lib-folder-inherited-{key}"), "Show source")
-                        .small()
-                        .flat()
-                        .on_click_rc(self.act(cx, move |v, _, cx| {
+                    ui::link(
+                        format!("lib-folder-inherited-{key}"),
+                        p,
+                        "Show source",
+                        true,
+                        self.act(cx, move |v, _, cx| {
                             if v.on_placement(&place) {
                                 v.select_placement(place.clone(), path.clone(), cx);
                                 v.pick_scope(scope.clone(), cx);
                             }
-                        }))
-                        .render(p)
-                        .focusable()
-                        .tab_stop(true)
-                        .focus(|style| style.bg(p.raise))
+                        }),
+                    )
+                    .focusable()
+                    .tab_stop(true)
                 });
             row = row.child(
                 div()
@@ -874,12 +858,14 @@ impl LibraryPanel {
                                 self.reach_action(&entry, Some(folder.path.clone()), (!setting).then(|| positive_accounts(reach, o)), page)
                             },
                         )
-                        .when(editable, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))),
+                        .when(editable, |d| d.focusable().tab_stop(true)),
                     ),
             );
         }
         row.when_some(placed.problem, |d, issue| {
-            d.child(self.short_text(format!("lib-entry-problem-{key}"), issue.to_owned(), Some(p.attention), p).flex_none())
+            d.child(
+                ui::marked(p, Tone::Attention, self.short_text(format!("lib-entry-problem-{key}"), issue.to_owned(), None, p)).flex_none(),
+            )
         })
     }
 
@@ -1063,7 +1049,6 @@ impl LibraryPanel {
                 .render(p)
                 .focusable()
                 .tab_stop(true)
-                .focus(|style| style.bg(p.raise))
         });
         if page.compact && !self.preview_open {
             return ui::card(p)
@@ -1131,7 +1116,7 @@ impl LibraryPanel {
             .child(if fixed {
                 let name = page.place.guest().then(|| crate::target_name(page.place.scope.target(), cx)).flatten();
                 let name = name.unwrap_or(RunPlace::ThisPc.label()).to_owned();
-                ui::badge(p, None, name).debug_selector(|| "lib-preview-place-fixed".into()).into_any_element()
+                ui::tag(p, name).debug_selector(|| "lib-preview-place-fixed".into()).into_any_element()
             } else {
                 self.preview_place_picker(everywhere).into_any_element()
             })
@@ -1270,14 +1255,15 @@ impl LibraryPanel {
     }
 
     fn file_link(&self, id: &str, sel: Sel, label: &'static str, page: &Placement<'_>) -> Stateful<Div> {
-        ui::Button::new(format!("lib-preview-source-{id}"), label)
-            .small()
-            .flat()
-            .on_click_rc(self.act(page.cx, move |v, w, cx| v.select(sel.clone(), w, cx)))
-            .render(page.palette)
-            .focusable()
-            .tab_stop(true)
-            .focus(|style| style.bg(page.palette.raise))
+        ui::link(
+            format!("lib-preview-source-{id}"),
+            page.palette,
+            label,
+            true,
+            self.act(page.cx, move |v, w, cx| v.select(sel.clone(), w, cx)),
+        )
+        .focusable()
+        .tab_stop(true)
     }
 
     /// A row of what does not run where the preview looks, whatever its
@@ -1364,19 +1350,20 @@ impl LibraryPanel {
             .child(self.short_text(format!("lib-preview-name-{id}"), name, None, p).flex_none().w(relative(0.27)))
             .child(self.short_text(format!("lib-preview-result-{id}"), message, Some(p.text_dim), p))
             .children(target.filter(|(_, folder)| !page.place.guest() || folder.is_some()).map(|(scope, folder)| {
-                ui::Button::new(format!("lib-preview-source-{id}"), "Show scope")
-                    .small()
-                    .flat()
-                    .on_click_rc(self.act(page.cx, move |v, _, cx| {
+                ui::link(
+                    format!("lib-preview-source-{id}"),
+                    p,
+                    "Show scope",
+                    true,
+                    self.act(page.cx, move |v, _, cx| {
                         if v.on_placement(&place) {
                             v.select_placement(place.clone(), folder.clone(), cx);
                             v.pick_scope(scope.clone(), cx);
                         }
-                    }))
-                    .render(p)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus(|style| style.bg(p.raise))
+                    }),
+                )
+                .focusable()
+                .tab_stop(true)
             }))
     }
 

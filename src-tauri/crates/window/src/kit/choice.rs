@@ -3,7 +3,7 @@
 //! springs in when on, the label beside.
 
 use super::button::{OnClick, id_of};
-use super::paint::{Gel, H, disabled_text, hover_glow, r, sunk};
+use super::paint::{Gel, H, R, Ringed, disabled_text, hover_glow, r, sunk};
 use crate::glow::{Look, drawn, gel};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -27,7 +27,7 @@ fn mark(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, rou
     let side = u(14.);
     let radius = if round { side / 2. } else { u(4.) };
     let fg = if enabled { p.text } else { disabled_text(p) };
-    let look = Look::Mark { round, on, gel: Gel::primary(p), well: p.well, sunk: sunk(p), ring: hover_glow(p), mark: Gel::primary(p).text };
+    let look = Look::Mark { round, on, gel: Gel::mark(p), well: p.well, sunk: sunk(p), ring: hover_glow(p), mark: p.sel_fg };
     let square = div().relative().flex_none().size(side).rounded(radius).child(drawn(look, radius).enabled(enabled).hover());
     let selector = id.to_owned();
     div()
@@ -37,7 +37,14 @@ fn mark(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, rou
         .flex_none()
         .items_center()
         .gap(u(6.))
-        .min_h(u(18.))
+        .map(|d| {
+            if label.is_empty() {
+                d.ring_round(p, if round { 7. } else { 4. })
+            } else {
+                // Room for the ring round both, which takes none of the row's.
+                d.min_h(u(18.)).px(u(4.)).mx(u(-4.)).ring_inside(p, R)
+            }
+        })
         .text_color(fg)
         .child(square)
         .when(!label.is_empty(), |d| d.child(div().min_w_0().child(label)))
@@ -53,7 +60,7 @@ fn mark(id: &str, p: &Palette, label: SharedString, on: bool, enabled: bool, rou
 /// behind it when on.
 #[cfg_attr(not(feature = "shots"), allow(dead_code))]
 pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
-    let look = Look::Switch { on, gel: Gel::primary(p), well: p.well, sunk: sunk(p), ring: hover_glow(p) };
+    let look = Look::Switch { on, gel: Gel::mark(p), well: p.well, sunk: sunk(p), ring: hover_glow(p) };
     let selector = id.to_owned();
     div()
         .id(id_of(id))
@@ -62,6 +69,7 @@ pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick)
         .flex_none()
         .w(u(32.))
         .h(u(16.))
+        .ring_round(p, 8.)
         .child(drawn(look, u(8.)).enabled(enabled).hover())
         .when(enabled, |d| {
             d.on_click(move |_: &ClickEvent, window, cx| {
@@ -90,7 +98,7 @@ pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, dec: Optio
             .font_weight(FontWeight::BOLD)
             .child(gel(g, r()).enabled(enabled).hover())
             .child(div().relative().child(label));
-        div().id(id_of(&sel)).selector(move || sel.clone()).child(face).when_some(on_click, |d, on_click| {
+        div().id(id_of(&sel)).selector(move || sel.clone()).ring_round(p, R).child(face).when_some(on_click, |d, on_click| {
             d.on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx)

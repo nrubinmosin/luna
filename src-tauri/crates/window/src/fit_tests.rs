@@ -742,6 +742,27 @@ fn an_unfinished_write_is_read_without_a_tip_and_tried_again_at_every_size(cx: &
     }
 }
 
+/// An account's name is as long as 64 letters: its pill stays one line high
+/// and inside its row, with the copy button beside it.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_long_account_name_stays_in_its_pill_at_every_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "properties-reroute" && scene.theme == ThemePref::Light)
+        .expect("a session with a long account name");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let [panel, pill, copy] = ["session-properties", "props-pill-account", "props-copy-account"]
+            .map(|id| vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}")));
+        assert!(pill.size.height <= px(20.), "{pill:?} at {at:?}");
+        assert!(pill.size.width > px(100.) && pill.right() <= copy.left() && copy.right() <= panel.right(), "{pill:?} {copy:?} at {at:?}");
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn pane_menus_show_every_row_at_the_default_window_size(cx: &mut TestAppContext) {
@@ -866,7 +887,7 @@ fn every_control_of_every_scene_is_in_reach_on_small_screens(cx: &mut TestAppCon
     let mut problems = Vec::new();
     let mut known_seen = BTreeSet::new();
     let mut scrolled_away = BTreeSet::new();
-    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && s.name != "kit").collect();
+    let scenes: Vec<_> = demo::scenes().into_iter().filter(|s| s.theme == ThemePref::Light && !s.name.starts_with("kit")).collect();
     assert!(scenes.len() > 40, "the scenes are all there");
     for scene in &scenes {
         let acts =

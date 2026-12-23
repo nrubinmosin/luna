@@ -21,7 +21,7 @@ use gpui::{
     App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, point, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -47,6 +47,8 @@ pub struct SettingsPanel {
     models: Models,
     layer: WeakEntity<PanelLayer>,
     pub(crate) focus: FocusHandle,
+    /// The page list's rows, in `Page::ALL`'s order.
+    nav_focus: [FocusHandle; Page::ALL.len()],
     scroll: ScrollHandle,
     jump: Option<Jump>,
     editor: Entity<InputState>,
@@ -94,7 +96,7 @@ const COMPACT_BELOW: f32 = 900.;
 const HOST_READ_DESCRIPTION: &str = "Containers started from this environment can mount these folders read-only without asking. Writes need approval each time. Your profile, drive roots, Luna data, and account folders are always refused.";
 
 fn group(p: &Palette, title: &'static str) -> Div {
-    div().flex().items_center().gap(u(8.)).px(u(10.)).pt(u(8.)).text_color(p.settings_text()).font_weight(FontWeight::BOLD).child(title)
+    div().flex().items_center().gap(u(8.)).px(u(10.)).pt(u(8.)).text_color(p.muted()).font_weight(FontWeight::BOLD).child(title)
 }
 
 fn note(p: &Palette, text: &'static str) -> Div {
@@ -259,6 +261,7 @@ impl SettingsPanel {
             models,
             layer,
             focus: cx.focus_handle(),
+            nav_focus: Page::ALL.map(|page| cx.focus_handle().tab_index(page as isize).tab_stop(true)),
             scroll: ScrollHandle::new(),
             jump: None,
             editor,
@@ -727,7 +730,7 @@ impl SettingsPanel {
     ) -> Option<Div> {
         let folders = row.host_read.as_ref()?;
         let add_id = row.id.clone();
-        let mut rows = div().flex().flex_col().child(ui::setting_row(
+        let mut rows = div().flex().flex_col().child(ui::next_setting_row(
             &format!("environment-host-read-{index}"),
             p,
             false,
@@ -760,7 +763,7 @@ impl SettingsPanel {
                             .min_w_0()
                             .flex_1()
                             .truncate()
-                            .text_color(p.settings_text())
+                            .text_color(p.muted())
                             .child(folder.clone())
                             .tip(tips, p, vec![folder.clone().into()]),
                     )
@@ -788,7 +791,7 @@ impl SettingsPanel {
         cx: &Context<Self>,
     ) -> Option<Div> {
         let networks = row.network_joins.as_ref()?;
-        let group = ui::setting_row(
+        let group = ui::next_setting_row(
             &format!("environment-networks-{index}"),
             p,
             tips,
@@ -800,7 +803,7 @@ impl SettingsPanel {
             let id = row.id.clone();
             let network_id = network.id.clone();
             let short_id = network_id.chars().take(12).collect::<String>();
-            ui::setting_row(
+            ui::next_setting_row(
                 &format!("environment-network-{index}-{i}"),
                 p,
                 tips,
@@ -1532,18 +1535,15 @@ impl Render for SettingsPanel {
             .rounded(u(ui::R_CARD))
             .shadow(ui::sunk_deep(&p))
             .tab_group()
-            .child(div().px(u(12.)).py(u(4.)).text_color(p.settings_text()).font_weight(FontWeight::BOLD).child("Jump to"))
-            .children(Page::ALL.map(|page| {
+            .child(div().px(u(12.)).py(u(4.)).text_color(p.muted()).font_weight(FontWeight::BOLD).child("Jump to"))
+            .children(Page::ALL.into_iter().zip(&self.nav_focus).map(|(page, focus)| {
                 let chosen = page == selected;
                 let id = format!("settings-page-{}", page.key());
                 let selector = id.clone();
-                ui::list::label_row(&p, chosen, page.title())
+                ui::list::label_row_for(&p, chosen, focus, page.title())
                     .id(SharedString::from(id))
                     .selector(move || selector.clone())
-                    .tab_index(page as isize)
-                    .border_1()
-                    .border_color(gpui::transparent_black())
-                    .focus_visible(move |s| s.border_color(p.info))
+                    .track_focus(focus)
                     .on_click(cx.listener(move |v, _, _, cx| v.jump_to(page, true, cx)))
             }));
         let cards = Page::ALL.map(|page| {
@@ -1672,11 +1672,11 @@ impl SettingsPanel {
             div()
                 .flex()
                 .flex_col()
-                .child(ui::setting_row("settings-scale-row", p, tips, "Window scale", about, div()))
+                .child(ui::next_setting_row("settings-scale-row", p, tips, "Window scale", about, div()))
                 .child(div().px(u(10.)).child(steps.when(width < 720., |d| d.max_w(u(370.)))))
                 .into_any_element()
         } else {
-            ui::setting_row("settings-scale-row", p, tips, "Window scale", about, steps).into_any_element()
+            ui::next_setting_row("settings-scale-row", p, tips, "Window scale", about, steps).into_any_element()
         };
         div()
             .flex()
@@ -1703,7 +1703,7 @@ impl SettingsPanel {
                     .items_center()
                     .gap(u(6.))
                     .child(
-                        ui::field(p, Input::new(&self.editor).appearance(false).disabled(!self.editor_loaded))
+                        ui::field(p, &self.editor, self.editor_loaded)
                             .w(u(if width < 720. { 190. } else { 244. }))
                             .relative()
                             .selector(|| "settings-editor-input".into()),
@@ -1791,7 +1791,7 @@ impl SettingsPanel {
                 );
             }
             if rows.update_busy {
-                group_rows = group_rows.child(ui::setting_row(
+                group_rows = group_rows.child(ui::next_setting_row(
                     "environment-update-busy",
                     p,
                     tips,
@@ -1809,7 +1809,7 @@ impl SettingsPanel {
                 ));
             }
             if let Some(error) = &rows.status_error {
-                group_rows = group_rows.child(ui::setting_row(
+                group_rows = group_rows.child(ui::next_setting_row(
                     "environment-status-retry-row",
                     p,
                     tips,
@@ -2009,7 +2009,7 @@ impl SettingsPanel {
                         )
                     });
                 group_rows =
-                    group_rows.child(ui::setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
+                    group_rows.child(ui::next_setting_row(&format!("environment-row-{i}"), p, tips, row.name.clone(), detail, controls));
                 group_rows = group_rows.children(self.host_read_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 group_rows = group_rows.children(self.network_join_rows(p, tips, row, i, disabled.is_none() && !row.removing, cx));
                 if pending.is_none()
@@ -2082,7 +2082,7 @@ impl SettingsPanel {
         } else if pending.is_none() {
             controls = controls
                 .child(
-                    ui::field(p, Input::new(&self.environment_name).appearance(false))
+                    ui::field(p, &self.environment_name, true)
                         .w(u(if width < 720. { 124. } else { 190. }))
                         .relative()
                         .selector(|| "environment-name".into()),
@@ -2103,7 +2103,7 @@ impl SettingsPanel {
                 );
         }
         let title = create.filter(|entry| entry.result.is_none()).map_or_else(|| "New environment".into(), |entry| entry.name.clone());
-        group_rows = group_rows.child(ui::setting_row(
+        group_rows = group_rows.child(ui::next_setting_row(
             "environment-create-row",
             p,
             tips,
@@ -2171,7 +2171,7 @@ impl SettingsPanel {
                     self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.worktree = !x.new_chat.worktree, cx)),
                 ),
             ))
-            .child(ui::setting_row(
+            .child(ui::next_setting_row(
                 "settings-new-tools-row",
                 p,
                 tips,
@@ -2250,7 +2250,7 @@ impl SettingsPanel {
                 "The most helpers at work under one chat, including their helpers. A turn running or waiting on a question takes a place.",
                 stepper,
             ))
-            .child(ui::setting_row(
+            .child(ui::next_setting_row(
                 "settings-delegate-compact-row",
                 p,
                 tips,
@@ -2262,7 +2262,7 @@ impl SettingsPanel {
             .child(self.trusted_group("This PC", Target::ThisPc, None, p, tips, cx))
             .children(self.environments.iter().flat_map(|rows| &rows.environments).filter_map(|row| {
                 let target = Target::Docker(EnvironmentId::try_from(row.id.clone()).ok()?);
-                Some(self.trusted_group(&row.name, target, Some(row), p, tips, cx))
+                Some(div().child(ui::fade(p)).child(self.trusted_group(&row.name, target, Some(row), p, tips, cx)))
             }))
     }
 
@@ -2318,7 +2318,7 @@ impl SettingsPanel {
         };
         let switch_scope = scope.clone();
         let switch_target = target.clone();
-        list = list.child(ui::setting_row(
+        list = list.child(ui::next_setting_row(
             &format!("settings-trust-codex-hooks-row{key}"),
             p,
             tips,
@@ -2415,7 +2415,7 @@ impl SettingsPanel {
             .flex()
             .flex_col()
             .gap(u(3.))
-            .child(group(p, provider.label()).child(ui::capsule_gel(p, gel, gel.text, false, false, provider.label())))
+            .child(group(p, provider.label()).child(ui::capsule_gel(gel, false, provider.label())))
             .child(ui::setting_row(
                 &format!("settings-cli-version-{key}"),
                 p,
@@ -2450,7 +2450,7 @@ impl SettingsPanel {
             ));
         }
         for row in versions.versions.iter().filter(|r| r.bad.as_deref().is_some_and(|b| b.starts_with("rolled back"))) {
-            group = group.child(ui::setting_row(
+            group = group.child(ui::next_setting_row(
                 &format!("settings-{key}-rolled-back-{}", row.dir),
                 p,
                 tips,
@@ -2545,7 +2545,7 @@ impl SettingsPanel {
                 status,
                 buttons,
             ))
-            .child(ui::setting_row(
+            .child(ui::next_setting_row(
                 "settings-core-update",
                 p,
                 tips,
