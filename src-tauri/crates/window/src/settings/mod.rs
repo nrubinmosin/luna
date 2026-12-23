@@ -21,6 +21,7 @@ pub(crate) use view::{cli_line, roll_back_asked};
 use crate::panels::Provider;
 use serde::Deserialize;
 
+#[derive(Debug)]
 pub(crate) enum EnvironmentWork {
     Pending(&'static str),
     Creating(String),

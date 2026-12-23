@@ -130,6 +130,8 @@ fn finish_environment(
         && !recorded.canceled_download
         && let Some(Err(why)) = &recorded.result
     {
+        // The command itself was answered, so `ask` logged no failure.
+        log::warn!("{command}: {why}");
         reply = Err(why.clone());
     }
     let (outcome, rows) = match reply {
@@ -1086,7 +1088,9 @@ impl SettingsPanel {
                 }
             }
             "state" => {
-                log::warn!("drive: environment {:?} {:?} error {:?}", self.environments, self.models.core.read(cx).link().state, self.error)
+                let core = self.models.core.read(cx);
+                let (state, work) = (core.link().state, &core.environment_work);
+                log::warn!("drive: environment {:?} {state:?} error {:?} work {work:?}", self.environments, self.error)
             }
             _ => return false,
         }
