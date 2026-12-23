@@ -33,8 +33,12 @@ the same is meant:
   `--text2` where the mockups use `--dim`; Settings' and Properties' labels keep
   `--dim`, which steps to `--text2` on a lit row. A menu's lit line starts from
   a deeper blue than the selection bar. A tag's ground in the dark theme is 3%
-  cream, not 5%. A resting chat's hollow dot turns cream on the selection bar,
-  whose blue its gray is lost on.
+  cream, not 5%. A name an agent chose, in the dialog
+  that asks for a yes, stands in a box with a line round it (3:1), not in a tag.
+- **Dots** are at 3:1 on every ground: in the light theme a deeper shade of the
+  mockups' bright colors, and on the selection bar in a line of the bar's text,
+  which a resting chat's hollow dot is drawn in. A chat whose core is not up has a
+  smaller hollow dot, not a fainter one.
 - **Links and what went wrong** are told as
   [library-clarity](../library-clarity/README.md#links-and-contrast) settled: a
   link's words are bold and in the text color over a 2 px line in the accent, and

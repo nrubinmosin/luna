@@ -238,7 +238,7 @@ impl PropertiesPanel {
             None => ui::Gel::neutral(p),
         };
         let provider_color = provider.map(|_| provider_gel.c2);
-        let provider_dot = provider_color.map(|color| ui::dot(color, 8.).into_any_element());
+        let provider_dot = provider_color.map(|color| ui::dot(p, color, 8.).into_any_element());
         card(p, "Identity")
             .child(view.row("title", "Title", self.title(), None))
             .child(view.row("luna-id", "Luna ID", id, Some(self.copy_button("luna-id", id, p, cx))))
@@ -510,6 +510,7 @@ impl PropertiesPanel {
         };
         let dot = tools.map(|configured| {
             ui::dot(
+                p,
                 if last.is_some() {
                     p.ok
                 } else if configured {

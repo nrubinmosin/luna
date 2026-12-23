@@ -2484,7 +2484,8 @@ dialog's folders, whose chosen row is Snow Leopard's selection bar (a blue
 gradient, a lighter line along its top, inset 2 px from the list's edges,
 gray while the window is not the active one: `Palette::active`); `field` and
 `well`, sunken; `capsule`, `badge` and `dot`, and `tag`, a flat quiet capsule
-that names a kind where a gel would claim a status; `frame` with its close box and
+that names a kind where a gel would claim a status; `quoted`, a box with a
+line round it for a name an agent chose, which none of Luna's own words has; `frame` with its close box and
 `Confirm`'s sheet; `card`, `alert`, `marked` (a colored dot before words that say
 what is wrong, which red or yellow words could not say at 7:1), `meter`, `section`, `note`, `row`, the
 tooltips (`tip`) and the window's controls (`window_controls`:

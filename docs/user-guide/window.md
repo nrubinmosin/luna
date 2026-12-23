@@ -200,8 +200,9 @@ environment. The pin beside it keeps the list
 open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
 then move away to close it. A steady green dot marks a working chat.
-Yellow means waiting for you, aqua means busy in the background, and a
-hollow ring means resting.
+Yellow (amber in the light theme) means waiting for you, aqua means busy in the background, and a
+hollow ring means resting. A smaller ring means Luna cannot tell, because the
+chat's core is not running.
 
 A chat row shows its account, any draft in its composer, and its pane
 number. With one pane, the number is its place in the focused target's list (what

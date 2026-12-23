@@ -1,10 +1,10 @@
 //! Capsules, badges, tags and dots: a chat's status, a count, a draft, a
 //! pane's number. Aqua lozenges in a status fill with dark text, or the plain
 //! gray one; a capsule is round-ended, a badge a small rounded one, a tag a
-//! flat quiet capsule that only names a kind, a dot a flat bead in a soft
-//! ring of shade, or a hollow one.
+//! flat quiet capsule that only names a kind, a quoted name a box with a
+//! line round it, a dot a flat bead in a soft ring of shade, or a hollow one.
 
-use super::paint::{Gel, H_BADGE, H_PILL, R, selected_text, sunk_tag, tint};
+use super::paint::{Gel, H_BADGE, H_PILL, R, dot_fill, selected_text, sunk_tag, tint};
 use crate::glow::{Look, drawn, gel};
 use crate::scale::u;
 use crate::state::Status;
@@ -109,13 +109,33 @@ pub fn tag(p: &Palette, label: impl IntoElement) -> Div {
         .child(label)
 }
 
+/// A name someone else chose, beside Luna's own words: a box with a line
+/// round it, which nothing Luna says stands in.
+pub fn quoted(p: &Palette, name: impl IntoElement) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .h(u(18.))
+        .px(u(5.))
+        .rounded(u(R))
+        .border(u(1.))
+        .border_color(p.muted())
+        .bg(p.raise)
+        .text_color(p.text)
+        .font_weight(FontWeight::NORMAL)
+        .whitespace_nowrap()
+        .child(name)
+}
+
 fn bead(look: Look, size: f32) -> Div {
     div().relative().flex_none().size(u(size)).child(drawn(look, px(999.)))
 }
 
-/// A round bead in `fill`, `size` across, in a soft ring of shade.
-pub fn dot(fill: Hsla, size: f32) -> Div {
-    bead(Look::Dot { color: fill, edge: None }, size)
+/// A round bead for `fill`, `size` across, in a soft ring of shade, on a
+/// ground of the window's (`dot_fill`).
+pub fn dot(p: &Palette, fill: Hsla, size: f32) -> Div {
+    bead(Look::Dot { color: dot_fill(p, fill), edge: None }, size)
 }
 
 /// A bead on a gel, a thin dark line round it to keep it off the body.
@@ -124,22 +144,28 @@ pub fn dot_on_gel(fill: Hsla, size: f32) -> Div {
 }
 
 /// A chat's status as a dot, where a word does not fit: a hollow ring while
-/// the chat rests, a fainter one while the core is not up to tell.
+/// the chat rests, a smaller one while the core is not up to tell.
 pub fn status_dot(p: &Palette, status: Status) -> Div {
     match status {
-        Status::Resting => hollow_dot(p.muted(), 8.),
-        Status::NoCore => hollow_dot(rgb(if p.dark { gb::DARK3 } else { gb::LIGHT4 }).into(), 8.),
-        _ => dot(status_fill(p, status), 8.),
+        Status::Resting | Status::NoCore => ring_dot(status, p.muted()),
+        _ => dot(p, status_fill(p, status), 8.),
     }
 }
 
-/// The same dot in a list's row: a hollow one on the selection bar is drawn
-/// in the bar's text, since its own gray is lost on the blue.
+/// The same dot in a list's row: on the selection bar, whose blue and gray
+/// its colors are lost on, it is drawn in a line of the bar's text.
 pub fn row_dot(p: &Palette, status: Status, selected: bool) -> Div {
     match status {
-        Status::Resting | Status::NoCore if selected => hollow_dot(selected_text(p), 8.),
-        _ => status_dot(p, status),
+        _ if !selected => status_dot(p, status),
+        Status::Resting | Status::NoCore => ring_dot(status, selected_text(p)),
+        _ => bead(Look::Dot { color: status_fill(p, status), edge: Some(selected_text(p)) }, 8.),
     }
+}
+
+/// The hollow ring of a chat that rests or has no core, in the room of a dot.
+fn ring_dot(status: Status, color: Hsla) -> Div {
+    let size = if status == Status::NoCore { 6. } else { 8. };
+    div().flex_none().flex().items_center().justify_center().size(u(8.)).child(hollow_dot(color, size))
 }
 
 pub fn hollow_dot(color: Hsla, size: f32) -> Div {
@@ -149,6 +175,8 @@ pub fn hollow_dot(color: Hsla, size: f32) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kit::mix;
+    use crate::kit::paint::selection;
     use crate::theme::contrast;
 
     /// What a tag says is read as the body text is, on whatever it is put.
@@ -157,9 +185,53 @@ mod tests {
         for p in [Palette::dark(), Palette::light()] {
             let tint = tint(&p);
             for ground in [p.surface, p.board, p.ground] {
-                let over = crate::kit::mix(ground, tint.opacity(1. / tint.a), tint.a);
+                let over = mix(ground, tint.opacity(1. / tint.a), tint.a);
                 let ratio = contrast(p.text_dim, over);
                 assert!(ratio >= 7., "{ratio:.2}:1, dark={}", p.dark);
+            }
+        }
+    }
+
+    /// A name an agent chose is set apart by the line round it, which is
+    /// seen from the dialog and from the name's own ground alike.
+    #[test]
+    fn a_quoted_name_stands_apart_on_every_ground() {
+        for p in [Palette::dark(), Palette::light()] {
+            assert!(contrast(p.text, p.raise) >= 7., "the name, dark={}", p.dark);
+            for ground in [p.surface, p.board, p.ground, p.raise] {
+                let ratio = contrast(p.muted(), ground);
+                assert!(ratio >= 3., "its line on {ground:?}, dark={}: {ratio:.2}:1", p.dark);
+            }
+        }
+    }
+
+    /// Every color a dot is drawn in, on every ground of the window's.
+    #[test]
+    fn every_dot_is_seen_wherever_it_stands() {
+        for p in [Palette::dark(), Palette::light()] {
+            let dots = [
+                ("working", p.ok),
+                ("waiting", p.attention),
+                ("background", p.info),
+                ("trouble", p.error),
+                ("claude", Gel::claude(&p).c2),
+                ("codex", Gel::codex(&p).c2),
+                ("none", p.text_dim),
+                ("resting", p.muted()),
+            ];
+            for (ground, fill) in [("a card", p.surface), ("a region", p.board), ("the ground", p.ground), ("a lit row", p.raise)] {
+                for (dot, color) in dots {
+                    let ratio = contrast(dot_fill(&p, color), fill);
+                    // Trouble is never told on a lit row.
+                    let never = dot == "trouble" && ground == "a lit row";
+                    assert!(ratio >= 3. || never, "{dot} on {ground}, dark={}: {ratio:.2}:1", p.dark);
+                }
+            }
+            // A chosen row's dot has a line of the bar's text round it.
+            for active in [true, false] {
+                let (top, bottom, text) = selection(&Palette { active, ..p });
+                let ratio = contrast(text, mix(top, bottom, 0.5));
+                assert!(ratio >= 3., "on the bar, active={active}, dark={}: {ratio:.2}:1", p.dark);
             }
         }
     }

@@ -364,11 +364,11 @@ mod tests {
     }
 
     /// A link's words, and those of what went wrong, are body text on every
-    /// ground they are put on, a lit row's too; the line under the one and
-    /// the dot before the other are no text, and need 3:1.
+    /// ground they are put on, a lit row's too; the line under the one is no
+    /// text, and needs 3:1, as the dot before the other does (kit/badge.rs).
     #[test]
     fn links_and_trouble_are_read_wherever_they_stand() {
-        use crate::kit::paint::{link_shade, meter_fill, mix};
+        use crate::kit::paint::{link_shade, mix};
 
         for p in [Palette::dark(), Palette::light()] {
             let shade = link_shade(&p);
@@ -378,11 +378,8 @@ mod tests {
                 for (what, ratio) in [("words", contrast(p.text, fill)), ("a link under the pointer", contrast(p.text, lit))] {
                     assert!(ratio >= 7., "{what} {at}: {ratio:.2}:1");
                 }
-                for (what, color) in [("a link's line", p.accent()), ("trouble's dot", meter_fill(&p, p.error))] {
-                    let ratio = contrast(color, fill);
-                    // Trouble is never told on a lit row.
-                    assert!(ratio >= 3. || (ground == "a lit row" && what == "trouble's dot"), "{what} {at}: {ratio:.2}:1");
-                }
+                let ratio = contrast(p.accent(), fill);
+                assert!(ratio >= 3., "a link's line {at}: {ratio:.2}:1");
                 assert!(contrast(fill, lit) >= 1.13, "the pointer's step {at}: {:.2}:1", contrast(fill, lit));
             }
         }

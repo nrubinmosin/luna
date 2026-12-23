@@ -24,8 +24,8 @@ mod window_controls;
 
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use badge::{
-    badge, capsule, capsule_gel, capsule_raised, capsule_soft, dot, dot_on_gel, helper_pills, hollow_dot, row_dot, status_chip, status_dot,
-    status_fill, tag,
+    badge, capsule, capsule_gel, capsule_raised, capsule_soft, dot, dot_on_gel, helper_pills, hollow_dot, quoted, row_dot, status_chip,
+    status_dot, status_fill, tag,
 };
 pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, link, primary, segmented, segmented_tipped, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]

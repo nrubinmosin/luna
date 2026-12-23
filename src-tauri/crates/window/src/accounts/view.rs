@@ -1039,7 +1039,7 @@ impl AccountsPanel {
         let refreshing = self.refreshing.contains_key(&a.path);
         let (dot, state) = match limits {
             _ if a.blocked.is_some() => (p.error, "Blocked".to_owned()),
-            None | Some(LimitsState::Loading) => (p.surface, "Loading...".to_owned()),
+            None | Some(LimitsState::Loading) => (p.muted(), "Loading...".to_owned()),
             Some(LimitsState::Failed(_)) => (p.error, "Limits unavailable".to_owned()),
             Some(LimitsState::Got(l)) if !l.signed_in => (p.error, "Not signed in".to_owned()),
             Some(LimitsState::Got(l)) => {
@@ -1082,7 +1082,7 @@ impl AccountsPanel {
             .flex_1()
             .min_w(u(225.))
             .max_w_full()
-            .child(ui::dot(dot, 10.))
+            .child(ui::dot(p, dot, 10.))
             .child(badge(p, a.provider))
             .child(label(format!("account-name-{i}"), p, a.name.clone(), false, tips).font_weight(FontWeight::BOLD).max_w(u(150.)))
             .child(label(format!("account-state-{i}"), p, state, false, tips).text_color(p.text_dim).flex_1())

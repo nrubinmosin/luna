@@ -199,7 +199,7 @@ pub fn answer_all(host: &FakeHost) {
             }
         }),
         Some("props-helper") => json!({
-            "title": "Fix tray overlay", "provider": "codex", "account": "team-codex-shared-by-everyone-who-reviews-the-parser-and-docs",
+            "title": "Fix tray overlay", "provider": "codex", "account": "example-account-whose-name-is-far-too-long-for-a-single-line",
             "conversation": "019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35", "role": "helper",
             "parent": { "id": "c-parser", "title": "Mockups for UI polish" }, "children": [],
             "constraints": ["c-parser · Keep the tray in working order when the board is hidden."],

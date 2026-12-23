@@ -177,7 +177,7 @@ impl Render for StatusBar {
                 .flex_none()
                 .items_center()
                 .gap(u(COUNT_GAP))
-                .child(kit::dot(if n > 0 { fill } else { p.text_dim }, COUNT_DOT))
+                .child(kit::dot(&p, if n > 0 { fill } else { p.text_dim }, COUNT_DOT))
                 .child(label)
         };
         let work_label = format!("{} {work}", counts.working);

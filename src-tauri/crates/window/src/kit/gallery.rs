@@ -117,8 +117,8 @@ fn controls(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
         .children(
             [Status::Working, Status::Waiting, Status::Background, Status::Resting, Status::NoCore].map(|status| status_dot(p, status)),
         )
-        .child(dot(p.error, 8.))
-        .child(dot(p.text_dim, 7.));
+        .child(dot(p, p.error, 8.))
+        .child(dot(p, p.text_dim, 7.));
     let account = |gel: Gel, mark: Div, name: &'static str, used: f32, fill| {
         capsule_gel(gel, true, mark)
             .child(div().relative().ml(u(5.)).child(name))

@@ -471,7 +471,7 @@ impl Render for Viewer {
                     .px(u(12.))
                     .py(u(5.))
                     .text_color(p.text_dim)
-                    .child(kit::dot(color, 6.).flex_none())
+                    .child(kit::dot(&p, color, 6.).flex_none())
                     .child(label("viewer-status", footer, tips, &p).flex_1())
                     .child(label("viewer-shortcuts", shortcuts.into(), tips, &p).max_w(gpui::relative(0.56))),
             );

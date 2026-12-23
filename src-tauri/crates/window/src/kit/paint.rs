@@ -282,6 +282,24 @@ pub fn meter_fill(p: &Palette, fill: Hsla) -> Hsla {
     }
 }
 
+/// A dot's color for `fill`, a status's or a provider's: the color itself in
+/// the dark theme, a deeper shade of it in the light one, where the bright
+/// hues are lost on the cream. 3:1 on every ground, a lit row's too.
+pub fn dot_fill(p: &Palette, fill: Hsla) -> Hsla {
+    let same = |a: Hsla| a.to_rgb() == fill.to_rgb();
+    match () {
+        () if p.dark => fill,
+        () if same(p.ok) => mix(c(gb::FADED_GREEN), c(gb::DARK1), 0.12),
+        // Toward orange as it deepens, or it would be taken for the green.
+        () if same(p.attention) => mix(mix(c(gb::FADED_YELLOW), c(gb::FADED_ORANGE), 0.3), black(), 0.12),
+        () if same(p.info) => mix(c(gb::FADED_AQUA), c(gb::DARK1), 0.12),
+        () if same(p.error) => c(gb::NEUTRAL_RED),
+        () if same(Gel::claude(p).c2) => c(gb::FADED_ORANGE),
+        () if same(Gel::codex(p).c2) => c(gb::DARK3),
+        () => fill,
+    }
+}
+
 /// The shade and light the mockups' surfaces cast, by theme.
 struct Light {
     /// Highlight along a card's top edge.

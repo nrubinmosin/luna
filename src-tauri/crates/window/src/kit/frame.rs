@@ -272,7 +272,7 @@ pub fn note(p: &Palette, text: impl Into<SharedString>) -> Div {
 /// before them and the words in the text's, since neither red nor yellow
 /// words can be read at 7:1.
 pub fn marked(p: &Palette, tone: Tone, words: impl IntoElement) -> Div {
-    let dot = dot(meter_fill(p, tone_fill(p, tone)), 8.);
+    let dot = dot(p, tone_fill(p, tone), 8.);
     // Level with the first line, where the words wrap.
     div().flex().items_start().min_w_0().gap(u(6.)).text_color(p.text).child(dot.mt(u(5.5))).child(words)
 }

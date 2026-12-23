@@ -806,6 +806,7 @@ impl Render for ConfigEditor {
                     .items_center()
                     .gap(u(8.))
                     .child(ui::dot(
+                        p,
                         if self.problem.is_some() {
                             p.error
                         } else if self.valid {
