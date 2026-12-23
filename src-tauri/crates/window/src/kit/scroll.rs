@@ -5,14 +5,14 @@
 //! scrollbar"). The area scrolls as gpui's own does, by the wheel and by a
 //! handle. The bar takes the pointer in a gutter to the right of the content.
 
-use super::paint::mix;
+use super::paint::{mix, shadow};
 use crate::scale::u;
 use crate::theme::{Palette, gb};
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, ContentMask, Corners, DefiniteLength, DispatchPhase, Div, Element, ElementId, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, fill, hsla,
-    linear_color_stop, linear_gradient, point, px, quad, rgb, size,
+    AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DispatchPhase, Div, Element, ElementId, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement, Styled, Window, fill, hsla, linear_color_stop,
+    linear_gradient, point, px, quad, rgb, size,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -28,7 +28,15 @@ const THUMB_MIN: f32 = 30.;
 /// scrolls vertically under the id `id`. Its right padding, in pixels or
 /// rems, is measured from the scrollbar gutter.
 pub fn scroll(id: impl Into<ElementId>, p: &Palette, area: Div) -> Scroll {
-    Scroll { id: id.into(), p: *p, area, handle: None, gutter_on_overflow: false }
+    Scroll {
+        id: id.into(),
+        p: *p,
+        area,
+        handle: None,
+        gutter_on_overflow: false,
+        #[cfg(feature = "shots")]
+        pose: crate::glow::pose(),
+    }
 }
 
 #[derive(IntoElement)]
@@ -38,6 +46,8 @@ pub struct Scroll {
     area: Div,
     handle: Option<ScrollHandle>,
     gutter_on_overflow: bool,
+    #[cfg(feature = "shots")]
+    pose: Option<crate::glow::Pose>,
 }
 
 impl Scroll {
@@ -56,7 +66,9 @@ impl Scroll {
 
 impl RenderOnce for Scroll {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Scroll { id, p, mut area, handle, gutter_on_overflow } = self;
+        #[cfg(feature = "shots")]
+        let pose = self.pose;
+        let Scroll { id, p, mut area, handle, gutter_on_overflow, .. } = self;
         let handle =
             handle.unwrap_or_else(|| window.use_keyed_state((id.clone(), "scroll"), cx, |_, _| ScrollHandle::new()).read(cx).clone());
         let gutter = !gutter_on_overflow || shows_lane(handle.bounds(), &handle);
@@ -68,7 +80,16 @@ impl RenderOnce for Scroll {
             area = area.pr(right + u(LANE));
         }
         let inner = area.id(id.clone()).overflow_y_scroll().track_scroll(&handle);
-        Lane { id, p, handle, child: inner.into_any_element(), gutter, gutter_on_overflow }
+        Lane {
+            id,
+            p,
+            handle,
+            child: inner.into_any_element(),
+            gutter,
+            gutter_on_overflow,
+            #[cfg(feature = "shots")]
+            pose,
+        }
     }
 }
 
@@ -80,6 +101,8 @@ struct Lane {
     child: AnyElement,
     gutter: bool,
     gutter_on_overflow: bool,
+    #[cfg(feature = "shots")]
+    pose: Option<crate::glow::Pose>,
 }
 
 impl IntoElement for Lane {
@@ -151,7 +174,11 @@ impl Element for Lane {
             (d.0.clone(), d)
         });
         let dragging = drag.get().is_some();
+        #[cfg(feature = "shots")]
+        let dragging = dragging || self.pose == Some(crate::glow::Pose::Press);
         let hovered = hitbox.is_hovered(window) || dragging;
+        #[cfg(feature = "shots")]
+        let hovered = hovered || self.pose == Some(crate::glow::Pose::Hover);
         let geo = Geometry::of(bounds, &self.handle, if hovered { WIDE } else { IDLE });
         paint_bar(window, &self.p, &geo, dragging);
 
@@ -248,24 +275,25 @@ fn paint_bar(window: &mut Window, p: &Palette, g: &Geometry, dragging: bool) {
         let d = |hex: u32, a: f32| -> Hsla { Hsla::from(rgb(hex)).opacity(a) };
         (d(gb::DARK1, 0.12), d(gb::DARK1, 0.45), d(gb::DARK4, 0.45))
     };
-    let shadow = |x: f32, y: f32, blur: f32, spread: f32, color: Hsla| BoxShadow {
-        color,
-        offset: point(px(x), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: true,
-    };
     let radii = |b: Bounds<Pixels>| Corners::all(b.size.width / 2.);
     // The track: a rounded inset well.
     window.paint_quad(fill(g.track, trk).corner_radii(radii(g.track)));
-    window.paint_inset_shadows(g.track, radii(g.track), &[shadow(0., 1., 3., 0., tsh), shadow(0., 0., 0., 1., wr)]);
+    window.paint_inset_shadows(g.track, radii(g.track), &[shadow(0., 0., 0., 1., wr, true), shadow(0., 1., 3., 0., tsh, true)]);
 
     // The thumb: a gel capsule across its width (the gloss on the near half).
     let c = |hex: u32| -> Hsla { rgb(hex).into() };
     let (c1, c2, c3, rim, g1, g2, cl) = if dragging {
-        (c(gb::FADED_BLUE), c(gb::NEUTRAL_BLUE), c(gb::BRIGHT_BLUE), mix(c(gb::FADED_BLUE), hsla(0., 0., 0., 1.), 0.35), 0.55, 0.14, 0.6)
+        (
+            c(gb::FADED_BLUE),
+            c(gb::NEUTRAL_BLUE),
+            c(gb::BRIGHT_BLUE),
+            mix(c(gb::FADED_BLUE), hsla(0., 0., 0., 1.), if p.dark { 0.27 } else { 0. }),
+            0.55,
+            0.14,
+            0.6,
+        )
     } else if p.dark {
-        (c(gb::DARK2), c(gb::DARK3), c(gb::GRAY), c(gb::DARK0_S), 0.48, 0.16, 0.48)
+        (c(gb::DARK2), c(gb::DARK3), c(gb::GRAY), c(gb::DARK0_S), 0.34, 0.10, 0.38)
     } else {
         (c(gb::LIGHT4), c(gb::LIGHT3), c(gb::LIGHT2), c(gb::DARK4), 0.80, 0.28, 0.70)
     };
@@ -282,8 +310,8 @@ fn paint_bar(window: &mut Window, p: &Palette, g: &Geometry, dragging: bool) {
     window.with_content_mask(Some(ContentMask { bounds: far }), |window| {
         window.paint_quad(fill(t, grad(c2s, 0.5, c3, 1.)).corner_radii(r));
     });
-    window.paint_inset_shadows(t, r, &[shadow(-2., 0., 3., -2., hsla(0., 0., 1., cl))]);
-    window.paint_quad(quad(t, r, hsla(0., 0., 0., 0.), gpui::Edges::all(px(1.)), rim.opacity(0.65), gpui::BorderStyle::Solid));
+    window.paint_inset_shadows(t, r, &[shadow(-2., 0., 3., -2., hsla(0., 0., 1., cl), true)]);
+    window.paint_quad(quad(t, r, hsla(0., 0., 0., 0.), gpui::Edges::all(u(1.)), rim, gpui::BorderStyle::Solid));
 }
 
 #[cfg(test)]

@@ -122,7 +122,7 @@ and live checks remain the oracle for those behaviors.
   under the lock against the turn being over.
 - A turn about to start takes the helper's run under the same lock that found
   it free (`claim`), so text arriving before the process is up queues. In that
-  hold it passes its line's places ([agents: places](agents.md#spawning),
+  hold it passes its line's places ([agents: places](agents-and-tools.md#spawning),
   `places.rs`): with none free its text stays queued and it waits, in order,
   for one (`waits_since`, `wake`). A stop
   that finds a turn claimed but with no process yet marks it `stopped`. A turn
@@ -426,7 +426,7 @@ elicitation) are refused at once, as nobody is there to answer them. Luna's
 MCP server is a helper's only with Luna's tools (`tools`), as for Codex: a
 helper without them has no token and no server. Several asks at once queue;
 the oldest is shown.
-Whose `allow` counts is in [Agents](agents.md#authority).
+Whose `allow` counts is in [Agents](agents-and-tools.md#authority).
 Each has an opaque `askId`: one no longer open is refused, one never had
 (`Registry::asked`, which forgets a helper's with its turn's end) is unknown, and without an id an answer goes through only
 with a single ask held. A permission's `detail` is kept whole up to 8 KB and
@@ -434,7 +434,7 @@ marked where cut, and its `source` says whether the helper itself or one of
 its subagents made the call: the call names only its `tool_use_id`, and the
 helper's latest 64 tool calls are kept with who made them, as their stream
 messages say (`Entry::calls`), an ask held before its message comes in being
-named when it does (agents.md, "State and asks").
+named when it does (agents-and-tools.md, "State and asks").
 
 A Codex helper's server asks as JSON-RPC requests of its own (`appserver.rs`
 `server_request`), held the same way: `item/commandExecution/requestApproval`
@@ -526,7 +526,7 @@ parent's kill and delete are refused) and returns the row's data (same id,
 session id to resume, no parent); the window answers `background_promoted`. On
 success `agents::take_over` changes its hands under one registry hold, then
 takes its record with what was queued for it, and tells its parent and every
-other sender once ([agents](agents.md#rights)); on an error it is unmarked and
+other sender once ([agents](agents-and-tools.md#rights)); on an error it is unmarked and
 goes on, unless it is being handed over on an earlier word that the row was made
 (`handing`), which stands: undone then, its next turn would start beside the
 chat. The window seats the row in a pane only once the core has let go, and
@@ -636,7 +636,7 @@ has read the file, so an empty registry never overwrites it.
   text, and a turn with no free place waits); debts on it move past the counted turns
   (`resumed`), and the caller gets one "cut short, resumed" notice
   (`Settled::Resumed`). An unrestricted helper whose parent has not said its
-  mode yet waits for that, 60 s at most ([Authority](agents.md#authority)). It runs only where nothing of the old turn can overlap
+  mode yet waits for that, 60 s at most ([Authority](agents-and-tools.md#authority)). It runs only where nothing of the old turn can overlap
   (`Entry::resumable`: the old core stopped it itself, or its processes were in
   a job tied to the core, `Entry::tied`; off Windows only if `end_last_ties`
   finds nothing left; or the old turn's CLI is gone). Otherwise the helper is

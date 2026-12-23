@@ -6,13 +6,15 @@ use crate::scale::u;
 use crate::selector::Selector;
 use crate::term::paste::Provider;
 use crate::theme::Palette;
-use gpui::{Div, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div};
+use gpui::{Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div};
 
 /// One cell of the window's font at 100%, rounded up for width budgets.
 pub(super) const CELL: f32 = 7.1;
 pub(super) const GAP: f32 = 5.;
 const METER: f32 = 38.;
 const DOT: f32 = 7.;
+/// A capsule's padding on each side.
+const PAD: f32 = 9.;
 const NAME_MAX: f32 = 126.;
 
 fn text_width(text: &str) -> f32 {
@@ -24,7 +26,7 @@ pub(super) fn overflow_label(hidden: usize) -> String {
 }
 
 pub(super) fn overflow_width(hidden: usize) -> f32 {
-    text_width(&overflow_label(hidden)) + 18.
+    text_width(&overflow_label(hidden)) + 2. * PAD
 }
 
 /// Fit an ordered prefix of whole pills, leaving room for a count if there
@@ -65,7 +67,7 @@ impl<'a> Reading<'a> {
     }
 
     pub(super) fn width(&self) -> f32 {
-        let mut width = 16. + DOT + GAP + self.name_width();
+        let mut width = 2. * PAD + DOT + GAP + self.name_width();
         if let Some(percent) = self.percent {
             width += 2. * GAP + METER + text_width(&format!("{percent}%"));
         }
@@ -123,7 +125,7 @@ impl<'a> Reading<'a> {
             } else {
                 p.well
             };
-            kit::dot(p, fill, DOT)
+            kit::dot_on_gel(fill, DOT)
         };
         let row = div()
             .flex()
@@ -138,9 +140,12 @@ impl<'a> Reading<'a> {
                 let label = format!("{percent}%");
                 div().w(u(text_width(&label))).flex_none().child(label)
             }))
-            .children(self.reset.iter().map(|reset| div().w(u(text_width(reset))).flex_none().child(reset.clone())));
-        kit::capsule_gel(p, gel, gel.text, true, true, row)
-            .px(u(8.))
+            .children(
+                self.reset
+                    .iter()
+                    .map(|reset| div().w(u(text_width(reset))).flex_none().font_weight(FontWeight::NORMAL).child(reset.clone())),
+            );
+        kit::capsule_gel(gel, true, row)
             .w(u(self.width()))
             .id(("status-account", index))
             .selector(move || format!("status-account-{index}"))

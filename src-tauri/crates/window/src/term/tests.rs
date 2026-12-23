@@ -65,7 +65,13 @@ fn open_with(cx: &mut TestAppContext, provider: Provider, first: LinkState, atta
     open_on(cx, FakeHost::new(), provider, first, attached)
 }
 
-fn open_on(cx: &mut TestAppContext, host: Arc<FakeHost>, provider: Provider, first: LinkState, attached: Value) -> Pane<'_> {
+fn models_on(
+    cx: &mut TestAppContext,
+    host: &Arc<FakeHost>,
+    provider: Provider,
+    first: LinkState,
+    attached: Value,
+) -> (Mailbox, crate::Models) {
     cx.executor().allow_parking();
     host.answer(cmd::CORE_STATE, link(first, 1));
     host.answer(spec(provider).start, attached);
@@ -79,7 +85,11 @@ fn open_on(cx: &mut TestAppContext, host: Arc<FakeHost>, provider: Provider, fir
     state.put(0, "s1");
     host.answer(cmd::WINDOW_STATE, demo::kept(&state));
     let (mailbox, inbox) = mailbox();
-    let pane_models = cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx));
+    (mailbox, cx.update(|cx| crate::start(host.clone(), inbox, ThemePref::Light, cx)))
+}
+
+fn open_on(cx: &mut TestAppContext, host: Arc<FakeHost>, provider: Provider, first: LinkState, attached: Value) -> Pane<'_> {
+    let (mailbox, pane_models) = models_on(cx, &host, provider, first, attached);
     let (view, cx) = cx.add_window_view(move |window, cx| {
         let pane = TermPane::new(pane_models, spec(provider), window, cx);
         pane.focus(window, cx);
@@ -747,7 +757,18 @@ impl Pane<'_> {
         })
     }
 
+    /// Attached again, its repaint nudge (`NUDGE`) over too.
     fn reattach(&mut self, attached: Value) {
+        self.attach(attached);
+        self.wait(super::NUDGE);
+    }
+
+    fn wait(&mut self, time: std::time::Duration) {
+        self.cx.executor().advance_clock(time);
+        self.cx.run_until_parked();
+    }
+
+    fn attach(&mut self, attached: Value) {
         self.view.update(self.cx, |pane, cx| {
             self.host.answer(pane.spec.start, attached);
             pane.start(cx);
@@ -1281,11 +1302,12 @@ fn a_reattach_replays_the_backlog_and_drops_what_came_meanwhile(cx: &mut TestApp
         p.mode().contains(TermMode::BRACKETED_PASTE | TermMode::APP_CURSOR),
         "the session's modes are back, not undone by stale output"
     );
+    // The repaint and everything after it is live.
+    p.output(b"\x1b[2J\x1b[HREPAINTED");
+    p.wait(super::NUDGE);
     let rows: Vec<u64> = p.resizes().iter().map(|r| r["rows"].as_u64().unwrap()).collect();
     let n = rows.len();
     assert!(n >= 2 && rows[n - 2] + 1 == rows[n - 1], "a row less, then back: {rows:?}");
-    // The repaint and everything after it is live.
-    p.output(b"REPAINTED");
     assert_eq!(p.screen()[0], "REPAINTED");
     p.clipboard(Clip::Text("hi".into()));
     p.cx.simulate_keystrokes("ctrl-v");
@@ -2311,4 +2333,214 @@ fn an_idle_pane_draws_nothing(cx: &mut TestAppContext) {
     assert_eq!(p.view.read_with(p.cx, |v, _| v.renders), before, "no blink, no timer");
     p.output(b"x");
     assert!(p.view.read_with(p.cx, |v, _| v.renders) > before, "output draws");
+}
+
+/// The repaint nudge: a CLI that sees both of its sizes at once finds its own
+/// unchanged and paints nothing, and the pane, its viewport just cleared,
+/// stays blank.
+mod nudge {
+    use super::super::{NUDGE, REPAINT_WAIT};
+    use super::*;
+    use gpui::AppContext;
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    thread_local! {
+        /// The pane's own warnings, on a test's own thread, where it runs.
+        static WARNED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    struct Warnings;
+
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() == log::Level::Warn
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) && record.module_path() == Some("luna_window::term") {
+                WARNED.with_borrow_mut(|w| w.push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// A pane on a chat in an environment, attached again with `modes`, the
+    /// clock not moved since; its rows and the sizes sent before.
+    fn attached<'a>(cx: &'a mut TestAppContext, modes: &str) -> (Pane<'a>, usize, usize) {
+        let host = guest();
+        let mut p = open_on(cx, host, Provider::Claude, LinkState::Up, demo::attached("", 1));
+        let (full, before) = (p.screen().len(), p.resizes().len());
+        p.attach(demo::attached_at("OLD SCREEN", 7, 100, modes));
+        assert!(p.screen().iter().all(String::is_empty), "blank until the CLI paints");
+        WARNED.take();
+        (p, full, before)
+    }
+
+    /// An environment's host; warnings are kept from here on.
+    fn guest() -> Arc<FakeHost> {
+        static LOGGER: std::sync::Once = std::sync::Once::new();
+        LOGGER.call_once(|| {
+            log::set_logger(&Warnings).expect("no other logger in the tests");
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+        let host = FakeHost::new();
+        host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+        host.reconnect(1);
+        host
+    }
+
+    fn rows(host: &FakeHost, before: usize) -> Vec<usize> {
+        host.sends_of(cmd::RESIZE_SESSION)[before..].iter().map(|r| r["rows"].as_u64().unwrap() as usize).collect()
+    }
+
+    /// With the terminal let go of (bracketed paste off), as for the person's
+    /// editor, a screen left empty is no fault: the row goes back by time.
+    #[gpui::test]
+    fn the_frame_after_a_reattach_does_not_cut_it_short(cx: &mut TestAppContext) {
+        let (mut p, full, before) = attached(cx, "");
+        assert_eq!(rows(&p.host, before), [full, full - 1], "the row went back with the next frame");
+        p.wait(NUDGE);
+        assert_eq!(rows(&p.host, before), [full, full - 1, full]);
+        p.wait(REPAINT_WAIT * 2);
+        assert_eq!(rows(&p.host, before).len(), 3);
+        assert!(WARNED.take().is_empty());
+    }
+
+    #[gpui::test]
+    fn the_row_goes_back_once_the_cli_has_erased_its_screen(cx: &mut TestAppContext) {
+        let (mut p, full, before) = attached(cx, "\x1b[?2004h");
+        p.wait(NUDGE * 4);
+        // A busy chat's small updates over a blank screen are no repaint.
+        p.output(b"\x1b[5;1H\x1b[Kworking");
+        p.wait(Duration::from_secs(1));
+        assert_eq!(rows(&p.host, before), [full, full - 1], "held for a CLI yet to look");
+        p.output(b"\x1b[2J");
+        assert_eq!(rows(&p.host, before), [full, full - 1, full]);
+        p.wait(REPAINT_WAIT * 2);
+        assert_eq!(rows(&p.host, before).len(), 3);
+        assert!(WARNED.take().is_empty());
+
+        // One quick to erase does not cut the least time short.
+        let before = p.resizes().len();
+        p.attach(demo::attached_at("OLD SCREEN", 7, 200, "\x1b[?2004h"));
+        p.output(b"\x1b[2J");
+        assert_eq!(rows(&p.host, before), [full, full - 1]);
+        p.wait(NUDGE);
+        assert_eq!(rows(&p.host, before), [full, full - 1, full]);
+    }
+
+    #[gpui::test]
+    fn a_cli_that_paints_nothing_gets_its_row_back_and_one_line_in_the_log(cx: &mut TestAppContext) {
+        let (mut p, full, before) = attached(cx, "\x1b[?2004h");
+        p.wait(NUDGE);
+        p.wait(REPAINT_WAIT);
+        assert_eq!(rows(&p.host, before), [full, full - 1, full]);
+        p.wait(REPAINT_WAIT * 4);
+        assert_eq!(rows(&p.host, before).len(), 3, "asked once");
+        assert_eq!(WARNED.take(), ["ensure_claude_session s1: reattached, but no full repaint seen within 5s"]);
+    }
+
+    /// A board builds the pane it gives the keyboard before it draws it, so
+    /// the attach may be through before the pane has a size to take a row of.
+    #[gpui::test]
+    fn a_pane_attached_before_it_was_ever_drawn_is_nudged_as_it_is(cx: &mut TestAppContext) {
+        let host = guest();
+        let answer = demo::attached_at("OLD SCREEN", 7, 100, "\x1b[?2004h");
+        let (mailbox, models) = models_on(cx, &host, Provider::Claude, LinkState::Up, answer);
+        let (_, cx) = cx.add_window_view(|_, _| gpui::Empty);
+        let view = cx.update(|window, cx| cx.new(|cx| TermPane::new(models, spec(Provider::Claude), window, cx)));
+        cx.run_until_parked();
+        let mut p = Pane { host, mailbox, view, cx, seen: 0, revision: 1 };
+        p.settle();
+        assert_eq!(p.phase(), Phase::Live(7));
+        p.wait(REPAINT_WAIT * 2);
+        assert!(rows(&p.host, 0).is_empty(), "no size to send yet");
+        assert!(WARNED.take().is_empty());
+
+        let view = p.view.clone();
+        p.cx.update(|window, cx| window.replace_root(cx, |_, _| Holder(view)));
+        p.cx.run_until_parked();
+        let full = p.screen().len();
+        assert_eq!(rows(&p.host, 0), [full - 1], "the first size is a row less");
+        assert_eq!(p.host.sends_of(cmd::RESIZE_SESSION)[0]["reattach"], json!([7, 100]));
+        p.wait(NUDGE);
+        assert_eq!(rows(&p.host, 0), [full - 1], "held for a CLI yet to look");
+        p.output(b"\x1b[2J");
+        assert_eq!(rows(&p.host, 0), [full - 1, full]);
+    }
+
+    struct Holder(Entity<TermPane>);
+
+    impl gpui::Render for Holder {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            use gpui::{ParentElement, Styled};
+            gpui::div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// The window before may have gone with its row less still there.
+    #[gpui::test]
+    fn a_session_found_a_row_short_is_made_shorter_still(cx: &mut TestAppContext) {
+        let (mut p, full, _) = attached(cx, "");
+        p.wait(NUDGE);
+        let before = p.resizes().len();
+        let cols = p.resizes()[0]["cols"].clone();
+        let mut answer = demo::attached_at("OLD SCREEN", 7, 200, "");
+        answer["parts"] = json!([{ "end": 200, "rows": full - 1, "cols": cols }]);
+        p.reattach(answer);
+        assert_eq!(rows(&p.host, before), [full, full - 2, full]);
+    }
+
+    /// Another coordinator speaks for the same session: whether the row less
+    /// got there is not known.
+    #[gpui::test]
+    fn a_nudge_cut_by_another_line_starts_again_on_it(cx: &mut TestAppContext) {
+        let (mut p, full, before) = attached(cx, "\x1b[?2004h");
+        *p.host.coordinator.lock().unwrap() = Some(("b".repeat(32), 1));
+        p.view.update(p.cx, |pane, cx| pane.reconcile(cx));
+        p.cx.run_until_parked();
+        assert_eq!(rows(&p.host, before), [full, full - 1, full - 2]);
+        p.wait(NUDGE);
+        assert_eq!(rows(&p.host, before).len(), 3, "held for the CLI here too");
+        p.output(b"\x1b[2J");
+        assert_eq!(rows(&p.host, before), [full, full - 1, full - 2, full]);
+        assert!(WARNED.take().is_empty());
+    }
+
+    #[gpui::test]
+    fn no_erase_is_waited_for_in_a_windows_console_or_a_sign_in(cx: &mut TestAppContext) {
+        let (p, ..) = attached(cx, "\x1b[?2004h");
+        let mut waits = |f: fn(&mut TermPane)| {
+            p.view.update(p.cx, |pane, _| {
+                f(pane);
+                pane.erases_on_resize()
+            })
+        };
+        assert!(waits(|_| ()));
+        assert!(!waits(|pane| pane.login_scope = Some(pane.scope.clone())));
+        p.host.session_paths_as(crate::SessionPaths::ThisPc);
+        let here = p.view.update(p.cx, |pane, _| {
+            pane.login_scope = None;
+            pane.scope = crate::host::Attachment::capture(&pane.models.host);
+            pane.erases_on_resize()
+        });
+        assert_eq!(here, !cfg!(windows));
+    }
+
+    /// The board may let a pane go at any time.
+    #[gpui::test]
+    fn a_pane_let_go_of_gives_the_row_back(cx: &mut TestAppContext) {
+        let (p, full, before) = attached(cx, "\x1b[?2004h");
+        let Pane { host, view, cx, .. } = p;
+        let gone = view.downgrade();
+        drop(view);
+        cx.update(|window, cx| window.replace_root(cx, |_, _| gpui::Empty));
+        cx.run_until_parked();
+        // The frame that held it is gone: its state goes with the next update.
+        cx.update(|_, _| ());
+        cx.run_until_parked();
+        assert!(gone.upgrade().is_none());
+        assert_eq!(rows(&host, before), [full, full - 1, full]);
+        assert!(WARNED.take().is_empty());
+    }
 }

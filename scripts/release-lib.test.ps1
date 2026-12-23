@@ -1171,7 +1171,16 @@ $signed.Add($Dir)
         $path
     }
 
-    Check 'the key is handled by the system''s OpenSSL 3 alone, found with no PATH and no process run' {
+    Check 'OpenSSL 3 and 4 are taken, an older or a later one and LibreSSL are not' {
+        foreach ($version in 'OpenSSL 3.0.13 30 Jan 2024', 'OpenSSL 3.5.7 1 Jul 2026', 'OpenSSL 4.1.0 23 Oct 2026') {
+            if (-not (Test-OpenSslVersion $version)) { throw "refused $version" }
+        }
+        foreach ($version in 'OpenSSL 1.1.1w  11 Sep 2023', 'OpenSSL 5.0.0 1 Jan 2030', 'OpenSSL 30.0.0', 'LibreSSL 3.3.6', '') {
+            if (Test-OpenSslVersion $version) { throw "took '$version'" }
+        }
+    }
+
+    Check 'the key is handled by the system''s OpenSSL alone, found with no PATH and no process run' {
         if ($IsWindows) {
             # Git for Windows' install, in either registry view, as the signing reads it.
             $installs = foreach ($view in [Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32) {
@@ -1185,7 +1194,7 @@ $signed.Add($Dir)
         } else {
             Assert-Equal $openssl '/usr/bin/openssl'
         }
-        if ("$(& $openssl version)" -cnotmatch '^OpenSSL 3\.') { throw "$openssl is not OpenSSL 3" }
+        if (-not (Test-OpenSslVersion "$(& $openssl version)")) { throw "$openssl is not an OpenSSL the signing takes" }
         # Found the same with nothing on PATH, and with git, were it run,
         # failing the test: the lookup starts no process but OpenSSL's own.
         function git { throw 'git was run' }

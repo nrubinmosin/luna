@@ -106,7 +106,7 @@ const red=s=>esc(s).replace(/\[redacted[^\]]*\]/g,m=>'<span class="rd2">'+m+'</s
 
 const D={
 chat:{
- title:'Mockups for UI polish',id:'#7f3a9c',conv:'b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60',prov:'Claude Code',pc:'',dot:'#fe8019',acct:'team-claude',apc:'cc',
+ title:'Mockups for UI polish',id:'#7f3a9c',conv:'b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60',prov:'Claude Code',pc:'',dot:'#fe8019',acct:'work',apc:'cc',
  mLaunch:'Opus 5.5 · medium',mLast:'Opus 5.5 · high',role:'chat',parent:null,
  kids:[['Fix tray overlay','#c04e11','WORKING'],['CI red on slice/ui','#1d93ab','WAITING'],['Check docs links','#5e0a27','WORKING']],kidsMore:2,cons:[],
  folder:'E:\\Projects\\Personal\\luna\\.claude\\worktrees\\sparkling-popping-fox',repo:'luna',branch:'worktree-sparkling-popping-fox',sha:'6f694282',wt:true,
@@ -116,7 +116,7 @@ chat:{
   ['Flags & environment',[
    ['--session-id','b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60','Luna names the conversation so it can resume it after a restart'],
    ['--permission-mode','default','Taken from the new-chat dialog'],
-   ['env CLAUDE_CONFIG_DIR','…\\accounts\\anthropic\\team-claude','The account\'s own folder; nothing is written to the user profile'],
+   ['env CLAUDE_CONFIG_DIR','…\\accounts\\anthropic\\work','The account\'s own folder; nothing is written to the user profile'],
    ['env LUNA_SESSION','#7f3a9c','Lets Luna\'s hooks find their session']]],
   ['Hooks & MCP',[
    ['hook Stop','luna-hook stop','Tells Luna a turn ended (status pill, notifications)'],
@@ -130,13 +130,13 @@ chat:{
    ['trust dialog','pre-accepted for the worktree path','Claude Code asks on every new worktree; the answer is written into the launch settings'],
    ['--exclude-dynamic-system-prompt-sections','on','Keeps the prompt cache stable between turns']]]],
  status:'WORKING',sc:'info',started:'Today 09:14',last:'Today 12:41 · this turn has run 2m 14s',turns:38,pid:4120,ctx:37,ctxT:'370k of 1M tokens',
- transcript:'E:\\Programs\\Luna\\accounts\\anthropic\\team-claude\\projects\\E--Projects-Personal-luna\\b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60.jsonl',
+ transcript:'E:\\Programs\\Luna\\accounts\\anthropic\\work\\projects\\E--Projects-Personal-luna\\b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60.jsonl',
  servers:null,
  layers:[['Account file','CLAUDE.md ← work','set on claude/work, replaces main (All accounts)'],['Role text','none','chats have no role text'],['Role additions','chats-only','All accounts · chats'],['Constraints','none','started by you']],
  got:[['commit-message','All accounts'],['ui-check','All Claude Code']],
  hid:[['release','kept out by folder luna'],['live-test','kept out by folder luna (set for All Codex only)'],['windows-ssh','kept out by folder Personal · outer folder of luna']]},
 helper:{
- title:'Check CI logs for slice/ui',id:'#1d93ab',conv:'019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35',prov:'Codex',dot:'#a89984',acct:'team-codex',apc:'cx',
+ title:'Check CI logs for slice/ui',id:'#1d93ab',conv:'019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35',prov:'Codex',dot:'#a89984',acct:'main',apc:'cx',
  mLaunch:'gpt-5.5 · high',mLast:'gpt-5.5 · high',role:'helper',parent:['Release 0.25.1 notes','#c04e11'],kids:[],kidsMore:0,
  cons:['Do not push, post or send anything outward.','Report as DONE, BLOCKED or FAILED on the first line.','Change nothing in the repository; write only under D:\\scratch\\ci-notes.','Stop background work nothing needs any more.'],
  folder:'D:\\scratch',repo:null,branch:null,sha:null,wt:false,
@@ -147,7 +147,7 @@ helper:{
    ['-m','gpt-5.5','Model the parent chose for this helper'],
    ['-c sandbox_mode','workspace-write','Helpers write only inside their folder'],
    ['-c approval_policy','never','A helper has nobody to ask; the parent answers for it'],
-   ['env CODEX_HOME','…\\accounts\\openai\\team-codex','The account\'s own folder']]],
+   ['env CODEX_HOME','…\\accounts\\openai\\main','The account\'s own folder']]],
   ['Hooks & MCP',[
    ['hook notify','luna-hook notify','Tells Luna when a turn ends'],
    ['MCP luna','http://127.0.0.1:[redacted port]/mcp','Luna tools: report to the parent, ask it a question']]],
@@ -159,7 +159,7 @@ helper:{
   ['Workarounds',[
    ['project trust','D:\\scratch trusted for this launch only','Codex loads .codex/ config only from trusted folders; nothing is written to the account']]]],
  status:'WORKING',sc:'info',started:'Today 12:19',last:'Today 12:41 · this turn has run 41s',turns:6,pid:9288,ctx:12,ctxT:'31k of 258k tokens',
- transcript:'E:\\Programs\\Luna\\accounts\\openai\\team-codex\\sessions\\2026\\12\\02\\rollout-019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35.jsonl',
+ transcript:'E:\\Programs\\Luna\\accounts\\openai\\main\\sessions\\2026\\12\\02\\rollout-019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35.jsonl',
  servers:[['github','connected','ok',24,''],['sentry','failed','err',0,'Failed to start: spawn npx ENOENT (npx is not on the PATH of this account\'s environment)'],['linear','needs auth','att',0,'Sign in from the CLI: codex mcp login linear']],
  layers:[['Account file','AGENTS.md ← main','from All accounts'],['Role text','role-helper','yours (override of Luna\'s own)'],['Role additions','lead-rules','All accounts · leads, helpers'],['Constraints','4 from the parent','listed under Identity']],
  got:[['commit-message','All accounts']],

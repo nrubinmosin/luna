@@ -55,6 +55,7 @@ use std::rc::Rc;
 /// which are the native window's own.
 pub mod cmd {
     pub const CLAUDE_DEFAULTS: &str = "claude_defaults";
+    pub const CLAUDE_DEFAULT_MODEL: &str = "claude_default_model";
     pub const CLAUDE_MODELS: &str = "claude_models";
     pub const CODEX_DEFAULTS: &str = "codex_defaults";
     pub const CODEX_MODELS: &str = "codex_models";
@@ -83,6 +84,7 @@ pub mod cmd {
 
     pub const CALLED: &[&str] = &[
         CLAUDE_DEFAULTS,
+        CLAUDE_DEFAULT_MODEL,
         CLAUDE_MODELS,
         CODEX_DEFAULTS,
         CODEX_MODELS,

@@ -16,11 +16,19 @@
 //! `HELD_GAP`, a refused one tried again included, and the last one as the
 //! divider is let go: every size makes the CLI paint its whole screen again
 //! (0.19's sizing.ts did the same).
+//!
+//! While a repaint nudge runs (`nudge`), its row less is the size to send,
+//! whatever a frame, a retry or a divider asks: sent together, the two sizes
+//! are no change to the CLI, which then paints nothing. The pane's own size
+//! goes as the nudge ends. A pane not laid out yet has no size to take a row
+//! from: its first one goes a row less.
 
 use crate::host::{Attachment, cmd};
 use futures::channel::mpsc::UnboundedSender;
+use futures::channel::oneshot;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 /// How often a size goes at most while the pane's size is held.
@@ -59,6 +67,50 @@ pub struct Io {
     /// A divider is being dragged (`hold`), and when a size last went since.
     held: Cell<bool>,
     held_sent: Cell<Option<Instant>>,
+    nudge: RefCell<Option<Running>>,
+    nudges: Cell<u64>,
+    /// The columns and rows the PTY may be at before a nudge (`found`).
+    found: Cell<Option<[u16; 2]>>,
+}
+
+/// The nudge under way, by its number.
+struct Running {
+    id: u64,
+    /// Its row less, once the pane is laid out.
+    short: Option<PtySize>,
+    /// Told once the host has taken that.
+    taken: Option<oneshot::Sender<()>>,
+}
+
+/// A repaint nudge under way (`Io::nudge`), which ends as this is dropped:
+/// the size the pane is at then goes, unless a newer nudge runs or the
+/// session or its line went (`set_live`, `bind`).
+pub struct Nudge {
+    io: Rc<Io>,
+    id: u64,
+}
+
+impl Nudge {
+    pub fn running(&self) -> bool {
+        self.io.nudge.borrow().as_ref().is_some_and(|n| n.id == self.id)
+    }
+}
+
+impl Drop for Nudge {
+    fn drop(&mut self) {
+        if self.running() {
+            self.io.nudge.take();
+            self.io.flush_size();
+        }
+    }
+}
+
+/// `size` a row less, or two where the PTY may be a row less already: the
+/// pane's size and then that one, seen together, are no change to the CLI.
+fn less(size: PtySize, found: Option<[u16; 2]>) -> PtySize {
+    let rows = size.rows.saturating_sub(1);
+    let rows = if found == Some([size.cols, rows]) { rows.saturating_sub(1) } else { rows };
+    PtySize { rows: rows.max(1), ..size }
 }
 
 impl Io {
@@ -74,12 +126,28 @@ impl Io {
             retry,
             held: Cell::new(false),
             held_sent: Cell::new(None),
+            nudge: RefCell::new(None),
+            nudges: Cell::new(0),
+            found: Cell::new(None),
         }
     }
 
-    pub fn bind(&self, host: Attachment) {
+    /// Another line to the session. True when it cut a nudge short, which may
+    /// have left the PTY at its row less: it takes another on the new line.
+    pub fn bind(&self, host: Attachment) -> bool {
         self.pending_reattach.set(None);
         *self.host.borrow_mut() = host;
+        let Some(cut) = self.nudge.take() else { return false };
+        self.sent.set(None);
+        if let Some(short) = cut.short {
+            self.found([short.cols, short.rows]);
+        }
+        true
+    }
+
+    /// The columns and rows the PTY is at, as an attach finds it.
+    pub fn found(&self, cells: [u16; 2]) {
+        self.found.set(Some(cells));
     }
 
     pub fn relay(&self) -> Option<u64> {
@@ -98,6 +166,7 @@ impl Io {
             // A session started again is told its size afresh.
             self.sent.set(None);
             self.pending_reattach.set(None);
+            self.nudge.take();
         }
     }
 
@@ -201,22 +270,38 @@ impl Io {
         }
     }
 
-    pub fn size(&self) -> Option<PtySize> {
-        self.size.get()
-    }
-
-    /// The size the pane is at, unless the host has it already.
+    /// The size the pane is at, or a nudge's row less while one runs, unless
+    /// the host has it already.
     pub fn flush_size(&self) {
-        let Some(size) = self.size.get() else { return };
+        let Some(mut size) = self.size.get() else { return };
+        if let Some(nudge) = &mut *self.nudge.borrow_mut() {
+            size = *nudge.short.get_or_insert_with(|| less(size, self.found.get()));
+        }
         if self.live.get() && self.sent.get() != Some(size) {
-            self.send_size(size, None);
+            self.send_size(size);
         }
     }
 
-    /// `size` sent as it is, whatever was sent before: the repaint nudge's
-    /// row less and back.
-    pub fn send_size(&self, size: PtySize, reattach: Option<[u64; 2]>) {
-        if !self.live.get() || size.cols < 1 || size.rows < 1 {
+    /// Makes the PTY a row shorter, for the CLI to paint its screen again,
+    /// until the nudge it answers is dropped: at once, or as the pane is
+    /// first laid out. The receiver is told when the host has taken it: one
+    /// it refused is what a retry sends.
+    pub fn nudge(self: &Rc<Self>, reattach: Option<[u64; 2]>) -> (Nudge, oneshot::Receiver<()>) {
+        let id = self.nudges.get() + 1;
+        self.nudges.set(id);
+        let (taken, told) = oneshot::channel();
+        self.nudge.replace(Some(Running { id, short: None, taken: Some(taken) }));
+        if reattach.is_some() {
+            self.pending_reattach.set(reattach);
+        }
+        // Sent whatever went before.
+        self.sent.set(None);
+        self.flush_size();
+        (Nudge { io: self.clone(), id }, told)
+    }
+
+    fn send_size(&self, size: PtySize) {
+        if size.cols < 1 || size.rows < 1 {
             return;
         }
         let mut args = json!({
@@ -226,9 +311,6 @@ impl Io {
             "pixelWidth": size.width,
             "pixelHeight": size.height,
         });
-        if reattach.is_some() {
-            self.pending_reattach.set(reattach);
-        }
         if let Some(snapshot) = self.pending_reattach.get() {
             args["reattach"] = json!(snapshot);
         }
@@ -236,6 +318,9 @@ impl Io {
             Ok(()) => {
                 self.sent.set(Some(size));
                 self.pending_reattach.set(None);
+                if let Some(taken) = self.nudge.borrow_mut().as_mut().and_then(|n| n.taken.take()) {
+                    let _ = taken.send(());
+                }
             }
             Err(e) => {
                 log::warn!("resize_session: {e}");
@@ -282,38 +367,118 @@ mod tests {
         host.reconnect(1);
         let h: std::sync::Arc<dyn crate::host::Host> = host.clone();
         let (retry, _asked) = futures::channel::mpsc::unbounded();
-        let io = Io::new(Attachment::capture(&h), "c".into(), retry);
-        let full = PtySize { cols: 80, rows: 24, ..Default::default() };
-        let short = PtySize { rows: 23, ..full };
-        io.resize(full, Instant::now());
+        let io = Rc::new(Io::new(Attachment::capture(&h), "c".into(), retry));
+        io.resize(PtySize { cols: 80, rows: 24, ..Default::default() }, Instant::now());
         io.set_live(true);
         let sent = || host.sends_of(cmd::RESIZE_SESSION).last().unwrap()["reattach"].clone();
 
         host.refuse(cmd::RESIZE_SESSION, 1);
-        io.send_size(short, Some([7, 100]));
+        let (nudge, _) = io.nudge(Some([7, 100]));
         io.retry_size(Instant::now());
         assert_eq!(sent(), json!([7, 100]));
-        io.send_size(full, None);
+        drop(nudge);
         assert!(sent().is_null());
 
         host.refuse(cmd::RESIZE_SESSION, 2);
-        io.send_size(short, Some([7, 200]));
+        let (nudge, _) = io.nudge(Some([7, 200]));
         io.retry_size(Instant::now());
-        io.send_size(full, None);
+        drop(nudge);
         assert_eq!(sent(), json!([7, 200]));
 
         host.refuse(cmd::RESIZE_SESSION, 1);
-        io.send_size(short, Some([7, 300]));
+        let _nudge = io.nudge(Some([7, 300]));
         io.set_live(false);
         io.set_live(true);
         assert!(sent().is_null(), "a new generation on the same relay");
 
         host.refuse(cmd::RESIZE_SESSION, 1);
-        io.send_size(short, Some([8, 400]));
+        let _nudge = io.nudge(Some([8, 400]));
         host.reconnect(2);
-        io.bind(Attachment::capture(&h));
+        assert!(io.bind(Attachment::capture(&h)));
         io.retry_size(Instant::now());
         assert!(sent().is_null(), "a replacement relay");
+    }
+
+    /// While a nudge runs its row less is the only size to go, and no way out
+    /// of it leaves the PTY there: the pane's own size goes at its end.
+    #[test]
+    fn a_nudge_holds_every_other_size_and_every_end_of_it_lets_them_go() {
+        let host = FakeHost::new();
+        host.reconnect(1);
+        let h: std::sync::Arc<dyn crate::host::Host> = host.clone();
+        let (retry, _asked) = futures::channel::mpsc::unbounded();
+        let io = Rc::new(Io::new(Attachment::capture(&h), "c".into(), retry));
+        let size = |rows: u16| PtySize { cols: 80, rows, ..Default::default() };
+        let from = Cell::new(0);
+        // The rows sent since the last look.
+        let sent = || {
+            let all = host.sends_of(cmd::RESIZE_SESSION);
+            all[from.replace(all.len())..].iter().map(|a| a["rows"].as_u64().unwrap()).collect::<Vec<_>>()
+        };
+        let now = Instant::now();
+        io.set_live(true);
+
+        // Not laid out yet: the first size goes a row less.
+        let (nudge, mut taken) = io.nudge(None);
+        assert_eq!((sent(), taken.try_recv()), (vec![], Ok(None)));
+        io.resize(size(24), now);
+        assert_eq!((sent(), taken.try_recv()), (vec![23], Ok(Some(()))));
+        drop(nudge);
+        assert_eq!(sent(), [24]);
+
+        // A frame, a retry and a divider wait.
+        let (nudge, _) = io.nudge(None);
+        io.resize(size(24), now);
+        io.hold(true);
+        io.resize(size(30), now + HELD_GAP);
+        io.hold(false);
+        io.retry_size(now);
+        assert_eq!(sent(), [23]);
+        drop(nudge);
+        assert_eq!(sent(), [30]);
+
+        // Refused, the row less goes first, and is told of once it went.
+        host.refuse(cmd::RESIZE_SESSION, 2);
+        let (nudge, mut taken) = io.nudge(None);
+        io.resize(size(30), now);
+        assert_eq!((sent(), taken.try_recv()), (vec![], Ok(None)));
+        io.retry_size(now);
+        assert_eq!((sent(), taken.try_recv()), (vec![29], Ok(Some(()))));
+
+        // Only the newest ends the hold.
+        let (newer, _) = io.nudge(None);
+        drop(nudge);
+        assert_eq!(sent(), [29]);
+        drop(newer);
+        assert_eq!(sent(), [30]);
+
+        // The session stopped, and one started again is at the full size.
+        let (nudge, _) = io.nudge(None);
+        io.set_live(false);
+        assert!(!nudge.running());
+        io.set_live(true);
+        drop(nudge);
+        assert_eq!(sent(), [29, 30]);
+
+        // Another line to the same session, whose PTY may be at the row less.
+        let (nudge, _) = io.nudge(None);
+        host.reconnect(2);
+        assert!(io.bind(Attachment::capture(&h)));
+        let (again, _) = io.nudge(None);
+        drop(nudge);
+        drop(again);
+        assert_eq!(sent(), [29, 28, 30]);
+        assert!(!io.bind(Attachment::capture(&h)), "none to cut");
+    }
+
+    #[test]
+    fn a_row_less_differs_from_the_size_the_pty_is_at() {
+        let rows = |rows, found| less(PtySize { cols: 80, rows, ..Default::default() }, found).rows;
+        assert_eq!(rows(24, None), 23);
+        assert_eq!(rows(24, Some([80, 24])), 23);
+        assert_eq!(rows(24, Some([80, 23])), 22);
+        assert_eq!(rows(24, Some([79, 23])), 23, "another width is a change of its own");
+        assert_eq!((rows(2, Some([80, 1])), rows(1, None)), (1, 1), "never none");
     }
 
     /// While held, a size refused and tried again keeps to `HELD_GAP` as a

@@ -3825,3 +3825,44 @@ fn a_window_coming_to_a_core_mid_removal_asks_what_it_removes(cx: &mut TestAppCo
     w.cx.run_until_parked();
     assert!(w.notice_of("removing").is_some(), "the core up now answered");
 }
+
+/// A board left for others comes back with a terminal built again once more
+/// than `WARM` others were shown since: its reattach clears the viewport and
+/// relies on the repaint nudge, whose row less must stand for its time.
+#[gpui::test]
+fn a_board_switched_back_to_nudges_its_rebuilt_terminal_for_the_whole_time(cx: &mut TestAppContext) {
+    let mut state = demo::chats_state(1, true);
+    let parser = state.find("c-parser").unwrap().clone();
+    let folder = state.folders.iter().position(|f| f.chats.iter().any(|c| c.id == "c-parser")).unwrap();
+    for i in 0..5 {
+        let mut chat = parser.clone();
+        (chat.id, chat.session_id) = (format!("c-x{i}"), Some(format!("s-x{i}")));
+        state.folders[folder].chats.push(chat);
+    }
+    let mut w = open(cx, demo::kept(&state));
+    let first = w.terminal_of("c-parser").unwrap();
+    for (board, chats) in [(1, 0..4), (2, 4..5)] {
+        w.ws(|w, cx| w.set_board(board, cx));
+        w.ws(|w, cx| w.set_layout(chats.len(), cx));
+        for (pane, i) in chats.enumerate() {
+            w.ws(|w, cx| w.put(pane, format!("c-x{i}").as_str(), cx));
+        }
+    }
+    assert!(w.terminal_of("c-parser").is_none(), "four others are out of sight: it was let go");
+
+    w.host.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached_at("OLD SCREEN", 1, 100, ""));
+    let sizes = |w: &W| {
+        let sent = w.host.sends_of(cmd::RESIZE_SESSION).into_iter().filter(|a| a["id"] == "c-parser");
+        sent.map(|a| a["rows"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    let before = sizes(&w).len();
+    w.ws(|w, cx| w.set_board(0, cx));
+    let board = w.view.read_with(w.cx, |v, _| v.board.clone());
+    let pane = board.read_with(w.cx, |b, _| b.terminal_of("c-parser")).unwrap();
+    assert_ne!(pane.entity_id(), first, "built again");
+    pane.read_with(w.cx, |p, _| p.parser().settle());
+    w.cx.run_until_parked();
+    let sent = sizes(&w)[before..].to_vec();
+    let full = sent[0];
+    assert_eq!(sent, [full, full - 1], "the row went back with the next frame, not after the nudge's 60 ms");
+}

@@ -367,7 +367,7 @@ with its source, or null, and `unread` for a file that did not read. The chat
 is started with what the person picked and no other flag
 ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). For a helper
 that names no mode the same files say whether one is set
-([Agents](agents.md#authority)). A helper is given a model only where its spawn names
+([Agents](agents-and-tools.md#authority)). A helper is given a model only where its spawn names
 one, and an effort where the spawn does, or a file or the catalog names one for
 that model.
 
@@ -479,7 +479,7 @@ left to the CLI.
   take the same lock and wait up to 35 s (`ASK_WAIT`), so a chat started
   right after an ask can wait for the CLI's exit: about 1 s after the answer
   as measured, at most 30 s after the ask began (20 s without an answer, then
-  the 10 s grace), and
+  the 10 s grace); one with nothing to write into that file does not wait, and
   nothing else, settings.json or another account, waits on it
   and kept per account in `claude-models.json` in the data folder for six
   hours → the four aliases. A stale catalog or answer is returned at once and
@@ -499,7 +499,18 @@ left to the CLI.
   account. `models_known` never runs the CLI (spawn checks and
   `claude_defaults`, which every start's defaults read); a helper's launch has
   a list that is not current asked for behind it (`refresh_for_launch`).
-  `models_for` (`claude_models`, the dialog's) may.
+  `models_for` (`claude_models`, the dialog's) may, and so may
+  `claude_default_model`, which gives the model a session runs on when nothing
+  names one: the `resolvedModel` of the answer's `default` entry. The catalog
+  file does not say it, so an account with a current catalog is asked for this
+  alone, once for each CLI version, and again behind once the answer is a day
+  old: a folder's trust mark waits until the CLI asked is gone. The default is
+  kept with a hash of who the account was signed in as and given to no one
+  else; signed out, it is neither given nor asked for. It gives none where
+  `ANTHROPIC_MODEL` or an `ANTHROPIC_DEFAULT_*MODEL` is set, in a settings
+  file's `env` or in the core's own environment, or where a settings file will
+  not read (`own_default_holds`): the answer leaves the first out, and an ask in
+  an empty folder does not see what a project's files set.
   What a pick passes to `--model` is the full id (`ClaudeModel::id`), so the
   chat stays on the model that was picked whatever its alias comes to mean.
   The alias is known beside it (`slug`), for a name in a file: a catalog model

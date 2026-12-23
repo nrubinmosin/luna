@@ -21,9 +21,13 @@
 #       test-build\test-hook.secret, written anew each run). -DevCaller
 #       implies it unless -Foreground is given.
 #
-# -Run also keeps a "Luna Test" shortcut in the Start menu carrying the test
-# identifier, as the installer does for Luna: Windows drops the toasts of an
-# app id no shortcut names, so the test build would show no notifications.
+# -Run -Notifications, for checking the test build's notifications: a "Luna
+# Test" shortcut in the Start menu carrying the test identifier, as the
+# installer makes one for Luna, since Windows drops the toasts of an app id no
+# shortcut names. A hidden pwsh removes it once that test build has exited.
+# Without the switch nothing outside test-build\ is written, but any run of this
+# script removes a shortcut whose build is not running: one a logoff or a reboot
+# left behind.
 #
 # Same Docker toolchain as build-windows.ps1, with its own cargo target dir so
 # a test build never overwrites the release exe.
@@ -34,10 +38,16 @@ param(
     [switch]$DevCaller,
     [switch]$Background,
     [switch]$Foreground,
+    [switch]$Notifications,
     [string]$DevFolder = '',
     [string]$DevAccount = ''
 )
 . "$PSScriptRoot/lib.ps1"
+
+if ($Notifications -and -not $Run) { throw '-Notifications goes with -Run: the shortcut lasts as long as the build it starts' }
+
+$lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Luna Test.lnk'
+Remove-LeftShortcut $lnk
 
 $root = $RepoRoot
 $out = Join-Path $root 'test-build'
@@ -116,9 +126,15 @@ if ($Run) {
     } else {
         Remove-Item Env:LUNA_TEST_WINDOW -ErrorAction SilentlyContinue
     }
-    # The shortcut's System.AppUserModel.ID is what ties toasts to it; neither
-    # WScript.Shell nor any cmdlet sets that property, hence the COM below.
-    Add-Type -TypeDefinition @'
+    # The test build's identifier (src-tauri/src/identity.rs `TEST`; a test
+    # there holds this line to it).
+    $appId = 'rm.luna.test'
+    $watched = $false
+    try {
+        if ($Notifications) {
+            # The shortcut's System.AppUserModel.ID is what ties toasts to it; neither
+            # WScript.Shell nor any cmdlet sets that property, hence the COM below.
+            Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
@@ -160,16 +176,22 @@ public static class AppIdShortcut {
     }
 }
 '@
-    # The test build's identifier (src-tauri/src/identity.rs `TEST`; a test
-    # there holds this line to it).
-    $appId = 'rm.luna.test'
-    $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Luna Test.lnk'
-    [AppIdShortcut]::Save($lnk, $exe, $appId)
-    # The test exe also runs as a fake provider in ConPTY, so its Windows
-    # subsystem is console. The window launch does not need a console.
-    $start = [Diagnostics.ProcessStartInfo]::new($exe)
-    $start.WorkingDirectory = $out
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    ([Diagnostics.Process]::Start($start)).Dispose()
+            [AppIdShortcut]::Save($lnk, $exe, $appId)
+        }
+        # The test exe also runs as a fake provider in ConPTY, so its Windows
+        # subsystem is console. The window launch does not need a console.
+        $start = [Diagnostics.ProcessStartInfo]::new($exe)
+        $start.WorkingDirectory = $out
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        ([Diagnostics.Process]::Start($start)).Dispose()
+        if ($Notifications) {
+            Start-ShortcutRemoval $lnk $exe
+            $watched = $true
+            Write-Host "the Start menu has $lnk until this test build exits"
+        }
+    } finally {
+        # No watcher would take it out: the start threw or was interrupted.
+        if ($Notifications -and -not $watched) { Remove-ShortcutOf $lnk $exe }
+    }
 }

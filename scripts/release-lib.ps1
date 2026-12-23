@@ -815,7 +815,7 @@ function Get-RustImage {
 # in the form `tauri signer generate` wrote it: base64 of a minisign secret
 # key file, encrypted with an scrypt stream under a password that may be empty.
 #
-# Nothing but OpenSSL 3 from the system (Get-OpenSsl -ForKey) and the code
+# Nothing but OpenSSL from the system (Get-OpenSsl -ForKey) and the code
 # below ever holds the key: no dependency's code, no build, no container.
 # OpenSSL derives the scrypt stream that opens the key, makes its public half
 # and signs, Ed25519 as RFC 8032 has it, which is deterministic. The code here
@@ -835,14 +835,26 @@ function Get-RustImage {
 # key nor a password is ever on a command line, and no message carries
 # anything of the key's or of what OpenSSL said with it: each is fixed text.
 
-# OpenSSL 3. Where the updater's key is in play (-ForKey), only the one the
+# The OpenSSL major versions taken: 3, what the release runner's Ubuntu has,
+# and 4, what Git for Windows carries from 2.56. Each was run through
+# release-lib.test.ps1, which holds the key's opening, the signing and the
+# check to fixed signatures; a later one is added once it has been too.
+$OpenSslMajors = '3', '4'
+
+# Whether `openssl version` names one of them: OpenSSL itself, so not
+# LibreSSL.
+function Test-OpenSslVersion([string]$Version) {
+    $Version -cmatch "^OpenSSL ($($OpenSslMajors -join '|'))\."
+}
+
+# An OpenSSL of those versions. Where the updater's key is in play (-ForKey), only the one the
 # system's own packages put in place: /usr/bin/openssl (on the release
 # runner Ubuntu's, part of the runner image whose pwsh already holds the
 # key), or on Windows one Git for Windows carries (Get-GitForWindowsOpenSsl),
 # found where its installer registered it, not through PATH. To check a
-# signature, an OpenSSL 3 on PATH does too. It has to be OpenSSL 3 (scrypt,
-# BLAKE2b-512, Ed25519 over raw input): macOS's own `openssl`, LibreSSL, is
-# not taken.
+# signature, one on PATH does too. The signing needs what came with OpenSSL 3
+# (scrypt, BLAKE2b-512, Ed25519 over raw input): macOS's own `openssl`,
+# LibreSSL, is not taken.
 function Get-OpenSsl([switch]$ForKey) {
     $candidates = @(
         if ($IsWindows) { Get-GitForWindowsOpenSsl } else { '/usr/bin/openssl' }
@@ -851,12 +863,12 @@ function Get-OpenSsl([switch]$ForKey) {
     foreach ($openssl in $candidates) {
         if (-not (Test-Path -LiteralPath $openssl -PathType Leaf)) { continue }
         $version = try { [Text.Encoding]::ASCII.GetString((Invoke-OpenSsl $openssl 'asking its version' @('version'))) } catch { '' }
-        if ($version -cmatch '^OpenSSL 3\.') { return $openssl }
+        if (Test-OpenSslVersion $version) { return $openssl }
     }
     if ($ForKey) {
-        throw 'signing takes the system''s OpenSSL 3: /usr/bin/openssl, or on Windows the one Git for Windows carries, installed for all users (its InstallPath under HKLM\SOFTWARE\GitForWindows); none was found'
+        throw "signing takes the system's OpenSSL $($OpenSslMajors -join ' or '): /usr/bin/openssl, or on Windows the one Git for Windows carries, installed for all users (its InstallPath under HKLM\SOFTWARE\GitForWindows); none was found"
     }
-    throw 'checking an updater signature takes OpenSSL 3 (openssl on PATH, or the one Git for Windows carries); none was found'
+    throw "checking an updater signature takes OpenSSL $($OpenSslMajors -join ' or ') (openssl on PATH, or the one Git for Windows carries); none was found"
 }
 
 # The OpenSSL builds Git for Windows carries, by the folder its installer

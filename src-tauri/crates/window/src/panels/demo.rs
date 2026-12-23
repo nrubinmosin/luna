@@ -71,8 +71,8 @@ pub fn accounts() -> Value {
     ])
 }
 
-pub const PROJECT_GROUP: &str = r"E:\Projects\Sprouter\Asuri";
-pub const PROJECT_REPO: &str = r"E:\Projects\Sprouter\Asuri\asuri-app";
+pub const PROJECT_GROUP: &str = r"E:\Projects\Studio\Shop";
+pub const PROJECT_REPO: &str = r"E:\Projects\Studio\Shop\shop-app";
 
 pub fn folder_scope_overview() -> Value {
     let mut o = overview();
@@ -80,13 +80,13 @@ pub fn folder_scope_overview() -> Value {
         { "path": PROJECT_REPO, "found": true, "parents": [PROJECT_GROUP], "scopeParent": PROJECT_GROUP,
           "skills": { "review": ["codex"], "release": [] } },
         { "path": PROJECT_GROUP, "found": true, "skills": { "review": ["all"] },
-          "repositories": ["asuri-app", "asuri-landing"], "moreRepositories": 2 },
+          "repositories": ["shop-app", "shop-landing"], "moreRepositories": 2 },
     ]);
     o
 }
 
-pub const GUEST_PROJECT: &str = "/home/agent/projects/Asuri";
-pub const GUEST_REPO: &str = "/home/agent/projects/Asuri/asuri-app";
+pub const GUEST_PROJECT: &str = "/home/agent/projects/Shop";
+pub const GUEST_REPO: &str = "/home/agent/projects/Shop/shop-app";
 
 pub fn guest_folder_scope_overview() -> Value {
     let mut o = folder_scope_overview();
@@ -162,7 +162,7 @@ pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::ENVIRONMENT_WORK, json!([]));
     host.respond(crate::cmd::SESSION_PROPERTIES, |args| match args["id"].as_str() {
         Some("c-parser") => json!({
-            "title": "Mockups for UI polish", "provider": "claude", "account": "team-claude",
+            "title": "Mockups for UI polish", "provider": "claude", "account": "work",
             "conversation": "b8d1f2e4-6a3c-47e9-9d05-2c7e1a9f3b60", "role": "chat",
             "children": [
                 { "id": "props-helper", "title": "Fix tray overlay", "status": "working" },
@@ -178,9 +178,9 @@ pub fn answer_all(host: &FakeHost) {
             "startedMs": 1_798_267_200_000u64, "lastActivity": "2026-12-25T13:15:00Z",
             "context": { "pct": 68, "tokens": 136000, "window": 200000, "basis": "Model window" },
             "transcript": if cfg!(windows) {
-                r"E:\Programs\Luna\accounts\anthropic\team-claude\projects\luna\b8d1f2e4.jsonl"
+                r"E:\Programs\Luna\accounts\anthropic\work\projects\luna\b8d1f2e4.jsonl"
             } else {
-                "/opt/luna/accounts/anthropic/team-claude/projects/luna/b8d1f2e4.jsonl"
+                "/opt/luna/accounts/anthropic/work/projects/luna/b8d1f2e4.jsonl"
             },
             "tools": true, "toolsSeenMs": 1_798_271_700_000u64,
             "launch": { "command": "claude --model [redacted] --permission-mode default --settings [redacted] --mcp-config [redacted]",
@@ -199,7 +199,7 @@ pub fn answer_all(host: &FakeHost) {
             }
         }),
         Some("props-helper") => json!({
-            "title": "Fix tray overlay", "provider": "codex", "account": "team-codex",
+            "title": "Fix tray overlay", "provider": "codex", "account": "example-account-whose-name-is-far-too-long-for-a-single-line",
             "conversation": "019a3f7e-2b41-7c90-8d1e-6f0a4b9c2d35", "role": "helper",
             "parent": { "id": "c-parser", "title": "Mockups for UI polish" }, "children": [],
             "constraints": ["c-parser · Keep the tray in working order when the board is hidden."],
@@ -374,7 +374,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-instructions", vec!["panel library", "select instructions terse"]),
         ("library-where", vec!["panel library", "menu lib-where"]),
         ("library-environment-where", vec!["panel library", "menu lib-where"]),
-        ("library-environment-folder", vec!["panel library", "library-guest-place work /home/agent/projects/Asuri/asuri-app"]),
+        ("library-environment-folder", vec!["panel library", "library-guest-place work /home/agent/projects/Shop/shop-app"]),
         ("library-environment-browser", vec!["panel library", "library-guest-place work"]),
         ("library-except", vec!["panel library", "library-except"]),
         ("library-preview-account", vec!["panel library", "menu lib-preview-account"]),
@@ -388,7 +388,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("library-runs-on-review", vec!["panel library", "library-incoming"]),
         (
             "library-environment-runs-on-folder",
-            vec!["panel library", "library-guest-place work /home/agent/projects/Asuri/asuri-app", "library-placement-end"],
+            vec!["panel library", "library-guest-place work /home/agent/projects/Shop/shop-app", "library-placement-end"],
         ),
         ("library-environment-runs-on-place", vec!["panel library", "menu lib-preview-place"]),
         ("library-environment-runs-on-preview", vec!["panel library", "library-preview-place work", "library-placement-end"]),
@@ -403,8 +403,8 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         ("library-split", vec!["panel library", "select skill review", "library-split"]),
         ("library-folder", vec!["panel library", "select folder E:\\Projects\\luna"]),
-        ("library-folder-project", vec!["panel library", r"select folder E:\Projects\Sprouter\Asuri"]),
-        ("library-folder-widen", vec!["panel library", r"select folder E:\Projects\Sprouter\Asuri\asuri-app"]),
+        ("library-folder-project", vec!["panel library", r"select folder E:\Projects\Studio\Shop"]),
+        ("library-folder-widen", vec!["panel library", r"select folder E:\Projects\Studio\Shop\shop-app"]),
         ("library-system", vec!["panel library", "select system role-lead", "compare role-lead"]),
         ("library-incoming", vec!["panel library", "library-incoming"]),
         ("library-review-confirm", vec!["panel library", "library-incoming", "library-accept-all open"]),

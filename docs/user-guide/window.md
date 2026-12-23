@@ -108,8 +108,13 @@ Windows' display settings (no "Dynamic" rate).
 
 ## Chats and boards
 
-**Your chat list comes along.** The first time the native window starts, it
-reads the chat list the 0.19 window kept (from a copy of its storage; the
+**Your chat list comes along.** It is imported from Luna 0.6.31 or later
+only. Coming from an older version, first install [Luna
+0.31.0](https://github.com/nrubinmosin/luna/releases/tag/v0.31.0) over it
+with its installer and start it once, then update; do not go through a
+release from 0.6.32 to 0.19 on the way, or the old list is not read. The
+first time the native window starts, it reads the chat list the 0.19 window
+kept (from a copy of its storage; the
 original is left as it was): the chats, their folders, what sat in each
 group's panes, whether the sidebar was pinned, the new-chat and
 notification choices, and the theme. Those choices go into Settings (the
@@ -121,12 +126,10 @@ its default counting as unchanged. On Windows it reads the list from Luna's data
 folder beside Luna's exe, or `%LOCALAPPDATA%\rm-luna` where Luna could not
 write beside it. A portable copy in a folder it cannot write to also uses
 that fallback. It shares the chat list and other state with any install
-that keeps its data there. Only if there is none there at all, it reads the one a
-Luna last started on 0.6.31 or before left in `%LOCALAPPDATA%\rm.luna`, as
-0.19 itself took it for any copy (the test build reads its own,
-`rm.luna.test`); then, only for the Luna the installer put in place for you,
-`%LOCALAPPDATA%\ai.sprouter.luna`. It moves
-or changes none of them. One that is there but cannot be read, or that is
+that keeps its data there. Only if there is none there at all, it reads the
+one a Luna last started on 0.6.31 left in `%LOCALAPPDATA%\rm.luna`, as 0.19
+itself took it for any copy (the test build reads its own, `rm.luna.test`).
+It moves or changes none of them. One that is there but cannot be read, or that is
 reached through a link or junction, is not passed over for an older one:
 the window says so instead. Chat colors, handoff marks, the wait guard, the delete
 dialog's worktree box and the splits are not kept. Groups VI to X are gone: their chats are listed on board V. If the old
@@ -200,8 +203,9 @@ environment. The pin beside it keeps the list
 open. Unpin it for a narrow strip of status dots, with a marker on the
 selected chat. Hover over the strip to open the list across the board,
 then move away to close it. A steady green dot marks a working chat.
-Yellow means waiting for you, aqua means busy in the background, and a
-plain dot means resting.
+Yellow (amber in the light theme) means waiting for you, aqua means busy in the background, and a
+hollow ring means resting. A smaller ring means Luna cannot tell, because the
+chat's core is not running.
 
 A chat row shows its account, any draft in its composer, and its pane
 number. With one pane, the number is its place in the focused target's list (what
@@ -210,7 +214,7 @@ the pencil and bin take the place of the account. Use them to rename a
 chat or open the delete confirmation. The right-click menu also offers
 **Copy Luna ID** and **Copy session ID**, each with an ID hint. The second
 item copies the full Claude Code session ID or Codex thread ID and is
-disabled until Luna knows that ID. [Luna's tools](agents.md#talking-to-sessions)
+disabled until Luna knows that ID. [Luna's tools](agents-and-tools.md#talking-to-sessions)
 can use either full ID to find the chat. Rest the
 pointer on a row or dot for the full chat name, account, and any draft
 badge, or on a folder header for its path.

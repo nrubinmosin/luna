@@ -1,0 +1,292 @@
+# Capability map
+
+What Luna can do, and how a person and an agent reach it: every command of
+the core, every command of the window's own and every field of
+`settings.json`, each with its control in the window and its MCP tool.
+
+`capability_map.rs` reads the three tables below and the two lists above them,
+and a test fails when a command or a settings field has no row, when a row
+names one that is gone, when a cell is empty or does not follow this page, or
+when a list and its rows disagree. Add the row in the change that adds the
+command or field. The test does not check that what a cell says is true:
+whoever changes a control or a tool updates its row. The table under [The two
+CLIs](#the-two-clis) is kept by hand.
+
+## Reading the tables
+
+- **In the window**: the control, by the names a person sees, in **bold**. `→`
+  leads from one to the next. Settings, Library and Accounts are pages of the
+  title bar's **Menu**.
+- **MCP tool**: the `luna_*` tools that do the same. Brackets say where a
+  tool does less than the control.
+- In both, `gap` means nothing reaches it and no decision says why.
+  `none:` means it is left out, with the reason and where that is from. A
+  cell that names a control or a tool may add `gap:` for what it does not
+  reach.
+- A command Luna's window sends on its own, with no control, is
+  `none: automatic`, with the code that sends it.
+- **Where**: where what it reads or changes applies: `This PC`, `environments`
+  (the Docker environments) or `both`. `from This PC`: the window changes it on
+  This PC, and environments are sent the result.
+- The test does not see a window command behind a `cfg` that no test run sets:
+  add its row by hand.
+
+"Threat model" below is [the threat model](../security/threat-model.md); §3 is
+its trust contract, by which a chat the window runs is the person's, and no
+agent interrupts, stops, deletes or approves for it.
+
+The threat model also notes that Account, Library and CLI management, settings
+included, has no MCP route (B2). That describes what there is now, so those
+rows are `gap`. A restriction it states for one operation or boundary (the
+environment lifecycle, approvals, where a library entry runs) is a `none:`.
+
+## Gaps in the window
+
+The rows below whose **In the window** cell says `gap`. MCP gaps are too many to
+list: they are the rows with `gap` under **MCP tool**.
+
+- `cli_status`: Settings → Updates shows This PC's CLIs alone.
+- `cli_versions`: an environment's CLI versions are not listed.
+- `cli_update_now`: no **Check** for an environment's CLIs.
+- `cli_roll_back`: no **Roll back** for an environment's CLIs.
+- `claude_trust_folder`: the trust a Claude Code account gives a folder cannot
+  be listed or taken back.
+- `read_text_file`: no file links in an environment chat.
+- `library.folders[].skills`: Library → Files reads **Nowhere** for a skill only
+  an environment's folder rule gives.
+- `docker_guard_answer`: a dialog no release build opens.
+
+## To be removed
+
+Rows that say `to be removed`: nothing reaches them.
+
+- `docker_guard_answer`, with the Docker guard behind it.
+
+## Core commands
+
+The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
+
+| Command | What it does | In the window | MCP tool | Where |
+| --- | --- | --- | --- | --- |
+| `environment_acceptance` | Reads what an environment's core sees, for a Linux test build | none: in test builds only (`corecmd.rs` `COMMANDS`) | none: in test builds only (`corecmd.rs` `COMMANDS`) | environments |
+| `ensure_claude_session` | Starts a Claude Code chat or sign-in, or attaches to it | **New chat** → **Create**; opening or resuming a chat; **New chat in this folder**; Accounts → **Sign in** | `luna_session_spawn` (starts helpers only: a chat is the person's, threat model §3) | both |
+| `ensure_codex_session` | Starts a Codex chat or sign-in, or attaches to it | **New chat** and the other controls of `ensure_claude_session` | `luna_session_spawn` (starts helpers only: a chat is the person's, threat model §3) | both |
+| `write_session` | Sends input to a session's terminal | typing and pasting in a chat's **terminal** | `luna_session_send`, `luna_session_answer` | both |
+| `resize_session` | Resizes a session's terminal | none: automatic with the pane's size (window crate `term/`) | none: it sizes the window's own pane (window crate `term/`) | both |
+| `kill_session` | Stops a session's CLI and keeps the chat | closing the **Sign in** window (window crate `accounts/login.rs`); a chat has **Close chat**, which deletes it | `luna_session_stop` (a helper's turn only: threat model §3) | both |
+| `delete_session` | Stops a chat and removes it | **Close chat** (✕) or **Delete…** in a pane's or the sidebar's menu, then **Delete** | `luna_session_delete` (helpers only: threat model §3) | both |
+| `guest_attachment` | Copies pasted or dropped files into an environment chat | an environment chat's **terminal**: paste or drop a file on it | none: it carries the person's own paste or drop (window crate `term/attachment.rs`) | environments |
+| `stop_all_sessions` | Stops every session so that an update can install | the update's **Download and install** | none: it stops the person's chats (threat model §3) | This PC |
+| `update_called_off` | Says the update the sessions were stopped for will not install | **Call off** while the sessions stop | none: part of the window's update (threat model §3) | This PC |
+| `orphan_sessions` | Finds sessions no chat row reaches | the orphan line above the status bar, **Show** (the look itself is automatic) | gap | both |
+| `kill_orphan` | Stops an orphan | the orphan line's **Kill** and **Kill all** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
+| `orphan_live` | Asks whether an orphan still runs before taking it back | the orphan line's **Adopt** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
+| `sessions_meta` | Reads titles, models and states of the chats | none: automatic poll (window crate `workspace.rs`) | `luna_session_list`, `luna_session_get` | both |
+| `session_modes` | Restores terminal modes after a pane reattaches | none: automatic on reattach (window crate `term/mod.rs`) | none: it sets up the window's own terminal (`pty/screen.rs` `Modes`) | both |
+| `session_properties` | Reads one session's details | **Properties…** in a pane's or the sidebar's menu | `luna_session_get` | both |
+| `background_helpers` | Lists the helpers | the status bar's helper counts → **Background helpers** (**Working**, **Waiting**, **Idle**) | `luna_session_list` | both |
+| `worktree_removals` | Lists the chats whose worktrees Claude Code is removing | none: automatic when a core comes up (window crate `workspace.rs` `ask_removals`) | none: it feeds the window's own notice (`pty/mod.rs` `REMOVING_EVENT`) | both |
+| `background_promote` | Opens a helper as a chat of the person's | Background helpers → **Open as chat** | none: only the person takes a helper over (ADR-0017, ADR-0028) | both |
+| `background_promoted` | Reports how that opening went | none: automatic after **Open as chat** (window crate `dialogs/helpers.rs`) | none: only the person takes a helper over (ADR-0017, ADR-0028) | both |
+| `background_kill` | Stops a helper | Background helpers → **Stop** | `luna_session_stop` | both |
+| `background_delete` | Deletes a helper | Background helpers → **Delete**; the helper boxes in a chat's delete dialog | `luna_session_delete` | both |
+| `background_at_stake` | Says which helpers deleting a chat would stop | none: automatic in the delete dialog (window crate `dialogs/`) | none: the delete dialog's own check; `luna_session_list` shows each helper's state | both |
+| `docker_guard_answer` | Answers the old Docker guard's question | gap: the **Confirm Docker command** dialog is never opened, since only the Linux test fixture loads a guard policy (`environments/guard/runtime.rs` `POLICY`); to be removed with the guard | none: the guard is not an MCP tool (threat model B3) | environments |
+| `helper_approval_answer` | Answers a helper's request that only the operator may allow | **A helper needs your approval** → **Allow…** or **Deny** | none: a window command no tool offers (threat model B4) | both |
+| `background_transcript` | Reads a helper's transcript | Background helpers → **Watch** | `luna_message_list`, `luna_report_get` | both |
+| `chat_names` | Tells the core the chats' names and groups | none: automatic (window crate `workspace.rs`) | none: it is how `luna_session_list` learns the names | both |
+| `account_usage` | Tells the core each account's usage | none: automatic (window crate `status/vitals.rs`) | none: it is how `luna_account_list` and `luna_account_get` learn usage (`agents/list.rs`) | both |
+| `power_state` | Reads keep-awake and the armed action | the status bar's **Power** | gap: `luna_power_set` arms and cancels, nothing only reads | This PC |
+| `set_keep_awake` | Keeps the PC awake while sessions work | Power → **Keep the PC awake while sessions work** | gap | This PC |
+| `arm_power_off` | Arms shut down, restart, hibernate or sleep for when all is quiet | Power → the action, **Once quiet for**, **Drain**, **Arm: … when done** | `luna_power_set` | This PC |
+| `disarm_power_off` | Cancels it | Power → **Disarm**; the countdown's **Cancel** | `luna_power_set` (`cancel`) | This PC |
+| `library_overview` | Reads the library and where it stands | opening **Library** | `luna_library_list` | This PC |
+| `library_folder_overview` | Reads an environment's folder rules | Library → **Placement** → **Where** → an environment | gap | environments |
+| `library_move_folder_rules` | Moves an environment's folder rules to a skill's new name | none: automatic after **Rename** (window crate `library/mod.rs` `move_guest_folder_rules`) | gap | environments |
+| `library_sync` | Lays the library's copies into accounts | automatic when copies are missing or behind; **Try again**, **Confirm removal**, **Confirm replacement** | gap | This PC |
+| `library_set_source` | Chooses the library's folder | Library → **Library folder** → **Change...** or **Default** | gap | This PC |
+| `library_choose_instructions` | Chooses which instructions file accounts get | Library → Placement → **Account instructions file** | gap | both, from This PC |
+| `library_set_instructions` | Sets which accounts an instructions file goes into | Library → **Placement**, the file's account boxes | gap | both, from This PC |
+| `library_set_accounts` | Sets which accounts a skill goes into | Library → **Placement**, the skill's account boxes | gap | both, from This PC |
+| `library_set_audience` | Sets whose sessions an entry is for | Library → **Written for** | gap | both, from This PC |
+| `library_set_runs_on` | Sets whether an entry runs on This PC, in environments or both | Library → **Runs on** | none: no MCP tool carries a place (ADR-0047; threat model B5) | both, from This PC |
+| `library_set_folder` | Adds or removes a folder with rules of its own | Library → Placement → **Add folder…**, **Remove folder** | gap | both |
+| `library_widen_folder` | Uses a folder's rules for its whole parent | Library → Placement → **Use for all of …** | gap | both |
+| `library_set_folder_skill` | Sets who gets a skill in a folder | Library → Placement → **Set for this folder**, **Use inherited reach** | gap | both |
+| `library_read` | Reads an entry's text | opening an entry in **Library** | `luna_library_get` | This PC |
+| `library_write_checked` | Saves an entry | the editor's **Save** or **Overwrite** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
+| `library_check_system` | Says why a changed system text would not be served | none: automatic in the editor (window crate `library/`) | gap | This PC |
+| `library_system_compare` | Shows Luna's own version of a system text | Library → **Compare with Luna's** | gap | This PC |
+| `library_system_reset` | Returns a system text to Luna's | Library → **Back to Luna's...** | `luna_library_propose` (`delete` on a `system/…` item; a suggestion the operator accepts) | both, from This PC |
+| `library_new_skill` | Makes a skill | Library → **New skill…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
+| `library_rename_skill` | Renames a skill | Library → **Rename** | gap | both, from This PC |
+| `library_delete_skill` | Deletes a skill | Library → **Delete...** → **Take out** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
+| `library_new_instructions` | Makes an instructions file | Library → **New instructions…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
+| `library_rename_instructions` | Renames an instructions file | Library → **Rename** | gap | both, from This PC |
+| `library_delete_instructions` | Deletes an instructions file | Library → **Delete...** → **Take out** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
+| `get_accounts_root` | Reads the folder that holds the account folders | Accounts → **Accounts folder** (This PC; an environment's folder is fixed, `core_volume.rs`) | gap | both |
+| `set_accounts_root` | Changes that folder | Accounts → Accounts folder → **Change...** or **Default** | gap | This PC |
+| `helper_settings` | Reads the helper limits | Settings → Agents → **Helpers** | gap | both, from This PC |
+| `set_max_helpers` | Sets the helpers a chat may have | Settings → Agents → **Helpers per chat** | gap | both, from This PC |
+| `set_delegate_auto_compact_tokens` | Sets the helpers' auto-compaction | Settings → Agents → **Delegates' auto-compaction** | gap | both, from This PC |
+| `agent_blocked_accounts` | Reads the accounts agents may not spawn on | **Accounts** and the status bar's accounts | `luna_account_list` (lists only the accounts agents may use) | both |
+| `set_agent_account` | Lets or stops agents spawning on an account | Accounts → **Agents may spawn sessions on this account**; **Clear block** | gap: review first, it is the operator's denylist over `luna_session_spawn` (threat model §5) | both, from This PC |
+| `codex_trusted_roots` | Reads Codex's trusted folders | Settings → Agents → **Trusted folders** | gap | both |
+| `edit_codex_trusted_root` | Adds or removes a trusted folder | Trusted folders → **Add folder...**, **Remove** | gap: review first, a folder here makes Codex trust the projects under it | both |
+| `trust_codex_hooks` | Reads whether trusted folders' hooks are trusted | Settings → Agents → **Trusted folders** | gap | both |
+| `set_trust_codex_hooks` | Sets it | **Trust hooks in trusted Codex folders** | gap: review first, it lets project hooks run | both |
+| `copy_on_select` | Reads the copy-on-select choice | Settings → Chats → **Copy on select** | gap | both, from This PC |
+| `set_copy_on_select` | Sets it | Settings → Chats → Copy on select: **Off**, **On**, **As the account has it** | gap | both, from This PC |
+| `cli_status` | Reads each CLI's update state | Settings → **Updates**; the **status bar**; gap: Updates shows This PC's CLIs alone | gap | both |
+| `cli_versions` | Reads each CLI's installed versions | Settings → **Updates**; gap: none for an environment's CLIs | gap | both |
+| `cli_update_now` | Looks for a CLI update now | Settings → Updates → **Check**; a failed update's status bar item and a chat pane's **Retry** after a failed first download; gap: no **Check** for an environment | gap | both |
+| `cli_roll_back` | Goes back to the earlier CLI version | Settings → Updates → **Roll back**; gap: none for an environment | gap | both |
+| `create_account` | Makes an account folder | Accounts → **Add account** | gap | both |
+| `account_identity` | Reads which folder an account is, so that it is the one changed | none: automatic with **Rename...** and **Delete...** (window crate `accounts/view.rs`) | none: a check of the window's own action (window crate `accounts/view.rs`) | both |
+| `edit_account_identity` | The same before an account's files are edited | none: automatic with **Edit settings**, **Hooks** and **Paste from...** (window crate `accounts/`) | none: a check of the window's own action (window crate `accounts/`) | both |
+| `account_selectors` | Finds agent blocks and library reaches that name an account | none: automatic while renaming (window crate `accounts/`) | none: part of renaming, see `rename_account` | both, from This PC |
+| `move_account_selectors` | Moves them to the account's new name | the question **Rename...** asks | none: part of renaming, see `rename_account` | both, from This PC |
+| `rename_account` | Renames an account | Accounts → **Rename...** | gap | both |
+| `read_account_config` | Reads an account's settings file | Accounts → **Edit settings** | gap: threat model B2 records no MCP route | both |
+| `account_settings_paste` | Copies settings from another account | Accounts → **Paste from...**; the offer to copy settings around a **Sign in** in an environment | gap | both |
+| `check_account_config` | Checks a settings file's syntax | Edit settings → **Check** | gap | both |
+| `format_account_config` | Formats a settings file | Edit settings → **Format** | gap | both |
+| `account_hooks` | Lists an account's hooks | Accounts → **Hooks** | gap: threat model B2 records no MCP route | both |
+| `account_hook_effects` | Says what a change to a hook would do to the others | none: automatic before a hook change (window crate `accounts/hooks.rs`) | none: a preview of the window's own change (window crate `accounts/hooks.rs`) | both |
+| `change_account_hook` | Adds, edits or removes a hook | Hooks → **Add hook...**, **Edit...**, **Remove...** | gap: review first, it writes a command the CLI runs later (threat model B2) | both |
+| `delete_account_checked` | Deletes an account folder | Accounts → **Delete...** → **Delete** | gap | both |
+| `account_limits` | Reads a Claude Code account's limits | Accounts → **Refresh**; the status bar's usage | `luna_account_get` (the figures the window last reported; nothing asks again) | both |
+| `codex_limits` | Reads a Codex account's limits | Accounts → **Refresh**; the status bar's usage | `luna_account_get` (the figures the window last reported; nothing asks again) | both |
+| `settings_sync_state` | Reads how shared settings stand | Accounts → a CLI's **shared settings** (automatic) | gap | both |
+| `set_settings_parent` | Chooses the account the others copy settings from | **Copy settings from a parent account** | gap | both |
+| `set_settings_sync_on_start` | Sets whether they are copied at every start | **Copy on every start** | gap | both |
+| `claude_defaults` | Reads what a Claude Code start would use | none: automatic in **New chat** (window crate `dialogs/`) | `luna_account_get` (a helper's defaults) | both |
+| `claude_default_model` | Asks Claude Code which model it runs where no settings file names one | none: automatic in **New chat** (window crate `dialogs/`) | `luna_account_get` (a helper's defaults, which say nothing where the CLI picks) | both |
+| `claude_models` | Reads Claude Code's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
+| `codex_defaults` | Reads what a Codex start would use | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` (a helper's defaults) | both |
+| `codex_models` | Reads Codex's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
+| `chat_folder_check` | Says why a folder would not do before **Create** | none: automatic in New chat (window crate `dialogs/new_chat.rs`) | none: the dialog's own check (`pty/folder.rs`) | both |
+| `claude_folder_trusted` | Reads whether an account trusts a folder | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
+| `list_accounts` | Lists the accounts | **Accounts** and every account picker (automatic) | `luna_account_list` (only accounts agents may use) | both |
+| `folder_children` | Lists an environment's folders | New chat → **Browse...** in an environment; Trusted folders → **Add folder...** for an environment | none: the folder browser's own read (window crate `dialogs/`) | environments |
+| `project_folder_create` | Makes a project folder in an environment | the folder browser's **New folder** → **Create folder** | none: it has no MCP entry (threat model B2) | environments |
+| `saved_title` | Reads the title of a chat that is not running | none: automatic (window crate `workspace.rs`) | none: it titles the window's own rows; `luna_session_list` gives names | both |
+| `sync_settings_now` | Copies shared settings now | **Sync now** | gap | both |
+| `save_account_config` | Saves an account's settings file | Edit settings → **Save** or **Overwrite** | gap: review first, a save can add a command the CLI runs (threat model B2) | both |
+| `codex_folder_trusted` | Reads whether Codex trusts a project | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
+| `claude_trust_folder` | Marks a folder trusted for a Claude Code account | New chat → **Trust this folder for this account**; gap: nothing lists or takes back what an account trusts | gap: review first, a trusted folder's project hooks run | both |
+
+## Window-only commands
+
+The commands the window's host answers itself (`native.rs` and `native/`).
+
+| Command | What it does | In the window | MCP tool | Where |
+| --- | --- | --- | --- | --- |
+| `core_state` | Reads how the link to the core stands | the core banner and Settings → Updates → **Luna core** (automatic) | none: the window's own link to its core (`native.rs`) | both |
+| `core_restart` | Replaces the core; its sessions quit and resume | Luna core → **Restart** or **Start**; the banner's **Restart the core** | none: it stops the person's chats (threat model §3) | This PC |
+| `window_state` | Reads the saved panes and boards | none: automatic at start (window crate) | none: the window's own layout (`native.rs`) | both |
+| `flush_window_state` | Writes them out before the window goes | none: automatic (window crate) | none: the window's own layout (`native.rs`) | both |
+| `save_window_state` | Saves them as they change | none: automatic (window crate) | none: the window's own layout (`native.rs`) | both |
+| `read_text_file` | Reads a file for the viewer | **Ctrl**+click (**Cmd** on macOS) on a file path in a chat; the viewer's **Reload**; gap: an environment chat has no file links (user guide, chats) | none: the window's own viewer (`native/target.rs` `owns_desktop`) | This PC |
+| `open_session_folder` | Opens a session's folder in the file manager | Properties → **Open** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
+| `open_text_file_folder` | Opens the viewed file's folder | the viewer's **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
+| `open_text_file_editor` | Opens the viewed file in the editor | the viewer's **Open in editor** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
+| `pane_repository` | Reads the repository a pane's folder is in | none: automatic in the pane header (window crate `board/`) | none: it labels the window's own pane (window crate `board/`) | This PC |
+| `open_pane_folder` | Opens a pane's folder | a pane's menu → **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
+| `update_check` | Looks for a Luna update | Settings → Updates → **Check** | gap | This PC |
+| `update_download` | Downloads it | **Update...** → **Download and install** | gap | This PC |
+| `update_install` | Installs it and restarts | **Download and install**, **Retry**, **Install anyway** | none: it stops the person's chats (threat model §3) | This PC |
+| `gsync_status` | Reads whether G-SYNC is on for Luna | Settings → **NVIDIA G-SYNC** (automatic) | gap | This PC |
+| `gsync_turn_off` | Turns G-SYNC off for Luna | NVIDIA G-SYNC → **Turn off**; the G-SYNC notice's **Turn off** | gap | This PC |
+| `set_window_theme` | Sets the window's theme | the title bar's **Theme:** button | gap | This PC |
+| `tray_awake` | Shows keep-awake on the tray icon | none: automatic (window crate) | none: the window's own tray icon (`native.rs`) | This PC |
+| `quit_refused` | Says the window will not quit yet | none: automatic (window crate) | none: the window's own quitting (`native.rs`) | This PC |
+| `library_draft` | Reads an entry's unsaved text | Library → **Restore** | none: private window drafts are not endpoint commands (threat model B2) | This PC |
+| `set_library_draft` | Keeps or drops that text | automatic while typing; **Throw away** | none: private window drafts are not endpoint commands (threat model B2) | This PC |
+| `library_open` | Opens a library file or folder | Library → **Open**, **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
+| `window_prefs` | Reads the window's own preferences | **Settings** (automatic) | gap | both |
+| `set_window_prefs` | Saves them | Settings → **Editor**, **Play a sound**, **New chats start in a git worktree**, **New chats get Luna tools** | gap | both |
+| `import_window_prefs` | Takes over the choices 0.19 kept | none: automatic, once (window crate `workspace.rs`) | none: a one-time import (`native/panels.rs`) | This PC |
+| `app_version` | Reads Luna's version | Settings → **Updates** | gap | This PC |
+| `account_config_draft` | Reads an unsaved account settings text | restoring it in **Edit settings** | none: private window drafts are not endpoint commands (threat model B2) | both |
+| `set_account_config_draft` | Keeps that text | none: automatic while typing (window crate `accounts/editor.rs`) | none: private window drafts are not endpoint commands (threat model B2) | both |
+| `review_account_config_draft` | Shows a kept draft to copy or discard | **Edit settings**, a kept draft | none: private window drafts are not endpoint commands (threat model B2) | both |
+| `discard_account_config_draft` | Drops it | **Discard draft** | none: private window drafts are not endpoint commands (threat model B2) | both |
+| `write_account_config_checked` | The window's side of `save_account_config` | Edit settings → **Save** or **Overwrite** | gap: see `save_account_config` | both |
+| `crash_report` | Reads what made the window start over | none: automatic, it fills the recovery dialog (window crate `dialogs/crash.rs`) | none: recovery of the window itself (`native/dialogs.rs`) | This PC |
+| `restart_window` | Starts the window over | the recovery dialog → **Restart window** | none: recovery of the window itself (`native/dialogs.rs`) | This PC |
+| `library_inbox` | Lists Library changes awaiting review: environments' edits and agents' proposals | Library → **Review** | `luna_library_incoming_list` | both |
+| `library_review` | Accepts or rejects one | the review's **Accept**, **Confirm layout**, **Reject** | `luna_library_incoming_decide` (asks; only the operator's click decides, ADR-0040) | both |
+| `library_pending` | Counts what waits for review | the **Review** button and its count (automatic) | `luna_library_incoming_list` | both |
+| `library_batch` | Accepts many at once | the review's **Accept all…** | `luna_library_incoming_decide` (one a call; only the operator's click decides, ADR-0040) | both |
+| `environment_held_answer` | Answers a held Docker request | the held request's **Deny**, **Allow once**, **Allow and save network access**, **Remember for this environment** | none: only the operator answers and remembers (threat model B8) | environments |
+| `environment_open_terminal` | Opens a terminal in an environment | Settings → an environment → **Open in Terminal** | none: it has no MCP entry (threat model B2) | environments |
+| `environment_work` | Reads environment work under way | progress in **Settings**; a notice when a job ends | none: the work snapshot has no MCP entry (threat model B2) | environments |
+| `environment_cancel_create` | Cancels a create's download | **Cancel download** | none: it has no MCP entry (threat model B2) | environments |
+| `environment_list` | Lists the environments | **Settings** and the sidebar (automatic) | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_create` | Makes an environment | Settings → **Create** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_host_read` | Reads or changes the host folders it may read | **Host-read folders** → **Add folder...**, **Remove** | none: only the window and the operator's answer write grants (threat model B8) | environments |
+| `environment_revoke_network` | Takes back an approved network join | **Approved network joins** → **Revoke** | none: only the window and the operator's answer write grants (threat model B8) | environments |
+| `environment_attach` | Attaches the window to an environment | **Attach** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_start` | Starts one | **Start**, in Settings or the sidebar | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_stop` | Stops one | **Stop** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_remove` | Removes one | **Remove**, **Resume removal** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_forget` | Drops one Luna can no longer remove | **Forget** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_update` | Updates or refreshes one | **Update**, **Refresh** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_recover` | Recovers one, or checks them again | **Recover**, **Check again** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+
+## Settings fields
+
+The fields of `<data>/settings.json` (`settings.rs` `Settings`); each core has
+its own file. A field that holds a struct or records has a row for each member.
+"From This PC" says an environment is sent This PC's value, over
+whatever it held (`environments/seed.rs` `Shared`).
+
+| Field | What it is | In the window | MCP tool | Where |
+| --- | --- | --- | --- | --- |
+| `accountsRoot` | The folder holding the account folders | Accounts → **Accounts folder** → **Change...** or **Default** | gap | This PC |
+| `keepAwake` | Keep the PC awake while sessions work | Power → **Keep the PC awake while sessions work** | gap | This PC |
+| `quietWindowS` | How long all must be quiet before an armed action | Power → **Once quiet for** (saved on arming) | `luna_power_set` (`quietSec`, saved on arming) | This PC |
+| `powerAction` | The last action armed | **Power** → the action (saved on arming) | `luna_power_set` (`action`) | This PC |
+| `agentBlockedAccounts` | Accounts agents may not spawn on | Accounts → **Agents may spawn sessions on this account**; **Clear block** | gap: `luna_account_list` leaves them out, nothing changes the list | both, from This PC |
+| `providerAccountHealth[].at` | When a CLI's refusal or answer on an account was seen | none: Luna records it from the CLI (`account_blocks.rs` `observe`) | none: Luna's own record (`account_blocks.rs` `observe`) | both, each its own |
+| `providerAccountHealth[].blocked` | Why the provider refuses the account, if it does | none: Luna records it, shown as **Blocked** on the account (`account_blocks.rs` `observe`) | `luna_account_list`, `luna_account_get` (read, as `blocked`) | both, each its own |
+| `providerAccountHealth[].root` | The accounts folder it was seen under | none: Luna's own, to drop records of accounts that are gone (`account_blocks.rs` `prune`) | none: Luna's own record (`account_blocks.rs` `RecordedHealth`) | both, each its own |
+| `maxHelpers` | Helpers a chat may have | Settings → Agents → **Helpers per chat** | gap | both, from This PC |
+| `delegateAutoCompactTokens` | The helpers' auto-compaction | Settings → Agents → **Delegates' auto-compaction** | gap | both, from This PC |
+| `settingsParents.claude` | The Claude Code account whose `settings.json` the others copy | Accounts → **Claude Code · shared settings** → **Copy settings from a parent account** | gap | both, each its own |
+| `settingsParents.codex` | The Codex account whose `config.toml` the others copy | Accounts → **Codex · shared settings** → **Copy settings from a parent account** | gap | both, each its own |
+| `settingsSyncOnStart` | Copy them at every start | Accounts → **Copy on every start** | gap | both, each its own |
+| `codexTrustedRoots` | Folders whose projects Codex starts trusted | Settings → Agents → **Trusted folders** → This PC or an environment → **Add folder...**, **Remove** | gap | both, each its own |
+| `trustCodexHooks` | Trust those projects' hooks at each start | Trusted folders → **Trust hooks in trusted Codex folders** | gap | both, each its own |
+| `copyOnSelect` | Whether a selection is copied as it is made | Settings → Chats → **Copy on select** | gap | both, from This PC |
+| `library.source` | The library's folder on This PC; environments are sent its items, not the path | Library → **Library folder** → **Change...** or **Default** | gap | This PC |
+| `library.instructions` | Which accounts each instructions file goes into | Library → Placement → **Account instructions file** | gap | both, from This PC |
+| `library.noInstructions` | Accounts that get no instructions | Account instructions file → **None** | gap | both, from This PC |
+| `library.skills` | Which accounts each skill goes into | Library → **Placement**, the skill's account boxes | gap | both, from This PC |
+| `library.folders[].path` | A folder with rules of its own | Library → Placement → **Add folder…**, **Remove folder**, **Use for all of …** | gap | both, each its own |
+| `library.folders[].skills` | Who gets a skill in that folder | Library → Placement → **Set for this folder**, **Use inherited reach**; gap: Library → Files reads **Nowhere** for a skill only an environment's folder rule gives, and does not lead there | gap | both, each its own |
+| `library.folders[].slug` | The name the folder's skills wait under | none: Luna gives it and keeps it (`settings.rs` `LibraryFolder`) | none: Luna's own name, not a choice (`settings.rs` `LibraryFolder`) | both, each its own |
+| `library.audience.instructions` | Whose sessions an instructions file is for | Library → **Written for** | gap | both, from This PC |
+| `library.audience.skills` | Whose sessions a skill is for | Library → **Written for** | gap | both, from This PC |
+| `library.runsOn.instructions` | Where an instructions file runs: This PC, environments or both | Library → **Runs on** | none: no MCP tool carries a place (ADR-0047) | both, from This PC |
+| `library.runsOn.skills` | Where a skill runs | Library → **Runs on** | none: no MCP tool carries a place (ADR-0047) | both, from This PC |
+
+## The two CLIs
+
+What Luna reads and writes of each CLI's own settings. The fields above that
+name one CLI are Luna's; these are the CLI's files, or what Luna passes it at
+a start.
+
+| What | CLI | Where it is | In the window | MCP tool |
+| --- | --- | --- | --- | --- |
+| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust this folder for this account**; gap: nothing lists or takes back what an account trusts | gap |
+| Trusted folders | Codex | `codexTrustedRoots` and the chat's own grant, passed at each start; the account's `config.toml` is read, never written ([accounts](accounts.md#trust)) | Settings → Agents → **Trusted folders**; New chat → **Trust this project for this chat** | gap |
+| Project hook trust | Claude Code | the CLI's own: it loads a trusted project's hooks ([compatibility notes](../cli-compatibility.md), 2.1.346) | none: there is no setting apart from the folder's trust | none: there is nothing to set apart from the folder's trust |
+| Project hook trust | Codex | `trustCodexHooks`, passed at each start | **Trust hooks in trusted Codex folders** | gap |
+| Account hooks | Claude Code | `settings.json` | Accounts → **Hooks** | gap |
+| Account hooks | Codex | `config.toml` and `hooks.json` | Accounts → **Hooks** | gap |
+| Account settings | Claude Code | `settings.json` | Accounts → **Edit settings**, **Paste from...**, **Sync now** | gap |
+| Account settings | Codex | `config.toml` (login, trusted projects and hook trust stay each account's) | Accounts → **Edit settings**, **Paste from...**, **Sync now** | gap |
+| Copy on select | Claude Code | `.claude.json`, written before a chat starts | Settings → Chats → **Copy on select** | gap |
+| Copy on select | Codex | a `-c` override at each start, the file untouched | Settings → Chats → **Copy on select** | gap |

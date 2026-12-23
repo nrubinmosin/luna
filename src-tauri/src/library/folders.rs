@@ -890,7 +890,7 @@ mod tests {
     fn a_folders_skills_wait_for_its_sessions_and_never_go_into_it() {
         let f = Fixture::new("folder-or");
         f.skill("review", "v1");
-        let (repo, folder) = repo_folder(&f, "asuri-app", &["review"]);
+        let (repo, folder) = repo_folder(&f, "shop-app", &["review"]);
         // Meant for claude/work as a whole, and for every account in the folder.
         let lib = LibrarySettings {
             skills: BTreeMap::from([("review".into(), reach(&["claude/work"]))]),
@@ -902,11 +902,11 @@ mod tests {
         codex_manifests(&f.dirs, &lib, &f.accounts, &mut ledger);
         assert!(f.account(0).join("skills/review/SKILL.md").is_file());
         assert!(!f.dirs.folders().exists(), "Claude Code's are a plugin made for each session");
-        let plugin = f.account(1).join("plugins/cache/rm-luna/asuri-app/local");
+        let plugin = f.account(1).join("plugins/cache/rm-luna/shop-app/local");
         assert!(plugin.join("skills/review/SKILL.md").is_file());
         let manifest: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(plugin.join(".codex-plugin/plugin.json")).unwrap()).unwrap();
-        assert_eq!(manifest["name"], "asuri-app");
+        assert_eq!(manifest["name"], "shop-app");
         assert_eq!(manifest["skills"], "./skills/");
         assert!(!repo.join("review").exists() && !repo.join(".claude").exists(), "nothing goes into the folder");
 
@@ -1082,12 +1082,12 @@ mod tests {
 
     #[test]
     fn a_folders_name_is_one_codex_takes_in_a_key() {
-        let folders: Vec<LibraryFolder> = ["C:/a/Asuri App", "D:/b/asuri.app", "E:/c/asuri-app", "/"]
+        let folders: Vec<LibraryFolder> = ["C:/a/Shop App", "D:/b/shop.app", "E:/c/shop-app", "/"]
             .iter()
             .map(|p| LibraryFolder { path: p.to_string(), ..Default::default() })
             .collect();
         let slugs: Vec<String> = folder_slugs(&folders).into_iter().map(|(_, s)| s).collect();
-        assert_eq!(slugs, ["asuri-app", "asuri-app-2", "asuri-app-3", "folder"]);
+        assert_eq!(slugs, ["shop-app", "shop-app-2", "shop-app-3", "folder"]);
         assert!(slugs.iter().all(|s| check_name(s).is_ok()));
     }
 

@@ -68,6 +68,49 @@ bash_command 0 'docker run -v cache:/app -v /scratch --mount source=logs,target=
 bash_command 0 'docker run --mount=type=volume,source=cache,target=/app alpine'
 bash_command 0 'echo \"docker run -v /e/x:/app alpine\" # docker run -v /e/x:/app alpine'
 bash_command 0 'echo docker run -v /e/x:/app alpine'
+# A here-document is input, not commands: writing a script that mounts is fine.
+bash_command 0 'cat > run.ps1 <<\u0027EOF\u0027\ndocker run -v ${PWD}:/app alpine\nEOF'
+bash_command 0 'cat <<EOF > notes.txt\ndocker run -v /x:/y alpine\nEOF'
+bash_command 0 'cat<<\"END OF IT\">notes\ndocker run -v /x:/y alpine\nEND OF IT\necho done'
+bash_command 0 'cat <<-END\n\tdocker run -v /x:/y alpine\n\tEND'
+bash_command 0 'cat <<A <<\\B\ndocker run -v /x:/y alpine\nA\ndocker run -v /x:/y alpine\nB'
+bash_command 0 'git commit -F - <<EOF\nIt\u0027s the hook\ndocker run -v /x:/y alpine\nEOF'
+bash_command 0 'pwsh -NoProfile -Command - <<EOF\ndocker run -v ${PWD}:/app alpine\nEOF'
+bash_command 2 'cat <<EOF > notes\ntext\nEOF\ndocker run -v /x:/y alpine'
+bash_command 2 'docker run -i -v /x:/y alpine <<EOF\ninput\nEOF'
+bash_command 2 'cat <<EOF >f && docker run -v /x:/y alpine\ntext\nEOF'
+bash_command 2 'bash <<\u0027EOF\u0027\ndocker run -v /x:/y alpine\nEOF'
+bash_command 2 '/usr/bin/sh -s <<EOF\ndocker run -v /x:/y alpine\nEOF'
+bash_command 2 'cat <<EOF | bash\ndocker run -v /x:/y alpine\nEOF'
+bash_command 2 'echo $((1<<2))\ndocker run -v /x:/y alpine'
+bash_command 2 'cat <<EOF\ndocker run -v /x:/y alpine'
+bash_command 2 'read x <<< word; docker run -v /x:/y alpine'
+bash_command 2 'cat <<<EOF\ndocker run -v /x:/y alpine\nEOF'
+# A body is read when anything in the command could run it.
+body='\ndocker run -v /x:/y alpine\nEOF'
+for reader in 'timeout 600 bash' 'env -u X bash' 'sudo -u x bash' '2>&1 bash' '>log bash' \
+    '. /dev/stdin' 'source /dev/stdin' '\"$BASH\"' '${SHELL} -s' 'xargs -0 sh -c x' 'bash -x' \
+    'busybox ash' 'rbash' 'make -f -'; do
+    bash_command 2 "$reader <<EOF$body"
+done
+bash_command 2 "{ cat <<EOF$body\n} | bash"
+bash_command 2 "(\ncat <<EOF$body\n) | bash"
+bash_command 2 "for f in a; do\ncat <<EOF$body\ndone | bash"
+bash_command 2 "cat <<EOF |$body\nbash"
+bash_command 2 "{ cat <<EOF$body\n} 2>&1 | at now"
+bash_command 2 "cat <<EOF | at now$body"
+bash_command 2 "cat > run.sh <<EOF$body\n./run.sh"
+bash_command 2 "cat > a <<EOF$body\nchmod +x a && /tmp/a.sh"
+bash_command 2 "bash -n a.sh && bash <<EOF$body"
+bash_command 2 "read -r c <<EOF$body\n\$c"
+bash_command 2 'bash -c \"$(cat <<\u0027EOF\u0027\necho \"\ndocker run -v /x:/y alpine\nEOF\n)\"'
+# What could not run it leaves a body alone.
+bash_command 0 "bash -n a.sh && cat > n.md <<EOF$body"
+bash_command 0 "cat > run.sh <<EOF\n#!/bin/bash$body"
+bash_command 0 "cat > a.ps1 <<EOF$body\npwsh -File a.ps1 2>&1 | tail -5 || exit 1"
+bash_command 0 'git commit -m \"$(cat <<\u0027EOF\u0027\nA 5\" screen\ndocker run -v /x:/y alpine\nEOF\n)\"'
+bash_command 0 'gh pr create --body \"$(cat <<\u0027EOF\u0027\nA 5\" screen\ndocker run -v /x:/y alpine\nEOF\n)\" && git status'
+bash_command 2 'echo \"$(cat <<\u0027EOF\u0027\na\nEOF\n)\"; docker run -v /x:/y alpine'
 check 0 MSYS_NT-10.0 '{"tool_name":"Other","tool_input":{"command":"docker run -v /e/x:/app alpine"}}'
 check 0 MSYS_NT-10.0 '{"tool_name":"Bash","tool_input":{"nested":{"command":"docker run -v /e/x:/app alpine"}}}'
 check 0 MSYS_NT-10.0 "$bind trailing"

@@ -8,6 +8,12 @@
 #   ./scripts/windows-tests.ps1 -Build -Run
 #   -Dir <path>                             another folder (relative to the repo root)
 #   -Filter <name>,<name>                    run tests whose names contain any filter
+#   -Package <crate>,<crate>                 build those crates' tests alone (gpui-pre-windows
+#                                            only when it is one of them), into a folder of
+#                                            their own, test-build\windows-tests-package;
+#                                            -Run runs theirs alone, from that folder
+#
+# The results go to the output stream, so `> log` and `*> log` keep them.
 #
 # Which files are the tests is cargo's to say: its JSON messages name each test
 # executable it built, so nothing here guesses by file name or time. -Build
@@ -22,11 +28,25 @@ param(
     [switch]$Build,
     [switch]$Run,
     [string]$Dir = 'test-build/windows-tests',
-    [string[]]$Filter = @()
+    [string[]]$Filter = @(),
+    # Strings split at commas: `pwsh -File` hands a list over whole.
+    [string[]]$Package = @()
 )
 . "$PSScriptRoot/lib.ps1"
 
 if (-not ($Build -or $Run)) { throw 'say -Build, -Run or both' }
+$packages = @($Package -split ',' | ForEach-Object { $_.Trim() })
+if ($PSBoundParameters.ContainsKey('Package')) {
+    # The names go into the build's shell script as they are.
+    if (-not $packages -or @($packages -notmatch '^[A-Za-z0-9_-]+$')) { throw '-Package needs a crate name in each position' }
+    if (-not $PSBoundParameters.ContainsKey('Dir')) { $Dir = 'test-build/windows-tests-package' }
+    # A build clears its folder: a few crates' would take the full set's place.
+    elseif ($Build -and [IO.Path]::GetFullPath($Dir, $RepoRoot).TrimEnd('\', '/') -eq [IO.Path]::GetFullPath('test-build/windows-tests', $RepoRoot)) {
+        throw '-Package stages beside the full set, not into test-build/windows-tests'
+    }
+} else {
+    $packages = @()
+}
 $Dir = [IO.Path]::GetFullPath($Dir, $RepoRoot)
 
 # Throws unless $Path is a folder directly in test-build/ that -Build may fill,
@@ -51,6 +71,12 @@ if ($Build) {
     Assert-StagingDir $Dir
     $stamp = Get-BuildStamp
 
+    # The patched GPUI crate is a dependency outside the workspace, so it is
+    # built on its own; the workspace's crates by name, or all of them.
+    $gpui = 'gpui-pre-windows'
+    $members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
+    $withGpui = -not $packages -or $gpui -in $packages
+
     # stdout is cargo's JSON alone; the human-readable diagnostics go to
     # stderr. The messages file is this run's own, and the build, the reading
     # of it and the copies out of the shared target dir are one step under the
@@ -62,25 +88,32 @@ if ($Build) {
         New-Item -ItemType Directory -Force (Split-Path $messages) | Out-Null
         try {
             $image = Build-Image luna-winbuild windows-build.Dockerfile
-            Invoke-WinBuild 'Windows test build' $stamp $image @"
-cd src-tauri
-cargo xwin test --locked --release --no-run --workspace --lib --bins --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics > /app/test-build/$name
-# The patched GPUI crate is a dependency outside the workspace.
-cargo xwin test --locked --release --no-run -p gpui-pre-windows --lib --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics >> /app/test-build/$name
-"@ $TestBuildEnv
+            $cargo = 'cargo xwin test --locked --release --no-run --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics'
+            $commands = @(
+                if ($members) { "$cargo $members --lib --bins >> /app/test-build/$name" }
+                if ($withGpui) { "$cargo -p $gpui --lib >> /app/test-build/$name" }
+            ) -join "`n"
+            Invoke-WinBuild 'Windows test build' $stamp $image "cd src-tauri`n$commands" $TestBuildEnv
 
             # Paths in the messages are the container's; /app is the repo root here.
-            $exes = Get-Content -LiteralPath $messages | Where-Object { $_.StartsWith('{') } | ForEach-Object { $_ | ConvertFrom-Json } |
-                Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
-                ForEach-Object { Join-Path $RepoRoot ($_.executable -replace '^/app/', '') }
-            if (-not $exes) { throw "cargo named no test executables in $messages" }
+            $artifacts = @(Get-Content -LiteralPath $messages | Where-Object { $_.StartsWith('{') } | ForEach-Object { $_ | ConvertFrom-Json } |
+                    Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable })
+            if (-not $artifacts) { throw "cargo named no test executables in $messages" }
 
             New-Item -ItemType Directory -Force $Dir | Out-Null
             Get-ChildItem -LiteralPath $Dir -Filter *.exe -File -Force | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
-            foreach ($exe in $exes) {
+            $of = foreach ($artifact in $artifacts) {
+                $exe = Join-Path $RepoRoot ($artifact.executable -replace '^/app/', '')
                 Copy-Item -LiteralPath $exe -Destination $Dir
                 Write-Host "test executable: $(Split-Path -Leaf $exe)"
+                # A package id ends `#name@version`, or `name#version` where
+                # the folder has the package's name.
+                $id = $artifact.package_id
+                $name = if ($id -match '#([^#@]+)@') { $Matches[1] } else { ($id -replace '#.*$', '') -replace '^.*/', '' }
+                "$(Split-Path -Leaf $exe)`t$name"
             }
+            # Which package each is of, for -Run -Package.
+            Set-Content -LiteralPath (Join-Path $Dir 'packages.txt') -Value $of
         } finally {
             Remove-Item -LiteralPath $messages -Force -ErrorAction SilentlyContinue
         }
@@ -95,11 +128,19 @@ if ($Run) {
     }
     $exes = @(Get-ChildItem -LiteralPath $Dir -Filter *.exe -File -ErrorAction SilentlyContinue)
     if (-not $exes) { throw "no test executables in $Dir - build them with -Build" }
+    if ($packages) {
+        $of = @{}
+        Get-Content -LiteralPath (Join-Path $Dir 'packages.txt') -ErrorAction SilentlyContinue |
+            ForEach-Object { $exe, $name = $_ -split "`t"; $of[$exe] = $name }
+        $exes = @($exes | Where-Object { $of[$_.Name] -in $packages })
+        $missing = @($packages | Where-Object { $_ -notin @($exes | ForEach-Object { $of[$_.Name] }) })
+        if ($missing) { throw "no test executables of $($missing -join ', ') in $Dir - build them with -Build -Package" }
+    }
     $passed = 0; $ignored = 0
     Push-Location -LiteralPath $Dir
     try {
         foreach ($exe in $exes) {
-            Write-Host "== $($exe.Name)" -ForegroundColor Cyan
+            Write-Output "== $($exe.Name)"
             $argsForTest = $filters
             if ($exe.Name -like 'gpui_windows-*.exe') {
                 # The upstream integration tests use the host clipboard and credential store.
@@ -108,9 +149,13 @@ if ($Run) {
                 # The upstream mapper test assumes specific host key positions.
                 $argsForTest += '--skip', 'keyboard::tests::test_keyboard_mapper'
             }
-            # Echoed as it comes and kept for the counts below.
-            & $exe.FullName @argsForTest 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable lines | Out-Host
-            if ($LASTEXITCODE) { throw "$($exe.Name) failed (exit $LASTEXITCODE)" }
+            # Passed on as it comes and kept for the counts below. To the output
+            # stream, not the host: a redirection takes nothing from the host.
+            & $exe.FullName @argsForTest 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable lines
+            if ($LASTEXITCODE) {
+                Write-Output "FAILED: $($exe.Name) (exit $LASTEXITCODE)"
+                throw "$($exe.Name) failed (exit $LASTEXITCODE)"
+            }
             foreach ($line in $lines) {
                 if ($line -match '^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored') {
                     $passed += [int]$Matches[1]; $ignored += [int]$Matches[3]
@@ -121,5 +166,5 @@ if ($Run) {
         Pop-Location
     }
     if ($filtered -and $passed -eq 0) { throw "no tests passed for -Filter $($filters -join ',')" }
-    Write-Host "Windows unit tests: $passed passed, $ignored ignored, in $($exes.Count) executables" -ForegroundColor Green
+    Write-Output "Windows unit tests: $passed passed, $ignored ignored, in $($exes.Count) executables"
 }

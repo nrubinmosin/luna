@@ -125,6 +125,112 @@ impl Shared {
     }
 }
 
+/// What a delivery takes from the environment: the settings and entries held
+/// there that it drops or changes, and that This PC had not sent in the
+/// delivery before (`sent`). Names alone, never a value.
+#[cfg(any(test, target_os = "linux"))]
+fn replaced(held: &Settings, now: &Settings, sent: &Settings) -> Vec<String> {
+    let (now, sent) = (delivered(now), delivered(sent));
+    delivered(held)
+        .into_iter()
+        .filter(|(name, value)| now.get(name) != Some(value) && sent.get(name) != Some(value))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Every value [`Shared::merge`] replaces, by the name a log line gives it:
+/// the setting, and the entry of a map or a list.
+#[cfg(any(test, target_os = "linux"))]
+fn delivered(s: &Settings) -> std::collections::BTreeMap<String, String> {
+    fn entries<'a, T: std::fmt::Debug + 'a>(
+        out: &mut std::collections::BTreeMap<String, String>,
+        setting: &str,
+        entries: impl IntoIterator<Item = (&'a String, T)>,
+    ) {
+        // Quoted and cut: an entry written by hand may hold anything.
+        out.extend(
+            entries
+                .into_iter()
+                .map(|(name, value)| (format!("{setting} {:?}", name.chars().take(80).collect::<String>()), format!("{value:?}"))),
+        );
+    }
+    let library = &s.library;
+    let mut out = std::collections::BTreeMap::from([
+        ("maxHelpers".to_owned(), s.max_helpers.to_string()),
+        ("delegateAutoCompactTokens".to_owned(), s.delegate_auto_compact_tokens.to_string()),
+        ("copyOnSelect".to_owned(), format!("{:?}", s.copy_on_select)),
+    ]);
+    entries(&mut out, "agentBlockedAccounts", s.agent_blocked_accounts.iter().map(|a| (a, ())));
+    entries(&mut out, "library.instructions", &library.instructions);
+    entries(&mut out, "library.noInstructions", library.no_instructions.iter().map(|a| (a, ())));
+    entries(&mut out, "library.skills", &library.skills);
+    entries(&mut out, "library.audience.instructions", &library.audience.instructions);
+    entries(&mut out, "library.audience.skills", &library.audience.skills);
+    entries(&mut out, "library.runsOn.instructions", &library.runs_on.instructions);
+    entries(&mut out, "library.runsOn.skills", &library.runs_on.skills);
+    out
+}
+
+/// One line for the environment's log, however much was replaced.
+#[cfg(any(test, target_os = "linux"))]
+fn replaced_line(names: &[String]) -> String {
+    const NAMED: usize = 20;
+    let more = names.len().saturating_sub(NAMED);
+    let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+    format!(
+        "Shared settings from This PC replaced what was set in this environment: {}{more}. Change these on This PC.",
+        names[..names.len().min(NAMED)].join(", ")
+    )
+}
+
+/// Writes a delivery into the environment's settings and keeps a copy of it,
+/// which the next one reads to tell an ordinary change on This PC from a
+/// value set here.
+#[cfg(any(test, target_os = "linux"))]
+fn write_delivery(snapshot: &Snapshot, shared: Shared, dir: &std::path::Path, mut report: impl FnMut(&str)) -> Result<(), Failure> {
+    let path = dir.join("guest-settings.json");
+    // No copy before the first delivery: a value still at its default is
+    // nobody's choice.
+    let sent: Settings = crate::secret::read_private(&path, MAX as u64)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_slice::<Snapshot>(&raw).ok())
+        .and_then(|last| serde_json::from_str(&last.payload).ok())
+        .unwrap_or_default();
+    let mut names = Vec::new();
+    let change = |s: &mut Settings| {
+        let held = s.clone();
+        shared.merge(s);
+        names = replaced(&held, s, &sent);
+    };
+    settings::apply_guest_snapshot(&dir.join("settings.json"), change, private_copy).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Failure::Busy
+        } else {
+            Failure::Apply
+        }
+    })?;
+    // Said as soon as the settings are written: a retry finds nothing left.
+    if !names.is_empty() {
+        report(&replaced_line(&names));
+    }
+    let bytes = snapshot.encode()?;
+    private_copy(&path, &bytes).map_err(|_| Failure::Apply)?;
+    if crate::secret::read_private(&path, MAX as u64).map_err(|_| Failure::Apply)?.as_deref() != Some(&bytes) {
+        return Err(Failure::Apply);
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn private_copy(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use crate::secret::{read_private, write_private_synced};
+    if read_private(path, 2 << 20)?.as_deref() != Some(bytes) {
+        write_private_synced(path, bytes)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Revision {
@@ -326,33 +432,10 @@ struct Guest {
 static GUEST: std::sync::LazyLock<Mutex<Guest>> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(target_os = "linux")]
-fn private_copy(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use crate::secret::{read_private, write_private_synced};
-    if read_private(path, 2 << 20)?.as_deref() != Some(bytes) {
-        write_private_synced(path, bytes)?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
 impl Guest {
     fn install(&mut self, snapshot: &Snapshot, connection: u64, dir: &std::path::Path) -> Result<Revision, Failure> {
-        self.applied.apply(snapshot, connection, |shared| {
-            settings::apply_guest_snapshot(&dir.join("settings.json"), |s| shared.merge(s), private_copy).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    Failure::Busy
-                } else {
-                    Failure::Apply
-                }
-            })?;
-            let path = dir.join("guest-settings.json");
-            let bytes = snapshot.encode()?;
-            private_copy(&path, &bytes).map_err(|_| Failure::Apply)?;
-            if crate::secret::read_private(&path, MAX as u64).map_err(|_| Failure::Apply)?.as_deref() != Some(&bytes) {
-                return Err(Failure::Apply);
-            }
-            Ok(())
-        })
+        self.applied
+            .apply(snapshot, connection, |shared| write_delivery(snapshot, shared, dir, |line| crate::log::warn("environment", line)))
     }
 }
 
@@ -727,6 +810,62 @@ mod tests {
         write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
         apply();
         assert!(settings::snapshot(&path).unwrap().codex_trusted_roots.is_empty());
+    }
+
+    #[test]
+    fn a_delivery_names_what_it_replaces_of_the_environments_own_and_no_value() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let path = dir.join("settings.json");
+        let reach = |r: &str| vec![r.to_owned()];
+        let mut seq = None;
+        let mut deliver = |host: &Settings| {
+            let (doc, _) = Snapshot::from_settings(host.clone(), &mut seq).unwrap();
+            let mut lines = Vec::new();
+            write_delivery(&doc, doc.validate().unwrap(), dir, |line| lines.push(line.to_owned())).unwrap();
+            lines
+        };
+        let edit = |change: &dyn Fn(&mut Settings)| {
+            let mut local = settings::snapshot(&path).unwrap();
+            change(&mut local);
+            write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
+        };
+        let mut host = Settings::default();
+        host.library.skills = [("deploy".to_owned(), reach("all")), ("notes".to_owned(), reach("claude"))].into();
+        host.agent_blocked_accounts = vec!["codex/spare".into()];
+        assert!(deliver(&host).is_empty(), "a new environment held nothing of its own");
+
+        // Changed, dropped and added on This PC.
+        host.library.skills.insert("deploy".into(), reach("codex"));
+        host.library.skills.remove("notes");
+        host.agent_blocked_accounts.clear();
+        host.max_helpers = 5;
+        assert!(deliver(&host).is_empty());
+
+        edit(&|local| {
+            local.library.skills.insert("deploy".into(), reach("claude/private"));
+            local.library.skills.insert("local-only".into(), reach("all"));
+            local.max_helpers = 9;
+        });
+        let lines = deliver(&host);
+        assert_eq!(
+            lines,
+            [replaced_line(&["library.skills \"deploy\"".into(), "library.skills \"local-only\"".into(), "maxHelpers".into()])]
+        );
+        assert!(!lines[0].contains("private"), "no value is named");
+        assert!(deliver(&host).is_empty(), "said once");
+
+        // What was written here to match what This PC now sends is kept.
+        host.library.skills.insert("review".into(), reach("all"));
+        edit(&|local| _ = local.library.skills.insert("review".into(), reach("all")));
+        assert!(deliver(&host).is_empty());
+    }
+
+    #[test]
+    fn the_line_for_much_replaced_stays_short() {
+        let names: Vec<String> = (0..23).map(|n| format!("library.skills \"{n}\"")).collect();
+        let line = replaced_line(&names);
+        assert!(line.contains("\"19\" and 3 more.") && !line.contains("\"20\""));
     }
 
     #[test]

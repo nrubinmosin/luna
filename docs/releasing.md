@@ -150,9 +150,12 @@ was done before the workflow: it builds on this machine, signs with the key that
 section). The Windows installer contains its notices. The Linux notices are
 generated from the same exported source as the Linux core and are a required
 separate upload. The signing is the workflow's: `release-sign.ps1` signs on this machine with
-the OpenSSL 3 Git for Windows carries (`/usr/bin/openssl` elsewhere) and the release
+the OpenSSL Git for Windows carries (`/usr/bin/openssl` elsewhere) and the release
 scripts, nothing else holding the key, and checks the signature with OpenSSL. That
-OpenSSL is found under the folder Git for Windows' installer registered in
+OpenSSL has to be a 3.x or a 4.x, the versions `release-lib.test.ps1` has been run
+with (Git for Windows 2.56 carries 4.1.0; the workflow's runner has 3); another major
+version is refused until it has been tried and added (`release-lib.ps1`,
+`$OpenSslMajors`). It is found under the folder Git for Windows' installer registered in
 `HKLM\SOFTWARE\GitForWindows` (`InstallPath`), which only an administrator can change,
 never through `PATH` or by running `git`: Git for Windows has to be installed for all
 users, and the folder it was installed in is trusted as it is, so keep it where only
@@ -301,8 +304,8 @@ In PowerShell, compare `(Get-FileHash rm-luna_1.2.3_x64-setup.exe).Hash` with it
 `SHA256SUMS`. The `.sig` is the updater's signature: base64 of a minisign signature file
 (Ed25519 over the installer's BLAKE2b-512, with a trusted comment naming the file, the
 version and the core fingerprint), which Luna checks itself against its built-in public
-key; `latest.json` carries the same text. From a checkout, OpenSSL 3 (on PATH, or Git
-for Windows' own) makes the same check, with no build, and
+key; `latest.json` carries the same text. From a checkout, OpenSSL 3 or 4 (on PATH, or
+Git for Windows' own) makes the same check, with no build, and
 holds the `.sig` to its form and `latest.json` to the `.sig`:
 
 ```powershell

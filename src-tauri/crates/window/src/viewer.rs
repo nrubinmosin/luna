@@ -453,29 +453,28 @@ impl Render for Viewer {
                 );
             div().flex_none().p(u(6.)).child(alert)
         });
-        let well =
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .children(reload)
-                .child(div().flex_1().min_h_0().child(body))
-                .children(view.notice.as_ref().map(|message| {
-                    label("viewer-notice", message.clone(), tips, &p).flex_none().mx(u(12.)).mt(u(4.)).text_color(p.attention)
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(u(8.))
-                        .px(u(12.))
-                        .py(u(5.))
-                        .text_color(p.text_dim)
-                        .child(kit::dot(&p, color, 6.).flex_none())
-                        .child(label("viewer-status", footer, tips, &p).flex_1())
-                        .child(label("viewer-shortcuts", shortcuts.into(), tips, &p).max_w(gpui::relative(0.56))),
-                );
+        let well = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(reload)
+            .child(div().flex_1().min_h_0().child(body))
+            .children(view.notice.as_ref().map(|message| {
+                kit::marked(&p, kit::Tone::Attention, label("viewer-notice", message.clone(), tips, &p)).flex_none().mx(u(12.)).mt(u(4.))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(u(8.))
+                    .px(u(12.))
+                    .py(u(5.))
+                    .text_color(p.text_dim)
+                    .child(kit::dot(&p, color, 6.).flex_none())
+                    .child(label("viewer-status", footer, tips, &p).flex_1())
+                    .child(label("viewer-shortcuts", shortcuts.into(), tips, &p).max_w(gpui::relative(0.56))),
+            );
         let frame = div()
             .id("viewer")
             .selector(|| "viewer".to_owned())
@@ -653,7 +652,7 @@ fn rendered(path: &str, text: &SharedString, p: &Palette, cx: &mut Context<Viewe
         .with_dark(p.dark)
         .with_foreground(p.text)
         .with_muted_foreground(p.text_dim)
-        .with_link(p.markdown_link())
+        .with_link(p.accent())
         .with_selection(p.sel_bg.opacity(0.35))
         .with_code_background(p.surface)
         .with_border(p.raise)

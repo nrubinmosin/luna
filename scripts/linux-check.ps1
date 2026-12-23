@@ -20,7 +20,10 @@ $build = Get-BuildStamp
 Use-BuildLock {
     $image = Build-Image luna-linuxcheck linux-check.Dockerfile
     # Why the crate is rebuilt each time: Invoke-LinuxCargo.
+    # cargo's errors come on stderr, which a pipe of this script's would leave
+    # behind: both go out as one stream.
     Invoke-LinuxCargo 'linux check' $build $image @"
+exec 2>&1
 cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
 cargo test --locked --workspace --lib --bins --tests $Filter
 "@

@@ -875,7 +875,7 @@ impl HelpersView {
                     .gap(u(6.))
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(h.label().to_owned()))
                     .children(h.turn_line(now).map(|t| div().flex_none().text_color(p.text_dim).child(t)))
-                    .child(ui::capsule(p, Some(ui::status_fill(p, status)), false, word)),
+                    .child(ui::capsule(p, Some(ui::status_fill(p, status)), word)),
             )
             .child(div().truncate().text_color(p.text_dim).child(h.setup_line()))
             .child(div().truncate().child(h.now_line(now)));

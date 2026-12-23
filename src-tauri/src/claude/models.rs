@@ -230,15 +230,26 @@ fn read_catalog(account_path: &str) -> Option<Catalog> {
 
 // ------------------------------------------------------------ initialize --
 
+/// What an `initialize` answer says.
+#[derive(Debug)]
+struct Answer {
+    models: Vec<ClaudeModel>,
+    /// It is the account's own list, not what is offered to anyone.
+    signed_in: bool,
+    /// The full id of the model a session runs on when nothing names one
+    /// (the `default` entry's `resolvedModel`).
+    default_model: Option<String>,
+}
+
 /// The `initialize` control response as Claude Code 2.1.322 writes it on
 /// stream-json stdout: `response.response.models[]` of the SDK's `ModelInfo`
 /// (`value`, `displayName`, `resolvedModel`, `supportsEffort`,
 /// `supportedEffortLevels`), with `account` saying whether it was the
 /// account's list at all: signed out it is `{tokenSource: "none", …}`,
 /// signed in `{email, subscriptionType, apiProvider}` with no `tokenSource`.
-/// None when it is no such answer, or not one model in it reads; `Some((models,
-/// signed_in))` otherwise, without a model in a form Luna does not know.
-fn parse_initialize(line: &str, request_id: &str) -> Option<(Vec<ClaudeModel>, bool)> {
+/// None when it is no such answer, or not one model in it reads; a model in
+/// a form Luna does not know is left out.
+fn parse_initialize(line: &str, request_id: &str) -> Option<Answer> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     if v["type"] != "control_response" || v["response"]["request_id"] != request_id || v["response"]["subtype"] != "success" {
         return None;
@@ -246,8 +257,14 @@ fn parse_initialize(line: &str, request_id: &str) -> Option<(Vec<ClaudeModel>, b
     let r = &v["response"]["response"];
     let account = r["account"].as_object()?;
     let signed_in = account.get("tokenSource").and_then(|t| t.as_str()) != Some("none") && account.contains_key("subscriptionType");
-    let models = r["models"]
-        .as_array()?
+    let listed = r["models"].as_array()?;
+    let default_model = listed
+        .iter()
+        .find(|m| m["value"] == "default")
+        .and_then(|m| m["resolvedModel"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let models = listed
         .iter()
         // The CLI's own "Default (recommended)" entry: the model it stands
         // for is listed under its own name too.
@@ -270,7 +287,7 @@ fn parse_initialize(line: &str, request_id: &str) -> Option<(Vec<ClaudeModel>, b
             })
         })
         .collect::<Vec<_>>();
-    (!models.is_empty()).then_some((models, signed_in))
+    (!models.is_empty()).then_some(Answer { models, signed_in, default_model })
 }
 
 /// The line that asks: what the SDK sends first, before any prompt.
@@ -297,6 +314,10 @@ const EXIT_GRACE: Duration = Duration::from_secs(10);
 /// (account_settings `rewriting_claude_config`): longer than one can take,
 /// its answer and its exit (`ASK_TIMEOUT` and `EXIT_GRACE`).
 pub(crate) const ASK_WAIT: Duration = Duration::from_secs(35);
+
+/// The longest an ask may take: its turn at the account's `.claude.json`,
+/// which the one before holds until its CLI is gone, then the answer.
+const ASK_LONGEST: Duration = ASK_WAIT.saturating_add(ASK_TIMEOUT);
 
 /// The arguments of the ask. `--safe-mode` (Claude Code 2.1.322) starts with
 /// the account's hooks, plugins, skills, CLAUDE.md, MCP servers, custom
@@ -603,13 +624,7 @@ fn logged_wait(wait: impl FnOnce() -> bool) -> bool {
 /// until Luna is leaving: the answer as read, or None when it gave none.
 /// Either way it is let go (`let_go`, given `grace`) on a thread of its own,
 /// holding `held` and counted (`pending`) until it is gone.
-fn initialize<H: Send + 'static>(
-    mut asked: Asked,
-    held: H,
-    pending: Counted,
-    within: Duration,
-    grace: Duration,
-) -> Option<Option<(Vec<ClaudeModel>, bool)>> {
+fn initialize<H: Send + 'static>(mut asked: Asked, held: H, pending: Counted, within: Duration, grace: Duration) -> Option<Option<Answer>> {
     let request_id = format!("luna-models-{}", crate::throttle::now_ms());
     let mut stdin = asked.child.stdin.take();
     let sent = match stdin.as_mut() {
@@ -668,6 +683,8 @@ pub(crate) struct Said {
     pub(crate) models: Vec<ClaudeModel>,
     /// Whether it is the account's own list (`parse_initialize`).
     pub(crate) signed_in: bool,
+    /// What it runs on when nothing names a model (`Answer`).
+    default_model: Option<String>,
     /// The version that ran, from the hold on the very directory it was
     /// started from; None for an exe that is no managed copy.
     pub(crate) version: Option<String>,
@@ -742,7 +759,7 @@ fn ask_cli(account_path: &str, (exe, on_version, prefix): AskExe) -> Option<Said
     };
     let answer = initialize(asked, (on_version, rewriting), counted, ASK_TIMEOUT, EXIT_GRACE);
     match answer {
-        Some(Some((models, signed_in))) => Some(Said { models, signed_in, version }),
+        Some(Some(Answer { models, signed_in, default_model })) => Some(Said { models, signed_in, default_model, version }),
         Some(None) => {
             surprise(account_path, "initialize", "the CLI's initialize answer is not in the format Luna knows");
             None
@@ -774,10 +791,23 @@ struct Remembered {
     /// another's answer is asked again. None from before it was kept.
     #[serde(default)]
     version: Option<String>,
+    /// What the CLI runs on when nothing names a model. None from before it
+    /// was kept, or where the answer did not say.
+    #[serde(default)]
+    default_model: Option<String>,
+    /// Whose answer it is (`who`): the default goes by the plan, so another
+    /// sign-in's is not this one's. None from before it was kept.
+    #[serde(default)]
+    who: Option<String>,
 }
 
 /// How long an answer stands before it is asked again, behind.
 const REMEMBERED_FOR_MS: u64 = 6 * 3600 * 1000;
+
+/// The same for the default alone, asked for as New chat opens: a folder
+/// ticked as trusted there waits until the CLI asked is gone
+/// (`rewriting_claude_config`), so it is asked no oftener than it has to be.
+const DEFAULT_FOR_MS: u64 = 24 * 3600 * 1000;
 
 /// What the CLI last said per account, in Luna's data folder: an account
 /// that has never run since keeps its list across restarts.
@@ -824,9 +854,9 @@ fn remembered(account_path: &str) -> Option<Remembered> {
     read_store(&store_file()).remove(&crate::paths::path_key(account_path))
 }
 
-fn remember(account_path: &str, models: &[ClaudeModel], restrictions: String, version: Option<String>) {
+fn remember(account_path: &str, answer: Remembered) {
     let _held = store_lock().lock().unwrap_or_else(|e| e.into_inner());
-    remember_in(&store_file(), account_path, Remembered { at: crate::throttle::now_ms(), models: models.to_vec(), restrictions, version });
+    remember_in(&store_file(), account_path, answer);
 }
 
 // ------------------------------------------------------------- choosing --
@@ -870,7 +900,6 @@ const RESTRICTING_KEYS: [&str; 3] = ["availableModels", "deniedModels", "modelPi
 /// catalog is not offered as it is, and the list is the CLI's own answer,
 /// which applies them, and only one given under the same restrictions.
 fn restrictions_in(files: &[PathBuf]) -> String {
-    use sha2::Digest;
     let said: Vec<serde_json::Value> = files
         .iter()
         .map(|f| crate::claude::defaults::read_settings(f).unwrap_or_default())
@@ -879,8 +908,18 @@ fn restrictions_in(files: &[PathBuf]) -> String {
     if said.iter().all(serde_json::Value::is_null) {
         return String::new();
     }
-    let hash = sha2::Sha256::digest(serde_json::Value::Array(said).to_string().as_bytes());
-    hash.iter().take(16).map(|b| format!("{b:02x}")).collect()
+    hashed(&serde_json::Value::Array(said).to_string())
+}
+
+fn hashed(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Who the account is signed in as, hashed, as the store has no need of the
+/// identity itself; None signed out, or where the account does not say.
+fn who(account_path: &str) -> Option<String> {
+    crate::claude::limits::signed_in_now(account_path).map(|id| hashed(&id))
 }
 
 fn restrictions(account_path: &str) -> String {
@@ -971,17 +1010,24 @@ fn begin_ask(account_path: &str) -> Option<Ask> {
 /// Asks the CLI; what it says is remembered. None when it said nothing usable.
 fn ask(mut ask: Ask) -> Option<Vec<ClaudeModel>> {
     let account_path = ask.account_path.clone();
-    // As the settings are when it starts: an answer is kept under them.
-    let restrictions = restrictions(&account_path);
+    // As the settings and the sign-in are when it starts: an answer is kept
+    // under them.
+    let (restrictions, who) = (restrictions(&account_path), who(&account_path));
     // The hold goes with the CLI; `ask` still counts it until this returns.
     let exe = (std::mem::take(&mut ask.exe.0), ask.exe.1.take(), ask.exe.2);
-    let Said { models, signed_in, version } = ask_cli(&account_path, exe)?;
-    // Signed out, the CLI lists what it would offer anyone, not this
-    // account: good for this once, not to keep.
-    if signed_in {
-        remember(&account_path, &models, restrictions, version);
+    let said = ask_cli(&account_path, exe)?;
+    let models = said.models.clone();
+    if let Some(answer) = to_keep(said, restrictions, who, crate::throttle::now_ms()) {
+        remember(&account_path, answer);
     }
     Some(models)
+}
+
+/// What is kept of an answer. Signed out, the CLI lists what it would offer
+/// anyone, not this account: good for this once, not to keep.
+fn to_keep(said: Said, restrictions: String, who: Option<String>, at: u64) -> Option<Remembered> {
+    let Said { models, signed_in, default_model, version } = said;
+    signed_in.then_some(Remembered { at, models, restrictions, version, default_model, who })
 }
 
 pub fn models_for(account_path: &str) -> Vec<ClaudeModel> {
@@ -1000,6 +1046,88 @@ fn ask_behind(account_path: &str) {
     if let Some(begun) = begin_ask(account_path) {
         std::thread::spawn(move || ask(begun));
     }
+}
+
+/// Waits until the account `key` is not being asked for, `within` at most.
+fn await_ask(key: &str, within: Duration) {
+    let deadline = Instant::now() + within;
+    while asking().lock().unwrap_or_else(|e| e.into_inner()).now.contains(key) && Instant::now() < deadline {
+        std::thread::sleep(LEAVING_POLL);
+    }
+}
+
+/// The default a kept answer gives, and whether to ask again behind it: one
+/// given under other restrictions, to another sign-in or by another CLI
+/// version is not this one's.
+fn default_in(answer: Option<Remembered>, restrictions: &str, who: &str, version: Option<&str>, now: u64) -> Option<(String, bool)> {
+    let answer = answer.filter(|r| version.is_some() && r.version.as_deref() == version && r.restrictions == restrictions)?;
+    let answer = Some(answer).filter(|r| r.who.as_deref() == Some(who))?;
+    Some((answer.default_model?, now.saturating_sub(answer.at) >= DEFAULT_FOR_MS))
+}
+
+fn default_kept(account_path: &str) -> Option<(String, bool)> {
+    let version = crate::cli::current_version(Provider::Claude);
+    let who = who(account_path)?;
+    default_in(remembered(account_path), &restrictions(account_path), &who, version.as_deref(), crate::throttle::now_ms())
+}
+
+/// The model Claude Code runs a chat of the account on where no settings file
+/// names one, by its full id, for New chat to show; None where the CLI does
+/// not say. The catalog file does not have it, so an account with a current
+/// catalog may be asked for this alone. An ask already under way is waited
+/// for: it brings the same answer.
+fn default_model_for(account_path: &str) -> Option<String> {
+    // Signed out, no answer would be kept.
+    who(account_path)?;
+    if let Some((model, stale)) = default_kept(account_path) {
+        if stale {
+            ask_behind(account_path);
+        }
+        return Some(model);
+    }
+    match begin_ask(account_path) {
+        Some(begun) => {
+            ask(begun);
+        }
+        None => await_ask(&crate::paths::path_key(account_path), ASK_LONGEST),
+    }
+    default_kept(account_path).map(|(model, _)| model)
+}
+
+/// Whether the variable `name` has a say in the model a chat with none picked
+/// runs on: `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_MODEL` or a family's
+/// `ANTHROPIC_DEFAULT_OPUS_MODEL`. In any case, as Windows takes it.
+fn names_a_model(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name == "ANTHROPIC_MODEL" || (name.starts_with("ANTHROPIC_DEFAULT_") && name.ends_with("MODEL"))
+}
+
+/// Whether the default the CLI gave the ask is what a chat in `folder` runs
+/// on. Not where a variable names a model, in a settings file or among those
+/// the chat inherits: the `initialize` answer leaves `ANTHROPIC_MODEL` out
+/// (2.1.356), and the ask runs in an empty folder, without a project's
+/// files. Nor where a settings file will not read, which may set one.
+fn own_default_holds(account_path: &str, folder: &str, managed: &Path, inherited: impl Iterator<Item = String>) -> bool {
+    let Some(files) = crate::claude::defaults::settings_of(account_path, folder, managed) else { return false };
+    let in_files = files.iter().filter_map(|f| f["env"].as_object()).flatten().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.clone());
+    !in_files.chain(inherited).any(|name| names_a_model(&name))
+}
+
+/// Async and off to a blocking thread, as `claude_models` is and under the
+/// same check of the path. None too where the CLI's own default may not be
+/// what the chat runs on (`own_default_holds`).
+pub async fn claude_default_model(account_path: OrEmpty<AccountPath>, folder: String) -> Option<String> {
+    let account_path = account_path.into_string();
+    if account_path.is_empty() {
+        return None;
+    }
+    let own = move || {
+        // The core's own variables are the chat's too (`pty::clean_env`).
+        let inherited = std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned());
+        let managed = crate::claude::defaults::managed_dir();
+        own_default_holds(&account_path, &folder, &managed, inherited).then(|| default_model_for(&account_path)).flatten()
+    };
+    crate::runtime::spawn_blocking(own).await.ok().flatten()
 }
 
 #[cfg(test)]
@@ -1094,7 +1222,7 @@ mod tests {
         assert!(c.models[..6].iter().all(|m| !m.more && m.default_effort.as_deref() == Some("medium")));
         assert!(!slugs(&c.models).contains(&"claude-sonnet-4-6"), "deprecated and disabled");
         let line = serde_json::from_str::<serde_json::Value>(INITIALIZE_2_1_354).unwrap().to_string();
-        let (m, signed_in) = parse_initialize(&line, "r1").unwrap();
+        let Answer { models: m, signed_in, .. } = parse_initialize(&line, "r1").unwrap();
         assert!(!signed_in, "recorded on a signed-out throwaway account");
         assert_eq!(slugs(&m), ["opus", "fable", "sonnet", "haiku"]);
         for models in [&c.models, &m] {
@@ -1213,7 +1341,7 @@ mod tests {
     fn the_initialize_answer_lists_the_aliases_with_their_levels() {
         // The fixture is pretty-printed; the CLI writes it as one line.
         let line = serde_json::from_str::<serde_json::Value>(INITIALIZE).unwrap().to_string();
-        let (m, signed_in) = parse_initialize(&line, "r1").unwrap();
+        let Answer { models: m, signed_in, .. } = parse_initialize(&line, "r1").unwrap();
         assert!(!signed_in, "recorded on a signed-out throwaway account");
         assert_eq!(slugs(&m), ["opus", "fable", "sonnet", "haiku"], "no `default` entry");
         assert_eq!(m[0].model_id.as_deref(), Some("claude-opus-5-5"));
@@ -1227,7 +1355,7 @@ mod tests {
         // Recorded on a signed-in clone (its email taken out): the same four
         // aliases, no older models, and an account with no `tokenSource`.
         let line = serde_json::from_str::<serde_json::Value>(INITIALIZE_SIGNED_IN).unwrap().to_string();
-        let (m, signed_in) = parse_initialize(&line, "r1").unwrap();
+        let Answer { models: m, signed_in, .. } = parse_initialize(&line, "r1").unwrap();
         assert!(signed_in);
         assert_eq!(slugs(&m), ["opus", "fable", "sonnet", "haiku"]);
         assert_eq!(m[3].model_id.as_deref(), Some("claude-haiku-5-5"));
@@ -1244,7 +1372,7 @@ mod tests {
             { "value": "opus", "displayName": "Opus", "supportsEffort": true, "supportedEffortLevels": ["low", "high"] },
             { "value": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5", "supportsEffort": false }
         ]));
-        let (m, signed_in) = parse_initialize(&ok, "r1").unwrap();
+        let Answer { models: m, signed_in, .. } = parse_initialize(&ok, "r1").unwrap();
         assert!(signed_in);
         assert!(m[1].more && m[1].efforts.is_empty());
         assert!(parse_initialize(&ok, "r2").is_none(), "another request's answer");
@@ -1253,7 +1381,7 @@ mod tests {
             { "value": "sonnet", "displayName": "Sonnet", "supportedEffortLevels": "high" },
             { "value": "haiku", "displayName": "Haiku" }
         ]);
-        assert_eq!(slugs(&parse_initialize(&line(odd), "r1").unwrap().0), ["haiku"], "each by itself");
+        assert_eq!(slugs(&parse_initialize(&line(odd), "r1").unwrap().models), ["haiku"], "each by itself");
         assert!(parse_initialize(&line(serde_json::json!([{ "value": "opus" }])), "r1").is_none());
         assert!(parse_initialize(&line(serde_json::json!({ "opus": {} })), "r1").is_none());
         assert!(parse_initialize(
@@ -1262,6 +1390,134 @@ mod tests {
         )
         .is_none());
         assert!(parse_initialize(&line(serde_json::json!([])), "r1").is_none());
+    }
+
+    /// The `default` entry is no row of the list, but names the model a
+    /// session runs on when nothing else does.
+    #[test]
+    fn an_initialize_answer_names_the_clis_own_default() {
+        for (fixture, id) in
+            [(INITIALIZE, "claude-opus-5-5"), (INITIALIZE_SIGNED_IN, "claude-opus-5-5"), (INITIALIZE_2_1_354, "claude-opus-5-6")]
+        {
+            let mut v: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let said = |v: &serde_json::Value| parse_initialize(&v.to_string(), "r1").unwrap().default_model;
+            assert_eq!(said(&v).as_deref(), Some(id));
+            let models = &mut v["response"]["response"]["models"];
+            models[0]["resolvedModel"] = 5.into();
+            assert_eq!(said(&v), None, "a form Luna does not know");
+            v["response"]["response"]["models"].as_array_mut().unwrap().remove(0);
+            assert_eq!(said(&v), None);
+        }
+    }
+
+    #[test]
+    fn a_kept_default_is_this_versions_and_sign_ins_under_these_restrictions() {
+        let kept = |default: Option<&str>| {
+            Some(Remembered {
+                at: 1000,
+                models: aliases(),
+                restrictions: "r".into(),
+                version: Some("2.1.354".into()),
+                default_model: default.map(str::to_owned),
+                who: Some("me".into()),
+            })
+        };
+        let default_in = |answer, restrictions, version, now| default_in(answer, restrictions, "me", version, now);
+        let opus = Some("claude-opus-5-6");
+        let fresh = 1000 + DEFAULT_FOR_MS - 1;
+        assert_eq!(default_in(kept(opus), "r", Some("2.1.354"), fresh), Some(("claude-opus-5-6".into(), false)));
+        assert_eq!(default_in(kept(opus), "r", Some("2.1.354"), fresh + 1), Some(("claude-opus-5-6".into(), true)), "asked again behind");
+        assert_eq!(default_in(kept(opus), "r", Some("2.1.355"), fresh), None);
+        assert_eq!(default_in(kept(opus), "r", None, fresh), None);
+        assert_eq!(default_in(kept(opus), "", Some("2.1.354"), fresh), None);
+        assert_eq!(default_in(kept(None), "r", Some("2.1.354"), fresh), None, "kept before Luna took the default");
+        assert_eq!(default_in(None, "r", Some("2.1.354"), fresh), None);
+        for who in [Some("someone else".to_owned()), None] {
+            let other = kept(opus).map(|r| Remembered { who, ..r });
+            assert_eq!(default_in(other, "r", Some("2.1.354"), fresh), None, "another sign-in's");
+        }
+    }
+
+    /// An answer is kept with its default, for the one it was given to; a
+    /// signed-out one not at all.
+    #[test]
+    fn an_answer_is_kept_with_its_default_and_whose_it_is() {
+        let said = |fixture: &str| {
+            let line = serde_json::from_str::<serde_json::Value>(fixture).unwrap().to_string();
+            let Answer { models, signed_in, default_model } = parse_initialize(&line, "r1").unwrap();
+            Said { models, signed_in, default_model, version: Some("2.1.322".into()) }
+        };
+        let kept = to_keep(said(INITIALIZE_SIGNED_IN), "r".into(), Some("me".into()), 5);
+        assert_eq!(default_in(kept, "r", "me", Some("2.1.322"), 6), Some(("claude-opus-5-5".into(), false)));
+        assert!(to_keep(said(INITIALIZE), "r".into(), Some("me".into()), 5).is_none());
+    }
+
+    #[test]
+    fn who_is_signed_in_is_no_one_once_signed_out() {
+        let root = std::env::temp_dir().join(format!("luna-claude-models-who-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let account = root.to_string_lossy().into_owned();
+        let config =
+            |id: &str| std::fs::write(root.join(".claude.json"), format!(r#"{{"oauthAccount":{{"accountUuid":"{id}"}}}}"#)).unwrap();
+        let token = |t: &str| {
+            std::fs::write(root.join(".credentials.json"), format!(r#"{{"claudeAiOauth":{{"accessToken":"a","refreshToken":"{t}"}}}}"#))
+                .unwrap()
+        };
+        config("one");
+        assert_eq!(who(&account), None, "no credentials");
+        token("r");
+        let one = who(&account).expect("signed in");
+        assert!(!one.contains("one"), "not the identity itself");
+        config("two");
+        assert!(who(&account).is_some_and(|two| two != one));
+        token("");
+        assert_eq!(who(&account), None, "the CLI blanks a refused token");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Whether the CLI's own default holds with `said` in each settings file
+    /// in turn (the account's, a project's, the machine's), then with none
+    /// and `inherited` in the environment.
+    fn holds(tag: &str, said: &str, inherited: &[&str]) -> [bool; 4] {
+        let root = std::env::temp_dir().join(format!("luna-claude-models-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (account, folder, managed) = (root.join("account"), root.join("folder"), root.join("managed"));
+        for dir in [&account, &folder.join(".claude"), &managed] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let holds = |inherited: &[&str]| {
+            let inherited = inherited.iter().map(|s| (*s).to_owned());
+            own_default_holds(&account.to_string_lossy(), &folder.to_string_lossy(), &managed, inherited)
+        };
+        let files = [account.join("settings.json"), folder.join(".claude").join("settings.json"), managed.join("managed-settings.json")];
+        let [a, b, c] = files.map(|file| {
+            std::fs::write(&file, said).unwrap();
+            let held = holds(&[]);
+            std::fs::remove_file(&file).unwrap();
+            held
+        });
+        let all = [a, b, c, holds(inherited)];
+        let _ = std::fs::remove_dir_all(&root);
+        all
+    }
+
+    #[test]
+    fn the_clis_own_default_gives_way_to_a_variable_that_names_a_model() {
+        let of = |name: &str| holds("variable", &format!(r#"{{"env":{{"{name}":"sonnet"}}}}"#), &["PATH", name]);
+        for name in ["ANTHROPIC_MODEL", "Anthropic_Model", "ANTHROPIC_DEFAULT_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+            assert_eq!(of(name), [false; 4], "{name}");
+        }
+        for name in ["ANTHROPIC_BASE_URL", "ANTHROPIC_SMALL_FAST_MODEL"] {
+            assert_eq!(of(name), [true; 4], "{name}");
+        }
+        assert_eq!(holds("variable", r#"{"env":{"ANTHROPIC_MODEL":null}}"#, &[]), [true; 4]);
+    }
+
+    /// A settings file that will not read may name a model.
+    #[test]
+    fn the_clis_own_default_is_not_said_past_an_unread_file() {
+        assert_eq!(holds("unread", "{ not JSON", &[]), [false, false, false, true]);
     }
 
     #[test]
@@ -1274,7 +1530,14 @@ mod tests {
     fn a_stale_catalog_still_answers_and_a_newer_answer_wins_over_it() {
         let stale_at = catalog().stale_at;
         let fetched = catalog().fetched_at;
-        let answer = |at| Remembered { at, models: aliases(), restrictions: String::new(), version: Some("2.1.354".into()) };
+        let answer = |at| Remembered {
+            at,
+            models: aliases(),
+            restrictions: String::new(),
+            version: Some("2.1.354".into()),
+            default_model: None,
+            who: None,
+        };
         let choose = |catalog, answer, now| choose(catalog, answer, Some("2.1.354"), now);
         assert!(matches!(choose(Some(catalog()), Some(answer(5)), stale_at - 1), Known::Current(m) if m[0].model_id.is_some()));
         assert!(matches!(choose(Some(catalog()), None, stale_at - 1), Known::Current(_)));
@@ -1298,6 +1561,8 @@ mod tests {
             models: aliases(),
             restrictions: String::new(),
             version: version.map(str::to_owned),
+            default_model: None,
+            who: None,
         };
         let chosen = |from, now_on| choose(None, Some(answer(from)), now_on, 1001);
         assert_eq!(chosen(Some("2.1.354"), Some("2.1.354")), Known::Current(aliases()));
@@ -1353,6 +1618,8 @@ mod tests {
             models: models.to_vec(),
             restrictions: restrictions.to_owned(),
             version: Some("2.1.354".into()),
+            default_model: None,
+            who: None,
         };
         remember_in(&file, "/a/one", answer(&aliases()[..1], 5, ""));
         remember_in(&file, "/a/two", answer(&aliases(), 6, "abc"));
@@ -1414,6 +1681,8 @@ mod tests {
             models: aliases(),
             restrictions: restrictions.to_owned(),
             version: version.map(str::to_owned),
+            default_model: None,
+            who: None,
         };
         // Kept under none, then `availableModels` is added: not shown, so asked for.
         assert_eq!(choose_under(None, Some(answer(now - 10, "")), "r1", version, now), Known::Nothing);
@@ -1690,6 +1959,26 @@ mod tests {
         assert!(P.wait(Duration::from_secs(30)), "done past the grace");
         assert!(begun.elapsed() >= within + grace, "not taken down before the grace was out");
         assert!(gone_soon(pid));
+    }
+
+    #[test]
+    fn an_ask_under_way_is_waited_for_but_not_for_ever() {
+        let key = "an_ask_under_way_is_waited_for";
+        let waited = |within| {
+            let begun = Instant::now();
+            await_ask(key, within);
+            begun.elapsed()
+        };
+        assert!(waited(ANSWER_WAIT) < ANSWER_WAIT / 10, "none is under way");
+        super::asking().lock().unwrap().now.insert(key.into());
+        let short = Duration::from_millis(300);
+        assert!(waited(short) >= short, "still under way when the wait is over");
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(short);
+            super::asking().lock().unwrap().now.remove(key);
+        });
+        assert!(waited(ANSWER_WAIT) < ANSWER_WAIT / 10, "over once the ask is");
+        ends.join().unwrap();
     }
 
     /// The wait for an ask's answer: far longer than any bound below, so

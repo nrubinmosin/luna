@@ -1,11 +1,11 @@
 //! Buttons: an Aqua lozenge with its label; the blue gel for the main one
 //! or one that is on, the red gel for what destroys, a flat one that only
 //! lights under the pointer; a choice of a few as segments in a well, the
-//! chosen one a gel that pops. Each lifts and glows under the pointer and
-//! sinks while held (glow.rs). One that takes no click is a faint gray, whatever
-//! it is for.
+//! chosen one a gel that pops; a link in a line of text. Each lifts and
+//! glows under the pointer and sinks while held (glow.rs). One that takes no
+//! click is a faint gray, whatever it is for.
 
-use super::paint::{Gel, H, H_SMALL, r, sunk};
+use super::paint::{Gel, H, H_SMALL, R, Ringed, link_shade, r, sunk};
 use crate::glow::{gel, wash};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -13,7 +13,7 @@ use crate::theme::{Palette, gb};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, rgb,
+    Stateful, StatefulInteractiveElement, Styled, UnderlineStyle, Window, div, rgb,
 };
 use std::rc::Rc;
 
@@ -114,16 +114,22 @@ impl Button {
     }
 
     pub fn render(self, p: &Palette) -> Stateful<Div> {
-        let (id, enabled) = (self.id.clone(), self.enabled);
+        let (id, enabled, flat) = (self.id.clone(), self.enabled, self.kind == Kind::Flat);
         let on_click = self.on_click.clone();
         let face = self.face(p);
         let selector = id.clone();
-        div().id(id_of(&id)).selector(move || selector.clone()).flex_none().child(face).when_some(on_click.filter(|_| enabled), |d, f| {
-            d.on_click(move |_: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                f(window, cx)
+        div()
+            .id(id_of(&id))
+            .selector(move || selector.clone())
+            .flex_none()
+            .map(|d| if flat { d.ring_inside(p, R) } else { d.ring_round(p, R) })
+            .child(face)
+            .when_some(on_click.filter(|_| enabled), |d, f| {
+                d.on_click(move |_: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    f(window, cx)
+                })
             })
-        })
     }
 
     /// The face alone, for a caller that puts it in an element of its own
@@ -146,16 +152,15 @@ impl Button {
             .flex()
             .items_center()
             .justify_center()
-            .px(u(if small { 6. } else { 8. }))
+            .px(u(if small { 8. } else { 10. }))
             .h(h)
             .when_some(width, |d, w| d.w(w).px_0())
             .rounded(r())
             .text_color(fg)
-            .when(small, |d| d.text_size(u(11.)))
             .font_weight(FontWeight::BOLD)
             .whitespace_nowrap()
             .child(back)
-            .child(div().relative().flex().items_center().gap(u(4.)).child(label))
+            .child(div().relative().flex().items_center().gap(u(5.)).child(label))
     }
 }
 
@@ -224,13 +229,14 @@ impl Segmented {
     pub fn render(self, p: &Palette, tips: bool) -> Div {
         use super::tip::Tipped;
         let Segmented { items, enabled, again, keyboard } = self;
-        let h = u(H - 2.);
+        let (h, lit) = (u(H - 2.), p.text);
         div().flex().flex_none().flex_wrap().gap(u(2.)).p(u(2.)).rounded(u(7.)).bg(p.well).shadow(sunk(p)).children(items.into_iter().map(
             |s| {
                 let g = gel_of(p, Kind::Gel, enabled);
                 let fg = match (enabled, s.on) {
                     (false, _) => off_text(p),
                     (true, true) => g.text,
+                    (true, false) if crate::glow::posed_lit() => lit,
                     (true, false) => p.text_dim,
                 };
                 let back =
@@ -240,11 +246,9 @@ impl Segmented {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .min_w(u(26.))
-                    .px(u(8.))
+                    .px(u(10.))
                     .h(h)
                     .rounded(r())
-                    .text_color(fg)
                     .font_weight(FontWeight::BOLD)
                     .whitespace_nowrap()
                     .child(back)
@@ -254,15 +258,16 @@ impl Segmented {
                 div()
                     .id(id_of(&s.id))
                     .selector(move || sel.clone())
+                    .text_color(fg)
+                    .when(enabled && !s.on, |d| d.hover(move |style| style.text_color(lit)))
+                    .map(|d| if s.on { d.ring_round(p, R) } else { d.ring_inside(p, R) })
                     .child(face)
                     .when_some(s.tip.filter(|_| tips), |d, lines| d.tip(true, p, lines))
                     .when(enabled && (again || !s.on), |d| {
-                        d.when(keyboard, |d| d.focusable().tab_stop(true).focus(|style| style.bg(p.raise))).on_click(
-                            move |_: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                click(window, cx)
-                            },
-                        )
+                        d.when(keyboard, |d| d.focusable().tab_stop(true)).on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            click(window, cx)
+                        })
                     })
             },
         ))
@@ -316,10 +321,54 @@ pub fn segmented_tipped(
     row.render(p, tips)
 }
 
-/// A frame's or a pane's close box: a small flat button with ×, which
-/// lights as a row does under the pointer.
+/// Words to click in a line of text: bold, in the text's color, which body
+/// text's 7:1 asks for, over a line in the accent. Under the pointer they get
+/// a shade of their own and the line the text's color, which shows on a lit
+/// row too. One that takes no click is plain, dim text.
+pub fn link(id: impl Into<String>, p: &Palette, label: impl IntoElement, enabled: bool, on_click: OnClick) -> Stateful<Div> {
+    let (selector, text, shade) = (id.into(), p.text, link_shade(p));
+    let link = div()
+        .id(id_of(&selector))
+        .selector(move || selector.clone())
+        .flex_none()
+        .whitespace_nowrap()
+        // Room for the shade and the ring, taken from round the words.
+        .px(u(3.))
+        .mx(u(-3.))
+        .ring_inside(p, R_LINK);
+    if !enabled {
+        return link.text_color(p.text_dim).child(label);
+    }
+    lined(link, p.accent())
+        .map(|d| if crate::glow::posed_lit() { lit(d, shade, text) } else { d })
+        .text_color(text)
+        .font_weight(FontWeight::BOLD)
+        .cursor_pointer()
+        .hover(move |s| lit(s, shade, text))
+        .on_click(move |_: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx)
+        })
+        .child(label)
+}
+
+const R_LINK: f32 = 3.;
+
+/// `d`'s text over a line in `color`.
+fn lined<S: Styled>(mut d: S, color: Hsla) -> S {
+    d.text_style().underline = Some(UnderlineStyle { thickness: u(2.), color: Some(color), wavy: false });
+    d
+}
+
+/// A link under the pointer.
+fn lit<S: Styled>(d: S, shade: Hsla, text: Hsla) -> S {
+    lined(d.bg(shade).rounded(u(R_LINK)), text)
+}
+
+/// A frame's or a pane's close box: a square flat button, which lights as a
+/// row does under the pointer.
 pub fn close_box(id: impl Into<String>, p: &Palette, f: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
-    Button::new(id, "×").small().flat().w(u(H_SMALL + 4.)).on_click(f).render(p)
+    Button::new(id, "✕").flat().w(u(H)).on_click(f).render(p)
 }
 
 #[cfg(test)]

@@ -25,7 +25,7 @@ flock() {
 
 Push-Location $scratch.FullName
 try {
-    $json = Invoke-LinuxCargo 'baseline stdout under contention' 'test' 'unused' 'printf ''%s\n'' ''{"version":42}'''
+    $json = Invoke-LinuxCargo 'baseline stdout under contention' 'test' 'unused' 'printf ''%s\n'' ''{"version":42}''' -Copy $false
     $baseline = ($json -join "`n") | ConvertFrom-Json
     if ($baseline.version -ne 42 -or (Get-Content -LiteralPath $stderr -Raw) -notmatch 'another Linux check is using these volumes; waiting for it') {
         throw 'Expected baseline JSON on stdout and the lock-wait notice on stderr'
@@ -37,4 +37,56 @@ try {
         Remove-Item -LiteralPath (Join-Path $scratch.FullName $file) -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath $scratch.FullName
+}
+
+# A Windows checkout's copy step, run here on a made-up checkout, and what the
+# run after it is given.
+$bash = Join-Path (Split-Path -Parent $Shell) ($IsWindows ? 'bash.exe' : 'bash')
+$scratch = New-Item -ItemType Directory -Force (Join-Path $RepoRoot "test-build/linux-cargo-$([guid]::NewGuid().ToString('n'))")
+$kept = 'Cargo.toml', '.claude/settings.json', 'src-tauri/src/lib.rs', 'src-tauri/crates/target.rs'
+$left = '.git/HEAD', '.claude/worktrees/other/Cargo.toml', 'test-build/rm-luna-test.exe', 'src-tauri/target/debug/luna', 'src-tauri/fuzz/target/fuzzed'
+foreach ($file in $kept + $left) {
+    $path = Join-Path $scratch.FullName "checkout/$file"
+    New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
+    Set-Content -LiteralPath $path -Value $file
+}
+New-Item -ItemType Directory -Force (Join-Path $scratch.FullName 'app') | Out-Null
+
+$calls = [Collections.Generic.List[string]]::new()
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args[0] -ceq 'volume') { $calls.Add("$args"); return }
+    $mounts = @(for ($i = 0; $i -lt $args.Count; $i++) { if ($args[$i] -ceq '-v') { $args[$i + 1] } })
+    if ($mounts -ccontains "${RepoRoot}:/checkout:ro") {
+        $calls.Add("copy $($mounts[1])")
+        $copy = $args[-1].Replace('-C /checkout', '-C ./checkout').Replace('-C /app', '-C ./app')
+        Set-Content -LiteralPath 'copy.sh' -Value $copy -Encoding utf8NoBOM -NoNewline
+        & $bash ./copy.sh
+        return
+    }
+    $calls.Add("run $($mounts[0])")
+    if ($args[-1] -match 'fails') { $global:LASTEXITCODE = 1 }
+}
+
+Push-Location $scratch.FullName
+try {
+    foreach ($script in 'passes', 'fails') {
+        $calls.Clear()
+        $threw = try { Invoke-LinuxCargo 'copy test' 'test' 'unused' $script -Copy $true; $false } catch { $true }
+        if ($threw -ne ($script -eq 'fails')) { throw "A run that $script threw: $threw" }
+        if ($calls.Count -ne 3 -or $calls[0] -cnotmatch '^copy (luna-checkout-[0-9a-f]{32}):/app$') { throw "Expected a copy into a volume first: $calls" }
+        $volume = $Matches[1]
+        if ($calls[1] -cne "run ${volume}:/app:ro") { throw "Expected the run to read the copy, read-only: $($calls[1])" }
+        if ($calls[2] -cne "volume rm $volume") { throw "Expected the volume removed: $($calls[2])" }
+    }
+    foreach ($file in $kept) {
+        if (-not (Test-Path -LiteralPath "app/$file")) { throw "The copy left out $file" }
+    }
+    foreach ($file in $left) {
+        if (Test-Path -LiteralPath "app/$file") { throw "The copy took $file" }
+    }
+    Write-Output 'Linux Cargo checkout copy test passed'
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $scratch.FullName -Recurse -Force
 }

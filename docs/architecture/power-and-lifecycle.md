@@ -694,7 +694,7 @@ frames or 64 MiB behind; with no core answering: banner, Restart), skips a
   the confirmed session-end reason when the OS notifies it.
 - **`LUNA_DEV_TOKEN`** (a scripted test build beside the Luna in use) turns
   off the single-instance claim and the run record and registers the dev
-  caller (agents.md), in the test build alone (`lifecycle::dev_beside`,
+  caller (agents-and-tools.md), in the test build alone (`lifecycle::dev_beside`,
   `agents::register_dev_caller`, compiled in only under `luna_test`); any
   other build ignores it.
 - **Why Luna stopped** (`lifecycle.rs`): its own exits with a reason (tray Quit,

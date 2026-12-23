@@ -15,7 +15,7 @@ use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, Styled, Subscription, Window, div,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use serde_json::json;
 use std::rc::Rc;
 
@@ -565,7 +565,7 @@ impl HooksDialog {
             .children(hook.matcher.as_ref().filter(|m| !m.is_empty()).map(|m| {
                 label(format!("hook-matcher-{n}"), p, format!("matcher {}", visible(m)), false, tips).max_w(u(200.)).text_color(p.text_dim)
             }))
-            .children((!hook.kind.is_empty() && hook.kind != "command").then(|| ui::badge(p, None, visible(&hook.kind))))
+            .children((!hook.kind.is_empty() && hook.kind != "command").then(|| ui::tag(p, visible(&hook.kind))))
             .children(hook.missing.as_ref().map(|_| ui::badge(p, Some(p.error), "Script missing")))
             .children(hook.review.map(|review| match review {
                 Review::Needed => ui::badge(p, Some(p.attention), "Needs review in Codex"),
@@ -606,7 +606,7 @@ impl HooksDialog {
                 label(format!("hook-more-{n}"), p, more, false, tips).text_color(p.text_dim)
             }))
             .children(hook.missing.as_ref().map(|path| {
-                label(format!("hook-missing-{n}"), p, format!("Not found: {}", visible(path)), false, tips).text_color(p.error)
+                ui::marked(p, Tone::Trouble, label(format!("hook-missing-{n}"), p, format!("Not found: {}", visible(path)), false, tips))
             }))
             .children(
                 (codex && hook.review == Some(Review::Needed)).then(|| ui::note(p, "Codex runs it once you approve it there, in /hooks.")),
@@ -664,9 +664,7 @@ impl HooksDialog {
             on_close: menu(Some(false)),
         }
         .render(p);
-        let input = |id: &'static str, field: &Entity<InputState>| {
-            ui::field(p, Input::new(field).appearance(false).disabled(!ready || form.lost)).selector(move || id.into())
-        };
+        let input = |id: &'static str, field: &Entity<InputState>| ui::field(p, field, ready && !form.lost).selector(move || id.into());
         let key = form.was.as_ref().and_then(|w| w.runs_key.as_ref());
         let names = if key.is_some() { u(120.) } else { u(70.) };
         let row = |name: String, control: AnyElement| {
@@ -682,8 +680,10 @@ impl HooksDialog {
         // The fields show their text as it is, so what it hides is told below.
         let hidden = |field: &Entity<InputState>| {
             let text = field.read(cx).value();
-            text.contains(unsafe_text)
-                .then(|| ui::note(p, format!("With its hidden characters: {}", brief(&text, 400))).text_color(p.error))
+            text.contains(unsafe_text).then(|| {
+                let shown = format!("With its hidden characters: {}", brief(&text, 400));
+                ui::marked(p, Tone::Trouble, div().flex_1().min_w_0().child(shown))
+            })
         };
         let kept = form.was.as_ref().map(|w| w.fields.iter().map(|f| visible(f)).collect::<Vec<_>>().join(" · ")).filter(|f| !f.is_empty());
         let warned = self.files.iter().any(|f| f.file == form.file && f.will_overwrite_on_sync);

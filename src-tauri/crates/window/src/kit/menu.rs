@@ -6,18 +6,19 @@
 
 use super::button::{OnClick, id_of};
 use super::paint::{
-    H, R, R_MENU, R_WELL, disabled_text, fade, hovered, menu_danger_text, menu_ground, menu_highlight, menu_shadow, sunk, vgrad,
+    H, R, R_MENU, R_WELL, Ringed, bar_edges, disabled_text, fade, hover_glow, menu_danger_text, menu_ground, menu_highlight, menu_shadow,
+    ring, sunk, vgrad,
 };
 use super::scroll::scroll;
 use super::tip::Tipped;
-use crate::glow::{Look, drawn};
+use crate::glow::{Look, drawn, posed_lit};
 use crate::scale::u;
 use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, ClickEvent, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
-    RenderOnce, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, Window, anchored, deferred, div,
+    RenderOnce, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored, deferred, div,
 };
 
 pub(crate) const PANE_MENU_ROW_H: f32 = 18.;
@@ -116,9 +117,15 @@ impl MenuItem {
     }
 }
 
-pub(crate) fn key_target(d: Stateful<Div>, p: &Palette) -> Stateful<Div> {
-    let focus = p.hi;
-    d.tab_index(0).border_1().border_color(gpui::transparent_black()).focus_visible(move |s| s.border_color(focus))
+/// A stop of the keyboard's, ringed while it is there; `radius` its face's
+/// rounding.
+pub(crate) fn key_target(d: Stateful<Div>, p: &Palette, radius: f32) -> Stateful<Div> {
+    d.tab_index(0).ring_round(p, radius)
+}
+
+/// The same for a flat face, which the ring round an opaque one would fill.
+pub(crate) fn flat_key_target(d: Stateful<Div>, p: &Palette, radius: f32) -> Stateful<Div> {
+    d.tab_index(0).ring_inside(p, radius)
 }
 
 pub(crate) fn tab_controls(event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
@@ -169,7 +176,7 @@ fn menu_list(
         };
         line(p, any_tick, row, tips, row_height, keyboard.map(|(scroll, _)| (scroll.clone(), index, focus)))
     });
-    let area = scroll(id_of("menu-scroll"), p, div().flex().flex_col().min_h_0().p(u(4.)).children(rows));
+    let area = scroll(id_of("menu-scroll"), p, div().flex().flex_col().min_h_0().p(u(4.)).children(rows)).gutter_on_overflow();
     let area = match keyboard {
         Some((scroll, _)) => area.tracked(scroll),
         None => area,
@@ -250,7 +257,8 @@ fn line(
             };
             let sel = id.clone();
             let (top, bottom, hi_fg) = menu_highlight(p);
-            let highlight = vgrad(top, 0., bottom, 1.);
+            // Lit by the pointer or by the keyboard, one look for both.
+            let lit = move |s: StyleRefinement| s.bg(vgrad(top, 0., bottom, 1.)).text_color(hi_fg).shadow(bar_edges(true));
             let tip = tip.or_else(|| tips.map(|show| if show { vec![label.clone()] } else { Vec::new() }));
             let row = div()
                 .id(id_of(&id))
@@ -258,7 +266,7 @@ fn line(
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(u(6.))
+                .gap(u(8.))
                 .relative()
                 .pl(u(8. + 10. * indent.min(6) as f32))
                 .pr(u(8.))
@@ -272,15 +280,20 @@ fn line(
                 .child(div().relative().flex_1().when(tip.is_some(), |d| d.min_w_0().truncate()).child(label))
                 .children(hint.map(|hint| div().flex_none().opacity(0.75).child(hint)))
                 .when_some(tip.filter(|lines| !lines.is_empty()), |d, lines| d.tip(true, p, lines))
-                .when_some(focus, |d, focus| d.track_focus(&focus).focus_visible(|s| s.bg(highlight).text_color(hi_fg)))
-                .when(enabled && keyboard, |d| key_target(d, p))
+                .when_some(focus, |d, focus| d.track_focus(&focus).focus_visible(lit))
+                .when(enabled && keyboard, |d| d.tab_index(0).focus_visible(lit))
+                .when(posed_lit(), |mut d| {
+                    let style = lit(std::mem::take(d.style()));
+                    *d.style() = style;
+                    d
+                })
                 .when(enabled, |d| {
-                    d.when(tips.is_some(), |d| d.focusable().tab_stop(true).focus(move |s| s.bg(highlight).text_color(hi_fg)))
-                        .hover(move |s| s.bg(highlight).text_color(hi_fg))
-                        .on_click(move |_: &ClickEvent, window, cx| {
+                    d.when(tips.is_some(), |d| d.focusable().tab_stop(true).focus(lit)).hover(lit).on_click(
+                        move |_: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             on_click(window, cx)
-                        })
+                        },
+                    )
                 });
             if let (true, Some((scroll, index, first))) = (enabled && keyboard, scroll) {
                 FocusRow { id: id.into(), row, scroll, index, first }.into_any_element()
@@ -340,33 +353,32 @@ impl Dropdown {
     fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>, tip_face: bool, rows: &[(Option<SharedString>, usize)]) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
         let fg = if enabled { p.text } else { disabled_text(p) };
-        let (hover, shadows) = (hovered(p), sunk(p));
+        let look = Look::Well { well: p.well, sunk: sunk(p), glow: hover_glow(p), ring: ring(p) };
         let inner = div()
             .relative()
             .flex()
             .items_center()
             .justify_between()
-            .gap(u(6.))
+            .gap(u(8.))
             .w(width)
             .h(u(H))
             .pl(u(8.))
             .pr(u(4.))
             .rounded(u(R_WELL))
-            .bg(p.well)
-            .shadow(shadows)
-            .when(enabled, |d| d.hover(move |s| s.shadow(hover)))
             .text_color(fg)
             .font_weight(FontWeight::BOLD)
-            .child(div().flex_1().min_w_0().truncate().child(face.clone()))
-            .child(caret(open, p.text_dim, enabled));
+            .child(drawn(look, u(R_WELL)).when(enabled, |f| f.hover()))
+            .child(div().relative().flex_1().min_w_0().truncate().child(face.clone()))
+            .child(caret(open, p.muted(), enabled));
         let selector = id.clone();
         let toggle = on_toggle.clone();
-        let mut root = div().id(id_of(&id)).selector(move || selector.clone()).flex_none().child(inner).when(enabled, |d| {
-            d.on_click(move |_: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                toggle(window, cx)
-            })
-        });
+        let mut root =
+            div().id(id_of(&id)).selector(move || selector.clone()).flex_none().ring_round(p, R_WELL).child(inner).when(enabled, |d| {
+                d.on_click(move |_: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    toggle(window, cx)
+                })
+            });
         if let Some((_, tips)) = fitted {
             root = root.tip(tip_face && tips && !open, p, vec![face]);
         }
@@ -384,7 +396,7 @@ impl Dropdown {
             // box just below the face's top left puts there.
             let below = div()
                 .absolute()
-                .top(u(H + 4.))
+                .top(u(H + 5.))
                 .left_0()
                 .child(deferred(anchored().snap_to_window_with_margin(u(8.)).child(list)).with_priority(1));
             root = root.relative().child(below);
@@ -438,6 +450,9 @@ mod tests {
 
         let chosen = Rc::new(Cell::new(None));
         let (_, cx) = cx.add_window_view(|_, _| LongMenu(chosen.clone()));
+        cx.run_until_parked();
+        // A list that overflows makes room for the bar on its next frame.
+        cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
         cx.simulate_click(point(u(173.), u(96.)), Modifiers::none());
         assert_eq!(chosen.get(), None, "the gutter never picks a row");

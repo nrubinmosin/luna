@@ -81,6 +81,13 @@ impl D<'_> {
         self.settle();
     }
 
+    /// Clicks the row `path` stands on.
+    #[cfg(debug_assertions)]
+    fn click_folder(&mut self, v: &Entity<super::NewChat>, path: &str) {
+        let row = v.read_with(self.cx, |v, cx| v.folder_rows(cx).iter().position(|(_, p)| p == path)).expect("a row of its own");
+        self.click(Box::leak(format!("newchat-folder-{row}").into_boxed_str()));
+    }
+
     /// A helper's request has been up long enough to take a yes.
     #[cfg(debug_assertions)]
     fn arm_approval(&mut self) {
@@ -1274,15 +1281,174 @@ fn the_network_goes_with_the_read_only_sandbox(cx: &mut TestAppContext) {
     assert_eq!((&started["sandbox"], &started["networkEnabled"]), (&json!("read-only"), &json!(true)));
 }
 
+/// Where no file names a model, the dialog names the one the CLI runs on by
+/// itself and lights the level that model starts on, and passes neither.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_clis_own_default_is_named_and_not_passed(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(cmd::CLAUDE_DEFAULTS, demo::nothing_set(Provider::Claude));
+        host.answer(cmd::CODEX_DEFAULTS, demo::nothing_set(Provider::Codex));
+    });
+    let v = d.new_chat();
+    let first = |d: &mut D<'_>| v.read_with(d.cx, |v, _| v.model_entries()[0].clone());
+    let folder = "C:\\work\\parser";
+    assert_eq!(d.calls(cmd::CLAUDE_DEFAULT_MODEL), vec![json!({ "accountPath": "C:\\accounts\\anthropic\\work", "folder": folder })]);
+    assert_eq!((first(&mut d).label.as_str(), first(&mut d).value), ("Default · Opus 5.6", None));
+    assert_eq!(["model", "effort"].map(|f| shown(&mut d, &v, f)), [Some("claude-opus-5-6".into()), Some("medium".into())]);
+    // Another model has its own level; back on the default, the default's.
+    v.update(d.cx, |v, cx| v.pick("model", Some("claude-opus-4-7"), cx));
+    assert_eq!(shown(&mut d, &v, "effort"), None);
+    v.update(d.cx, |v, cx| v.pick("model", None, cx));
+    assert_eq!(shown(&mut d, &v, "effort").as_deref(), Some("medium"));
+    let before = chat_ids(&d.state());
+    d.click("newchat-create");
+    let chat = d.state().chats().find(|c| !before.contains(&c.id)).cloned().expect("a new chat");
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str(), chat.perm.as_deref()), (None, "", None));
+
+    // Codex runs the first model of its list.
+    let v = d.new_chat();
+    d.drive("newchat", "account 2");
+    assert_eq!(v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone()), "Default · GPT-6");
+    assert_eq!(["model", "effort"].map(|f| shown(&mut d, &v, f)), [Some("gpt-6".into()), Some("medium".into())]);
+    d.click("newchat-create");
+    let chat = codex_chat(&mut d);
+    assert_eq!((chat.model.as_deref(), chat.effort.as_str()), (None, ""));
+}
+
+/// A CLI that does not say its default, or a core that has no such command
+/// yet, leaves it unnamed; a model a file names is not asked past.
+#[gpui::test]
+fn a_default_the_cli_does_not_say_is_not_made_up(cx: &mut TestAppContext) {
+    for answer in [Ok(Value::Null), Err("the core has no command claude_default_model".to_owned())] {
+        let mut d = open_as(cx, |host| {
+            host.answer(cmd::CLAUDE_DEFAULTS, demo::nothing_set(Provider::Claude));
+            host.defer(cmd::CLAUDE_DEFAULT_MODEL);
+        });
+        let v = d.new_chat();
+        assert!(v.read_with(d.cx, |v, _| v.can_create()), "not waited for");
+        assert_eq!(v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone()), "Default", "nor guessed");
+        assert!(d.host.resolve(cmd::CLAUDE_DEFAULT_MODEL, answer));
+        d.settle();
+        assert_eq!(v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone()), "Default");
+        assert_eq!(["model", "effort"].map(|f| shown(&mut d, &v, f)), [None, None]);
+        let lines = v.read_with(d.cx, |v, _| ["model", "effort"].map(|f| v.unsaid_line(f)));
+        assert_eq!(lines, ["Claude Code picks the model", "Claude Code picks the level"], "not that no file has a say");
+        d.cx.update(|window, _| window.remove_window());
+        d.settle();
+    }
+    let mut d = open(cx);
+    d.new_chat();
+    assert!(d.calls(cmd::CLAUDE_DEFAULT_MODEL).is_empty());
+}
+
+/// The files were read before the CLI had listed the model it runs on by
+/// itself: they are read once more, and its level lights without the dialog
+/// being opened again.
+#[gpui::test]
+fn a_default_the_files_gave_no_level_for_has_them_read_again(cx: &mut TestAppContext) {
+    let whole = demo::nothing_set(Provider::Claude);
+    let mut early = whole.clone();
+    early["effortByModel"] = json!({});
+    let mut d = open_as(cx, |host| {
+        host.answer(cmd::CLAUDE_DEFAULTS, early);
+        host.defer(cmd::CLAUDE_DEFAULT_MODEL);
+    });
+    let v = d.new_chat();
+    let read = d.calls(cmd::CLAUDE_DEFAULTS).len();
+    assert_eq!(shown(&mut d, &v, "effort"), None);
+    d.host.answer(cmd::CLAUDE_DEFAULTS, whole);
+    assert!(d.host.resolve(cmd::CLAUDE_DEFAULT_MODEL, Ok(json!("claude-opus-5-6"))));
+    d.settle();
+    assert_eq!(["model", "effort"].map(|f| shown(&mut d, &v, f)), [Some("claude-opus-5-6".into()), Some("medium".into())]);
+    assert_eq!((d.calls(cmd::CLAUDE_DEFAULTS).len(), d.calls(cmd::CLAUDE_DEFAULT_MODEL).len()), (read + 1, 1), "once");
+}
+
+/// What Claude Code runs on by itself in one folder is not said of another.
+#[gpui::test]
+fn a_late_default_of_another_folder_is_not_shown(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(cmd::CLAUDE_DEFAULTS, demo::nothing_set(Provider::Claude));
+        host.defer(cmd::CLAUDE_DEFAULT_MODEL);
+    });
+    let v = d.new_chat();
+    v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
+    d.settle();
+    let first = |d: &mut D<'_>| v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone());
+    assert!(d.host.resolve(cmd::CLAUDE_DEFAULT_MODEL, Ok(json!("claude-opus-5-6"))));
+    d.settle();
+    assert_eq!(first(&mut d), "Default");
+    assert!(d.host.resolve(cmd::CLAUDE_DEFAULT_MODEL, Ok(json!("claude-sonnet-5-6"))));
+    d.settle();
+    assert_eq!(first(&mut d), "Default · Sonnet 5.6");
+}
+
+/// The chosen folder's row is in view as the dialog opens and once a folder
+/// is browsed to; a click on a row scrolls nothing.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn the_chosen_folder_is_in_view_and_a_click_scrolls_nothing(cx: &mut TestAppContext) {
+    let paths: Vec<String> = (10..40).map(|n| format!("/work/p{n}")).collect();
+    let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&paths, Some("/work/p39"))));
+    });
+    let v = d.new_chat();
+    let list = v.read_with(d.cx, |v, _| v.folder_scroll.clone());
+    let in_view = |d: &mut D<'_>, row: &'static str| {
+        let row = d.cx.debug_bounds(row).expect("a row");
+        row.top() >= list.bounds().top() && row.bottom() <= list.bounds().bottom()
+    };
+    assert!(in_view(&mut d, "newchat-folder-29") && !in_view(&mut d, "newchat-folder-0"), "as the dialog opens");
+    let at = list.offset();
+    d.click("newchat-folder-28");
+    assert_eq!((v.read_with(d.cx, |v, _| v.folder.clone()).as_str(), list.offset()), ("/work/p38", at));
+    v.update(d.cx, |v, cx| v.picked("/work/a", cx));
+    d.settle();
+    assert!(in_view(&mut d, "newchat-folder-0") && !in_view(&mut d, "newchat-folder-30"), "browsed to");
+}
+
+/// The folders stand in the order of what their rows read, whichever is
+/// chosen, so a click moves none of them.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn choosing_a_folder_moves_no_row(cx: &mut TestAppContext) {
+    let paths = ["/work/zeta", "/work/Beta", "/home/omega", "/work/alpha"];
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&paths, Some("/work/zeta"))));
+    });
+    let v = d.new_chat();
+    let order = ["/home/omega", "/work/alpha", "/work/Beta", "/work/zeta"];
+    let rows = |d: &mut D<'_>| v.read_with(d.cx, |v, cx| v.folder_rows(cx).into_iter().map(|(_, path)| path).collect::<Vec<_>>());
+    assert_eq!(rows(&mut d), order);
+    for (row, path) in ["newchat-folder-0", "newchat-folder-1", "newchat-folder-2"].into_iter().zip(order) {
+        d.click(row);
+        assert_eq!(v.read_with(d.cx, |v, _| v.folder.clone()), path);
+        assert_eq!(rows(&mut d), order);
+    }
+}
+
+/// So does the last chat's folder the list does not have.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_last_folder_not_in_the_list_keeps_its_row(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| {
+        host.answer(crate::cmd::WINDOW_STATE, crate::demo::kept(&folder_catalog(&["/work/a", "/work/z"], Some("/work/last"))));
+    });
+    let v = d.new_chat();
+    d.click_folder(&v, "/work/z");
+    let rows = v.read_with(d.cx, |v, cx| v.folder_rows(cx).into_iter().map(|(_, path)| path).collect::<Vec<_>>());
+    assert_eq!(rows, ["/work/a", "/work/last", "/work/z"]);
+}
+
 /// Where no file sets a mode, none is shown chosen and none passed, on
 /// either CLI; picking the value a file gives is a pick all the same.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn a_mode_no_file_sets_is_shown_as_not_set(cx: &mut TestAppContext) {
+fn a_mode_no_file_sets_is_shown_as_not_chosen(cx: &mut TestAppContext) {
     let mut d = open_as(cx, |host| host.answer(cmd::CLAUDE_DEFAULTS, demo::nothing_set(Provider::Claude)));
     let v = d.new_chat();
     assert_eq!(shown(&mut d, &v, "perm"), None);
-    assert_eq!(v.read_with(d.cx, |v, _| v.model_entries()[0].label.clone()), super::choice::NOT_SET);
     d.host.answer(cmd::CLAUDE_DEFAULTS, demo::claude_defaults());
     v.update(d.cx, |v, cx| v.choose_folder("C:\\work\\site", cx));
     d.settle();
@@ -2328,7 +2494,7 @@ fn a_clicked_folder_survives_reconnect_and_is_where_the_guest_browser_opens(cx: 
     d.cx.update(|window, cx| super::new_chat_for(models, Some("/work/explicit".into()), window, cx));
     d.settle();
     let Some(Dialog::NewChat(first)) = d.dialog() else { panic!() };
-    d.click("newchat-folder-1");
+    d.click_folder(&first, "/work/site");
     assert!(first.read_with(d.cx, |v, _| v.folder == "/work/site"));
     guest.reconnect(2);
     d.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"up","core":crate::demo::core(),"revision":2}));

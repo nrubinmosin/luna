@@ -5,7 +5,7 @@ use crate::chat_ids::ChatId;
 use crate::dto::LinkState;
 use crate::identity::Target;
 use crate::kit::paint::source_list_shadow;
-use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, face, list, menu, selected_text, status_dot, tips_on};
+use crate::kit::{Button, Line, MenuItem, R_CARD, Tipped, badge, face, field, list, menu, row_dot, selected_text, tips_on};
 use crate::models::Models;
 use crate::state::Place;
 mod groups;
@@ -22,7 +22,6 @@ use gpui::{
     KeyDownEvent, Modifiers, MouseButton, ParentElement, PathBuilder, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, point, px, rgb,
 };
-use gpui_component::input::Input;
 use groups::{Group, OFFLINE, connected, key};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -419,7 +418,7 @@ impl Sidebar {
         let has_menu = self.menu.as_ref().is_some_and(|m| m.chat == id);
         let actions = editing.is_none() && (active || focused || self.hovered_row.as_ref() == Some(&id) || has_menu);
         let name = match editing {
-            Some(r) => div().selector(|| "rename-input".into()).flex_1().min_w_0().child(Input::new(&r.input).h(u(18.))),
+            Some(r) => div().selector(|| "rename-input".into()).flex_1().min_w_0().child(field(p, &r.input, true).h(u(18.))),
             None => div().flex_1().min_w_0().truncate().child(SharedString::from(chat.name.clone())),
         };
         let draft = live.row_draft_tag();
@@ -449,12 +448,11 @@ impl Sidebar {
         };
         let ws_entity = group.models.workspace.clone();
         let row_id = key(&group.target, format!("row-{}", chat.id));
-        list::row(p, active)
+        list::row_for(p, active, focus)
             .when(has_menu && !active, |d| d.bg(p.raise).rounded(u(5.)))
             .id(SharedString::from(row_id.clone()))
             .selector(move || row_id.clone())
             .track_focus(focus)
-            .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
             .gap(u(4.))
             .px(u(7.))
             .h(u(22.))
@@ -513,7 +511,7 @@ impl Sidebar {
             }))
             .tip(self.tips, p, lines)
             .child(measure)
-            .child(status_dot(p, status))
+            .child(row_dot(p, status, active))
             .child(name)
             .children(draft.map(|tag| {
                 let width = if live.prompt_hidden { 78. } else { 60. };
@@ -615,10 +613,11 @@ impl Sidebar {
                     let id = chat.id.clone();
                     let ws_entity = group.models.workspace.clone();
                     let selector = key(&group.target, format!("strip-{id}"));
+                    let selected = active == Some(&Place::new(&group.target, &id));
                     let mut lines = chat_tip(chat, &ws.live(&id));
                     lines.insert(0, format!("{} · {}", group.name, crate::link_label(&group.models, cx)).into());
                     rows.push(
-                        list::row(p, active == Some(&Place::new(&group.target, &id)))
+                        list::row(p, selected)
                             .id(SharedString::from(selector.clone()))
                             .selector(move || selector.clone())
                             .w(u(20.))
@@ -628,7 +627,7 @@ impl Sidebar {
                             .justify_center()
                             .tip(self.tips, p, lines)
                             .on_click(move |_, _, cx| ws_entity.update(cx, |w, cx| w.show_chat(&id, cx)))
-                            .child(status_dot(p, ws.shown_status(chat, cx)))
+                            .child(row_dot(p, ws.shown_status(chat, cx), selected))
                             .into_any_element(),
                     );
                 }
@@ -727,7 +726,6 @@ impl Render for Sidebar {
             })
             .render(&p)
             .track_focus(&self.pin)
-            .focus_visible(|s| s.border_1().border_color(p.info).rounded(u(5.)))
             .tip(self.tips, &p, vec![pin_tip.into()]);
         let ready = crate::focused_models(cx).is_some();
         let header = div().flex().flex_none().items_center().h(u(28.)).gap(u(4.)).pl(u(2.)).pr(u(2.)).child(pin).when(full, |d| {

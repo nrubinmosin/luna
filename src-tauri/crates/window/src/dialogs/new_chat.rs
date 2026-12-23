@@ -2,10 +2,10 @@
 //! account (which says the CLI), model, effort, the CLI's modes, Luna's tools,
 //! trust, and a worktree where the folder is in git. The settings show what
 //! the CLI's own files say for the account in that folder, as the core reads
-//! them (`claude_defaults`, `codex_defaults`), in the CLI's keys and words, or
-//! that nothing is set; the chat is started with what is picked here alone,
-//! and the CLI reads the rest itself. Create goes through create.rs, the path
-//! the quick chat takes too.
+//! them (`claude_defaults`, `codex_defaults`), in the CLI's keys and words,
+//! or, where no file names a model, the CLI's own default; the chat is started
+//! with what is picked here alone, and the CLI reads the rest itself. Create
+//! goes through create.rs, the path the quick chat takes too.
 
 mod targets;
 
@@ -14,7 +14,7 @@ pub(super) use targets::initial_target;
 
 use super::choice::{
     self, CLAUDE_MODES, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_REVIEWERS, CODEX_SANDBOXES, ClaudeDefaults, ClaudeModel, ClaudeSettings,
-    CodexDefaults, CodexModel, CodexSettings, ModelEntry, NOT_KNOWN, NOT_SET, Setting, Settings, Values,
+    CodexDefaults, CodexModel, CodexSettings, DEFAULT, ModelEntry, NOT_KNOWN, Setting, Settings, Values,
 };
 use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
@@ -33,7 +33,7 @@ use crate::theme::Palette;
 use crate::workspace::{Account, provider_label};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
 };
 use serde_json::json;
@@ -76,6 +76,11 @@ struct Check {
     worktree_ok: bool,
 }
 
+/// gpui scrolls to a row by the list's place in the frame before: the first
+/// frame has none yet, and one that moves the list (Browse closing) has the
+/// old one. The second is right.
+const SHOW_FOLDER: u8 = 2;
+
 pub struct NewChat {
     stage: Stage,
     origin: Attachment,
@@ -95,6 +100,14 @@ pub struct NewChat {
     claude_models: Option<Vec<ClaudeModel>>,
     codex_models: Option<Vec<CodexModel>>,
     models_for: String,
+    /// The model Claude Code runs on where no file names one, as it says
+    /// itself, and the draft it was asked for: None while it is asked, and
+    /// where it does not say. Only for show.
+    claude_default: Option<(String, Option<String>)>,
+    pub(super) folder_scroll: ScrollHandle,
+    /// How many frames still scroll the chosen folder's row into view
+    /// (`SHOW_FOLDER`), where it was chosen elsewhere than on the row itself.
+    show_folder: u8,
     /// The trust lookup belongs to one folder and account. A tick also
     /// names the Codex project the dialog showed at that moment.
     trust: Option<(String, CodexFolderTrust)>,
@@ -160,6 +173,9 @@ impl NewChat {
             claude_models: None,
             codex_models: None,
             models_for: String::new(),
+            claude_default: None,
+            folder_scroll: ScrollHandle::new(),
+            show_folder: SHOW_FOLDER,
             trust: None,
             ticked: None,
             check: None,
@@ -194,6 +210,10 @@ impl NewChat {
         }
         let wait = self.models.workspace.read(cx).creation_wait(cx);
         let list_came = self.list_wait.is_some() && wait.is_none();
+        if list_came {
+            // Its rows come in above the chosen one too.
+            self.show_folder = SHOW_FOLDER;
+        }
         if list_came && self.folder.is_empty() {
             let start = self.models.workspace.read(cx).new_chat_folder(self.also.as_deref());
             if let Some(start) = start {
@@ -283,6 +303,7 @@ impl NewChat {
                     if host.ensure_current().is_ok() && v.models_for == account.path {
                         v.claude_models = claude.or(v.claude_models.take());
                         v.codex_models = codex.or(v.codex_models.take());
+                        v.ask_claude_default(cx);
                         cx.notify();
                     }
                 });
@@ -361,8 +382,58 @@ impl NewChat {
                 Said::Claude(said) => (self.claude.said, self.claude.ready_for) = (said, Some(draft)),
                 Said::Codex(said) => (self.codex.said, self.codex.ready_for) = (said, Some(draft)),
             }
+            self.ask_claude_default(cx);
         }
         cx.notify();
+    }
+
+    /// Asks Claude Code which model it runs on by itself, where that is what
+    /// the chat would run on. After its list of models: both may take the
+    /// one ask of the CLI, and the list is the one needed first.
+    fn ask_claude_default(&mut self, cx: &mut Context<Self>) {
+        let draft = self.draft_key();
+        let wanted = self.provider() == Provider::Claude
+            && self.claude_models.is_some()
+            && self.settings_ready()
+            && self.claude.said.model.is_none()
+            && self.claude.said.unread.is_none()
+            && self.claude_default.as_ref().is_none_or(|(asked, _)| *asked != draft);
+        let Some(account) = self.account.clone().filter(|_| wanted) else { return };
+        self.claude_default = Some((draft.clone(), None));
+        let (host, args) = (self.origin.clone(), json!({ "accountPath": account.path, "folder": self.folder }));
+        cx.spawn(async move |this, cx| {
+            // A core that has no such command yet does not say either.
+            let model = ask::<Option<String>>(&host, cmd::CLAUDE_DEFAULT_MODEL, args).await.ok().flatten();
+            let _ = this.update(cx, |v, cx| {
+                if host.ensure_current().is_ok() && v.claude_default.as_ref().is_some_and(|(asked, _)| *asked == draft) {
+                    // The files were read before the CLI had listed this
+                    // model, so they gave no level for it: read again.
+                    let no_level = model.as_ref().is_some_and(|id| !v.claude.said.effort_by_model.contains_key(id));
+                    v.claude_default = Some((draft, model));
+                    if no_level {
+                        v.refresh_defaults(cx);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The model the CLI runs the chat on by itself, by its full id: where
+    /// no file names one, and the CLI says which (Codex runs the first of its
+    /// list). Shown, never passed.
+    fn own_model(&self) -> Option<&str> {
+        if !self.settings_ready() || self.unread_file().is_some() {
+            return None;
+        }
+        match self.provider() {
+            Provider::Claude if self.claude.said.model.is_none() => {
+                self.claude_default.as_ref().filter(|(asked, _)| *asked == self.draft_key())?.1.as_deref()
+            }
+            Provider::Codex if self.codex.said.model.is_none() => self.codex_models.as_ref()?.first().map(|m| m.slug.as_str()),
+            _ => None,
+        }
     }
 
     /// What was picked for `field`: a model, an effort, or one of the CLI's
@@ -388,7 +459,7 @@ impl NewChat {
             return None;
         }
         let (claude, codex) = (&self.claude.said, &self.codex.said);
-        let model = self.picked_for("model");
+        let model = self.picked_for("model").or_else(|| self.own_model());
         match (self.provider(), field) {
             (Provider::Claude, "model") => claude.model.clone(),
             (Provider::Claude, "effort") => claude.effort_on(model).cloned(),
@@ -405,7 +476,10 @@ impl NewChat {
     /// a file gives under another key is no value of this one.
     pub fn shown_for(&self, field: &str) -> Option<String> {
         let of_this_key = |s: &Setting| field == "effort" || s.key.is_none();
-        self.picked_for(field).map(str::to_owned).or_else(|| self.said_for(field).filter(of_this_key).map(|s| s.value))
+        self.picked_for(field)
+            .map(str::to_owned)
+            .or_else(|| self.said_for(field).filter(of_this_key).map(|s| s.value))
+            .or_else(|| self.own_model().filter(|_| field == "model").map(str::to_owned))
     }
 
     // ------------------------------------------------------------- choices
@@ -418,6 +492,7 @@ impl NewChat {
         self.worktree = worktree;
         self.tools = tools;
         self.error = None;
+        self.show_folder = SHOW_FOLDER;
         self.refresh(cx);
     }
 
@@ -763,6 +838,7 @@ impl Render for NewChat {
         let mut body = div().flex().flex_col().gap(u(8.)).p(u(8.)).children(self.targets(&p, tips, cx));
         let ready = self.stage == Stage::Ready && self.connected(cx);
         if ready {
+            self.scroll_to_folder(cx);
             if self.browser.is_none() {
                 body = body.child(ui::note(
                     &p,
@@ -819,25 +895,61 @@ impl Render for NewChat {
 }
 
 impl NewChat {
-    fn folders(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let selected = (!self.folder.is_empty()).then_some(self.folder.as_str());
-        let mut offered = self.models.workspace.read(cx).offered_folders(selected, self.also.as_deref()).peekable();
-        let paths = self.models.host.session_paths();
-        let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
-        if offered.peek().is_none() {
-            list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
+    /// Scrolls the chosen folder's row into view, as long as `show_folder` says.
+    fn scroll_to_folder(&mut self, cx: &mut Context<Self>) {
+        if self.show_folder == 0 {
+            return;
         }
-        for (i, path) in offered.enumerate() {
-            let on = paths.same(path, &self.folder);
+        self.show_folder -= 1;
+        let paths = self.models.host.session_paths();
+        if let Some(row) = self.folder_rows(cx).iter().position(|(_, path)| paths.same(path, &self.folder)) {
+            self.folder_scroll.scroll_to_item(row);
+        }
+        if self.show_folder > 0 {
+            // Said while this frame is drawn, it would not be heard.
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
+        }
+    }
+
+    /// The folders offered, each with what its row reads, in the order of
+    /// that: whichever is chosen, the rows stay where they are. So the last
+    /// chat's folder, chosen as the dialog opened, keeps its row too where the
+    /// list does not have it.
+    pub(super) fn folder_rows(&self, cx: &gpui::App) -> Vec<(String, String)> {
+        let selected = (!self.folder.is_empty()).then_some(self.folder.as_str());
+        let paths = self.models.host.session_paths();
+        let workspace = self.models.workspace.read(cx);
+        let last = workspace.state.new_chat.last_folder.as_deref().filter(|path| !path.is_empty()).map(|path| paths.expand(path));
+        let label = |path: &str| {
             let (parent, leaf) = tail2(paths, path);
-            let label = if paths.is_guest() {
+            if paths.is_guest() {
                 paths.display(path).into_owned()
             } else if parent.is_empty() {
                 leaf
             } else {
                 format!("{parent} / {leaf}")
-            };
-            let (pick, forget) = (path.to_owned(), path.to_owned());
+            }
+        };
+        let offered = workspace.offered_folders(selected, self.also.as_deref().or(last.as_deref()));
+        let mut rows: Vec<_> = offered.map(|path| (label(path), path.to_owned())).collect();
+        // Rows that read the same go by the path, spelled as the chosen one is.
+        rows.sort_by_cached_key(|(label, path)| (label.to_lowercase(), paths.expand(path).to_lowercase()));
+        rows
+    }
+
+    fn folders(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
+        let offered = self.folder_rows(cx);
+        let paths = self.models.host.session_paths();
+        let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
+        if offered.is_empty() {
+            list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
+        }
+        for (i, (label, path)) in offered.into_iter().enumerate() {
+            let on = paths.same(&path, &self.folder);
+            let (pick, forget) = (path.clone(), path.clone());
             let id = format!("newchat-folder-{i}");
             let sel = id.clone();
             let x_id = format!("{id}-x");
@@ -848,11 +960,12 @@ impl NewChat {
                 ui::list::row(p, on)
                     .id(SharedString::from(id))
                     .selector(move || sel.clone())
-                    .tip(tips, p, vec![paths.full_display(path).into_owned().into()])
+                    .tip(tips, p, vec![paths.full_display(&path).into_owned().into()])
                     .on_click(move |_, _, cx| {
                         let _ = this.update(cx, |v, cx| {
                             v.folder_picked = true;
                             v.choose_folder(&pick, cx);
+                            v.show_folder = 0;
                         });
                     })
                     .child(div().flex_1().min_w_0().truncate().when(paths.is_guest(), |d| d.text_ellipsis_start()).child(label))
@@ -883,7 +996,7 @@ impl NewChat {
             .flex_col()
             .gap(u(4.))
             .child(div().font_weight(gpui::FontWeight::BOLD).child("Folder"))
-            .child(ui::scroll("newchat-folders", p, list))
+            .child(ui::scroll("newchat-folders", p, list).tracked(&self.folder_scroll))
             .child(browse)
             .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
         if let (Some(account), false, Some(false)) = (&self.account, self.folder.is_empty(), self.trusted())
@@ -1020,14 +1133,15 @@ impl NewChat {
                 .flex()
                 .gap(u(4.))
                 .child("just for this chat:")
-                .child(link(
+                .child(ui::link(
                     "newchat-boxes-back",
                     p,
                     if kept { "back to this folder's start" } else { "back to the default" },
+                    true,
                     self.act(cx, |v, _, cx| v.boxes_back(cx)),
                 ))
                 .child("·")
-                .child(link("newchat-boxes-keep", p, "keep for this folder", self.act(cx, |v, _, cx| v.keep_for_folder(cx))))
+                .child(ui::link("newchat-boxes-keep", p, "keep for this folder", true, self.act(cx, |v, _, cx| v.keep_for_folder(cx))))
         };
         div().flex().flex_col().gap(u(2.)).child(row).child(div().flex().justify_end().text_color(p.text_dim).text_size(u(11.)).child(said))
     }
@@ -1070,28 +1184,40 @@ impl NewChat {
     fn origin(&self, p: &Palette, cx: &Context<Self>, field: &'static str, offered: bool) -> Div {
         let said = self.said_for(field);
         if self.picked_for(field).is_some() {
-            let back = format!("back to {}", said.map_or_else(|| self.unset().to_owned(), |s| s.value));
+            let back = format!("back to {}", said.map_or_else(|| self.unset(field), |s| s.value));
             let id = format!("newchat-back-{field}");
-            return div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link(
-                &id,
-                p,
-                back,
-                self.act(cx, move |v, _, cx| v.pick(field, None, cx)),
-            ));
+            // A long value wraps under the control it is about.
+            let link = ui::link(id, p, back, true, self.act(cx, move |v, _, cx| v.pick(field, None, cx)));
+            let link = link.flex_shrink(1.).min_w_0().whitespace_normal();
+            return div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link);
         }
         let provider = self.provider();
         let line = match said {
             Some(s) => choice::said_line(provider, &s, offered),
-            None if !self.settings_ready() => "reading the settings...".to_owned(),
-            None if self.unread_file().is_some() => format!("{NOT_KNOWN}: {} goes by its files", provider_label(provider)),
-            None => format!("{NOT_SET}: {} picks", provider_label(provider)),
+            None => self.unsaid_line(field),
         };
         ui::note(p, line).text_size(u(11.))
     }
 
+    /// That line where the files give no value. A model or an effort may be
+    /// theirs all the same: an `ANTHROPIC_MODEL`, or a level saved for the
+    /// model an alias stands for, which the core leaves to the CLI.
+    pub(super) fn unsaid_line(&self, field: &str) -> String {
+        let cli = provider_label(self.provider());
+        match field {
+            _ if !self.settings_ready() => "reading the settings...".to_owned(),
+            _ if self.unread_file().is_some() => format!("{NOT_KNOWN}: {cli} goes by its files"),
+            "model" if self.own_model().is_some() => format!("{cli}'s own default: no settings file names a model"),
+            "model" => format!("{cli} picks the model"),
+            "effort" => format!("{cli} picks the level"),
+            _ => format!("no settings file sets it: {cli} picks"),
+        }
+    }
+
     /// The model drop-down's lines for the account's CLI.
     pub fn model_entries(&self) -> Vec<ModelEntry> {
-        let (picked, said, unset) = (self.picked_for("model"), self.said_for("model"), self.unset());
+        let (picked, said, unset) = (self.picked_for("model"), self.said_for("model"), self.unset("model"));
+        let unset = unset.as_str();
         match self.provider() {
             Provider::Claude => {
                 choice::claude_model_entries(self.claude_models.as_deref().unwrap_or_default(), picked, said.as_ref(), unset)
@@ -1205,9 +1331,21 @@ impl NewChat {
         .filter(|_| self.settings_ready())
     }
 
-    /// What a setting that is on no file Luna read is called.
-    fn unset(&self) -> &'static str {
-        if self.unread_file().is_some() { NOT_KNOWN } else { NOT_SET }
+    /// What `field` is called where no file Luna read sets it: the CLI's own
+    /// default, a model by its name where the CLI says it.
+    fn unset(&self, field: &str) -> String {
+        if self.unread_file().is_some() {
+            return NOT_KNOWN.to_owned();
+        }
+        if field != "model" {
+            return format!("{}'s default", provider_label(self.provider()));
+        }
+        let Some(id) = self.own_model() else { return DEFAULT.to_owned() };
+        let name = match self.provider() {
+            Provider::Claude => self.claude_models.iter().flatten().find(|m| m.is(id)).map(|m| m.display_name.as_str()),
+            Provider::Codex => self.codex_models.iter().flatten().find(|m| m.slug == id).map(|m| m.display_name.as_str()),
+        };
+        format!("{DEFAULT} · {}", name.unwrap_or(id))
     }
 
     /// That a file did not read, so that what it sets is not on the page.
@@ -1301,21 +1439,6 @@ impl NewChat {
     fn field(&self, label: &'static str, control: AnyElement, origin: Option<Div>) -> Div {
         div().flex().flex_col().gap(u(3.)).child(div().font_weight(gpui::FontWeight::BOLD).child(label)).child(control).children(origin)
     }
-}
-
-/// A word to click in a line of notes: "back to …", "keep for this folder".
-fn link(id: &str, p: &Palette, label: impl Into<SharedString>, on_click: OnClick) -> gpui::Stateful<Div> {
-    let selector = id.to_owned();
-    div()
-        .id(SharedString::from(id.to_owned()))
-        .selector(move || selector.clone())
-        .text_color(p.text)
-        .font_weight(gpui::FontWeight::BOLD)
-        .on_click(move |_, window, cx| {
-            cx.stop_propagation();
-            on_click(window, cx)
-        })
-        .child(label.into())
 }
 
 #[cfg(test)]

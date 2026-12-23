@@ -154,7 +154,10 @@ function Test-GhEscapeFlag([string[]]$GhArgs) {
 }
 
 # Runs gh; when it refuses a response for its terminal escape sequences, once
-# more with the flag it names, if this gh has it.
+# more with the flag it names, if this gh has it. Out is what a successful call
+# printed, without what it said on stderr beside it (a hint to try another
+# command, on a branch with an open pull request), which would leave its JSON
+# unreadable; a failed call's Out has both, for its message.
 function Invoke-Gh([string[]]$GhArgs) {
     $out = gh @GhArgs 2>&1
     $code = $LASTEXITCODE
@@ -162,6 +165,7 @@ function Invoke-Gh([string[]]$GhArgs) {
         $out = gh @GhArgs --allow-escape-sequences 2>&1
         $code = $LASTEXITCODE
     }
+    if (-not $code) { $out = @($out | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) }
     [pscustomobject]@{ Code = $code; Out = $out }
 }
 

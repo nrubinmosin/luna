@@ -193,21 +193,19 @@ impl Palette {
         }
     }
 
-    /// Settings' descriptions and group labels use the mockup's muted text.
-    pub(crate) fn settings_text(&self) -> Hsla {
+    /// The mockups' muted text: Settings' descriptions and group labels, a
+    /// resting dot. Below body text's 7:1, so
+    /// what has to be read at a glance takes `text_dim`.
+    pub(crate) fn muted(&self) -> Hsla {
         c(if self.dark { gb::LIGHT4 } else { gb::DARK3 })
-    }
-
-    pub(crate) fn settings_hover(&self) -> Hsla {
-        // A softer hover step keeps the muted text readable on the card.
-        crate::kit::paint::mix(self.surface, self.raise, if self.dark { 0.1 } else { 0.5 })
     }
 
     pub fn of(dark: bool) -> Palette {
         if dark { Palette::dark() } else { Palette::light() }
     }
 
-    pub(crate) fn markdown_link(&self) -> Hsla {
+    /// The line under a link, and a link in a document.
+    pub(crate) fn accent(&self) -> Hsla {
         c(if self.dark { gb::BRIGHT_BLUE } else { gb::FADED_BLUE })
     }
 
@@ -351,11 +349,38 @@ mod tests {
     }
 
     #[test]
-    fn settings_muted_text_meets_aa_on_cards_and_hovered_rows() {
+    fn quiet_text_meets_aa_where_it_stands() {
         for p in [Palette::dark(), Palette::light()] {
-            for fill in [p.surface, p.settings_hover(), p.ground] {
-                let ratio = contrast(p.settings_text(), fill);
-                assert!(ratio >= 4.5, "Settings text, dark={}: {ratio:.2}:1", p.dark);
+            // A muted description takes `text_dim` while its row is lit.
+            for (what, text, fill) in [
+                ("muted text on a card", p.muted(), p.surface),
+                ("muted text on the ground", p.muted(), p.ground),
+                ("a lit row's description", p.text_dim, p.raise),
+            ] {
+                let ratio = contrast(text, fill);
+                assert!(ratio >= 4.5, "{what}, dark={}: {ratio:.2}:1", p.dark);
+            }
+        }
+    }
+
+    /// A link's words, and those of what went wrong, are body text on every
+    /// ground they are put on, a lit row's too; the line under the one is no
+    /// text, and needs 3:1, as the dot before the other does (kit/badge.rs).
+    #[test]
+    fn links_and_trouble_are_read_wherever_they_stand() {
+        use crate::kit::paint::{link_shade, mix};
+
+        for p in [Palette::dark(), Palette::light()] {
+            let shade = link_shade(&p);
+            for (ground, fill) in [("a card", p.surface), ("a region", p.board), ("the ground", p.ground), ("a lit row", p.raise)] {
+                let at = format!("on {ground}, dark={}", p.dark);
+                let lit = mix(fill, shade.opacity(1. / shade.a), shade.a);
+                for (what, ratio) in [("words", contrast(p.text, fill)), ("a link under the pointer", contrast(p.text, lit))] {
+                    assert!(ratio >= 7., "{what} {at}: {ratio:.2}:1");
+                }
+                let ratio = contrast(p.accent(), fill);
+                assert!(ratio >= 3., "a link's line {at}: {ratio:.2}:1");
+                assert!(contrast(fill, lit) >= 1.13, "the pointer's step {at}: {:.2}:1", contrast(fill, lit));
             }
         }
     }

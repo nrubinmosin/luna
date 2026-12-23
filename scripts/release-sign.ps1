@@ -3,7 +3,7 @@
 # installer signature into latest.json. The build runs every dependency's build
 # scripts and proc-macros, and any of them could read a key it was handed; so
 # the build signs nothing (build-windows.ps1), and the key only ever reaches
-# the system's OpenSSL 3 and the release scripts here: no dependency's code, no
+# the system's OpenSSL (3 or 4) and the release scripts here: no dependency's code, no
 # build, no container. OpenSSL opens the key (scrypt), signs (Ed25519, RFC
 # 8032's deterministic signatures) and verifies; the scripts read the key file,
 # compose the trusted comment as the installer is signed, and hold each

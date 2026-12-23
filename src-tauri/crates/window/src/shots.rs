@@ -71,13 +71,15 @@ const STEP: Duration = Duration::from_millis(200);
 /// The window's size in the shots, unless one is asked for.
 const SIZE: (f32, f32) = (1000., 620.);
 
-/// Shoots every scene whose name contains `only` (all when empty) into
-/// `out` as `<scene>-<theme>.png`, or `<scene>-<theme>-<w>x<h>.png` at a
-/// `size` asked for (the fit check's, scripts/gpui-shots.ps1 -Fit), with
-/// `@<pct>` before the extension at a window `scale` asked for; exits 1 if
-/// any shot failed or came out blank. The shots are at the scale they name,
-/// whatever this machine's text size (scale.rs).
-pub fn run(out: PathBuf, only: String, size: Option<(f32, f32)>, scale: Option<u16>) {
+/// Shoots every scene whose name contains one of `only` (all when empty), or
+/// with `part` `(n, of)` every `of`th of those from the `n`th, so that `of`
+/// runs side by side take them between them, into `out` as
+/// `<scene>-<theme>.png`, or `<scene>-<theme>-<w>x<h>.png` at a `size` asked
+/// for (the fit check's, scripts/gpui-shots.ps1 -Fit), with `@<pct>` before
+/// the extension at a window `scale` asked for; exits 1 if any shot failed or
+/// came out blank. The shots are at the scale they name, whatever this
+/// machine's text size (scale.rs).
+pub fn run(out: PathBuf, only: Vec<String>, size: Option<(f32, f32)>, scale: Option<u16>, part: Option<(usize, usize)>) {
     // A shot named for a scale is at that scale: one off the steps would be
     // drawn at the nearest and named for another.
     if let Some(pct) = scale.filter(|&pct| crate::scale::snap(pct) != pct) {
@@ -97,7 +99,9 @@ pub fn run(out: PathBuf, only: String, size: Option<(f32, f32)>, scale: Option<u
         crate::keys::bind(cx);
         crate::panels::bind_keys(cx);
         crate::dialogs::bind_keys(cx);
-        let scenes: Vec<Scene> = demo::scenes().into_iter().filter(|s| only.is_empty() || s.name.contains(only.as_str())).collect();
+        let (first, step) = part.unwrap_or((0, 1));
+        let asked = |s: &Scene| only.is_empty() || only.iter().any(|name| s.name.contains(name.as_str()));
+        let scenes: Vec<Scene> = demo::scenes().into_iter().filter(asked).skip(first).step_by(step).collect();
         cx.spawn(async move |cx| {
             let (mut failed, mut previous) = (0, None);
             for scene in &scenes {

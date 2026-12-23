@@ -27,8 +27,9 @@ at a resume alike, and the CLI goes by what it has: its files, and for a
 resumed conversation the modes it saved with it.
 
 - The dialog shows what the files say for the account and folder, with the
-  file, or **not set**. A value Luna has no control for is shown as the file
-  spells it. Nothing shown is passed.
+  file. Where no file names a model, it names the CLI's own default, as the
+  CLI says it, with the effort that model starts on. A value Luna has no
+  control for is shown as the file spells it. Nothing shown is passed.
 - Models come from the CLI's catalog and are passed by full id. A row in a
   form Luna does not know is left out by itself.
 - Codex's `approval_policy`, `approvals_reviewer` and `sandbox_mode` are

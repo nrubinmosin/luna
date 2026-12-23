@@ -95,7 +95,8 @@ const CLI_LOCK_STALE: Duration = Duration::from_secs(10);
 /// what it read as it starts, and would undo the change), `editing`, and
 /// the CLI's own lock on the file (`CLI_LOCK_STALE`), so no Claude Code
 /// saving its config meanwhile writes back what it read before. The read is
-/// inside all three. Nothing is written where `change` changes nothing, or
+/// inside all three. Nothing is written where `change` changes nothing, which
+/// waits for none of them (`change` is tried on what the file says first), or
 /// where `.claude.json` is a link or junction (the replacement would be a
 /// plain file in its place, the link's target left behind); an error leaves
 /// the file as it was.
@@ -103,10 +104,14 @@ pub(crate) fn edit(
     account_path: &str,
     wait: Duration,
     missing: Missing,
-    change: impl FnOnce(&mut Map<String, Value>) -> bool,
+    change: impl Fn(&mut Map<String, Value>) -> bool,
 ) -> Result<Edited, String> {
     let path = config_file(account_path)?;
     let deadline = Instant::now() + wait;
+    // A chat's start with nothing to write does not wait out a model ask.
+    if read_for_write(&path).is_ok_and(|cfg| cfg.is_some_and(|mut cfg| !change(&mut cfg))) {
+        return Ok(Edited::AsItWas);
+    }
     let left = || deadline.saturating_duration_since(Instant::now());
     let _rewriting = crate::account_settings::rewriting_claude_config(account_path, left())?;
     let _editing = crate::account_settings::editing_within(left())?;
@@ -436,6 +441,8 @@ mod tests {
         assert!(started.elapsed() >= SHORT, "it waited");
         assert!(got.starts_with("off: not written: ") && got.contains("try again"), "{got}");
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"copyOnSelect": true}"#);
+        let as_it_is = apply_within(&d, CopyOnSelect::On, Duration::ZERO);
+        assert_eq!(as_it_is.as_deref(), Some("on: as .claude.json has it already"), "nothing to write waits for nothing");
         drop(held);
         assert_eq!(apply(&d, CopyOnSelect::Off).as_deref(), Some("off: written into .claude.json"), "once it is let go");
         let _ = fs::remove_dir_all(&d);

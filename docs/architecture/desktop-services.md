@@ -724,8 +724,9 @@ for signing and publication.
   AUMID (a copy run from another folder than the installer's): Windows drops
   a toast of an unknown AUMID. As with the plugin. An installed Luna has one:
   the installer's Start-menu shortcut `Luna.lnk`, AUMID `rm.luna`, as 0.19's
-  had. The test build's is the "Luna Test" shortcut `test-build.ps1 -Run`
-  writes into the Start menu, AUMID `rm.luna.test`.
+  had. The test build's is the "Luna Test" shortcut `test-build.ps1 -Run
+  -Notifications` writes into the Start menu, AUMID `rm.luna.test`, and removes
+  once that test build has exited.
 - **The exe needs a manifest for common controls v6**: `tray-icon`'s menus
   (muda) may import comctl32 functions that only load with it, and so does
   `SetWindowSubclass` (sysmenu.rs). Every mode of the exe

@@ -161,9 +161,10 @@ pub struct CodexModel {
 
 /// The heading the older Claude models are listed under, after the main ones.
 pub const MORE: &str = "More…";
-/// What a setting no file sets reads as.
-pub const NOT_SET: &str = "not set";
-/// And where a file did not read, which may set it.
+/// What the line that passes no model reads as where no file names one: the
+/// CLI's own default, with its name once the CLI has said it.
+pub const DEFAULT: &str = "Default";
+/// And what a setting reads as where a file did not read, which may set it.
 pub const NOT_KNOWN: &str = "not known";
 
 /// One line of a model drop-down: what picking it passes (None: nothing, the
@@ -328,15 +329,15 @@ mod tests {
         let opus = (Some("claude-opus-5-6"), "Opus 5.6", None);
         let sonnet = (Some("claude-sonnet-5-6"), "Sonnet 5.6", None);
         let older = (Some("claude-opus-4-7"), "Opus 4.7", Some(MORE));
-        assert_eq!(lines(&claude_model_entries(&list, None, None, NOT_SET)), [(None, "not set", None), opus, sonnet, older]);
+        assert_eq!(lines(&claude_model_entries(&list, None, None, DEFAULT)), [(None, "Default", None), opus, sonnet, older]);
         // An alias a file names stays an alias.
         let said = set("opus", "account");
-        assert_eq!(lines(&claude_model_entries(&list, None, Some(&said), NOT_SET))[0], (None, "opus · as set", None));
+        assert_eq!(lines(&claude_model_entries(&list, None, Some(&said), DEFAULT))[0], (None, "opus · as set", None));
         // One picked that the list does not know keeps a line, outside "More…".
-        let e = claude_model_entries(&list, Some("claude-opus-4-1"), Some(&said), NOT_SET);
+        let e = claude_model_entries(&list, Some("claude-opus-4-1"), Some(&said), DEFAULT);
         assert_eq!(lines(&e)[3..], [(Some("claude-opus-4-1"), "claude-opus-4-1", None), older]);
         // Before the list has come there is no model to name.
-        assert_eq!(lines(&claude_model_entries(&[], None, None, NOT_SET)), [(None, "not set", None)]);
+        assert_eq!(lines(&claude_model_entries(&[], None, None, DEFAULT)), [(None, "Default", None)]);
     }
 
     #[test]
@@ -344,10 +345,10 @@ mod tests {
         let m = |slug: &str| CodexModel { slug: slug.into(), display_name: slug.to_uppercase(), ..CodexModel::default() };
         let list = [m("gpt-6"), m("gpt-6-mini")];
         let listed = [(Some("gpt-6"), "GPT-6", None), (Some("gpt-6-mini"), "GPT-6-MINI", None)];
-        let e = codex_model_entries(&list, None, Some(&set("gpt-x", "account")), NOT_SET);
+        let e = codex_model_entries(&list, None, Some(&set("gpt-x", "account")), DEFAULT);
         assert_eq!(lines(&e), [(None, "gpt-x · as set", None), listed[0], listed[1]]);
-        let e = codex_model_entries(&list, Some("gpt-y"), None, NOT_SET);
-        assert_eq!(lines(&e), [(None, "not set", None), listed[0], listed[1], (Some("gpt-y"), "gpt-y", None)]);
+        let e = codex_model_entries(&list, Some("gpt-y"), None, DEFAULT);
+        assert_eq!(lines(&e), [(None, "Default", None), listed[0], listed[1], (Some("gpt-y"), "gpt-y", None)]);
     }
 
     #[test]

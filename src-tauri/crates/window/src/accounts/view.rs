@@ -19,7 +19,7 @@ use gpui::{
     AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
     SharedString, Styled, Subscription, WeakEntity, Window, div,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -1022,7 +1022,7 @@ impl AccountsPanel {
                         .collect(),
                     ready,
                 ))
-                .child(div().w(u(240.)).max_w_full().child(ui::field(p, Input::new(&self.add_name).appearance(false).disabled(!ready))))
+                .child(div().w(u(240.)).max_w_full().child(ui::field(p, &self.add_name, ready)))
                 .child(ui::note(p, format!("Created under {}/<name>. You sign in next.", provider_dir(chosen))).flex_1().min_w(u(116.)))
                 .child(ui::primary(
                     "accounts-create",
@@ -1039,7 +1039,7 @@ impl AccountsPanel {
         let refreshing = self.refreshing.contains_key(&a.path);
         let (dot, state) = match limits {
             _ if a.blocked.is_some() => (p.error, "Blocked".to_owned()),
-            None | Some(LimitsState::Loading) => (p.surface, "Loading...".to_owned()),
+            None | Some(LimitsState::Loading) => (p.muted(), "Loading...".to_owned()),
             Some(LimitsState::Failed(_)) => (p.error, "Limits unavailable".to_owned()),
             Some(LimitsState::Got(l)) if !l.signed_in => (p.error, "Not signed in".to_owned()),
             Some(LimitsState::Got(l)) => {
@@ -1056,7 +1056,7 @@ impl AccountsPanel {
                 .min_w_0()
                 .items_center()
                 .gap(u(6.))
-                .child(div().w(u(200.)).max_w_full().child(ui::field(p, Input::new(&rename.field).appearance(false))))
+                .child(div().w(u(200.)).max_w_full().child(ui::field(p, &rename.field, true)))
                 .child(ui::primary(
                     &format!("accounts-rename-ok-{i}"),
                     p,

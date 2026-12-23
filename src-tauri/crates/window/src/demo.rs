@@ -552,7 +552,7 @@ impl Scene {
                 if self.name == "dialog-new-chat-environment-one-folder" {
                     catalog.folders.push(crate::state::Folder {
                         id: "f-project".into(),
-                        path: "/home/agent/projects/Sprouter/Asuri/asuri-app".into(),
+                        path: "/home/agent/projects/Studio/Shop/shop-app".into(),
                         open: true,
                         chats: Vec::new(),
                         picked: true,
@@ -600,7 +600,7 @@ impl Scene {
                 guest.answer(
                     cmd::FOLDER_CHILDREN,
                     json!({
-                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Asuri"],"next":null,"id":"projects"
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Shop"],"next":null,"id":"projects"
                     }),
                 );
             }
@@ -985,18 +985,22 @@ pub fn scenes() -> Vec<Scene> {
         };
         let mut title_menu = chats("title-menu", chats_state(2, true));
         title_menu.window_act = Some(|w, _, cx| w.title_bar.update(cx, |t, cx| t.open_menu(cx)));
-        // The kit's every part, for the shots alone (the fit test leaves it
-        // out: it is no screen of the window's).
+        // The kit's every part, for the shots alone (the fit test leaves
+        // them out: they are no screen of the window's).
         let mut kit = chats("kit", chats_state(2, true));
-        kit.window_act = Some(|w, _, cx| {
-            #[cfg(feature = "shots")]
-            {
-                w.gallery = true;
-                cx.notify();
-            }
-            #[cfg(not(feature = "shots"))]
-            let _ = (w, cx);
-        });
+        let mut kit_states = chats("kit-states", chats_state(2, true));
+        let mut kit_surfaces = chats("kit-surfaces", chats_state(2, true));
+        #[cfg(feature = "shots")]
+        {
+            use crate::kit::gallery::Page;
+            kit.window_act = Some(|w, _, cx| (w.gallery = Some(Page::Controls), cx.notify()).1);
+            kit_states.window_act = Some(|w, _, cx| (w.gallery = Some(Page::States), cx.notify()).1);
+            kit_surfaces.window_act = Some(|w, _, cx| (w.gallery = Some(Page::Surfaces), cx.notify()).1);
+        }
+        #[cfg(not(feature = "shots"))]
+        for scene in [&mut kit, &mut kit_states, &mut kit_surfaces] {
+            scene.window_act = Some(|_, _, _| {});
+        }
         let mut empty_target = chats("chats-targets-empty", chats_state(1, true));
         empty_target.window_act = Some(|_, window, cx| {
             let guest = cx.global::<crate::Targets>().0[1].1.clone();
@@ -1091,6 +1095,8 @@ pub fn scenes() -> Vec<Scene> {
             pane_header("pane-header-narrow", 2, true),
             title_menu,
             kit,
+            kit_states,
+            kit_surfaces,
             renaming,
             notice,
             unread,

@@ -257,7 +257,7 @@ mod tests {
     fn a_root_covers_the_folders_under_it_and_nothing_beside_it() {
         let roots = vec!["E:\\Projects\\".to_string()];
         assert!(under_root("E:\\Projects", &roots));
-        assert!(under_root("E:/Projects/Sprouter/app", &roots), "either separator");
+        assert!(under_root("E:/Projects/Studio/app", &roots), "either separator");
         assert!(under_root("e:\\projects\\app", &roots), "any case");
         assert!(!under_root("E:\\Projects2\\app", &roots), "a sibling that shares the prefix");
         assert!(!under_root("E:\\Projects\\app", &[String::new()]));

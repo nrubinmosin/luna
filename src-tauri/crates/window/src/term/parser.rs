@@ -226,6 +226,8 @@ enum Job {
     /// The program's word on theme reports no longer counts (`ThemeMode`): the
     /// next output is another program's, or some of this one's was dropped.
     ForgetTheme,
+    /// Tells of the next whole-screen erase in the live output (`Parser::erased`).
+    Watch(futures::channel::oneshot::Sender<()>),
     /// Output from before (a backlog) or the pane's own notices: parsed with
     /// no query answered, after any synchronized update the live output left
     /// open is drawn, and with one it leaves open drawn too, still quiet.
@@ -542,6 +544,7 @@ impl Parser {
             listener,
             theme: std::cell::RefCell::default(),
             theme_mode: theme_mode.clone(),
+            erase: std::cell::RefCell::default(),
             woken: woken.clone(),
             on_parsed: OnParsed::default(),
         };
@@ -759,6 +762,14 @@ impl Parser {
         rx
     }
 
+    /// Resolves once the program erases its whole screen (`EraseScan`) in
+    /// output that comes from now on. The last one asked is the one told.
+    pub fn erased(&self) -> futures::channel::oneshot::Receiver<()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let _ = self.jobs.send(Job::Watch(tx));
+        rx
+    }
+
     /// Text of the pane's own, parsed after what came before it: a notice
     /// in the session's output, never answered.
     pub fn notice(&self, text: &str) {
@@ -816,6 +827,8 @@ struct Thread {
     listener: Listener,
     theme: std::cell::RefCell<ThemeScan>,
     theme_mode: Arc<ThemeMode>,
+    /// Whom to tell of the next whole-screen erase, while someone waits.
+    erase: std::cell::RefCell<Option<(EraseScan, futures::channel::oneshot::Sender<()>)>>,
     term: Shared,
     history_truncated: Arc<AtomicBool>,
     woken: Arc<AtomicBool>,
@@ -880,6 +893,10 @@ impl Thread {
                 Job::ForgetTheme => {
                     self.theme.take();
                     self.theme_mode.forgot();
+                    true
+                }
+                Job::Watch(told) => {
+                    self.erase.replace(Some((EraseScan::default(), told)));
                     true
                 }
                 Job::Quiet(b) => self.quiet(&mut parser, &mut osc, &b),
@@ -1050,6 +1067,12 @@ impl Thread {
                 crate::diagnostics::keys::parsed(self.route, self.trace.take());
             }
             drop(t);
+            let mut erase = self.erase.borrow_mut();
+            erase.take_if(|(_, told)| told.is_canceled());
+            if !quiet && let Some((_, told)) = erase.take_if(|(scan, _)| piece.iter().any(|&b| scan.step(b))) {
+                let _ = told.send(());
+            }
+            drop(erase);
             shown |= visible;
             if let Some(f) = self.on_parsed.get() {
                 f(piece.len());
@@ -1224,6 +1247,53 @@ impl ThemeScan {
     }
 }
 
+/// Finds an erase of the whole screen in the output, byte by byte, split
+/// anywhere: ED 2 (Claude Code fullscreen, Codex drawing inline), or right
+/// after the cursor went home, ED 0 (Codex on the alternate screen) or EL 2,
+/// which goes on row by row (Claude Code drawing inline, its trust dialog
+/// always). Every repaint for a new size seen of either began with one of
+/// these (docs/cli-compatibility.md, 2.1.357 and 0.180.0).
+#[derive(Default)]
+struct EraseScan {
+    state: EraseState,
+    params: Vec<u8>,
+    /// The last thing in the output was the cursor going home.
+    home: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+enum EraseState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+}
+
+impl EraseScan {
+    fn step(&mut self, b: u8) -> bool {
+        let (state, home, erased) = match (self.state, b) {
+            (_, 0x1b) => (EraseState::Esc, self.home, false),
+            (EraseState::Esc, b'[') => {
+                self.params.clear();
+                (EraseState::Csi, self.home, false)
+            }
+            (EraseState::Csi, b'0'..=b'9' | b';') if self.params.len() < 8 => {
+                self.params.push(b);
+                (EraseState::Csi, self.home, false)
+            }
+            (EraseState::Csi, b'H') => (EraseState::Ground, matches!(&self.params[..], b"" | b"1" | b"1;1"), false),
+            (EraseState::Csi, b'J') => {
+                let whole = self.params == b"2" || (self.home && matches!(&self.params[..], b"" | b"0"));
+                (EraseState::Ground, false, whole)
+            }
+            (EraseState::Csi, b'K') => (EraseState::Ground, false, self.home && self.params == b"2"),
+            _ => (EraseState::Ground, false, false),
+        };
+        (self.state, self.home) = (state, home);
+        erased
+    }
+}
+
 /// Where an escape sequence that `bytes` leaves unfinished starts (its ESC),
 /// or `bytes.len()` when every one is finished: a backlog taken between two
 /// reads of the CLI's output can end inside one, whose rest then comes in the
@@ -1256,6 +1326,34 @@ pub fn answer_color(palette: &TermPalette, term: &Shared, index: usize) -> alacr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_whole_screen_erase_is_taken_for_a_repaint_across_any_split() {
+        let erases = |bytes: &[u8]| {
+            let mut scan = EraseScan::default();
+            bytes.iter().filter(|&&b| scan.step(b)).count()
+        };
+        // As each CLI begins a repaint for a new size.
+        assert_eq!(erases(b"\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H\r\x1b[1B"), 1);
+        assert_eq!(erases(b"\x1b[?2026h\x1b[1;1H\x1b[J\x1b[?25l"), 1);
+        assert_eq!(erases(b"\x1b[r\x1b[0m\x1b[H\x1b[2J\x1b[3J\x1b[H"), 1);
+        assert_eq!(erases(b"\x1b[4B\x1b[H\x1b[2K\x1b[1B\x1b[2K\x1b[1B\x1b[2K\x1b[H\r\r\n"), 1);
+        // Part of the screen, the scrollback, or text in between.
+        for part in [
+            "\x1b[J",
+            "\x1b[5;1H\x1b[J",
+            "\x1b[1;1Hx\x1b[J",
+            "\x1b[H\x1b[K",
+            "\x1b[5;1H\x1b[2K",
+            "\x1b[H\x1b[1J",
+            "\x1b[3J",
+            "\x1b[12J",
+            "[2J",
+            "\x1b[?2J",
+        ] {
+            assert_eq!(erases(part.as_bytes()), 0, "{part:?}");
+        }
+    }
 
     #[test]
     fn theme_words_are_found_across_any_split_and_nowhere_else() {

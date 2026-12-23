@@ -26,6 +26,9 @@ what it finds becomes a fixture at level 1 or a golden at level 2.
   the offline probe in `cli/testdata/`), saved state across a
   simulated core restart (`background/testkit.rs`), and helpers with no process
   behind them (`agents/test_support.rs`). No network, no CLI binary, no account.
+  They are often run by an agent inside a CLI session, which has that CLI's
+  variables set, so a test reads none of them: it passes the values it means, or
+  clears or sets them in a process of its own.
 - **Scripts**: `gate.ps1 -Group scripts` runs the PowerShell checks and
   `scripts/check-commit-msg.test.sh`. Run `./scripts/test-accounts.ps1 self-test`
   for the test-account checks.

@@ -2,7 +2,7 @@
 
 Sessions that run sessions. A chat started with **Luna tools** gets Luna as an
 MCP server and can spawn helpers, talk to them, answer what they ask and delete
-them. User-facing behavior is in the [user guide](../user-guide/agents.md);
+them. User-facing behavior is in the [user guide](../user-guide/agents-and-tools.md);
 decisions in [ADR-0012](../adr/0012-agents-over-mcp-with-notices.md), in
 the 2026-11-20 amendment of [ADR-0030](../adr/0030-scope-of-0-20.md): Luna
 ranks none of the CLIs' modes, and in

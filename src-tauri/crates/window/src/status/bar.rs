@@ -93,10 +93,10 @@ impl StatusBar {
 /// A field of the bar: sunken for a reading, raised (glossy, lifted) for
 /// what a click does, and where it is loud a capsule in `fill`, a status
 /// fill with its text, under the glass.
-fn field(p: &Palette, raised: bool, fill: Option<(Hsla, Hsla)>, content: impl IntoElement) -> Div {
+fn field(p: &Palette, raised: bool, fill: Option<Hsla>, content: impl IntoElement) -> Div {
     match (fill, raised) {
-        (Some(_), true) => kit::capsule_raised(p, fill, true, content),
-        (Some(_), false) => kit::capsule(p, fill, true, content),
+        (Some(_), true) => kit::capsule_raised(p, fill, content),
+        (Some(_), false) => kit::capsule(p, fill, content),
         (None, true) => Button::new("", content).face(p),
         (None, false) => kit::well(p, content),
     }
@@ -140,10 +140,12 @@ fn helper_work_label(working: usize) -> String {
     format!("{working} {word}")
 }
 
+/// A button's padding on both sides, the widest of the chips'.
+const CHIP_PAD: f32 = 20.;
+
 /// About how wide a chip with `text` is, in pixels.
 fn chip_w(text: &str) -> f32 {
-    // A kit face's padding and border on each side.
-    text.chars().count() as f32 * CELL + 18.
+    text.chars().count() as f32 * CELL + CHIP_PAD
 }
 
 impl Render for StatusBar {
@@ -197,12 +199,12 @@ impl Render for StatusBar {
             .child(count(counts.waiting, p.attention, wait_label.clone()));
         let idle = idle_label.as_ref().map(|label| count(counts.idle, p.ok, label.clone()).selector(|| "status-idle".into()));
         let background = background_label.as_ref().map(|label| {
-            count(counts.background, kit::status_fill(&p, Status::Background).0, label.clone()).selector(|| "status-chat-background".into())
+            count(counts.background, kit::status_fill(&p, Status::Background), label.clone()).selector(|| "status-chat-background".into())
         });
         let helpers = v.helpers();
         let helper_work_label = helper_work_label(helpers.working);
         let (_, helper_wait_label) = helpers.labels(false);
-        let (helper_working, helper_waiting) = kit::helper_pills(&p, helper_work_label.clone(), helper_wait_label.clone(), true);
+        let (helper_working, helper_waiting) = kit::helper_pills(&p, helper_work_label.clone(), helper_wait_label.clone());
         let working_helpers = {
             let seam = seams.helpers.clone();
             div()
@@ -266,7 +268,7 @@ impl Render for StatusBar {
         // The update, the CLIs' downloads, the power rule, in the order of
         // how rarely they speak.
         let chip = v.power_chip();
-        let full_power_width = chip_w(&chip.text).min(POWER_LABEL_MAX + 18.);
+        let full_power_width = chip_w(&chip.text).min(POWER_LABEL_MAX + CHIP_PAD);
         let failed = v.cancel_failed().is_some() && matches!(chip.kind, Kind::Countdown | Kind::Armed);
         let power_action = chip.kind == Kind::Countdown || failed;
         let power_action_w = if power_action { 60. } else { 0. };
@@ -275,9 +277,9 @@ impl Render for StatusBar {
         let mut reserve = 0.;
         if let Some((tone, text)) = updates::chip(v.phase()) {
             let fill = match tone {
-                Tone::Loud => (p.attention, p.on_status),
-                Tone::Busy => (p.info, p.on_status),
-                Tone::Bad => (p.error, p.on_status),
+                Tone::Loud => p.attention,
+                Tone::Busy => p.info,
+                Tone::Bad => p.error,
             };
             let clickable = !matches!(v.phase(), Update::Idle | Update::Downloading { .. } | Update::Installing(_));
             reserve += chip_w(&text);
@@ -310,7 +312,7 @@ impl Render for StatusBar {
                 "downloading" => {
                     // The first download is the one that matters: without it a
                     // fresh install has nothing to run, so it alone is loud.
-                    let fill = cli.version.is_none().then_some((p.info, p.on_status));
+                    let fill = cli.version.is_none().then_some(p.info);
                     reserve += chip_w(&text);
                     chips.push(
                         div()
@@ -330,7 +332,7 @@ impl Render for StatusBar {
                             .selector(move || format!("status-cli-{key}"))
                             .flex_none()
                             .on_click(move |_, _, cx| vitals.update(cx, |v, cx| v.retry_cli(provider, cx)))
-                            .child(field(&p, true, Some((p.error, p.on_status)), text))
+                            .child(field(&p, true, Some(p.error), text))
                             .into_any_element(),
                     );
                 }
@@ -350,7 +352,7 @@ impl Render for StatusBar {
             let shown = if more { chip_w("…") } else { reserve };
             let gaps = (count_slots + chips.len() + usize::from(more) + 2) as f32;
             let gap = if narrow { gap.min(((width - base - shown - overflow_w - full_power_width) / gaps).max(1.)) } else { gap };
-            if width - (base + shown + gap * gaps) - overflow_w - 18. < 32. {
+            if width - (base + shown + gap * gaps) - overflow_w - CHIP_PAD < 32. {
                 base -= chip_w(label);
                 count_slots -= 1;
                 hidden.append(&mut chips);
@@ -370,11 +372,11 @@ impl Render for StatusBar {
         // Keep the full helper labels and the account overflow control in
         // reach. A long power reading can use less space and show its full
         // text on hover.
-        let power_label_max = (width - fixed - overflow_w - 18.).clamp(32., POWER_LABEL_MAX);
-        let power_width = chip_w(&chip.text).min(power_label_max + 18.);
+        let power_label_max = (width - fixed - overflow_w - CHIP_PAD).clamp(32., POWER_LABEL_MAX);
+        let power_width = chip_w(&chip.text).min(power_label_max + CHIP_PAD);
         let power_fill = match chip.kind {
-            Kind::Countdown | Kind::Armed => Some((p.attention, p.on_status)),
-            Kind::Awake => Some((p.ok, p.on_status)),
+            Kind::Countdown | Kind::Armed => Some(p.attention),
+            Kind::Awake => Some(p.ok),
             Kind::Idle | Kind::Unknown => None,
         };
         let mut power_chip = div().flex().flex_none().items_center().gap(u(3.)).child({
@@ -512,10 +514,10 @@ fn panel_frame(
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(u(6.))
-                .pl(u(10.))
-                .pr(u(5.))
-                .h(u(26.))
+                .gap(u(8.))
+                .pl(u(14.))
+                .pr(u(8.))
+                .h(u(34.))
                 .bg(head(p))
                 .rounded_t(u(kit::R_FRAME))
                 .text_color(p.title_fg)
@@ -539,9 +541,9 @@ impl StatusBar {
             More::Activity => Button::new("", label).on(open).face(p),
             More::Accounts if open => {
                 let gel = kit::Gel::primary(p);
-                kit::capsule_gel(p, gel, gel.text, true, true, label)
+                kit::capsule_gel(gel, true, label)
             }
-            More::Accounts => kit::capsule_raised(p, None, true, label),
+            More::Accounts => kit::capsule_raised(p, None, label),
         };
         let toggle = div()
             .id(button)

@@ -112,8 +112,8 @@ text color together so the label stays legible.
   describe the look (`architecture/native-window.md`, `user-guide/window.md`)
   change with the slices that carry this out.
 - gpui draws a face from rectangles, rounded quads and two-stop gradients,
-  with no radial gradient and no text shadow, so the gel's caustic is a
-  linear approximation and its body a silhouette painted twice under a mask
+  with no radial gradient and no text shadow, so the gel's caustic is drawn as
+  columns that each fade upward and its body a silhouette painted twice under a mask
   of each half. The mockups' working-dot pulse and cursor blink are not
   carried over: a loop would draw frames for as long as it lasts.
 - Gruvbox's colors are used, not its code; it is MIT, and no notice is owed

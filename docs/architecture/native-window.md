@@ -818,30 +818,24 @@ host reads it from these profiles alone (`import::sources`, `read_old`):
   and shares that data dir with any release install that also uses it.
 - Only where it is surely not there (the profile, or a folder on the way
   down, not found), `LOCALAPPDATA\rm.luna` (Tauri's `app_local_data_dir`,
-  0.6.31), then, only for an installed Luna (`import::installed`: the exe's
-  folder matches the registration in `HKCU\Software\rm.luna` and contains
-  `uninstall.exe`. Without a registration, either default folder,
-  `LOCALAPPDATA\Luna` or `LOCALAPPDATA\rm-luna`, qualifies if it contains
-  both `rm-luna.exe` and `uninstall.exe`), `LOCALAPPDATA\ai.sprouter.luna` (up to
-  0.6.30): the first that holds a `luna.chats`, else the first that is
-  there. These hold a list only for a Luna last started on 0.6.31 or
-  before: the WebView window of 0.6.32 to 0.19 moved the store at
-  `LOCALAPPDATA\rm.luna` into the data dir of whichever copy started first,
-  installed or portable, and removed that folder; nothing moves them now,
-  so the import reads them where they are, `rm.luna` for any copy as 0.19
-  did. `ai.sprouter.luna`, which 0.19 never read, is per user, not per
-  install, so only the install reads it: a portable copy would otherwise
-  import the installed Luna's list. The test build reads only its own
-  (`rm.luna.test`, and `ai.sprouter.luna.test` as the install of
-  `Luna Test`), so in practice none.
+  0.6.31). It holds a list only for a Luna last started on 0.6.31: the
+  WebView window of 0.6.32 to 0.19 moved that store into the data dir of
+  whichever copy started first, installed or portable, and removed the
+  folder; nothing moves it now, so the import reads it where it is, for any
+  copy, as 0.19 did. The test build reads only its own (`rm.luna.test`), so
+  in practice none.
+
+A list is imported from 0.6.31 or later only: nothing reads where an older
+Luna kept one. Someone on an older version installs Luna 0.31.0 over it
+with its installer and starts it once, which imports the list, then
+updates; a release from 0.6.32 to 0.19 on the way would leave an empty
+store in the data dir, which then wins.
 
 A folder from the profile down to `leveldb` that cannot be looked at (any
-error but not found), is not a folder, or is a link or junction (any
-reparse point, looked at without following it, which could lead to
-another profile, another user's) is an error the import says, never taken
-for absent, so no older store is read in its place. Once a legacy store has
-been read, an older one's failure is logged and let go of, with no line:
-it cannot be the list last used. Which store it read and took is logged, by
+error but not found), is not a folder, or is a link or junction (any reparse
+point, looked at without following it, which could lead to another profile,
+another user's) is an error the import says, never taken for absent, so no
+older store is read in its place. Which store it read and took is logged, by
 path alone. None is moved, changed or removed: the host copies the files of
 the store (all but `LOCK`; plain files only, no link) into a private folder
 of its own, `<data>/window/import-<pid>-<hex>`, made with
@@ -1515,11 +1509,10 @@ already runs reattaches to it. The pane goes through
   that pair, only switches still in the backlog are known. With no switch
   either, a fullscreen Claude chat drops ambiguous frame history. Without
   `parts`, replay uses the current pane size and cannot reproduce earlier
-  local clears. The parser restores the session's modes. To request a
-  repaint the pane makes the PTY one row shorter, then restores its
-  current size 60 ms later. If the host refuses the first resize, the
-  next accepted size carries the pending reattach acknowledgment. Ending
-  the session or binding a new relay drops that acknowledgment.
+  local clears. The parser restores the session's modes, and the pane
+  asks for a repaint (**The repaint nudge**, below), whose first accepted
+  size carries the reattach acknowledgment. Ending the session or binding
+  a new relay drops that acknowledgment.
   A program that repaints the primary screen with ED 2 on both resizes
   can leave the first, shorter frame in history. Claude Code draws on
   the alternate screen. Codex's inline resize reflow purges history
@@ -1538,6 +1531,44 @@ already runs reattaches to it. The pane goes through
   older core (`replay`) the modes are asked for apart (`session_modes`) and
   the held output is dropped, since some of it is in the backlog already and
   the modes may be newer than the rest; the repaint draws the screen whole.
+  **The repaint nudge** (`nudge_repaint`). The viewport is blank by now,
+  and a CLI paints its whole screen only for a size that differs from the
+  one it last saw. So the pane makes the PTY one row shorter and later
+  gives it the size the pane is at then. Two sizes the CLI finds at once
+  are no change to it, and the pane stays blank. Three things keep them
+  apart:
+  - While the nudge runs, its row less is the only size `Io` sends: a
+    frame, a retry of a refused size and a dragged divider all wait. The
+    nudge is a guard (`io::Nudge`) whose drop sends the pane's size. It
+    is dropped at its end, with the pane, or for a newer nudge, which then
+    holds instead. A session that stops ends it too, and one started again
+    is told the size afresh.
+  - The row less stands until the CLI erases its whole screen, at once or
+    from the first row down (`EraseScan`), and 60 ms at least. On a Unix PTY
+    every repaint for a new size seen of either CLI opened with such an
+    erase, idle, at work, in a menu and in a dialog
+    ([CLI compatibility](../cli-compatibility.md)), so by then the CLI has
+    seen the row less and the full size is a change to it. Other output
+    does not count: a chat at work writes small updates over a blank screen.
+  - A CLI not seen to erase it for 5 s after that gets its row back all the
+    same, once, and `luna.log` has a warning with the session's id: that
+    pane may be blank until the CLI paints next.
+  The row goes back after the 60 ms alone, with no warning, where an erase
+  proves nothing: in a Windows console, which paints the whole screen itself
+  at every size, in a sign-in pane, and while the CLI has let go of the
+  terminal (bracketed paste off), as for Ctrl+G's editor, whose screen may
+  rightly be empty. An editor that turns bracketed paste on itself, as Vim
+  can, is waited for as a CLI is, for the 5 s at most.
+  The nudge differs from the size the PTY is at, wherever it starts:
+  - A pane attached before it was ever laid out, as the board builds the one
+    it gives the keyboard, has no size to take a row from. The nudge waits,
+    and the pane's first size goes a row less.
+  - A PTY found a row short already (`Attached.parts`' last size; a window
+    may have gone in the middle of a nudge) is made two rows shorter: the
+    full size and then its old one, seen together, are no change either.
+  - Another coordinator's line to the same session (`reconcile`) may have
+    lost the row less, so a nudge it cuts starts again there, two rows
+    shorter for the same reason.
   While it reattaches the pane says so (`Reattaching to the session...`) and
   takes no input, not even to encode a key, until the modes are parsed
   (bracketed paste above all); replies to the program's queries go
@@ -2153,7 +2184,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Claude Code, model, reasoning effort, `approval_policy`,
   `approvals_reviewer` and `sandbox_mode` for Codex. The opening
   folder, the last creation folder for this target, or the sole listed folder
-  is the selected first row. The same choice runs when the catalog arrives
+  is selected. The rows stand in the order of what they read
+  (`NewChat::folder_rows`), so a click moves none, and one chosen elsewhere is
+  scrolled into view. The same choice runs when the catalog arrives
   late. With no selection, Create is disabled and folder checks wait. In an
   environment Browse starts at the selected folder or at `~/projects` when
   the selection is empty. The browser can select that root.
@@ -2168,12 +2201,18 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Draft::picked`, `Draft::said`). The controls show the pick, else the
   files' value, asked of the core (`claude_defaults`, `codex_defaults`,
   `claude_models`, `codex_models`), else none; the line under each names the
-  file or says "not set" ("not known" where a file did not read), or offers
+  file or says that the CLI picks ("not known" where a file did not read), or offers
   "back to" what it was once something is picked. A value with no control, such as Codex's `granular`, is said in
   that line as the file spells it. A pick stays through another account or
   folder. Only the picks go into the chat, and so to the CLI
   ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). The effort
   shown follows the model: a full id's as the core gives it, none for an alias.
+  Where no file names a model, the CLI's own is shown and its effort with it
+  (`NewChat::own_model`): the first of Codex's list, and for Claude Code what
+  `claude_default_model` answers, asked once the list of models is in, since
+  both may take the one ask of the CLI. The files are read once more where they
+  gave no level for that model, read before the CLI had listed it. It is never
+  passed.
   A file the core could not read, or no answer at all, is named in the dialog
   and does not keep Create shut. The worktree box shows only where a worktree can be
   made: the dialog asks `chat_folder_check` as the start would ask it, whose
@@ -2231,7 +2270,7 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
 - **Helper approval** (`approval.rs`): a core's request to the person about a
-  helper ([Agents](agents.md#authority)), of This PC's core or a guest's
+  helper ([Agents](agents-and-tools.md#authority)), of This PC's core or a guest's
   (`event::HELPER_APPROVAL`), one sent again known by its id. The request comes
   first: how far a yes goes (`Reach`, on the button too), the tool or the mode,
   the folder, and each detail in a sunken box. Who asks, for which helper and
@@ -2407,19 +2446,28 @@ requests no frames. The terminal and editor carets are steady too. The
 shots set `reduce_motion` and catch each change at its end.
 
 The kit (`kit/`) is the one place a face is painted. `paint.rs` holds the
-tokens: the control's height (22; 16 for a small one), the radius ladder,
-the shadows (a card's, a well's, a dialog's, a menu's, under a bar) and the
+tokens: the heights (a control's 22, a small button's 20, a capsule's 19, a
+badge's 16), the radius ladder, the shadows (a card's, a well's, a dialog's,
+a menu's, under a bar), the focus ring (`Ringed`) and the
 `Gel`: the Aqua lozenge's colors for each use (neutral, the blue gel for
 what is chosen or main, the red one, the status fills, Claude Code's
 orange, Codex's gray). `glow.rs` paints a gel as the recipe has it: a body
 at 95% that is deep at its top edge, steps to a deeper band at the half and
 lightens toward the bottom (the silhouette painted twice, under a mask of
 each half, which gpui's two-stop gradients need), a white gloss capsule over
-the upper half, a caustic pooled inside the bottom edge, a rim one shade
-darker and a tight drop shadow beside one tinted with the gel's own color.
+the upper half, a caustic pooled inside the bottom edge (an ellipse of light
+drawn as columns that each fade upward, since gpui has no radial gradient), a
+rim one shade darker round the outside and a tight drop shadow beside one
+tinted with the gel's own color. The numbers are the mockups' CSS, and three
+things of CSS's are not gpui's, which `paint::shadow`, `paint::stack` and
+glow.rs's `drop_shadows` settle: a blur radius is twice the standard
+deviation gpui takes, the first shadow listed is the topmost, and a spread
+grows the corners it rounds. What still differs from the mockups, and why, is
+listed in [docs/design/ui-polish](../design/ui-polish/README.md).
 The components: `Button` (plain, the gel, the red gel, flat, on, disabled,
-small) and `Segmented` (flat segments in a well, the chosen one a gel that
-pops); `check`, `radio` and `switch`, drawn, never a font's glyph;
+small), `link` (an action in a line of text: bold words in the text's color over
+a line in the accent, on a shade of their own under the pointer) and `Segmented`
+(flat segments in a well, the chosen one a gel that pops); `check`, `radio` and `switch`, drawn, never a font's glyph;
 `stepper`; `Dropdown`, a sunken field with the choice and a caret whose list
 is a `menu`; `menu`, a rounded window whose hover changes the selection
 background and text color together, with a tick, a heading and a fade
@@ -2429,11 +2477,14 @@ source list of the sidebar, Settings' pages, the Library and the new-chat
 dialog's folders, whose chosen row is Snow Leopard's selection bar (a blue
 gradient, a lighter line along its top, inset 2 px from the list's edges,
 gray while the window is not the active one: `Palette::active`); `field` and
-`well`, sunken; `capsule`, `badge` and `dot`; `frame` with its close box and
-`Confirm`'s sheet; `card`, `alert`, `meter`, `section`, `note`, `row`, the
+`well`, sunken; `capsule`, `badge` and `dot`, and `tag`, a flat quiet capsule
+that names a kind where a gel would claim a status; `quoted`, a box with a
+line round it for a name an agent chose, which none of Luna's own words has; `frame` with its close box and
+`Confirm`'s sheet; `card`, `alert`, `marked` (a colored dot before words that say
+what is wrong, which red or yellow words could not say at 7:1), `meter`, `section`, `note`, `row`, the
 tooltips (`tip`) and the window's controls (`window_controls`:
 `native_controls()`, the seam that selects AppKit's traffic lights;
-`control`, one button, a clear glyph, a rounded tonal step under the
+`control`, one button, a thin glyph, a rounded tonal step under the
 pointer and the red accent on close). Layout tooltips and scale help use
 the primary modifier from `keys.rs`, shared with their bindings. `scroll` is the Aqua
 scrollbar of every scrolling area the window has: an inset well for a
@@ -2443,8 +2494,10 @@ sidebar reserves that gutter while its scrollbar is visible. Long
 menus and drop-downs use the same scrollbar. The wheel scrolls as gpui's
 own does and a handle can be kept with `.tracked`.
 A test (`kit::tests`) refuses a gradient or a shadow built outside the kit,
-and the `kit` shot shows every part at once in both themes
-(`kit/gallery.rs`, the shots' build only).
+and the `kit` shots show every part in every state in both themes: `kit` the
+controls at rest, `kit-states` each under the pointer, held, with the keyboard
+and off (`glow::posed` holds them so), `kit-surfaces` the frames, cards, lists,
+menus and scrollbars (`kit/gallery.rs`, the shots' build only).
 
 One font for the whole window, Cascadia Mono, carried in the exe
 (`font.rs`, `include_bytes!`) so macOS draws the same letters: the static
@@ -2667,7 +2720,11 @@ and copy, the wheel and the scrollback, the IME, the size in cells and
 pixels and a size refused, a fresh start, a reattach and what came during
 it, an exact reattach by offsets (overlap cut, the tail and its query taken
 once, an escape cut by the backlog finished), history across repeated
-repaints (including Codex reflow on both resizes), a refused nudge
+repaints (including Codex reflow on both resizes), the repaint nudge (held
+against the next frame, ended by the CLI's erase and by nothing smaller,
+given up with one warning, ended with its pane, kept for a pane not drawn
+yet, two rows for a PTY a row short, started again on another line, no
+erase waited for in a Windows console or a sign-in), a refused nudge
 retried on the same attachment, alternate screens and a trimmed entry, older
 fullscreen sessions, viewport cuts across wide characters, a change in
 pane dimensions during replay and restored modes, output missed after the

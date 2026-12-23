@@ -95,23 +95,36 @@ decision=$(LC_ALL=C awk '
         if (exported[name]) return shell_values[name]
         return ""
     }
-    function rewrites_mount(kind, spec, arg,    value, prefixes, count, i) {
+    function rewrites_mount(kind, spec, arg,    excluded, prefixes, count, i) {
         if (kind == "volume" && !bind_volume(spec)) return 0
         if (kind == "mount" && (tolower(spec) !~ /(^|,)type=bind(,|$)/ ||
                                 tolower(spec) ~ /(^|,)(source|src)=\/\//)) return 0
         if (conversion_setting("MSYS_NO_PATHCONV") == "1") return 0
-        value = conversion_setting("MSYS2_ARG_CONV_EXCL")
-        if (value == "*") return 0
-        count = split(value, prefixes, ";")
+        excluded = conversion_setting("MSYS2_ARG_CONV_EXCL")
+        if (excluded == "*") return 0
+        count = split(excluded, prefixes, ";")
         for (i = 1; i <= count; i++)
             if (prefixes[i] != "" && index(arg, prefixes[i]) == 1) return 0
         return 1
     }
+    # Whether something in the command could run a here-document\047s text: a
+    # shell named anywhere (but to check syntax with -n), source, . or eval, or
+    # a command that is make, a script\047s path or a variable. Then every body is read
+    # as commands, as it is when a pipe leads out of a group.
+    function note_runner(word) {
+        if (shell_word && word != "-n") runs = 1
+        shell_word = 0
+        if (word ~ /(^|[\/\\])(r?ba|da|a|k|z)?sh(\.exe)?$/ || word ~ /^\$[{]?(BASH|SHELL|0)[}]?$/) shell_word = 1
+        else if (word == "source" || word == "." || word == "eval") runs = 1
+        else if (!has_command && word ~ /^(\.\.?|~)\/|\.sh$|^\$|(^|[\/\\])g?make(\.exe)?$/) runs = 1
+    }
     function argument(word,    name, kind, spec) {
+        note_runner(word)
         if (!has_command) {
+            if (word ~ /^([}]|done|fi|esac)$/) closed = 1
             if (word ~ /^[a-zA-Z_][a-zA-Z_0-9]*=/) {
                 save_assignment(word, inline)
-            } else if (word ~ /^(if|while|until|then|do|else|elif|[{]|!|time)$/) {
+            } else if (word ~ /^(if|while|until|then|do|else|elif|[{]|[}]|done|fi|esac|!|time)$/) {
                 return 0
             } else if (word ~ /^(env|command|winpty|exec|sudo|nohup|--)$/) {
                 wrapped = 1
@@ -152,23 +165,121 @@ decision=$(LC_ALL=C awk '
         }
         has_command = docker = wrapped = 0
         mount = shell_builtin = ""
+        if (shell_word) runs = 1
+        shell_word = 0
+    }
+
+    # The word after << or <<-, without its quotes, taken off the text.
+    function delimiter(    part, word) {
+        sub(/^[ \t]+/, "", rest)
+        while (match(rest, /^("([^"\\]|\\.)*"|\047[^\047]*\047|\\.|[^ \t\r\n;&|()<>"\047\\]+)/)) {
+            part = substr(rest, 1, RLENGTH)
+            rest = substr(rest, RLENGTH + 1)
+            if (part ~ /^["\047]/) part = substr(part, 2, length(part) - 2)
+            else if (part ~ /^\\/) part = substr(part, 2)
+            word = word part
+        }
+        return word
+    }
+    # The text after the bodies of the line\047s here-documents. One with no
+    # closing line is left to be read as commands: it may be a << of another
+    # kind, as in arithmetic.
+    function after_bodies(text,    i, left, n, line) {
+        for (i = 1; i <= heredocs; i++) {
+            left = text
+            do {
+                if (!length(left)) return text
+                n = index(left, "\n")
+                line = n ? substr(left, 1, n - 1) : left
+                left = n ? substr(left, n + 1) : ""
+                if (heredoc_tabs[i]) sub(/^\t+/, "", line)
+            } while (line != heredoc_end[i])
+            text = left
+        }
+        return text
+    }
+
+    # "$(cat <<\047END\047 ... END)", as a commit message is passed, is one word
+    # whatever quotes its text holds. Sets body to that text and after to what
+    # follows the word; nothing is set for any other shape.
+    function message(text,    end, tabs, n, line, first) {
+        if (!match(text, /^"\$\([ \t]*cat[ \t]+<<-?[ \t]*\047[^\047\n]+\047[ \t]*\n/)) return 0
+        first = substr(text, 1, RLENGTH)
+        text = substr(text, RLENGTH + 1)
+        tabs = first ~ /<<-/
+        end = first
+        sub(/^[^\047]*\047/, "", end)
+        sub(/\047.*$/, "", end)
+        body = ""
+        while (length(text)) {
+            n = index(text, "\n")
+            line = n ? substr(text, 1, n - 1) : text
+            text = n ? substr(text, n + 1) : ""
+            if (tabs) sub(/^\t+/, "", line)
+            if (line == end) {
+                if (!match(text, /^[ \t\n]*\)"/)) return 0
+                after = substr(text, RLENGTH + 1)
+                return 1
+            }
+            body = body line "\n"
+        }
+        return 0
     }
 
     # Inspect direct commands and their arguments without expanding variables
     # or running shell code. Keep quoted paths and simple substitutions whole.
-    function unsafe(shell,    part, word, started) {
+    function unsafe(shell,    part, word, started, tabs, end) {
         while (length(shell)) {
             if (sub(/^\\\n/, "", shell)) continue
             if (!started && sub(/^#[^\n]*/, "", shell)) continue
-            if (shell ~ /^[ \t\r\n;&|()]/) {
+            # A here-document is what a command reads, not a command, unless
+            # something here could run it. <<< is a word, not one.
+            if (shell ~ /^<</ && shell !~ /^<<</) {
                 if (started && argument(word)) return 1
                 word = ""
                 started = 0
-                if (shell ~ /^[\n;&|()]/) end_command()
-                shell = substr(shell, 2)
+                rest = substr(shell, 3)
+                tabs = sub(/^-/, "", rest)
+                end = delimiter()
+                shell = rest
+                if (end != "") {
+                    heredoc_end[++heredocs] = end
+                    heredoc_tabs[heredocs] = tabs
+                }
                 continue
             }
-            if (!match(shell, /^(\$\([^()]*\)|\140[^\140]*\140|"([^"\\]|\\.)*"|\047[^\047]*\047|\\[^\n]|[^ \t\r\n;&|()"\047\\$\140]+|[$])/)) return 0
+            if (shell ~ /^[ \t\r\n;&|()]/) {
+                if (started && argument(word) && !surveying) return 1
+                word = ""
+                started = 0
+                if (shell ~ /^(\|\||&&)/) {
+                    end_command()
+                    closed = 0
+                    shell = substr(shell, 3)
+                    continue
+                }
+                # A pipe out of a group, or off a here-document\047s line.
+                if (shell ~ /^\|/) {
+                    if (closed) runs = 1
+                    piped = 1
+                } else if (shell ~ /^\)/) closed = 1
+                else if (shell ~ /^[;\n]/) closed = 0
+                if (shell ~ /^[\n;&|()]/) end_command()
+                if (shell ~ /^\n/) {
+                    shell = substr(shell, 2)
+                    if (heredocs && piped) runs = 1
+                    if (surveying || !runs) shell = after_bodies(shell)
+                    heredocs = piped = 0
+                } else shell = substr(shell, 2)
+                continue
+            }
+            if (shell ~ /^"\$\(/ && (surveying || !runs) && message(shell)) {
+                word = word body
+                started = 1
+                shell = after
+                continue
+            }
+            if (!match(shell, /^(\$\([^()]*\)|\140[^\140]*\140|"([^"\\]|\\.)*"|\047[^\047]*\047|\\[^\n]|[^ \t\r\n;&|()<"\047\\$\140]+|<<<|<|[$])/)) return 0
             part = substr(shell, 1, RLENGTH)
             shell = substr(shell, RLENGTH + 1)
             if (part ~ /^["\047]/) part = substr(part, 2, length(part) - 2)
@@ -176,7 +287,20 @@ decision=$(LC_ALL=C awk '
             word = word part
             started = 1
         }
-        return started && argument(word)
+        return started && argument(word) && !surveying
+    }
+    # Read the command once for what could run a here-document, then for the
+    # mounts.
+    function blocked(shell) {
+        surveying = 1
+        unsafe(shell)
+        end_command()
+        surveying = 0
+        heredocs = piped = closed = 0
+        split("", inline)
+        split("", shell_values)
+        split("", exported)
+        return unsafe(shell)
     }
 
     { json = json $0 "\n" }
@@ -188,7 +312,7 @@ decision=$(LC_ALL=C awk '
         escapes["r"] = "\r"; escapes["t"] = "\t"
         if (peek() != "{") exit
         value("root")
-        if (peek() == "" && tool == "Bash" && tolower(command) ~ /docker/ && unsafe(command)) print "block"
+        if (peek() == "" && tool == "Bash" && tolower(command) ~ /docker/ && blocked(command)) print "block"
     }
 ' 2>/dev/null) || exit 0
 

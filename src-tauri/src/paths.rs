@@ -5,11 +5,6 @@ use std::path::{Path, PathBuf};
 /// uninstaller uses the same fallback (windows/installer.nsi `LOCALDIR`).
 pub(crate) const APP_DIR: &str = "rm-luna";
 
-/// Where a fresh Windows install goes under LOCALAPPDATA unless a path was
-/// given (windows/installer.nsi `DEFAULTINSTALLDIR`).
-#[cfg(any(windows, test))]
-pub(crate) const WINDOWS_INSTALL_DIR: &str = "Luna";
-
 /// The build scripts/test-build.ps1 makes. It runs beside the Luna in use, so it keeps
 /// everything — log, attachments, settings, downloaded CLIs — next to its exe
 /// in the repo's ignored `test-build/`, and shares none of it.

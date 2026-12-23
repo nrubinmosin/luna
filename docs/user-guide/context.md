@@ -21,7 +21,7 @@ How to read the numbers:
   compaction.
 - **Per event**: once each time the event happens.
 
-The [delegates' auto-compaction setting](agents.md) controls when a helper
+The [delegates' auto-compaction setting](agents-and-tools.md) controls when a helper
 or lead compacts its context. Luna applies it at launch without adding prompt text.
 
 ## Totals by role

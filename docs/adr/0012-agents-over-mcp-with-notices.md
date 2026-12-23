@@ -37,7 +37,7 @@ not report back on its own: its answer sits in its transcript.
   something to read.
 - The protocol has many edge cases (drafts, a `wait` canceled mid-response,
   queued text, core restarts), documented in
-  [agents](../architecture/agents.md); its state is the most delicate part of
+  [agents](../architecture/agents-and-tools.md); its state is the most delicate part of
   the core ([ADR-0010](0010-registry-encapsulation.md)).
 - Notices are ordinary turns of the caller: they cost tokens, and loops between
   two models are possible; the breaker and "riders" (minor news waits for the

@@ -26,8 +26,8 @@ Otherwise clone, one per provider the run needs:
 
 - **A clone never carries the login.** Copying credentials is not offered:
   OAuth refresh tokens rotate, so a token refresh in a copy leaves the
-  original with a dead token and signs it out (it happened to the operator's
-  `frontend` account). Do not copy a credential file by hand either, even if
+  original with a dead token and signs it out (it happened to a
+  real account). Do not copy a credential file by hand either, even if
   asked. The clone prints the one step that signs it in
   (`CLAUDE_CONFIG_DIR=... claude` then `/login`, or `CODEX_HOME=... codex
   login`). That fresh sign-in is a person's step: hand it to them and wait. Do
