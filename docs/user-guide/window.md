@@ -214,7 +214,7 @@ the pencil and bin take the place of the account. Use them to rename a
 chat or open the delete confirmation. The right-click menu also offers
 **Copy Luna ID** and **Copy session ID**, each with an ID hint. The second
 item copies the full Claude Code session ID or Codex thread ID and is
-disabled until Luna knows that ID. [Luna's tools](agents.md#talking-to-sessions)
+disabled until Luna knows that ID. [Luna's tools](agents-and-tools.md#talking-to-sessions)
 can use either full ID to find the chat. Rest the
 pointer on a row or dot for the full chat name, account, and any draft
 badge, or on a folder header for its path.

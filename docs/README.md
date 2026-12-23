@@ -12,7 +12,7 @@
   folder overrides, managed copies
 - [Sessions and cleanup](user-guide/sessions.md): the core, quitting, restarts,
   orphans, the log
-- [Agents and MCP tools](user-guide/agents.md): helpers, talking to sessions,
+- [Agents and MCP tools](user-guide/agents-and-tools.md): helpers, talking to sessions,
   answers, notices, lifetime
 - [What Luna adds to a model's context](user-guide/context.md): every text Luna
   puts before a model, by channel and role, its size and how to turn it off
@@ -25,7 +25,7 @@
 ## Architecture
 
 - [Overview](architecture/overview.md): processes, IPC, data flow, module map
-- [Agents](architecture/agents.md): MCP tools, registry, debts, notifier, rights
+- [Agents](architecture/agents-and-tools.md): MCP tools, registry, debts, notifier, rights
 - [Background helpers](architecture/background-helpers.md): headless turns, and
   what outlives a core
 - [pty and launch](architecture/pty-and-launch.md): command lines, hooks,

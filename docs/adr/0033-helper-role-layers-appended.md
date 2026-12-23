@@ -283,7 +283,7 @@ Limits of the evidence:
   - The write-failure test in `background/command.rs` stays.
 - **Docs that change with the code:**
   - the comments in `library/role.rs` and `library/mod.rs`;
-  - `architecture/agents.md`, `library.md`, `providers.md` and
+  - `architecture/agents-and-tools.md`, `library.md`, `providers.md` and
     `pty-and-launch.md`;
   - `user-guide/context.md`, `security/threat-model.md` and
     `cli-compatibility.md`;

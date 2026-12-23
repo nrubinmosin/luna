@@ -109,7 +109,7 @@ flowchart LR
 - **Agents.** A session with Luna's tools calls `POST /mcp` on the hub with its
   bearer token. Every helper it spawns runs in the core, in the background, with
   no part for the window, which only lists them, shows one read-only, and opens
-  one as the person's own chat when asked ([agents](agents.md)).
+  one as the person's own chat when asked ([agents](agents-and-tools.md)).
 
 ### An agent spawns a helper
 
@@ -196,7 +196,7 @@ checked read reports it, and a write refuses (`settings.rs`).
 
 | Area | Doc | Main paths |
 | --- | --- | --- |
-| Agents and MCP tools | [agents.md](agents.md) | `agents/`, `mcp/`, `hub.rs`, `agentlog.rs` |
+| Agents and MCP tools | [agents-and-tools.md](agents-and-tools.md) | `agents/`, `mcp/`, `hub.rs`, `agentlog.rs` |
 | Background helpers | [background-helpers.md](background-helpers.md) | `background/`, `agents/persist.rs`, `agents/spawn/settle.rs` |
 | pty and launch | [pty-and-launch.md](pty-and-launch.md) | `pty/`, `claude/launch.rs`, `codex/launch.rs`, `golden.rs` |
 | Providers | [providers.md](providers.md) | `claude/`, `codex/`, `cli.rs`, `provider.rs` |

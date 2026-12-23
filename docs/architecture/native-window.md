@@ -2270,7 +2270,7 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Worktree removal is up to the CLI (ADR-0030). Passing a helper to another
   chat is cut.
 - **Helper approval** (`approval.rs`): a core's request to the person about a
-  helper ([Agents](agents.md#authority)), of This PC's core or a guest's
+  helper ([Agents](agents-and-tools.md#authority)), of This PC's core or a guest's
   (`event::HELPER_APPROVAL`), one sent again known by its id. The request comes
   first: how far a yes goes (`Reach`, on the button too), the tool or the mode,
   the folder, and each detail in a sunken box. Who asks, for which helper and

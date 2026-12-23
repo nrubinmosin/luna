@@ -367,7 +367,7 @@ with its source, or null, and `unread` for a file that did not read. The chat
 is started with what the person picked and no other flag
 ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). For a helper
 that names no mode the same files say whether one is set
-([Agents](agents.md#authority)). A helper is given a model only where its spawn names
+([Agents](agents-and-tools.md#authority)). A helper is given a model only where its spawn names
 one, and an effort where the spawn does, or a file or the catalog names one for
 that model.
 

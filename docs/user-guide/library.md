@@ -376,7 +376,7 @@ outweighs a note on a prompt and survives a compaction:
    helpers report;
 3. the library's instructions for its role, in name order;
 4. its **constraints**: what the agents above it asked of every session under
-   them when they spawned it, word for word ([agents](agents.md#spawning-options)).
+   them when they spawned it, word for word ([agents](agents-and-tools.md#spawning-options)).
 
 Role defaults and constraints apply to leads and helpers. A chat on
 **This PC** starts without session layers when it has no additional

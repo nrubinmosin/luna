@@ -90,9 +90,9 @@ returns. Canceling leaves no chat, even if the environment finishes starting.
 
 The dialog asks for a folder and an account, plus the **Git worktree**
 and **Luna tools** checkboxes. **Luna tools** asks for Luna's MCP tools at the chat's launch
-([agents](agents.md)), which it gets where Luna can set them up then; a chat without them can still be typed into, and have
+([agents](agents-and-tools.md)), which it gets where Luna can set them up then; a chat without them can still be typed into, and have
 its model's questions answered, by another of your chats that has them
-([Talking to sessions](agents.md#talking-to-sessions)). They start as Settings has them
+([Talking to sessions](agents-and-tools.md#talking-to-sessions)). They start as Settings has them
 (worktree on, tools off) or as kept for the folder: flipping one
 is for that chat only, "back to …" undoes the flips, and "keep for this folder"
 makes them the folder's own start; kept as Settings has them anyway, the folder
@@ -383,7 +383,7 @@ Luna reads status from the CLI's own signals, including Claude Code's hooks
 and session files or Codex's hooks and rollout. Background means work such as
 a shell or scheduled task is still active between turns; a chat whose own
 turn is over while a helper of it still works on its answer reads background
-too ([helpers](agents.md#helpers)). See
+too ([helpers](agents-and-tools.md#helpers)). See
 [what counts as active](power.md#what-active-means).
 
 A chat entering **waiting for you** raises a desktop notification when enabled.
