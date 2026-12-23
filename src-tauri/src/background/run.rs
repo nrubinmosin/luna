@@ -231,9 +231,8 @@ const DRAIN_AT_MOST: std::time::Duration = std::time::Duration::from_secs(30);
 /// of it has been.
 #[derive(Default)]
 pub(super) struct OutReader {
-    /// In a read that has not returned.
-    reading: std::sync::atomic::AtomicBool,
-    reads: std::sync::atomic::AtomicU64,
+    /// When the read it is in began; none between two reads.
+    reading: Mutex<Option<std::time::Instant>>,
     /// The turn is over: what comes down the pipe from here is not the CLI's.
     over: std::sync::atomic::AtomicBool,
     account_received: Mutex<Option<(u64, std::time::Instant)>>,
@@ -289,14 +288,17 @@ impl OutReader {
     }
 
     fn read_bounded_lines(&self, mut out: impl std::io::Read, max: impl Fn() -> usize, mut on_line: impl FnMut(Option<&[u8]>) -> bool) {
-        use std::sync::atomic::Ordering::SeqCst;
+        let reading = || self.reading.lock().unwrap_or_else(|e| e.into_inner());
         let mut buf = vec![0u8; 64 * 1024];
         let mut line = Vec::new();
         loop {
-            self.reading.store(true, SeqCst);
+            {
+                // The clock under the lock: a wait for it is no time in the read.
+                let mut since = reading();
+                *since = Some(std::time::Instant::now());
+            }
             let n = out.read(&mut buf).unwrap_or(0);
-            self.reading.store(false, SeqCst);
-            self.reads.fetch_add(1, SeqCst);
+            *reading() = None;
             if n == 0 {
                 break;
             }
@@ -320,26 +322,28 @@ impl OutReader {
     }
 
     /// Waits for what the CLI wrote before it went to have been read: for the
-    /// reader to end (`read_out` closes with it), or to sit in a read with
-    /// nothing coming, however long it took to get through the rest.
+    /// reader to end (`read_out` closes with it), or to sit in one read for
+    /// `drained_after` with nothing coming, however long it took to get through
+    /// the rest. The time counts from that read's own start: a reader back from
+    /// a slow line has only just asked for the next, which may be there. A
+    /// reader the system itself holds up that long inside one read still looks
+    /// idle: time cannot tell the two apart.
     pub(super) fn await_last_words(
         &self,
         read_out: &std::sync::mpsc::Receiver<()>,
         drained_after: std::time::Duration,
         at_most: std::time::Duration,
     ) {
-        use std::sync::atomic::Ordering::SeqCst;
         let start = std::time::Instant::now();
-        let (mut reads, mut since) = (self.reads.load(SeqCst), start);
         while start.elapsed() < at_most {
             if !matches!(read_out.recv_timeout(std::time::Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
                 return;
             }
-            let now = self.reads.load(SeqCst);
-            if now != reads {
-                (reads, since) = (now, std::time::Instant::now());
-            }
-            if self.reading.load(SeqCst) && since.elapsed() >= drained_after {
+            // The clock first: a hold-up after the look must not count as time
+            // the reader spent in its read.
+            let now = std::time::Instant::now();
+            let reading = *self.reading.lock().unwrap_or_else(|e| e.into_inner());
+            if reading.is_some_and(|since| now.saturating_duration_since(since.max(start)) >= drained_after) {
                 return;
             }
         }
@@ -1372,6 +1376,44 @@ mod tests {
         // Each behind a stalled lock: more than a turn's end used to give them.
         let events = [r#"{"type":"one"}"#, r#"{"type":"two"}"#, r#"{"type":"result"}"#];
         assert_eq!(drained_with_a_stray(&events, std::time::Duration::from_millis(900)), ["one", "two", "result"]);
+    }
+
+    #[test]
+    fn a_read_just_begun_after_a_slow_event_is_no_sign_that_the_pipe_is_empty() {
+        use std::time::Duration;
+        /// Gives each line a moment after it is asked for, then nothing more.
+        struct Late(std::vec::IntoIter<&'static [u8]>, std::sync::mpsc::Receiver<()>);
+        impl std::io::Read for Late {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let Some(line) = self.0.next() else {
+                    let _ = self.1.recv();
+                    return Ok(0);
+                };
+                std::thread::sleep(Duration::from_millis(200));
+                buf[..line.len()].copy_from_slice(line);
+                Ok(line.len())
+            }
+        }
+        let (stray, held) = std::sync::mpsc::channel();
+        let out = Late(vec![b"{\"type\":\"one\"}\n" as &[u8], b"{\"type\":\"result\"}\n"].into_iter(), held);
+        let reader = std::sync::Arc::new(OutReader::default());
+        let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (drained, read_out) = std::sync::mpsc::channel::<()>();
+        let (on_it, into) = (reader.clone(), got.clone());
+        std::thread::spawn(move || {
+            let _drained = drained;
+            on_it.read_events(out, |v| {
+                let kind = v["type"].as_str().unwrap_or("").to_string();
+                if kind == "one" {
+                    std::thread::sleep(Duration::from_millis(2500));
+                }
+                into.lock().unwrap().push(kind);
+                true
+            });
+        });
+        reader.await_last_words(&read_out, Duration::from_secs(2), Duration::from_secs(20));
+        assert_eq!(*got.lock().unwrap(), ["one", "result"]);
+        drop(stray);
     }
 
     #[test]
