@@ -321,7 +321,9 @@ impl OutReader {
     /// reader to end (`read_out` closes with it), or to sit in one read for
     /// `drained_after` with nothing coming, however long it took to get through
     /// the rest. The time counts from that read's own start: a reader back from
-    /// a slow line has only just asked for the next, which may be there.
+    /// a slow line has only just asked for the next, which may be there. A
+    /// reader the system itself holds up that long inside one read still looks
+    /// idle: time cannot tell the two apart.
     pub(super) fn await_last_words(
         &self,
         read_out: &std::sync::mpsc::Receiver<()>,
@@ -333,8 +335,11 @@ impl OutReader {
             if !matches!(read_out.recv_timeout(std::time::Duration::from_millis(20)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
                 return;
             }
+            // The clock first: a hold-up after the look must not count as time
+            // the reader spent in its read.
+            let now = std::time::Instant::now();
             let reading = *self.reading.lock().unwrap_or_else(|e| e.into_inner());
-            if reading.is_some_and(|since| since.max(start).elapsed() >= drained_after) {
+            if reading.is_some_and(|since| now.saturating_duration_since(since.max(start)) >= drained_after) {
                 return;
             }
         }

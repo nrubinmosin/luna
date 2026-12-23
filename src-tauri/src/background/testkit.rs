@@ -738,7 +738,7 @@ pub(super) fn drained_with_a_stray(lines: &[&str], each: std::time::Duration) ->
             true
         });
     });
-    reader.await_last_words(&read_out, std::time::Duration::from_millis(150), std::time::Duration::from_secs(20));
+    reader.await_last_words(&read_out, std::time::Duration::from_millis(500), std::time::Duration::from_secs(20));
     let seen = got.lock().unwrap().clone();
     drop(tx); // Only now does the stray let go.
     seen
