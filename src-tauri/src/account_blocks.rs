@@ -76,6 +76,8 @@ pub(crate) struct RecordedHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root: Option<String>,
 }
+#[cfg(test)]
+crate::capability_map::members!(RecordedHealth { root }, flattened { observation });
 
 pub(crate) type Health = HashMap<String, RecordedHealth>;
 

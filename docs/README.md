@@ -35,6 +35,8 @@
 - [Accounts and account files](architecture/accounts.md): limits, OAuth, trust,
   shared settings, safe writes
 - [Library](architecture/library.md)
+- [Capability map](architecture/capability-map.md): every command and setting,
+  its control in the window and its MCP tool
 - [Power and lifecycle](architecture/power-and-lifecycle.md): busyness, jobs,
   keep-awake, core and window lifecycle, updates
 - [Desktop services](architecture/desktop-services.md): the tray,

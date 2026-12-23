@@ -82,6 +82,15 @@ const OWN_SENT: &[(&str, Command)] = &[
     ("save_window_state", save_window_state),
 ];
 
+/// The names of the window's own commands, for the capability map
+/// (capability_map.rs).
+#[cfg(test)]
+pub(crate) fn own_commands() -> Vec<&'static str> {
+    let own = OWN.iter().chain(OWN_SENT).chain(panels::OWN).chain(panels::OWN_SENT).chain(dialogs::OWN);
+    let environment = environments::COMMANDS.iter().chain(environments::ROW_COMMANDS);
+    own.map(|(cmd, _)| *cmd).chain(environment.map(|(cmd, _)| *cmd)).collect()
+}
+
 /// `{ revision }`: the link's state the restart was offered on.
 fn core_restart(args: Value) -> Result<Value, String> {
     #[derive(Deserialize)]

@@ -10,6 +10,8 @@ mod applied;
 mod background;
 mod backlog;
 mod boundary;
+#[cfg(test)]
+mod capability_map;
 mod checkout;
 mod claude;
 mod cli;
