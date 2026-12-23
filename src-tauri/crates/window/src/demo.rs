@@ -552,7 +552,7 @@ impl Scene {
                 if self.name == "dialog-new-chat-environment-one-folder" {
                     catalog.folders.push(crate::state::Folder {
                         id: "f-project".into(),
-                        path: "/home/agent/projects/Sprouter/Asuri/asuri-app".into(),
+                        path: "/home/agent/projects/Studio/Shop/shop-app".into(),
                         open: true,
                         chats: Vec::new(),
                         picked: true,
@@ -600,7 +600,7 @@ impl Scene {
                 guest.answer(
                     cmd::FOLDER_CHILDREN,
                     json!({
-                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Asuri"],"next":null,"id":"projects"
+                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Shop"],"next":null,"id":"projects"
                     }),
                 );
             }

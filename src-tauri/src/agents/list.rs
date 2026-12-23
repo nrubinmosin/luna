@@ -743,7 +743,7 @@ mod tests {
     fn session_list_filters_by_group_and_text_and_pages() {
         let none = serde_json::json!({});
         register("grp-me", Provider::Claude, "C:\\work\\luna", "C:\\acc\\anthropic\\one", None, true, none.clone());
-        register("grp-peer", Provider::Codex, "C:\\work\\asuri", "C:\\acc\\openai\\two", None, false, none.clone());
+        register("grp-peer", Provider::Codex, "C:\\work\\shop", "C:\\acc\\openai\\two", None, false, none.clone());
         register("grp-far", Provider::Claude, "C:\\work\\luna", "C:\\acc\\anthropic\\one", None, false, none.clone());
         register("grp-loose", Provider::Claude, "C:\\work\\luna", "C:\\acc\\anthropic\\one", None, false, none.clone());
         for i in 0..3 {
@@ -780,7 +780,7 @@ mod tests {
         assert!(session_list("grp-me", &by(serde_json::json!(0))).is_err());
         let q = |text: &str| all(SessionQuery { q: Some(text.into()), ..Default::default() });
         assert_eq!(ids("grp-me", q("tester")), ["grp-peer"], "name, any case");
-        assert_eq!(ids("grp-me", q("asuri")), ["grp-peer"], "folder");
+        assert_eq!(ids("grp-me", q("shop")), ["grp-peer"], "folder");
         let codex = all(SessionQuery { provider: Some("codex".into()), q: Some("grp-".into()), ..Default::default() });
         assert_eq!(ids("grp-me", codex), ["grp-peer"]);
         // A page at a time, the cursor going on where the last ended.

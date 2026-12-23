@@ -678,12 +678,12 @@ mod tests {
     fn folder_scope_lists_direct_repositories_and_skips_links() {
         let f = Fixture::new("scope-discovery");
         let project = f.base.join("project");
-        let app = project.join("asuri-app");
-        let landing = project.join("asuri-landing");
+        let app = project.join("shop-app");
+        let landing = project.join("shop-landing");
         fs::create_dir_all(app.join(".git")).unwrap();
         fs::create_dir_all(&landing).unwrap();
         fs::write(landing.join(".git"), "gitdir: ../elsewhere").unwrap();
-        for name in ["asuri-observer", "asuri-wiki", "outer/inner"] {
+        for name in ["shop-observer", "shop-wiki", "outer/inner"] {
             fs::create_dir_all(project.join(name).join(".git")).unwrap();
         }
         let other = f.base.join("elsewhere");
@@ -696,7 +696,7 @@ mod tests {
 
         let roots = roots(&f);
         let scope = inspect(project.to_str().unwrap(), &roots, deadline());
-        assert_eq!(scope.repositories, ["asuri-app", "asuri-landing"]);
+        assert_eq!(scope.repositories, ["shop-app", "shop-landing"]);
         assert_eq!(scope.more_repositories, 2);
         assert!(scope.scope_parent.is_none());
         let scope = inspect(app.to_str().unwrap(), &roots, deadline());

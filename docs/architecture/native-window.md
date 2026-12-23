@@ -818,30 +818,24 @@ host reads it from these profiles alone (`import::sources`, `read_old`):
   and shares that data dir with any release install that also uses it.
 - Only where it is surely not there (the profile, or a folder on the way
   down, not found), `LOCALAPPDATA\rm.luna` (Tauri's `app_local_data_dir`,
-  0.6.31), then, only for an installed Luna (`import::installed`: the exe's
-  folder matches the registration in `HKCU\Software\rm.luna` and contains
-  `uninstall.exe`. Without a registration, either default folder,
-  `LOCALAPPDATA\Luna` or `LOCALAPPDATA\rm-luna`, qualifies if it contains
-  both `rm-luna.exe` and `uninstall.exe`), `LOCALAPPDATA\ai.sprouter.luna` (up to
-  0.6.30): the first that holds a `luna.chats`, else the first that is
-  there. These hold a list only for a Luna last started on 0.6.31 or
-  before: the WebView window of 0.6.32 to 0.19 moved the store at
-  `LOCALAPPDATA\rm.luna` into the data dir of whichever copy started first,
-  installed or portable, and removed that folder; nothing moves them now,
-  so the import reads them where they are, `rm.luna` for any copy as 0.19
-  did. `ai.sprouter.luna`, which 0.19 never read, is per user, not per
-  install, so only the install reads it: a portable copy would otherwise
-  import the installed Luna's list. The test build reads only its own
-  (`rm.luna.test`, and `ai.sprouter.luna.test` as the install of
-  `Luna Test`), so in practice none.
+  0.6.31). It holds a list only for a Luna last started on 0.6.31: the
+  WebView window of 0.6.32 to 0.19 moved that store into the data dir of
+  whichever copy started first, installed or portable, and removed the
+  folder; nothing moves it now, so the import reads it where it is, for any
+  copy, as 0.19 did. The test build reads only its own (`rm.luna.test`), so
+  in practice none.
+
+A list is imported from 0.6.31 or later only: nothing reads where an older
+Luna kept one. Someone on an older version installs Luna 0.31.0 over it
+with its installer and starts it once, which imports the list, then
+updates; a release from 0.6.32 to 0.19 on the way would leave an empty
+store in the data dir, which then wins.
 
 A folder from the profile down to `leveldb` that cannot be looked at (any
-error but not found), is not a folder, or is a link or junction (any
-reparse point, looked at without following it, which could lead to
-another profile, another user's) is an error the import says, never taken
-for absent, so no older store is read in its place. Once a legacy store has
-been read, an older one's failure is logged and let go of, with no line:
-it cannot be the list last used. Which store it read and took is logged, by
+error but not found), is not a folder, or is a link or junction (any reparse
+point, looked at without following it, which could lead to another profile,
+another user's) is an error the import says, never taken for absent, so no
+older store is read in its place. Which store it read and took is logged, by
 path alone. None is moved, changed or removed: the host copies the files of
 the store (all but `LOCK`; plain files only, no link) into a private folder
 of its own, `<data>/window/import-<pid>-<hex>`, made with

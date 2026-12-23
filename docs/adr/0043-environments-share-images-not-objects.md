@@ -36,17 +36,17 @@ own (2026-12-18).
 **What the council found and the session checked:**
 
 - **A gives the PC away without anyone meaning to.** This PC's engine is
-  Docker VMM, which shares `E:\Projects`, `C:\Users\<user>\.sprouter`, the
-  user's Temp folder and a Codex worktrees folder. A raw-socket client can
-  bind one of those read-write and plant a Git or Claude Code hook that runs
-  on the host. It can also mount another environment's volume and read that
+  Docker VMM, which shares `E:\Projects`, a tool folder in the user's
+  profile, the user's Temp folder and a Codex worktrees folder. A
+  raw-socket client can bind one of those read-write and plant a Git or
+  Claude Code hook that runs on the host. It can also mount another environment's volume and read that
   environment's CLI credentials. On WSL 2 every drive is shared.
 - **Nobody needs to want harm.** Compose files, Makefiles, Testcontainers
   and dependencies issue engine requests the session never reviewed
   ([Docker guard](../architecture/docker-guard.md)).
 - **B's "use This PC's ordinary containers" also crosses the PC boundary.**
   Exec into a host container is held only when the container is privileged.
-  A This PC gate container binds `.sprouter/gate-locks` read-write, and
+  A This PC gate container binds that tool folder's `gate-locks` read-write, and
   Luna's own build container binds a checkout. So an exec writes host files
   without any bind crossing the proxy.
 - **The proxy already allows running and `FROM` of any image.** Creating a

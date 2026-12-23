@@ -40,7 +40,7 @@ fn in_projects(path: &str) -> bool {
 #[test]
 fn placement_picker_stays_inside_projects() {
     assert!(in_projects("/home/agent/projects"));
-    assert!(in_projects("/home/agent/projects/Asuri"));
+    assert!(in_projects("/home/agent/projects/Shop"));
     assert!(!in_projects("/"));
     assert!(!in_projects("/home/agent/projects-other"));
 }

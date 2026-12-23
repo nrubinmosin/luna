@@ -128,8 +128,7 @@ mod tests {
         assert_eq!(define(nsi, "MANUFACTURER"), RELEASE.publisher);
         // Not the name NVIDIA's "Luna" profile holds (desktop/gsync.rs), nor
         // one the core's copy would be taken for (paths.rs `scope`).
-        assert_eq!(define(nsi, "MAINBINARYNAME"), "rm-luna", "the native import checks for this exe");
-        assert_eq!(define(nsi, "DEFAULTINSTALLDIR"), crate::paths::WINDOWS_INSTALL_DIR);
+        assert_eq!(define(nsi, "MAINBINARYNAME"), "rm-luna");
         assert_eq!(define(nsi, "LOCALDIR"), crate::paths::APP_DIR);
         // Each has a separate purpose under LOCALAPPDATA, including the
         // identifier's folder that the uninstaller removes whole.

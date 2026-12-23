@@ -4,10 +4,9 @@
 //! `<profile>/EBWebView/Default/Local Storage/leveldb`. Which profile is read
 //! is narrow on purpose (`sources`, `read_old`): the data dir's, where every
 //! 0.6.32 to 0.19 kept it; only where that store is surely not there, the
-//! ones Tauri kept per user under `LOCALAPPDATA` before: this build's
-//! identifier's for any copy, as 0.19 itself took it, and the older one's
-//! only for an installed Luna (`installed`). A store reached through a link or junction,
-//! or one that cannot be looked at, is an error, never taken for absent
+//! one Tauri kept per user under `LOCALAPPDATA` before, under this build's
+//! identifier, as 0.19 itself took it. A store reached through a link or
+//! junction, or one that cannot be looked at, is an error, never taken for absent
 //! (`store_in`). The store is never opened where it is: its files are
 //! copied, as they are, into a private folder of the window's own
 //! (`<data>/window/import-<pid>-<random>`), the copy is opened and read, and
@@ -51,43 +50,25 @@ const PROFILE: &str = "webview";
 /// The folders from a profile down to its Local Storage's store.
 const STORE: &[&str] = &["EBWebView", "Default", "Local Storage", "leveldb"];
 
-/// The identifiers Tauri kept the WebView's profile under, in
-/// `LOCALAPPDATA\<identifier>` (its `app_local_data_dir`), before 0.6.32
-/// moved it into the data dir, newest first: `rm.luna` in 0.6.31,
-/// `ai.sprouter.luna` up to 0.6.30 (the app's identifier then).
-#[cfg_attr(not(windows), allow(dead_code))]
-const IDENTIFIERS: &[&str] = &[crate::identity::RELEASE.identifier, "ai.sprouter.luna"];
-/// The test build's: it never reads the real Luna's.
-#[cfg_attr(not(windows), allow(dead_code))]
-const TEST_IDENTIFIERS: &[&str] = &[crate::identity::TEST.identifier, "ai.sprouter.luna.test"];
-
 /// Where the import looks: the data dir's profile, then, only where its
-/// store is surely not there, the `legacy` ones in order.
+/// store is surely not there, the `legacy` one.
 #[derive(Debug, PartialEq)]
 struct Sources {
     current: PathBuf,
-    legacy: Vec<PathBuf>,
+    legacy: Option<PathBuf>,
 }
 
-/// The profiles of the data dir `data`, and those under `app_local`
-/// (`LOCALAPPDATA`) by `ids`: the first, this build's identifier, for any
-/// copy, the older ones for an `installed` Luna alone. They hold a list only
-/// for a Luna last started on 0.6.31 or before, which never had one in its
-/// data dir: the WebView window of 0.6.32 to 0.19 moved the store at
-/// `LOCALAPPDATA\<its identifier>` into the data dir of whichever copy
-/// started first, installed or not, and removed the folder, and nothing
-/// moves them now. The import takes that store the same way, for whichever
-/// copy finds it first. The older identifier's (up to 0.6.30) 0.19 never
-/// read; it is looked at only from the install, since it is per user, not
-/// per install, and a portable copy or the test build would otherwise take
-/// the installed Luna's list.
+/// The profile of the data dir `data`, and the one under `app_local`
+/// (`LOCALAPPDATA`) by `id`, this build's identifier: Tauri kept the
+/// WebView's profile there (its `app_local_data_dir`) in 0.6.31. That one
+/// holds a list only for a Luna last started on 0.6.31, which never had one
+/// in its data dir: the WebView window of 0.6.32 to 0.19 moved the store into
+/// the data dir of whichever copy started first, installed or not, and
+/// removed the folder, and nothing moves it now. The import takes that store
+/// the same way, for whichever copy finds it first.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn sources(data: &Path, installed: bool, app_local: Option<&Path>, ids: &[&str]) -> Sources {
-    let legacy = match app_local {
-        Some(base) => ids.iter().take(if installed { ids.len() } else { 1 }).map(|id| base.join(id)).collect(),
-        None => Vec::new(),
-    };
-    Sources { current: data.join(PROFILE), legacy }
+fn sources(data: &Path, app_local: Option<&Path>, id: &str) -> Sources {
+    Sources { current: data.join(PROFILE), legacy: app_local.map(|base| base.join(id)) }
 }
 
 /// `sources` for this build; none where Luna keeps no WebView profile of its
@@ -96,67 +77,15 @@ fn sources(data: &Path, installed: bool, app_local: Option<&Path>, ids: &[&str])
 fn sources_here(data: &Path) -> Option<Sources> {
     #[cfg(windows)]
     {
-        let ids = if crate::paths::is_test() { TEST_IDENTIFIERS } else { IDENTIFIERS };
-        let app_local = dirs::data_local_dir();
-        Some(sources(data, installed(app_local.as_deref()), app_local.as_deref(), ids))
+        // The test build never reads the real Luna's.
+        let id = if crate::paths::is_test() { crate::identity::TEST.identifier } else { crate::identity::RELEASE.identifier };
+        Some(sources(data, dirs::data_local_dir().as_deref(), id))
     }
     #[cfg(not(windows))]
     {
         let _ = data;
         None
     }
-}
-
-/// Whether this exe is an installed Luna, using the folder the installer
-/// keeps under `HKCU\Software\<identifier>` when there is one.
-#[cfg(windows)]
-fn installed(app_local: Option<&Path>) -> bool {
-    let test = crate::paths::is_test();
-    let id = if test { crate::identity::TEST.identifier } else { crate::identity::RELEASE.identifier };
-    let Some(exe_dir) = crate::paths::exe_dir() else { return false };
-    let registered = registered_install(id);
-    is_installed(&exe_dir, registered.as_deref(), app_local.filter(|_| !test))
-}
-
-/// Without a registration, check both defaults for an install with the
-/// current exe name. A 0.20 install in Luna had its own uninstall.exe
-/// alongside luna.exe.
-#[cfg(any(windows, test))]
-fn is_installed(exe_dir: &Path, registered: Option<&Path>, app_local: Option<&Path>) -> bool {
-    if let Some(install) = registered {
-        return is_install(exe_dir, install);
-    }
-    app_local.is_some_and(|base| {
-        [crate::paths::WINDOWS_INSTALL_DIR, "rm-luna"].into_iter().any(|name| is_install(exe_dir, &base.join(name)))
-            && exe_dir.join("rm-luna.exe").is_file()
-    })
-}
-
-/// Whether `dir` is `install`, with the installer's uninstaller in it: a
-/// copy run from anywhere else is no install, whatever it finds there.
-#[cfg(any(windows, test))]
-fn is_install(dir: &Path, install: &Path) -> bool {
-    crate::paths::same_dir(dir, install) && dir.join("uninstall.exe").is_file()
-}
-
-/// The folder the installer last installed the build of identifier `id` in
-/// for this user, as it keeps it (installer.nsi's `PRODUCTKEY`).
-#[cfg(windows)]
-fn registered_install(id: &str) -> Option<PathBuf> {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
-    let key = HSTRING::from(format!("Software\\{id}"));
-    let mut bytes = 0u32;
-    // SAFETY: `key` outlives the call; with no buffer it only sizes the value.
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, PCWSTR::null(), RRF_RT_REG_SZ, None, None, Some(&mut bytes)) }.ok().ok()?;
-    let mut text = vec![0u16; (bytes as usize).div_ceil(2)];
-    // SAFETY: `text` holds `bytes` bytes, as the call is told.
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, &key, PCWSTR::null(), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut bytes)) }
-        .ok()
-        .ok()?;
-    text.truncate(bytes as usize / 2);
-    let text = String::from_utf16_lossy(&text).trim_end_matches('\0').to_owned();
-    (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
 /// The keys 0.19's page kept (`luna.*`), each as its text; None when no
@@ -173,11 +102,9 @@ pub(super) fn read_webview_storage(data: &Path) -> Result<Option<HashMap<String,
 
 /// The store the import takes, read from a copy under `root`, and where it
 /// is: the data dir's where it is there at all, whatever it holds; only
-/// where it is surely not there, the first legacy one that holds a
-/// `luna.chats`, else the first that is there. A store that cannot be looked
-/// at or read is an error, never taken for absent, so an older store is not
-/// taken over it; but once a legacy store has been read, an older one's
-/// failure is logged and let go of: it cannot be the list last used.
+/// where it is surely not there, the legacy one. A store that cannot be
+/// looked at or read is an error, never taken for absent, so an older store
+/// is not taken over it.
 fn read_old(sources: &Sources, root: &Path) -> Result<Option<(PathBuf, HashMap<String, String>)>, String> {
     let read = |profile: &Path| -> Result<Option<(PathBuf, HashMap<String, String>)>, String> {
         let Some(store) = store_in(profile)? else { return Ok(None) };
@@ -188,21 +115,10 @@ fn read_old(sources: &Sources, root: &Path) -> Result<Option<(PathBuf, HashMap<S
     if let Some(found) = read(&sources.current)? {
         return Ok(Some(found));
     }
-    let mut first = None;
-    for profile in &sources.legacy {
-        match read(profile) {
-            Ok(None) => {}
-            Ok(Some(found)) if found.1.contains_key("luna.chats") => return Ok(Some(found)),
-            Ok(Some(found)) => {
-                first.get_or_insert(found);
-            }
-            Err(e) if first.is_some() => {
-                crate::log::warn("window", &format!("an older store of 0.19's at {} is let go of: {e}", profile.display()))
-            }
-            Err(e) => return Err(e),
-        }
+    match &sources.legacy {
+        Some(profile) => read(profile),
+        None => Ok(None),
     }
-    Ok(first)
 }
 
 /// The store under the profile `profile`: None where it is surely not there
@@ -423,6 +339,7 @@ fn decode(raw: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::{RELEASE, TEST};
 
     fn utf16(s: &str) -> Vec<u8> {
         std::iter::once(0).chain(s.encode_utf16().flat_map(u16::to_le_bytes)).collect()
@@ -663,10 +580,10 @@ mod tests {
         fs::write(store.join("CURRENT"), b"MANIFEST-000009\n").unwrap();
     }
 
-    /// The sources of an installed Luna whose data dir and `LOCALAPPDATA`
-    /// are under `tmp`.
-    fn installed_sources(tmp: &Path) -> Sources {
-        sources(&tmp.join("install"), true, Some(&tmp.join("appdata")), IDENTIFIERS)
+    /// The sources of a Luna whose data dir and `LOCALAPPDATA` are under
+    /// `tmp`.
+    fn sources_under(tmp: &Path) -> Sources {
+        sources(&tmp.join("install"), Some(&tmp.join("appdata")), RELEASE.identifier)
     }
 
     /// `at`, a link or junction to the folder `to`.
@@ -682,72 +599,25 @@ mod tests {
     }
 
     #[test]
-    fn the_sources_are_the_data_dirs_profile_then_an_installs_legacy_ones() {
+    fn the_sources_are_the_data_dirs_profile_then_the_builds_own_legacy_one() {
         let (data, base) = (Path::new("data"), Path::new("appdata"));
         assert_eq!(
-            sources(data, true, Some(base), IDENTIFIERS),
-            Sources { current: data.join("webview"), legacy: vec![base.join("rm.luna"), base.join("ai.sprouter.luna")] }
+            sources(data, Some(base), RELEASE.identifier),
+            Sources { current: data.join("webview"), legacy: Some(base.join("rm.luna")) }
         );
-        assert_eq!(
-            sources(data, true, Some(base), TEST_IDENTIFIERS).legacy,
-            [base.join("rm.luna.test"), base.join("ai.sprouter.luna.test")]
-        );
-        // A copy that is not the install looks where 0.19 took the store from
-        // for any copy, its own identifier's, and no further.
-        assert_eq!(
-            sources(data, false, Some(base), IDENTIFIERS),
-            Sources { current: data.join("webview"), legacy: vec![base.join("rm.luna")] }
-        );
-        assert_eq!(sources(data, false, Some(base), TEST_IDENTIFIERS).legacy, [base.join("rm.luna.test")]);
-        assert!(sources(data, true, None, IDENTIFIERS).legacy.is_empty());
-    }
-
-    /// The installer's folder with its uninstaller is an install; a copy
-    /// elsewhere, or that folder without one, is not.
-    #[test]
-    fn installer_import_recognizes_both_defaults_and_prefers_registration() {
-        let tmp = scratch("install");
-        let registered = tmp.join("custom");
-        for dir in [tmp.join("Luna"), tmp.join("rm-luna"), registered.clone()] {
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("luna.exe"), b"").unwrap();
-            assert!(!is_installed(&dir, Some(&dir), Some(&tmp)), "no uninstaller");
-            fs::write(dir.join("uninstall.exe"), b"").unwrap();
-            assert!(!is_installed(&dir, None, Some(&tmp)), "only the old exe");
-            fs::write(dir.join("rm-luna.exe"), b"").unwrap();
-            assert_eq!(is_installed(&dir, None, Some(&tmp)), dir != registered);
-            assert_eq!(is_installed(&dir, Some(&registered), Some(&tmp)), dir == registered);
-            assert!(!is_installed(&dir, None, None), "no release defaults for a test build");
-        }
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    /// A portable copy whose list is still where 0.6.31 kept it, under its
-    /// identifier in `LOCALAPPDATA`, reads it there, as 0.19 took it for any
-    /// copy; the older identifier's it leaves to the install.
-    #[test]
-    fn a_copy_that_is_not_the_install_reads_its_own_identifiers_store_alone() {
-        let tmp = scratch("portable");
-        let (data, base) = (tmp.join("portable"), tmp.join("appdata"));
-        let older = kept_in(&base.join("ai.sprouter.luna"), Some(2));
-        assert_eq!(read_old(&sources(&data, false, Some(&base), IDENTIFIERS), &tmp.join("import")), Ok(None), "not the older one's");
-        let (store, keys) = read_old(&sources(&data, true, Some(&base), IDENTIFIERS), &tmp.join("import")).unwrap().unwrap();
-        assert_eq!((store, keys.get("luna.chats")), (older, Some(&chat_list(2))), "the install's reads it");
-        let rm = kept_in(&base.join("rm.luna"), Some(3));
-        let (store, keys) = read_old(&sources(&data, false, Some(&base), IDENTIFIERS), &tmp.join("import")).unwrap().unwrap();
-        assert_eq!((store, keys.get("luna.chats")), (rm, Some(&chat_list(3))), "the portable copy reads its own identifier's");
-        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(sources(data, Some(base), TEST.identifier).legacy, Some(base.join("rm.luna.test")));
+        assert_eq!(sources(data, None, RELEASE.identifier).legacy, None);
     }
 
     /// The data dir's store is taken wherever it is there, with a list
-    /// shorter than a legacy one's or none at all, and no store is touched.
+    /// shorter than the legacy one's or none at all, and no store is touched.
     #[test]
-    fn the_data_dirs_store_is_taken_over_any_legacy_one() {
+    fn the_data_dirs_store_is_taken_over_the_legacy_one() {
         let tmp = scratch("current");
-        let s = installed_sources(&tmp);
-        let legacy: Vec<PathBuf> = s.legacy.iter().map(|p| kept_in(p, Some(4))).collect();
+        let s = sources_under(&tmp);
+        let legacy = kept_in(s.legacy.as_ref().unwrap(), Some(4));
         let current = kept_in(&s.current, Some(1));
-        let all = [&current, &legacy[0], &legacy[1]];
+        let all = [&current, &legacy];
         let listed: Vec<_> = all.iter().map(|p| listing(p).unwrap()).collect();
         let (store, keys) = read_old(&s, &tmp.join("import")).unwrap().unwrap();
         assert_eq!((store, keys.get("luna.chats")), (current.clone(), Some(&chat_list(1))));
@@ -759,26 +629,17 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    /// With the data dir's store not found, the legacy ones in order: the
-    /// first with a list, past one with a theme alone; once one has been
-    /// read, an older one that does not is let go of.
     #[test]
-    fn with_no_store_in_the_data_dir_the_legacy_ones_are_read_in_order() {
+    fn with_no_store_in_the_data_dir_the_legacy_one_is_read() {
         let tmp = scratch("legacy");
-        let s = installed_sources(&tmp);
+        let s = sources_under(&tmp);
         // The profile is there, its store is not: not found all the same.
         fs::create_dir_all(s.current.join("EBWebView")).unwrap();
-        let rm = kept_in(&s.legacy[0], Some(2));
-        let ai = kept_in(&s.legacy[1], Some(5));
-        assert_eq!(read_old(&s, &tmp.join("import")).unwrap().unwrap().0, rm);
-        fs::remove_dir_all(&s.legacy[0]).unwrap();
-        let rm = kept_in(&s.legacy[0], None);
-        assert_eq!(read_old(&s, &tmp.join("import")).unwrap().unwrap().0, ai, "a theme alone is passed over");
-        broken(&ai);
+        let rm = kept_in(s.legacy.as_ref().unwrap(), Some(2));
         let (store, keys) = read_old(&s, &tmp.join("import")).unwrap().unwrap();
-        assert_eq!((store, keys.len()), (rm, 1), "the broken older store does not stop the import");
+        assert_eq!((store, keys.get("luna.chats")), (rm, Some(&chat_list(2))));
         let none = scratch("legacy-none");
-        assert_eq!(read_old(&installed_sources(&none), &none.join("import")), Ok(None), "no store anywhere");
+        assert_eq!(read_old(&sources_under(&none), &none.join("import")), Ok(None), "no store anywhere");
         let _ = fs::remove_dir_all(&tmp);
         let _ = fs::remove_dir_all(&none);
     }
@@ -789,8 +650,9 @@ mod tests {
     #[test]
     fn a_store_that_cannot_be_read_is_an_error_not_absent() {
         let tmp = scratch("unread");
-        let s = installed_sources(&tmp);
-        kept_in(&s.legacy[1], Some(5));
+        let s = sources_under(&tmp);
+        let legacy = s.legacy.as_ref().unwrap();
+        kept_in(legacy, Some(5));
         broken(&STORE.iter().fold(s.current.clone(), |p, part| p.join(part)));
         let err = read_old(&s, &tmp.join("import")).unwrap_err();
         assert!(err.contains("does not open"), "{err}");
@@ -799,8 +661,8 @@ mod tests {
         let err = read_old(&s, &tmp.join("import")).unwrap_err();
         assert!(err.contains("is not a folder"), "{err}");
         fs::remove_file(&s.current).unwrap();
-        // A newer legacy store that does not read stops the search too.
-        broken(&STORE.iter().fold(s.legacy[0].clone(), |p, part| p.join(part)));
+        // A legacy store that does not read is said too.
+        broken(&STORE.iter().fold(legacy.clone(), |p, part| p.join(part)));
         let err = read_old(&s, &tmp.join("import")).unwrap_err();
         assert!(err.contains("does not open"), "{err}");
         let _ = fs::remove_dir_all(&tmp);
@@ -815,8 +677,8 @@ mod tests {
             let tmp = scratch(&format!("link-{case}"));
             let elsewhere = tmp.join("elsewhere");
             kept_in(&elsewhere, Some(3));
-            let s = installed_sources(&tmp);
-            let profile = if case == "legacy" { &s.legacy[0] } else { &s.current };
+            let s = sources_under(&tmp);
+            let profile = if case == "legacy" { s.legacy.as_ref().unwrap() } else { &s.current };
             let place = STORE[..at].iter().fold(profile.clone(), |p, part| p.join(part));
             fs::create_dir_all(place.parent().unwrap()).unwrap();
             link(&STORE[..at].iter().fold(elsewhere.clone(), |p, part| p.join(part)), &place);
@@ -824,13 +686,6 @@ mod tests {
             assert!(err.contains("link or junction"), "{case}: {err}");
             let _ = fs::remove_dir_all(&tmp);
         }
-    }
-
-    /// The identifiers looked under are the ones the builds have now, first.
-    #[test]
-    fn the_identifiers_are_the_builds_own() {
-        use crate::identity::{RELEASE, TEST};
-        assert_eq!((IDENTIFIERS[0], TEST_IDENTIFIERS[0]), (RELEASE.identifier, TEST.identifier));
     }
 
     #[test]
