@@ -102,8 +102,13 @@ const CONTEXT: &str = "Terminal";
 /// the cells again and sizes the PTY to the new grid (element.rs).
 pub const FONT_SIZE: Pixels = px(14.);
 
-/// How long the repaint nudge keeps the PTY a row shorter (the page's 60 ms).
+/// How long the repaint nudge keeps the PTY a row shorter at least (the
+/// page's 60 ms).
 const NUDGE: Duration = Duration::from_millis(60);
+
+/// How long after that a CLI busy or slow to reach may take to paint at the
+/// row less: past it the row goes back all the same, and the log says so.
+const REPAINT_WAIT: Duration = Duration::from_secs(5);
 
 /// How long a size the host refused waits before it is sent again (io.rs).
 const RESIZE_RETRY: Duration = Duration::from_millis(250);
@@ -325,6 +330,8 @@ pub struct TermPane {
     /// The start (`asked`) whose backlog and modes are on their way to the
     /// parser: input waits for them, and the pane says it is reattaching.
     attaching: Option<u64>,
+    /// The repaint nudge under way; dropped, it ends (`io::Nudge`).
+    nudge: Task<()>,
     /// The parser's number for the last hold (`Parser::hold`), which a gap
     /// it tells of carries.
     round: u64,
@@ -452,6 +459,7 @@ impl TermPane {
             heard: Vec::new(),
             exit_code: None,
             attaching: None,
+            nudge: Task::ready(()),
             round: 0,
             theme_told: None,
             marked: None,
@@ -521,7 +529,7 @@ impl TermPane {
         if self.scope.same_reader(&now) && !self.scope.same(&now) {
             self.attachment_link_lost();
             self.queue.clear();
-            self.io.bind(now.clone());
+            let cut = self.io.bind(now.clone());
             if self.login_scope.is_some() {
                 self.login_scope = Some(now.clone());
             }
@@ -532,6 +540,8 @@ impl TermPane {
                 let heard = std::mem::take(&mut self.heard);
                 self.start(cx);
                 self.heard = heard;
+            } else if cut {
+                self.nudge_repaint(None, cx);
             }
         }
     }
@@ -725,6 +735,9 @@ impl TermPane {
         // An adopted orphan's first start attached, or any other started:
         // the starts after it are any chat's (`Workspace::start_answered`).
         self.models.workspace.update(cx, |w, cx| w.start_answered(&id, cx));
+        if let Some(last) = parts.last() {
+            self.io.found([last.cols, last.rows]);
+        }
         self.ran = true;
         self.cli_restarts = 0;
         self.attachment_generation(generation);
@@ -1102,24 +1115,42 @@ impl TermPane {
     }
 
     /// Makes the CLI paint its screen again: it paints on input or on a
-    /// resize only, so the PTY is made a row shorter and, a moment later, the
-    /// size the pane is at then (the page's `nudgeRepaint`).
+    /// resize only, so the PTY is made a row shorter and, later, the size the
+    /// pane is at then (the page's `nudgeRepaint`).
+    ///
+    /// A CLI that comes to look only once both sizes are in sees no change and
+    /// paints nothing. So the row goes back once the CLI has erased its screen
+    /// for the row less: it has seen that size then, and the next is a change
+    /// to it. An erase from before it saw it does as well: what follows is a
+    /// whole screen, and the pane's was cleared before it.
     fn nudge_repaint(&mut self, end: Option<u64>, cx: &mut Context<Self>) {
-        let Some(size) = self.io.size() else { return };
         let Phase::Live(generation) = self.phase else { return };
-        let snapshot = end.map(|offset| [generation, offset]);
-        self.io.send_size(io::PtySize { rows: size.rows.saturating_sub(1).max(1), ..size }, snapshot);
-        let io = self.io.clone();
-        let relay = io.relay();
-        cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(NUDGE).await;
-            if io.relay() == relay
-                && let Some(size) = io.size()
-            {
-                io.send_size(size, None);
+        // Asked for before the row goes, so its answer cannot be missed.
+        let erased = self.erases_on_resize().then(|| self.parser.erased());
+        let (nudge, taken) = self.io.nudge(end.map(|offset| [generation, offset]));
+        let what = format!("{} {}", self.spec.start, self.spec.id);
+        self.nudge = cx.spawn(async move |_, cx| {
+            let clock = cx.background_executor().clone();
+            // Not before the pane is laid out, and the host has the row less.
+            if taken.await.is_err() {
+                return;
             }
-        })
-        .detach();
+            clock.timer(NUDGE).await;
+            if let Some(erased) = erased
+                && let Either::Right(_) = futures::future::select(erased, clock.timer(REPAINT_WAIT)).await
+                && nudge.running()
+            {
+                log::warn!("{what}: reattached, but no full repaint seen within {REPAINT_WAIT:?}");
+            }
+        });
+    }
+
+    /// Whether the CLI answers a new size with an erase of the whole screen.
+    /// Not while it has let go of the terminal (bracketed paste off), as for
+    /// the person's editor, which may rightly leave it empty. Not in a Windows
+    /// console, which paints the whole screen itself at every size, row by row.
+    fn erases_on_resize(&self) -> bool {
+        self.login_scope.is_none() && !self.scope.session_paths().windows() && self.mode().contains(TermMode::BRACKETED_PASTE)
     }
 
     /// `pty://exit` for this session.

@@ -1515,11 +1515,10 @@ already runs reattaches to it. The pane goes through
   that pair, only switches still in the backlog are known. With no switch
   either, a fullscreen Claude chat drops ambiguous frame history. Without
   `parts`, replay uses the current pane size and cannot reproduce earlier
-  local clears. The parser restores the session's modes. To request a
-  repaint the pane makes the PTY one row shorter, then restores its
-  current size 60 ms later. If the host refuses the first resize, the
-  next accepted size carries the pending reattach acknowledgment. Ending
-  the session or binding a new relay drops that acknowledgment.
+  local clears. The parser restores the session's modes, and the pane
+  asks for a repaint (**The repaint nudge**, below), whose first accepted
+  size carries the reattach acknowledgment. Ending the session or binding
+  a new relay drops that acknowledgment.
   A program that repaints the primary screen with ED 2 on both resizes
   can leave the first, shorter frame in history. Claude Code draws on
   the alternate screen. Codex's inline resize reflow purges history
@@ -1538,6 +1537,44 @@ already runs reattaches to it. The pane goes through
   older core (`replay`) the modes are asked for apart (`session_modes`) and
   the held output is dropped, since some of it is in the backlog already and
   the modes may be newer than the rest; the repaint draws the screen whole.
+  **The repaint nudge** (`nudge_repaint`). The viewport is blank by now,
+  and a CLI paints its whole screen only for a size that differs from the
+  one it last saw. So the pane makes the PTY one row shorter and later
+  gives it the size the pane is at then. Two sizes the CLI finds at once
+  are no change to it, and the pane stays blank. Three things keep them
+  apart:
+  - While the nudge runs, its row less is the only size `Io` sends: a
+    frame, a retry of a refused size and a dragged divider all wait. The
+    nudge is a guard (`io::Nudge`) whose drop sends the pane's size. It
+    is dropped at its end, with the pane, or for a newer nudge, which then
+    holds instead. A session that stops ends it too, and one started again
+    is told the size afresh.
+  - The row less stands until the CLI erases its whole screen, at once or
+    from the first row down (`EraseScan`), and 60 ms at least. On a Unix PTY
+    every repaint for a new size seen of either CLI opened with such an
+    erase, idle, at work, in a menu and in a dialog
+    ([CLI compatibility](../cli-compatibility.md)), so by then the CLI has
+    seen the row less and the full size is a change to it. Other output
+    does not count: a chat at work writes small updates over a blank screen.
+  - A CLI not seen to erase it for 5 s after that gets its row back all the
+    same, once, and `luna.log` has a warning with the session's id: that
+    pane may be blank until the CLI paints next.
+  The row goes back after the 60 ms alone, with no warning, where an erase
+  proves nothing: in a Windows console, which paints the whole screen itself
+  at every size, in a sign-in pane, and while the CLI has let go of the
+  terminal (bracketed paste off), as for Ctrl+G's editor, whose screen may
+  rightly be empty. An editor that turns bracketed paste on itself, as Vim
+  can, is waited for as a CLI is, for the 5 s at most.
+  The nudge differs from the size the PTY is at, wherever it starts:
+  - A pane attached before it was ever laid out, as the board builds the one
+    it gives the keyboard, has no size to take a row from. The nudge waits,
+    and the pane's first size goes a row less.
+  - A PTY found a row short already (`Attached.parts`' last size; a window
+    may have gone in the middle of a nudge) is made two rows shorter: the
+    full size and then its old one, seen together, are no change either.
+  - Another coordinator's line to the same session (`reconcile`) may have
+    lost the row less, so a nudge it cuts starts again there, two rows
+    shorter for the same reason.
   While it reattaches the pane says so (`Reattaching to the session...`) and
   takes no input, not even to encode a key, until the modes are parsed
   (bracketed paste above all); replies to the program's queries go
@@ -2675,7 +2712,11 @@ and copy, the wheel and the scrollback, the IME, the size in cells and
 pixels and a size refused, a fresh start, a reattach and what came during
 it, an exact reattach by offsets (overlap cut, the tail and its query taken
 once, an escape cut by the backlog finished), history across repeated
-repaints (including Codex reflow on both resizes), a refused nudge
+repaints (including Codex reflow on both resizes), the repaint nudge (held
+against the next frame, ended by the CLI's erase and by nothing smaller,
+given up with one warning, ended with its pane, kept for a pane not drawn
+yet, two rows for a PTY a row short, started again on another line, no
+erase waited for in a Windows console or a sign-in), a refused nudge
 retried on the same attachment, alternate screens and a trimmed entry, older
 fullscreen sessions, viewport cuts across wide characters, a change in
 pane dimensions during replay and restored modes, output missed after the
