@@ -53,7 +53,10 @@ pub fn codex_defaults() -> Value {
 pub fn nothing_set(provider: Provider) -> Value {
     match provider {
         Provider::Claude => {
-            json!({ "model": null, "effort": { "value": "", "source": "cli" }, "permissionMode": null, "effortByModel": {} })
+            json!({
+                "model": null, "effort": { "value": "", "source": "cli" }, "permissionMode": null,
+                "effortByModel": { "claude-opus-5-6": { "value": "medium", "source": "model" } },
+            })
         }
         Provider::Codex => {
             json!({ "model": null, "effort": { "value": "", "source": "codex" }, "approval": null, "reviewer": null, "sandbox": null })
@@ -139,6 +142,7 @@ pub fn transcript() -> Value {
 /// itself.
 pub fn answer_all(host: &FakeHost) {
     host.answer(cmd::CLAUDE_DEFAULTS, claude_defaults());
+    host.answer(cmd::CLAUDE_DEFAULT_MODEL, json!("claude-opus-5-6"));
     host.answer(cmd::CLAUDE_MODELS, claude_models());
     host.answer(cmd::CODEX_DEFAULTS, codex_defaults());
     host.answer(cmd::CODEX_MODELS, codex_models());

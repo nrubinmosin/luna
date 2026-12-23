@@ -222,6 +222,7 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         }
         "claude_defaults" => typed::<choice::ClaudeDefaults>(value),
         "codex_defaults" => typed::<choice::CodexDefaults>(value),
+        "claude_default_model" => typed::<Option<String>>(value),
         "claude_models" => typed::<Vec<choice::ClaudeModel>>(value),
         "codex_models" => typed::<Vec<choice::CodexModel>>(value),
         "chat_folder_check" => typed::<dialogs::create::FolderCheck>(value),

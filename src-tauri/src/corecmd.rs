@@ -134,6 +134,7 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("set_settings_parent", Lane::Call),
     ("set_settings_sync_on_start", Lane::Call),
     ("claude_defaults", Lane::Call),
+    ("claude_default_model", Lane::Call),
     ("claude_models", Lane::Call),
     ("codex_defaults", Lane::Call),
     ("codex_models", Lane::Call),
@@ -517,6 +518,16 @@ pub fn dispatch_as(
             let A { account_path, folder } = parse(args)?;
             answer(crate::claude::defaults::claude_defaults(account_path.into(), folder.into_string()))
         }
+        "claude_default_model" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct A {
+                account_path: OrEmpty<AccountPath>,
+                folder: OrEmpty<AbsPath>,
+            }
+            let A { account_path, folder } = parse(args)?;
+            answer(crate::runtime::block_on(crate::claude::models::claude_default_model(account_path, folder.into_string())))
+        }
         "claude_models" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
@@ -759,6 +770,7 @@ mod tests {
                 ("claude_models", json!({ "accountPath": account })),
                 ("codex_defaults", json!({ "accountPath": account, "folder": "" })),
                 ("claude_defaults", json!({ "accountPath": account, "folder": "" })),
+                ("claude_default_model", json!({ "accountPath": account, "folder": "" })),
                 ("claude_folder_trusted", json!({ "accountPath": account, "folder": elsewhere })),
                 ("account_limits", json!({ "accountPath": account, "force": true })),
                 ("codex_limits", json!({ "accountPath": account, "force": true })),
@@ -781,6 +793,7 @@ mod tests {
         // None given: nothing to read or run, and an answer all the same.
         assert_eq!(dispatch("codex_models", json!({ "accountPath": "" })), Ok(json!([])));
         assert_eq!(dispatch("claude_models", json!({ "accountPath": "" })), Ok(json!([])));
+        assert_eq!(dispatch("claude_default_model", json!({ "accountPath": "", "folder": "" })), Ok(Value::Null));
         assert!(dispatch("codex_defaults", json!({ "accountPath": "", "folder": "" })).is_ok());
         assert_eq!(dispatch("saved_title", json!({ "provider": "codex", "accountPath": "", "sessionId": "x" })), Ok(Value::Null));
     }

@@ -2153,7 +2153,9 @@ it closes, the keyboard goes back to the terminal it belongs in.
   Claude Code, model, reasoning effort, `approval_policy`,
   `approvals_reviewer` and `sandbox_mode` for Codex. The opening
   folder, the last creation folder for this target, or the sole listed folder
-  is the selected first row. The same choice runs when the catalog arrives
+  is selected. The rows stand in the order of what they read
+  (`NewChat::folder_rows`), so a click moves none, and one chosen elsewhere is
+  scrolled into view. The same choice runs when the catalog arrives
   late. With no selection, Create is disabled and folder checks wait. In an
   environment Browse starts at the selected folder or at `~/projects` when
   the selection is empty. The browser can select that root.
@@ -2168,12 +2170,18 @@ it closes, the keyboard goes back to the terminal it belongs in.
   (`Draft::picked`, `Draft::said`). The controls show the pick, else the
   files' value, asked of the core (`claude_defaults`, `codex_defaults`,
   `claude_models`, `codex_models`), else none; the line under each names the
-  file or says "not set" ("not known" where a file did not read), or offers
+  file or says that the CLI picks ("not known" where a file did not read), or offers
   "back to" what it was once something is picked. A value with no control, such as Codex's `granular`, is said in
   that line as the file spells it. A pick stays through another account or
   folder. Only the picks go into the chat, and so to the CLI
   ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). The effort
   shown follows the model: a full id's as the core gives it, none for an alias.
+  Where no file names a model, the CLI's own is shown and its effort with it
+  (`NewChat::own_model`): the first of Codex's list, and for Claude Code what
+  `claude_default_model` answers, asked once the list of models is in, since
+  both may take the one ask of the CLI. The files are read once more where they
+  gave no level for that model, read before the CLI had listed it. It is never
+  passed.
   A file the core could not read, or no answer at all, is named in the dialog
   and does not keep Create shut. The worktree box shows only where a worktree can be
   made: the dialog asks `chat_folder_check` as the start would ask it, whose

@@ -49,6 +49,13 @@ fn signed_in_as(cfg: Option<&Value>) -> Option<String> {
     acc["accountUuid"].as_str().or_else(|| acc["emailAddress"].as_str()).map(str::to_owned)
 }
 
+/// Who the account is signed in as now; None signed out, though the config
+/// may still name who was, and where it names no one.
+pub(crate) fn signed_in_now(account_path: &str) -> Option<String> {
+    let cfg = read_json(&Path::new(account_path).join(".claude.json"));
+    signed_in_as(cfg.as_ref()).filter(|_| signed_in(account_path))
+}
+
 #[derive(Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountLimits {

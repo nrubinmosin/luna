@@ -98,7 +98,8 @@ is for that chat only, "back to …" undoes the flips, and "keep for this folder
 makes them the folder's own start; kept as Settings has them anyway, the folder
 goes back to following Settings. Picking another folder starts the boxes the
 way that one does, and a chat made with Ctrl+Shift+N takes that start.
-The selected folder is highlighted at the top of the list. New chat selects
+The folders are listed in alphabetical order, the selected one highlighted
+where it stands. New chat selects
 the folder you opened it on, the last folder you made a chat in on that
 target, or the only listed folder. If there is no selection, **Choose a
 folder** appears beside the disabled Create button. The **x** forgets a folder
@@ -183,7 +184,10 @@ These boxes add something to the CLI only when you ask for it:
 account, since whether to trust it is yours to say.
 
 Under each setting the dialog says where its value comes from: the file that
-sets it, or **not set**, when the CLI picks. Luna passes only what you pick in
+sets it, or that the CLI picks. Where no file
+names a model, the dialog names the one the CLI runs on by itself, where the
+CLI says which, and lights the effort that model starts on, where Luna knows
+it. Luna passes only what you pick in
 the dialog, for this chat alone; the line then offers the way back. The rest is
 the CLI's own, as in a terminal: a new chat goes by its files, and a resumed
 one comes back in the mode the CLI saved with the conversation (Claude Code
@@ -199,7 +203,12 @@ chat goes by that file all the same.
 
 - Model: a drop-down of the models Claude Code offers this account, as its own
   `/model` does, older versions under **More…**. The first line passes no
-  model and names the one your settings files give, or **not set**. A model you
+  model and names the one your settings files give, or Claude Code's own
+  default, such as **Default · Opus 5.6**. Claude Code says which that is when
+  Luna asks it, which can take a few seconds the first time; until then, and
+  where it does not say, the line reads **Default**. So it does for an account
+  that is signed out, and where a variable such as `ANTHROPIC_MODEL`, in a
+  settings file or in the system, may choose another model. A model you
   pick is passed by its full id, such as `claude-opus-5-6`, so the chat stays on
   that version. To follow a family, set its alias (`opus`) in Claude Code's
   settings. Luna reads the list from the account's own Claude Code cache, or
@@ -208,7 +217,8 @@ chat goes by that file all the same.
 - Effort: `low/medium/high/xhigh/max` and `ultracode`, each with the hint
   Claude Code gives it, if any, as a tooltip. The level lit is the one the
   settings files keep for the model, else the model's default; the line under
-  it names the file and key. With an alias or no model set, none is lit:
+  it names the file and key. With an alias, a default Claude Code has not
+  named, or a model whose default level Luna does not know, none is lit:
   Claude Code picks by its own settings (what `/effort` saved for the model)
   or the model's default. For a full id the dialog offers the levels Claude
   Code lists for it, none for one that takes no effort, such as Haiku 4.5. The
@@ -241,7 +251,8 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   caches for the account (`models_cache.json`), or `codex debug models`
   directly for an account that has never run; never another account's, since
   what an account may run follows its plan. The first line passes no model and
-  names the one `config.toml` gives, or **not set**.
+  names the one `config.toml` gives, or Codex's own default, the first model
+  of its catalog, such as **Default · GPT-6**.
 - Reasoning effort as that model takes it (`low … ultra`, each level's
   description as a tooltip). The level lit is the one a settings file names,
   else the model's default. With neither known, none is lit and Codex picks.
