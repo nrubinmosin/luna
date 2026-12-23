@@ -161,21 +161,27 @@ fn action(id: &str, input: &str, output: &str) -> Result<()> {
     show(id, output)
 }
 
+/// In the disposable Docker environment of the acceptance run.
+fn in_acceptance_guest() -> bool {
+    cfg!(target_os = "linux") && crate::core_volume::root().is_some_and(|r| r.join(".luna/acceptance-fixture").is_file())
+}
+
 fn spawn_helper(parent: &str, provider: Provider, prompt: &str) -> Result<String> {
+    // Docker blocks Codex's sandboxes, and Luna refuses one there up front.
+    let sandbox = if in_acceptance_guest() { "danger-full-access" } else { "read-only" };
     let params = agents::SpawnParams {
         provider: Some(provider.as_str().into()),
         prompt: prompt.into(),
         permission_mode: (provider == Provider::Claude).then(|| "default".into()),
         approval: (provider == Provider::Codex).then(|| "never".into()),
-        sandbox: (provider == Provider::Codex).then(|| "read-only".into()),
+        sandbox: (provider == Provider::Codex).then(|| sandbox.into()),
         ..Default::default()
     };
     Ok(agents::spawn(parent, params)?.id)
 }
 
 pub(crate) fn helper_turn_finishes_once(parent: &str, provider: Provider) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    if crate::core_volume::root().is_some_and(|r| r.join(".luna/acceptance-fixture").is_file()) {
+    if in_acceptance_guest() {
         helper_reply(parent, provider, "acceptance-tools-path", ANSWER)?;
         if provider == Provider::Codex {
             helper_reply(parent, provider, "acceptance-project-hook", "LUNA-FAKE-PROJECT-HOOK")?;
