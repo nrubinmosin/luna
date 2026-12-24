@@ -2,7 +2,7 @@
 //! PTY output is a byte stream, so the association is temporal.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 const SLOW_US: u64 = 500_000;
@@ -120,15 +120,23 @@ pub struct Latency {
 }
 
 type Report = fn(Latency);
-static REPORT: OnceLock<Report> = OnceLock::new();
-static CLOCK: OnceLock<fn() -> u64> = OnceLock::new();
-static SAMPLE: Mutex<Option<Sample>> = Mutex::new(None);
-static CURRENT: AtomicU64 = AtomicU64::new(0);
-static HAS_SAMPLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static ROUTE: AtomicU64 = AtomicU64::new(0);
-static NEXT: AtomicU64 = AtomicU64::new(1);
-static NEXT_PAINT: AtomicU64 = AtomicU64::new(1);
-static FOCUS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The key timing of one window process: the sample in hand and what numbers
+/// it. The app has one, behind the functions below; a test takes its own, so
+/// that what other tests type, paint and unfocus is none of its business.
+struct Tracker {
+    report: OnceLock<Report>,
+    clock: OnceLock<fn() -> u64>,
+    sample: Mutex<Option<Sample>>,
+    current: AtomicU64,
+    has_sample: AtomicBool,
+    route: AtomicU64,
+    next: AtomicU64,
+    next_paint: AtomicU64,
+    focus_epoch: AtomicU64,
+}
+
+static TRACKER: Tracker = Tracker::new();
 
 thread_local! {
     static WIRE_ID: Cell<u64> = const { Cell::new(0) };
@@ -141,7 +149,7 @@ pub struct InputTime(u64);
 /// Nested handlers keep the earlier timestamp.
 pub fn input_time(age_us: u64) -> InputTime {
     let previous = INPUT_AT.get();
-    if previous == 0 && CLOCK.get().is_some() {
+    if previous == 0 && TRACKER.clock.get().is_some() {
         INPUT_AT.set(now_us().saturating_sub(age_us));
     }
     InputTime(previous)
@@ -154,61 +162,19 @@ impl Drop for InputTime {
 }
 
 pub fn enable(clock: fn() -> u64, report: Report) {
-    let _ = CLOCK.set(clock);
-    let _ = REPORT.set(report);
+    TRACKER.enable(clock, report);
 }
 
 pub fn now_us() -> u64 {
-    CLOCK.get().map_or(0, |clock| clock())
+    TRACKER.now_us()
 }
 
 pub(crate) fn begin(route: u64, remote: bool) -> u64 {
-    if CLOCK.get().is_none() {
-        return 0;
-    }
-    let Ok(mut slot) = SAMPLE.try_lock() else { return 0 };
-    let focus_epoch = FOCUS_EPOCH.load(Relaxed);
-    let sent = now_us();
-    let at = match INPUT_AT.get() {
-        0 => sent,
-        at => at,
-    };
-    let mut previous = slot.as_mut().filter(|s| s.route == route && s.focus_epoch == focus_epoch && awaiting(s.id));
-    if let Some(previous) = previous.as_mut().filter(|s| s.paint.is_some()) {
-        if let Some(run) = previous.run.as_mut() {
-            run.keys = run.keys.saturating_add(1);
-            run.last = at;
-        }
-        return 0;
-    }
-    let run =
-        previous.and_then(|s| s.run).filter(|run| at.saturating_sub(run.last) <= RUN_GAP_US && at.saturating_sub(run.first.at) < SAMPLE_US);
-    let abandoned = if run.is_none() { slot.as_ref().and_then(|sample| abandon(sample, sent)) } else { None };
-    let sequence = (NEXT.fetch_add(1, Relaxed) << 1) & u64::from(u32::MAX);
-    let id = (u64::from(std::process::id()) << 32) | sequence | if run.is_none() { FIRST_KEY } else { 0 };
-    let key = Key { id, at, sent };
-    let run = run.map_or(Run { first: key, last: at, keys: 1, announced: false }, |mut run| {
-        run.keys = run.keys.saturating_add(1);
-        run.last = at;
-        run
-    });
-    *slot = Some(Sample { id, route, remote, key, run: Some(run), paint: None, newest_reported: false, focus_epoch });
-    ROUTE.store(route, Relaxed);
-    CURRENT.store(id, Relaxed);
-    HAS_SAMPLE.store(true, Relaxed);
-    drop(slot);
-    report(abandoned);
-    id
+    TRACKER.begin(route, remote)
 }
 
 pub(crate) fn sending(id: u64, send: impl FnOnce() -> bool) -> bool {
-    WIRE_ID.set(id);
-    let sent = send();
-    WIRE_ID.set(0);
-    if !sent && id != 0 && CURRENT.compare_exchange(id, 0, Relaxed, Relaxed).is_ok() {
-        expire();
-    }
-    sent
+    TRACKER.sending(id, send)
 }
 
 pub fn wire_id(cmd: &str) -> u64 {
@@ -216,85 +182,252 @@ pub fn wire_id(cmd: &str) -> u64 {
 }
 
 pub fn awaiting(id: u64) -> bool {
-    id != 0 && CURRENT.load(Relaxed) == id
+    TRACKER.awaiting(id)
 }
 
 pub fn tracking() -> bool {
-    CURRENT.load(Relaxed) != 0
+    TRACKER.tracking()
 }
 
-// Both arrived and parsed can take SAMPLE directly. Its holders do a few
-// in-memory updates and acquire no other lock while the guard is held.
 /// The parser calls this only for live bytes it is about to queue.
 pub(crate) fn arrived(route: u64, output: Arrival) -> u64 {
-    if !tracking() {
-        return 0;
-    }
-    let mut slot = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(sample) = slot.as_mut().filter(|s| s.route == route && awaiting(s.id)) else { return 0 };
-    let tags = [output.timing.first, output.timing.newest].into_iter().flatten().filter(|key| !key.raced_write);
-    let first = sample.run.and_then(|run| tags.clone().find(|key| key.id == run.first.id));
-    let closes_run = first.is_some() || sample.run.is_some_and(|run| tags.clone().any(|key| run.includes_later(key.id, sample.id)));
-    let newest = !sample.newest_reported && output.timing.newest.is_some_and(|key| key.id == sample.id);
-    if !closes_run && !newest {
-        return 0;
-    }
-    if let Some(pending) = &sample.paint {
-        let improves = (first.is_some() && pending.first.is_none()) || (closes_run && !pending.closes_run);
-        if !improves {
-            return 0;
-        }
-    }
-    let trace = NEXT_PAINT.fetch_add(1, Relaxed);
-    sample.paint = Some(PendingPaint { trace, output, first, closes_run, parsed: false });
-    trace
+    TRACKER.arrived(route, output)
 }
 
 pub(crate) fn parsed(route: u64, trace: u64) {
-    if trace == 0 {
-        return;
-    }
-    let mut slot = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pending) =
-        slot.as_mut().filter(|s| s.route == route && awaiting(s.id)).and_then(|s| s.paint.as_mut()).filter(|pending| pending.trace == trace)
-    {
-        pending.parsed = true;
-    }
+    TRACKER.parsed(route, trace);
 }
 
 pub(crate) fn snapshot(route: u64) -> u64 {
-    if tracking()
-        && let Ok(slot) = SAMPLE.try_lock()
-        && let Some(sample) = slot.as_ref().filter(|s| s.route == route && awaiting(s.id) && s.focus_epoch == FOCUS_EPOCH.load(Relaxed))
-        && let Some(pending) = sample.paint.as_ref().filter(|pending| pending.parsed)
-    {
-        return pending.trace;
-    }
-    0
+    TRACKER.snapshot(route)
 }
 
 pub(crate) fn paint(trace: u64) {
-    if trace == 0 || !tracking() {
-        return;
-    }
-    let Ok(mut slot) = SAMPLE.try_lock() else { return };
-    let Some(sample) = slot.as_mut().filter(|s| awaiting(s.id) && s.focus_epoch == FOCUS_EPOCH.load(Relaxed)) else { return };
-    let Some(pending) = sample.paint.take_if(|pending| pending.trace == trace && pending.parsed) else { return };
-    let lines = completed(sample, pending, now_us());
-    if sample.run.is_none() {
-        CURRENT.store(0, Relaxed);
-        *slot = None;
-        HAS_SAMPLE.store(false, Relaxed);
-    }
-    drop(slot);
-    for line in lines {
-        report(line);
-    }
+    TRACKER.paint(trace);
 }
 
-fn report(line: Option<Latency>) {
-    if let (Some(report), Some(line)) = (REPORT.get(), line) {
-        report(line);
+pub(crate) fn detach(route: u64) {
+    TRACKER.detach(route);
+}
+
+pub fn unfocused() {
+    TRACKER.unfocused();
+}
+
+/// The event loop is leaving; no later paint or watchdog tick will retire it.
+pub fn finish_window() {
+    TRACKER.finish_window();
+}
+
+pub fn expire() {
+    TRACKER.expire();
+}
+
+impl Tracker {
+    const fn new() -> Self {
+        Self {
+            report: OnceLock::new(),
+            clock: OnceLock::new(),
+            sample: Mutex::new(None),
+            current: AtomicU64::new(0),
+            has_sample: AtomicBool::new(false),
+            route: AtomicU64::new(0),
+            next: AtomicU64::new(1),
+            next_paint: AtomicU64::new(1),
+            focus_epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn enable(&self, clock: fn() -> u64, report: Report) {
+        let _ = self.clock.set(clock);
+        let _ = self.report.set(report);
+    }
+
+    fn now_us(&self) -> u64 {
+        self.clock.get().map_or(0, |clock| clock())
+    }
+
+    fn begin(&self, route: u64, remote: bool) -> u64 {
+        if self.clock.get().is_none() {
+            return 0;
+        }
+        let Ok(mut slot) = self.sample.try_lock() else { return 0 };
+        let focus_epoch = self.focus_epoch.load(Relaxed);
+        let sent = self.now_us();
+        let at = match INPUT_AT.get() {
+            0 => sent,
+            at => at,
+        };
+        let mut previous = slot.as_mut().filter(|s| s.route == route && s.focus_epoch == focus_epoch && self.awaiting(s.id));
+        if let Some(previous) = previous.as_mut().filter(|s| s.paint.is_some()) {
+            if let Some(run) = previous.run.as_mut() {
+                run.keys = run.keys.saturating_add(1);
+                run.last = at;
+            }
+            return 0;
+        }
+        let run = previous
+            .and_then(|s| s.run)
+            .filter(|run| at.saturating_sub(run.last) <= RUN_GAP_US && at.saturating_sub(run.first.at) < SAMPLE_US);
+        let abandoned = if run.is_none() { slot.as_ref().and_then(|sample| abandon(sample, sent)) } else { None };
+        let sequence = (self.next.fetch_add(1, Relaxed) << 1) & u64::from(u32::MAX);
+        let id = (u64::from(std::process::id()) << 32) | sequence | if run.is_none() { FIRST_KEY } else { 0 };
+        let key = Key { id, at, sent };
+        let run = run.map_or(Run { first: key, last: at, keys: 1, announced: false }, |mut run| {
+            run.keys = run.keys.saturating_add(1);
+            run.last = at;
+            run
+        });
+        *slot = Some(Sample { id, route, remote, key, run: Some(run), paint: None, newest_reported: false, focus_epoch });
+        self.route.store(route, Relaxed);
+        self.current.store(id, Relaxed);
+        self.has_sample.store(true, Relaxed);
+        drop(slot);
+        self.report(abandoned);
+        id
+    }
+
+    fn sending(&self, id: u64, send: impl FnOnce() -> bool) -> bool {
+        WIRE_ID.set(id);
+        let sent = send();
+        WIRE_ID.set(0);
+        if !sent && id != 0 && self.current.compare_exchange(id, 0, Relaxed, Relaxed).is_ok() {
+            self.expire();
+        }
+        sent
+    }
+
+    fn awaiting(&self, id: u64) -> bool {
+        id != 0 && self.current.load(Relaxed) == id
+    }
+
+    fn tracking(&self) -> bool {
+        self.current.load(Relaxed) != 0
+    }
+
+    // Both arrived and parsed can take SAMPLE directly. Its holders do a few
+    // in-memory updates and acquire no other lock while the guard is held.
+    fn arrived(&self, route: u64, output: Arrival) -> u64 {
+        if !self.tracking() {
+            return 0;
+        }
+        let mut slot = self.sample.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(sample) = slot.as_mut().filter(|s| s.route == route && self.awaiting(s.id)) else { return 0 };
+        let tags = [output.timing.first, output.timing.newest].into_iter().flatten().filter(|key| !key.raced_write);
+        let first = sample.run.and_then(|run| tags.clone().find(|key| key.id == run.first.id));
+        let closes_run = first.is_some() || sample.run.is_some_and(|run| tags.clone().any(|key| run.includes_later(key.id, sample.id)));
+        let newest = !sample.newest_reported && output.timing.newest.is_some_and(|key| key.id == sample.id);
+        if !closes_run && !newest {
+            return 0;
+        }
+        if let Some(pending) = &sample.paint {
+            let improves = (first.is_some() && pending.first.is_none()) || (closes_run && !pending.closes_run);
+            if !improves {
+                return 0;
+            }
+        }
+        let trace = self.next_paint.fetch_add(1, Relaxed);
+        sample.paint = Some(PendingPaint { trace, output, first, closes_run, parsed: false });
+        trace
+    }
+
+    fn parsed(&self, route: u64, trace: u64) {
+        if trace == 0 {
+            return;
+        }
+        let mut slot = self.sample.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = slot
+            .as_mut()
+            .filter(|s| s.route == route && self.awaiting(s.id))
+            .and_then(|s| s.paint.as_mut())
+            .filter(|pending| pending.trace == trace)
+        {
+            pending.parsed = true;
+        }
+    }
+
+    fn snapshot(&self, route: u64) -> u64 {
+        if self.tracking()
+            && let Ok(slot) = self.sample.try_lock()
+            && let Some(sample) =
+                slot.as_ref().filter(|s| s.route == route && self.awaiting(s.id) && s.focus_epoch == self.focus_epoch.load(Relaxed))
+            && let Some(pending) = sample.paint.as_ref().filter(|pending| pending.parsed)
+        {
+            return pending.trace;
+        }
+        0
+    }
+
+    fn paint(&self, trace: u64) {
+        if trace == 0 || !self.tracking() {
+            return;
+        }
+        let Ok(mut slot) = self.sample.try_lock() else { return };
+        let Some(sample) = slot.as_mut().filter(|s| self.awaiting(s.id) && s.focus_epoch == self.focus_epoch.load(Relaxed)) else { return };
+        let Some(pending) = sample.paint.take_if(|pending| pending.trace == trace && pending.parsed) else { return };
+        let lines = completed(sample, pending, self.now_us());
+        if sample.run.is_none() {
+            self.current.store(0, Relaxed);
+            *slot = None;
+            self.has_sample.store(false, Relaxed);
+        }
+        drop(slot);
+        for line in lines {
+            self.report(line);
+        }
+    }
+
+    fn report(&self, line: Option<Latency>) {
+        if let (Some(report), Some(line)) = (self.report.get(), line) {
+            report(line);
+        }
+    }
+
+    fn detach(&self, route: u64) {
+        let id = self.current.load(Relaxed);
+        if id != 0 && self.route.load(Relaxed) == route && self.current.compare_exchange(id, 0, Relaxed, Relaxed).is_ok() {
+            self.expire();
+        }
+    }
+
+    fn unfocused(&self) {
+        self.focus_epoch.fetch_add(1, Relaxed);
+        if self.current.swap(0, Relaxed) != 0 {
+            self.expire();
+        }
+    }
+
+    fn finish_window(&self) {
+        let mut slot = self.sample.lock().unwrap_or_else(|e| e.into_inner());
+        let line = slot.take().as_ref().and_then(|sample| abandon(sample, self.now_us()));
+        self.current.store(0, Relaxed);
+        self.has_sample.store(false, Relaxed);
+        drop(slot);
+        self.report(line);
+    }
+
+    fn expire(&self) {
+        if !self.has_sample.load(Relaxed) {
+            return;
+        }
+        let now = self.now_us();
+        let Ok(mut slot) = self.sample.try_lock() else { return };
+        let Some(sample) = slot.as_mut() else { return };
+        let line = if !self.awaiting(sample.id) || now.saturating_sub(sample.key.at) >= SAMPLE_US {
+            let line = abandon(sample, now);
+            self.current.store(0, Relaxed);
+            *slot = None;
+            self.has_sample.store(false, Relaxed);
+            line
+        } else if sample.run.is_some_and(|run| now.saturating_sub(run.first.at) >= SAMPLE_US) {
+            let line = abandon(sample, now);
+            sample.run = None;
+            line
+        } else {
+            onset(sample, now)
+        };
+        drop(slot);
+        self.report(line);
     }
 }
 
@@ -391,54 +524,6 @@ fn abandon(sample: &Sample, now: u64) -> Option<Latency> {
     })
 }
 
-pub(crate) fn detach(route: u64) {
-    let id = CURRENT.load(Relaxed);
-    if id != 0 && ROUTE.load(Relaxed) == route && CURRENT.compare_exchange(id, 0, Relaxed, Relaxed).is_ok() {
-        expire();
-    }
-}
-
-pub fn unfocused() {
-    FOCUS_EPOCH.fetch_add(1, Relaxed);
-    if CURRENT.swap(0, Relaxed) != 0 {
-        expire();
-    }
-}
-
-/// The event loop is leaving; no later paint or watchdog tick will retire it.
-pub fn finish_window() {
-    let mut slot = SAMPLE.lock().unwrap_or_else(|e| e.into_inner());
-    let line = slot.take().as_ref().and_then(|sample| abandon(sample, now_us()));
-    CURRENT.store(0, Relaxed);
-    HAS_SAMPLE.store(false, Relaxed);
-    drop(slot);
-    report(line);
-}
-
-pub fn expire() {
-    if !HAS_SAMPLE.load(Relaxed) {
-        return;
-    }
-    let now = now_us();
-    let Ok(mut slot) = SAMPLE.try_lock() else { return };
-    let Some(sample) = slot.as_mut() else { return };
-    let line = if !awaiting(sample.id) || now.saturating_sub(sample.key.at) >= SAMPLE_US {
-        let line = abandon(sample, now);
-        CURRENT.store(0, Relaxed);
-        *slot = None;
-        HAS_SAMPLE.store(false, Relaxed);
-        line
-    } else if sample.run.is_some_and(|run| now.saturating_sub(run.first.at) >= SAMPLE_US) {
-        let line = abandon(sample, now);
-        sample.run = None;
-        line
-    } else {
-        onset(sample, now)
-    };
-    drop(slot);
-    report(line);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,8 +563,8 @@ mod tests {
     fn typing_stalls_keep_the_oldest_key_and_report_the_stage_that_took_the_time() {
         static TIME: AtomicU64 = AtomicU64::new(1_000_000);
         static REPORTS: Mutex<Vec<Latency>> = Mutex::new(Vec::new());
-        let _test = super::super::TEST_LOCK.lock().unwrap();
-        enable(|| TIME.load(Relaxed), |line| REPORTS.lock().unwrap().push(line));
+        let keys = &Tracker::new();
+        keys.enable(|| TIME.load(Relaxed), |line| REPORTS.lock().unwrap().push(line));
         let route = u64::MAX - 1;
         for (case, expected, delays) in [
             (0, "window-to-core", [5_998_000, 1_000, 1_000]),
@@ -488,14 +573,14 @@ mod tests {
         ] {
             let start = 1_000_000 + case * 10_000_000;
             TIME.store(start, Relaxed);
-            let first = begin(route, false);
+            let first = keys.begin(route, false);
             assert_ne!(first & FIRST_KEY, 0);
             let mut last = first;
             for i in 1..40 {
                 TIME.store(start + i * 150_000, Relaxed);
-                last = begin(route, false);
+                last = keys.begin(route, false);
                 assert_eq!(last & FIRST_KEY, 0);
-                expire();
+                keys.expire();
             }
             let at = start + 6_000_000;
             let latest_received = if case == 0 { at - 1_000 } else { at - 149_000 };
@@ -503,11 +588,11 @@ mod tests {
             let mut arrived_output = echo(last, latest_received, latest_written - latest_received, at - latest_written, at);
             arrived_output.timing.first = echo(first, start + delays[0], delays[1], delays[2], at).timing.newest;
             TIME.store(at, Relaxed);
-            let trace = arrived(route, arrived_output);
+            let trace = keys.arrived(route, arrived_output);
             assert_ne!(trace, 0);
-            parsed(route, trace);
-            assert_eq!(snapshot(route), trace);
-            paint(trace);
+            keys.parsed(route, trace);
+            assert_eq!(keys.snapshot(route), trace);
+            keys.paint(trace);
             let records = std::mem::take(&mut *REPORTS.lock().unwrap());
             assert_eq!(records.len(), 2);
             assert_eq!(records[0].kind, "typing-stalled-started");
@@ -518,23 +603,23 @@ mod tests {
             assert_eq!(records[1].stage, Some(expected));
         }
         TIME.store(40_000_000, Relaxed);
-        let silent = begin(route, false);
+        let silent = keys.begin(route, false);
         TIME.store(50_000_000, Relaxed);
-        expire();
-        let latest = begin(route, false);
+        keys.expire();
+        let latest = keys.begin(route, false);
         assert_ne!(latest & FIRST_KEY, 0);
-        assert!(!awaiting(silent));
+        assert!(!keys.awaiting(silent));
         let output = echo(latest, 50_001_000, 1_000, 1_000, 50_010_000);
         TIME.store(output.at, Relaxed);
-        let trace = arrived(route, output);
+        let trace = keys.arrived(route, output);
         assert_ne!(trace, 0);
-        parsed(route, trace);
-        paint(trace);
+        keys.parsed(route, trace);
+        keys.paint(trace);
         let mut unanswered = None;
         for i in 0..40 {
             let key_at = 55_000_000 + i * 150_000;
             TIME.store(key_at, Relaxed);
-            let id = begin(route, false);
+            let id = keys.begin(route, false);
             let output = if i % 2 == 0 {
                 let mut output = echo(id, key_at + 1_000, 1_000, 1_000, key_at + 5_000);
                 // The core can still tag a later output with the earlier
@@ -548,46 +633,46 @@ mod tests {
                 Arrival { timing: Timing::default(), at: key_at + 5_000 }
             };
             TIME.store(output.at, Relaxed);
-            let trace = arrived(route, output);
-            parsed(route, trace);
-            paint(trace);
-            expire();
+            let trace = keys.arrived(route, output);
+            keys.parsed(route, trace);
+            keys.paint(trace);
+            keys.expire();
         }
         assert!(REPORTS.lock().unwrap().is_empty());
         // A redraw without timing and a read that raced the first write cannot
         // end the burst. The genuine tagged output waits for parsing and paint.
         let start = 70_000_000;
         TIME.store(start, Relaxed);
-        let first = begin(route, false);
+        let first = keys.begin(route, false);
         for i in 1..3 {
             TIME.store(start + i * 150_000, Relaxed);
-            begin(route, false);
+            keys.begin(route, false);
         }
-        assert_eq!(arrived(route, Arrival { timing: Timing::default(), at: start + 350_000 }), 0);
+        assert_eq!(keys.arrived(route, Arrival { timing: Timing::default(), at: start + 350_000 }), 0);
         let mut racing = echo(first, start + 100, 1_000, 0, start + 355_000);
         racing.timing.newest.as_mut().unwrap().raced_write = true;
-        assert_eq!(arrived(route, racing), 0);
+        assert_eq!(keys.arrived(route, racing), 0);
         let pending = echo(first, start + 100, 1_000, 200, start + 370_000);
-        let trace = arrived(route, pending);
+        let trace = keys.arrived(route, pending);
         assert_ne!(trace, 0);
         TIME.store(start + 600_000, Relaxed);
-        assert_eq!(begin(route, false), 0);
-        expire();
-        assert_eq!(snapshot(route), 0);
+        assert_eq!(keys.begin(route, false), 0);
+        keys.expire();
+        assert_eq!(keys.snapshot(route), 0);
         assert_eq!(REPORTS.lock().unwrap()[0].stage, Some("awaiting-paint"));
         std::thread::scope(|scope| {
-            let guard = SAMPLE.lock().unwrap();
+            let guard = keys.sample.lock().unwrap();
             let (waiting, ready) = std::sync::mpsc::channel();
             scope.spawn(move || {
                 waiting.send(()).unwrap();
-                parsed(route, trace);
+                keys.parsed(route, trace);
             });
             ready.recv().unwrap();
             drop(guard);
         });
-        assert_eq!(snapshot(route), trace);
+        assert_eq!(keys.snapshot(route), trace);
         TIME.store(start + 1_500_000, Relaxed);
-        paint(trace);
+        keys.paint(trace);
         let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1].keys, Some(4));
@@ -597,74 +682,74 @@ mod tests {
         // seconds closes an announced run as abandoned before replacing it.
         let start = 80_000_000;
         TIME.store(start, Relaxed);
-        let first = begin(route, false);
+        let first = keys.begin(route, false);
         for i in 1..3 {
             TIME.store(start + i * 150_000, Relaxed);
-            begin(route, false);
+            keys.begin(route, false);
         }
         TIME.store(start + 600_000, Relaxed);
-        expire();
+        keys.expire();
         TIME.store(start + 3_300_000, Relaxed);
-        assert_eq!(begin(route, false) & FIRST_KEY, 0);
-        let trace = arrived(route, echo(first, start + 1_000, 1_000, 3_498_000, start + 3_505_000));
+        assert_eq!(keys.begin(route, false) & FIRST_KEY, 0);
+        let trace = keys.arrived(route, echo(first, start + 1_000, 1_000, 3_498_000, start + 3_505_000));
         assert_ne!(trace, 0);
-        parsed(route, trace);
+        keys.parsed(route, trace);
         TIME.store(start + 3_510_000, Relaxed);
-        paint(trace);
+        keys.paint(trace);
         let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
         assert_eq!(lines[1].total_us, 3_510_000);
         assert_eq!(lines[1].keys, Some(4));
         let start = 90_000_000;
         for i in 0..3 {
             TIME.store(start + i * 150_000, Relaxed);
-            begin(route, false);
+            keys.begin(route, false);
         }
         TIME.store(start + 650_000, Relaxed);
-        expire();
+        keys.expire();
         TIME.store(start + 5_301_000, Relaxed);
-        assert_ne!(begin(route, false) & FIRST_KEY, 0);
+        assert_ne!(keys.begin(route, false) & FIRST_KEY, 0);
         let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1].kind, "typing-stalled-ended");
         assert_eq!(lines[1].stage, Some("abandoned"));
         assert_eq!(lines[1].keys, Some(3));
-        unfocused();
-        let hidden = begin(route, false);
-        detach(route);
-        assert!(!awaiting(hidden));
-        let other = begin(route + 1, false);
-        detach(route);
-        assert!(awaiting(other));
-        unfocused();
-        assert!(!awaiting(other));
-        let timed_out = begin(route, false);
+        keys.unfocused();
+        let hidden = keys.begin(route, false);
+        keys.detach(route);
+        assert!(!keys.awaiting(hidden));
+        let other = keys.begin(route + 1, false);
+        keys.detach(route);
+        assert!(keys.awaiting(other));
+        keys.unfocused();
+        assert!(!keys.awaiting(other));
+        let timed_out = keys.begin(route, false);
         TIME.fetch_add(SAMPLE_US, Relaxed);
-        expire();
-        assert!(!awaiting(timed_out));
-        let refused = begin(route, false);
-        assert!(!sending(refused, || false));
-        assert!(!awaiting(refused));
+        keys.expire();
+        assert!(!keys.awaiting(timed_out));
+        let refused = keys.begin(route, false);
+        assert!(!keys.sending(refused, || false));
+        assert!(!keys.awaiting(refused));
 
         // The core missed the first tag. An echo of the middle key only
         // closes the run once painted, and only an onset needs an end line.
         for announced in [false, true] {
             let start = 170_000_000 + u64::from(announced) * 1_000_000;
             TIME.store(start, Relaxed);
-            assert_ne!(begin(route, false) & FIRST_KEY, 0);
+            assert_ne!(keys.begin(route, false) & FIRST_KEY, 0);
             TIME.store(start + 150_000, Relaxed);
-            let middle = begin(route, false);
+            let middle = keys.begin(route, false);
             TIME.store(start + 300_000, Relaxed);
-            let newest = begin(route, false);
+            let newest = keys.begin(route, false);
             let at = start + if announced { 600_000 } else { 350_000 };
             TIME.store(at, Relaxed);
-            expire();
-            assert_eq!(arrived(route, Arrival { timing: Timing::default(), at }), 0);
-            let trace = arrived(route, echo(middle, start + 151_000, 1_000, 1_000, at));
+            keys.expire();
+            assert_eq!(keys.arrived(route, Arrival { timing: Timing::default(), at }), 0);
+            let trace = keys.arrived(route, echo(middle, start + 151_000, 1_000, 1_000, at));
             assert_ne!(trace, 0);
-            parsed(route, trace);
-            assert!(awaiting(newest));
-            paint(trace);
-            assert!(!awaiting(newest));
+            keys.parsed(route, trace);
+            assert!(keys.awaiting(newest));
+            keys.paint(trace);
+            assert!(!keys.awaiting(newest));
             let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
             if announced {
                 assert_eq!(lines.len(), 2);

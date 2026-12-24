@@ -356,6 +356,10 @@ function Start-ShortcutRemoval([string]$Shortcut, [string]$Exe) {
     Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -ArgumentList '-NoProfile', '-EncodedCommand', $encoded
 }
 
+# The account live-tests.ps1 makes, empties and removes for itself, under each
+# provider's folder of test-build/accounts: test-accounts.ps1 makes none by it.
+$OwnAccountName = 'live-signed-out'
+
 # Whether an account folder holds a login its CLI can start on, by the rule
 # Luna's own spawns go by (agents/spawn/account.rs `signed_in`): Claude Code's
 # OAuth refresh token, not past its refreshTokenExpiresAt, or Codex's ChatGPT
@@ -363,11 +367,15 @@ function Start-ShortcutRemoval([string]$Shortcut, [string]$Exe) {
 # its tokens once a refresh is refused). Under auth_mode chatgptAuthTokens
 # (tokens a host application supplies, which carry an empty refresh token) the
 # access token alone counts: Codex 0.169.0 keeps those in memory and writes no
-# such auth.json, but would load one. $Provider is the accounts folder's name
-# for it, anthropic or openai.
+# such auth.json, but would load one. A file that is there and cannot be read
+# counts as signed in, so that nothing takes a login for absent. $Provider is
+# the accounts folder's name for it, anthropic or openai.
 function Test-AccountSignedIn([string]$Provider, [string]$Path) {
     $file = if ($Provider -eq 'anthropic') { '.credentials.json' } else { 'auth.json' }
-    $json = try { Get-Content -LiteralPath (Join-Path $Path $file) -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable } catch { $null }
+    try { $raw = Get-Content -LiteralPath (Join-Path $Path $file) -Raw -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return $false }
+    catch { return $true }
+    $json = try { $raw | ConvertFrom-Json -AsHashtable } catch { $null }
     if (-not $json) { return $false }
     $text = { param($Value) $Value -is [string] -and $Value.Trim() -ne '' }
     if ($Provider -eq 'anthropic') {

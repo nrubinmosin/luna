@@ -15,6 +15,10 @@
 //! reached through no link: the CLI writes into its account folder, and a
 //! refresh of its login there can sign out the account it was copied from.
 //!
+//! Each test's ignore reason says what it needs, and the script picks by it:
+//! `live: signed in` runs only on a signed-in account, `live: no sign-in` also
+//! without one.
+//!
 //! Run from its own folder (test-build/live-tests), the test executable's data
 //! dir is that folder: its hub, settings and helper records share nothing with
 //! a test build running beside it. No managed CLI is there, so the CLI is the
@@ -363,25 +367,25 @@ fn an_mcp_call_authenticates(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_turn_completes_with_an_answer() {
     a_turn_completes_with_an_answer(Provider::Claude, false);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_turn_completes_with_an_answer() {
     a_turn_completes_with_an_answer(Provider::Codex, false);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_helper_answers_in_a_folder_without_git() {
     a_turn_completes_with_an_answer(Provider::Claude, true);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_helper_answers_in_a_folder_without_git() {
     a_turn_completes_with_an_answer(Provider::Codex, true);
 }
@@ -392,13 +396,13 @@ fn a_spawn_accepts_retired_context_options(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_spawn_accepts_retired_context_options() {
     a_spawn_accepts_retired_context_options(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_spawn_accepts_retired_context_options() {
     a_spawn_accepts_retired_context_options(Provider::Codex);
 }
@@ -452,13 +456,13 @@ fn a_lead_gets_its_helpers_answer_in_a_folder_without_git(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
     a_lead_gets_its_helpers_answer_in_a_folder_without_git(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_lead_gets_its_helpers_answer_in_a_folder_without_git() {
     a_lead_gets_its_helpers_answer_in_a_folder_without_git(Provider::Codex);
 }
@@ -718,31 +722,31 @@ fn a_chat_runs_in_a_folder_without_git(provider: Provider) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_chat_runs_in_a_folder_without_git() {
     a_chat_runs_in_a_folder_without_git(Provider::Codex);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+#[ignore = "live: no sign-in; a throwaway Codex account"]
 fn codex_project_hooks_run_in_a_chat_and_helper() {
     check_project_hooks(HookTrust::Settings);
 }
 
 #[test]
-#[ignore = "live: temporarily trusts a project in a throwaway Codex account"]
+#[ignore = "live: no sign-in; temporarily trusts a project in a throwaway Codex account"]
 fn codex_account_hook_trust_in_a_chat_and_helper() {
     check_project_hooks(HookTrust::Account);
 }
 
 #[test]
-#[ignore = "live: temporarily trusts a main checkout in a throwaway Codex account"]
+#[ignore = "live: no sign-in; temporarily trusts a main checkout in a throwaway Codex account"]
 fn codex_account_hook_trust_in_a_linked_worktree() {
     check_project_hooks(HookTrust::Linked);
 }
@@ -960,7 +964,7 @@ fn check_project_hooks(trust: HookTrust) {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+#[ignore = "live: no sign-in; a throwaway Codex account"]
 fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
     let Some(live) = live(Provider::Codex) else { return };
     live.luna();
@@ -981,7 +985,7 @@ fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+#[ignore = "live: no sign-in; a throwaway Codex account"]
 fn codex_a_project_hook_with_a_field_luna_does_not_know_is_not_run_and_is_named() {
     let Some(live) = live(Provider::Codex) else { return };
     live.luna();
@@ -1021,7 +1025,7 @@ fn codex_a_project_hook_with_a_field_luna_does_not_know_is_not_run_and_is_named(
 /// transcript shows a hook error, which the model would read. Run once more
 /// with HTTP_PROXY set and NO_PROXY not (docs/testing.md).
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_a_chats_hooks_say_its_states() {
     let Some(live) = live(Provider::Claude) else { return };
     live.luna();
@@ -1148,7 +1152,7 @@ fn last_reply(s: &Spawned, after: u32) -> (Option<String>, Option<String>) {
 /// `thread/start` and `turn/start`): its next turn starts a new thread with
 /// its text rather than fail on "no rollout found" for good.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_thread_never_written_is_started_afresh() {
     let Some(live) = live(Provider::Codex) else { return };
     let s = spawn(&live, json!({}), "Reply with exactly OK and nothing else, using no tools.");
@@ -1169,7 +1173,7 @@ fn codex_a_thread_never_written_is_started_afresh() {
 /// Text sent to a Codex helper while its turn runs a command steers that
 /// turn (`turn/steer`): taken in, answered in the same turn, one turn counted.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_text_sent_mid_turn_steers_it() {
     let Some(live) = live(Provider::Codex) else { return };
     let word = nonce();
@@ -1192,7 +1196,7 @@ fn codex_text_sent_mid_turn_steers_it() {
 /// and the turn ends so, well before its command would; the next send then
 /// resumes the same thread in a new server.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_a_stopped_turn_is_interrupted_and_the_thread_goes_on() {
     let Some(live) = live(Provider::Codex) else { return };
     let s = spawn(&live, json!({}), "Run the shell command `Start-Sleep -Seconds 90` (on Windows; `sleep 90` elsewhere), then reply DONE.");
@@ -1220,7 +1224,7 @@ fn codex_a_stopped_turn_is_interrupted_and_the_thread_goes_on() {
 /// A Codex helper in `on-request` asks before a write its sandbox refuses:
 /// the ask is held for its caller, whose `allow` goes back to the server.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_an_approval_is_answered_by_the_caller() {
     let Some(live) = live(Provider::Codex) else { return };
     let s = spawn(
@@ -1240,13 +1244,13 @@ fn codex_an_approval_is_answered_by_the_caller() {
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn claude_an_mcp_call_authenticates() {
     an_mcp_call_authenticates(Provider::Claude);
 }
 
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and a signed-in test account"]
+#[ignore = "live: signed in"]
 fn codex_an_mcp_call_authenticates() {
     an_mcp_call_authenticates(Provider::Codex);
 }
@@ -1263,7 +1267,7 @@ fn codex_an_mcp_call_authenticates() {
 /// throwaway account's refresh token. The throwaway account needs its own
 /// sign-in so the renewal uses a separate OAuth grant.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1, LUNA_LIVE_RENEW=1 and a signed-in test account"]
+#[ignore = "live: signed in; renews its token, only with -Renew"]
 fn claude_the_model_ask_leaves_a_renewed_token_saved() {
     if std::env::var("LUNA_LIVE_RENEW").as_deref() != Ok("1") {
         eprintln!("skipped: LUNA_LIVE_RENEW is not 1 (the test renews the account's token; see live-tests.ps1 -Renew)");
@@ -1302,7 +1306,7 @@ fn claude_the_model_ask_leaves_a_renewed_token_saved() {
 /// Luna leaves out there is still one Codex refuses to run under. A probe file
 /// stands in for `core.json`; what is read is counted, never shown.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and the Codex CLI"]
+#[ignore = "live: no sign-in; the Codex CLI, no account"]
 fn codex_sandboxes_reach_the_core_folder_as_the_threat_model_says() {
     if std::env::var("LUNA_LIVE").as_deref() != Ok("1") {
         eprintln!("skipped: LUNA_LIVE is not 1");
@@ -1409,7 +1413,7 @@ fn probe_file() -> PathBuf {
 /// `refused at the open: <why>` or `refused: <why>`, and fails unless
 /// welcomed, so its exit code says it too.
 #[test]
-#[ignore = "a child process of the live endpoint test"]
+#[ignore = "live: a child process of the live endpoint test"]
 #[cfg(windows)]
 fn probe_client() {
     let Ok(name) = std::fs::read_to_string(probe_file()) else { return };
@@ -1426,7 +1430,13 @@ fn probe_client() {
     let answered =
         crate::ipc::send(&mut c, crate::ipc::REQ, &req).and_then(|()| crate::ipc::recv::<crate::ipc::Res>(&mut c, crate::ipc::RES));
     match answered {
-        Ok(res) if res.ok.is_some() => println!("welcomed"),
+        Ok(res) if res.ok.is_some() => {
+            println!("welcomed");
+            // A frame of a kind no client sends: the core ends the connection
+            // with an error, which tells a client it let in from one it
+            // refused. Hanging up ends it `Ok`, as a refusal does.
+            let _ = crate::ipc::send(&mut c, crate::ipc::RES, &0);
+        }
         Ok(res) => panic!("refused: {:?}", res.err),
         Err(e) => {
             println!("refused: {e}");
@@ -1443,7 +1453,7 @@ fn probe_client() {
 /// window is, is welcomed by the real `serve`; run at low integrity, it is
 /// refused the open by the pipe's label. No account, no login.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1 and the Codex CLI"]
+#[ignore = "live: no sign-in; the Codex CLI, no account"]
 #[cfg(windows)]
 fn the_core_endpoint_refuses_a_sandboxed_codex_and_welcomes_a_plain_process() {
     if std::env::var("LUNA_LIVE").as_deref() != Ok("1") {
@@ -1582,7 +1592,7 @@ fn low_integrity_run(command_line: &str) -> std::io::Result<u32> {
 /// plainly is welcomed. Needs user namespaces (a container run with
 /// `--security-opt seccomp=unconfined`). No account, no login.
 #[test]
-#[ignore = "live: needs LUNA_LIVE=1, the Codex CLI and user namespaces"]
+#[ignore = "live: no sign-in; the Codex CLI and user namespaces, no account"]
 #[cfg(target_os = "linux")]
 fn the_core_socket_refuses_a_sandboxed_codex_and_lets_a_plain_process_in() {
     if std::env::var("LUNA_LIVE").as_deref() != Ok("1") {
@@ -1639,6 +1649,16 @@ fn the_core_socket_refuses_a_sandboxed_codex_and_lets_a_plain_process_in() {
         }
     }
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// scripts/live-tests.ps1 reads each live test's reason out of the test
+/// executable, and refuses one that does not say.
+#[test]
+fn every_live_test_says_whether_it_needs_a_sign_in() {
+    let said = ["signed in", "no sign-in", "a child process"];
+    for line in include_str!("live.rs").lines().filter(|line| line.starts_with("#[ignore")) {
+        assert!(said.iter().any(|needs| line.starts_with(&format!("#[ignore = \"live: {needs}"))), "{line}");
+    }
 }
 
 /// What the suite takes for a test account, checked without one: the guard

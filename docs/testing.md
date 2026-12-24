@@ -460,13 +460,17 @@ renews it as it starts, and the renewed tokens must be on disk once the ask
 has let it go, the account still signed in (issue #75). It rotates the test
 account's refresh token, as any session near expiry would, so it runs only
 when asked for: `./scripts/live-tests.ps1 -ClaudeAccount live -Renew`
-(`LUNA_LIVE_RENEW=1`); without it the script leaves it out (`--skip`) and
-reports it as skipped. Run it on a throwaway account with its own fresh sign-in.
+(`LUNA_LIVE_RENEW=1`); without it the script leaves it out and names it as
+not run. Run it on a throwaway account with its own fresh sign-in.
 
 ### Accounts
 
 The live tests run only on throwaway accounts in `test-build/accounts`, which
-the test build also uses by default:
+the test build also uses by default. Most need one that is signed in; the
+project-hook tests of Codex and the peer checks need no sign-in, and each test
+says which it is in its ignore reason (`#[ignore = "live: signed in"]` or
+`"live: no sign-in; ..."`, the one place for it; a test of the suite fails
+where a reason says neither):
 
 ```powershell
 ./scripts/test-accounts.ps1 clone -Source <account folder> -Provider anthropic -Name live
@@ -509,15 +513,45 @@ the account needs no login. A release has none of it either.
 ### Running
 
 ```powershell
-./scripts/live-tests.ps1 -ClaudeAccount live -CodexAccount live
-./scripts/live-tests.ps1 -ClaudeAccount live -NoBuild    # one provider, last build
+./scripts/live-tests.ps1 -ClaudeAccount live -CodexAccount live   # the full run
+./scripts/live-tests.ps1                                          # what needs no sign-in
+./scripts/live-tests.ps1 -ClaudeAccount live -NoBuild             # one provider, last build
 ```
 
-The script checks each account is there, reached through no link and signed
-in; builds the Windows test executables (`windows-tests.ps1 -Build`) into
-`test-build/live-tests`; and runs only the live tests, one at a time, with
-`LUNA_LIVE=1` and `LUNA_LIVE_CLAUDE_ACCOUNT` / `LUNA_LIVE_CODEX_ACCOUNT` set. The
-CLI is the test build's managed copy when it has one, else the one on PATH,
+The script checks each account named is there and reached through no link;
+builds the Windows test executables (`windows-tests.ps1 -Build`) into
+`test-build/live-tests`; reads from them which tests there are and what each
+needs; and runs those it can, one at a time, with `LUNA_LIVE=1` and
+`LUNA_LIVE_CLAUDE_ACCOUNT` / `LUNA_LIVE_CODEX_ACCOUNT` set. A test that needs a
+sign-in runs only where the provider's account is named and signed in. One that
+needs none runs either way: in the signed-in account, or, for a provider with
+none named and signed in, in one the script makes,
+`test-build/accounts/<provider>/live-signed-out`, and removes after. It holds no
+login. Codex's names a model provider of its own, so that no sign-in screen
+opens, at a loopback endpoint the script serves that refuses every request: a
+turn starts, fails and is over, and nothing is spent. For a provider that is not
+signed in, the variables that would sign its CLI in or send it elsewhere anyway
+(`ANTHROPIC_API_KEY`, `CLAUDE_CODE_USE_BEDROCK`, `OPENAI_API_KEY` and the like)
+are unset for the run.
+
+The script's own account carries the marker `.live-tests-account`. A folder of
+that name without it, or one that has been signed into (a login file that cannot
+be read counts), is neither emptied nor removed: at the start the run stops and
+says so, at the end a warning names it. `test-accounts.ps1` clones no account
+under that name. Two runs in one checkout would share the build and the
+accounts, so a run holds `test-build/live-tests.lock` and a second one stops and
+says so.
+
+The summary names every test that was not run and why, and the exit code says
+whether the run was a full one:
+
+| Exit | Means |
+| --- | --- |
+| 0 | every live test ran and passed; without `-Renew`, all but the token renewal, which is named |
+| 2 | what ran passed, and tests were left out for want of a signed-in account or a CLI: not a full run |
+| 1 | a test failed, or the script could not run |
+
+The CLI is the test build's managed copy when it has one, else the one on PATH,
 resolved by the script and passed by its full path in `LUNA_LIVE_CLAUDE_CLI` /
 `LUNA_LIVE_CODEX_CLI`: only test executables read those, as Luna itself starts
 nothing but its managed copy.
@@ -536,13 +570,13 @@ some steps have deadlines of their own) and deletes its helper and work folder w
 ends, passed or not. `LUNA_LIVE_CLAUDE_MODEL` / `LUNA_LIVE_CODEX_MODEL` pick a
 model; the account's default is used otherwise, at low effort.
 
-The peer checks need only the Codex CLI and `LUNA_LIVE=1`, no account, and
-are run on their own with `--ignored --exact`:
+The peer checks need only the Codex CLI and `LUNA_LIVE=1`, no account:
 `live::the_core_endpoint_refuses_a_sandboxed_codex_and_welcomes_a_plain_process`
 on Windows (the sandboxed client must be refused, at the pipe's open or by the
-core's `serve`; the plain one welcomed) and
+core's `serve`; the plain one welcomed), which `live-tests.ps1` runs, and
 `live::the_core_socket_refuses_a_sandboxed_codex_and_lets_a_plain_process_in`
-on Linux (needs user namespaces). `live-tests.ps1` leaves both out.
+on Linux (needs user namespaces), which it cannot: run that one by name, with
+`--ignored --exact`.
 
 One more ignored test reaches the machine rather than a CLI:
 `power::machine::tests::windows_takes_the_shutdown_request_and_its_abort` asks
