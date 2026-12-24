@@ -353,7 +353,6 @@ const OPENS: &[Opens] = &[
     popup("dialog-delete", "delete-yes", "delete"),
     popup("dialog-docker-held", "held-remember", "docker-held"),
     popup("dialog-docker-network-join", "held-allow", "docker-held"),
-    popup("dialog-docker-guard", "docker-guard-allow", "docker-guard"),
     popup("dialog-helper-approval", "approval-allow", "helper-approval"),
     popup("dialog-helper-approval-spawn", "approval-allow", "helper-approval"),
     popup("dialog-helper-approval-turn", "approval-allow", "helper-approval"),

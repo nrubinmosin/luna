@@ -6,7 +6,6 @@ pub(crate) mod control;
 pub(crate) mod coordinator;
 pub(crate) mod driver;
 pub(crate) mod facts;
-pub(crate) mod guard;
 #[cfg(windows)]
 mod host_read;
 pub(crate) mod image;
@@ -24,6 +23,24 @@ mod store;
 pub(crate) mod update;
 mod work;
 pub(crate) const PROXY_MARKER: &str = "LUNA_DOCKER_PROXY";
+
+/// Refuses to start a core in an environment set up by halves: one without
+/// its identity, its volumes or the filtered Docker socket would run as a
+/// core of this PC, or its sessions with the engine's own socket.
+pub(crate) fn check_core_setup() -> Result<(), &'static str> {
+    whole_setup(
+        std::env::var(PROXY_MARKER).as_deref() == Ok("2"),
+        crate::core_volume::root().is_some(),
+        std::env::var_os(GUEST_ENV).is_some(),
+    )
+}
+
+fn whole_setup(proxy: bool, volumes: bool, identity: bool) -> Result<(), &'static str> {
+    if proxy == volumes && volumes == identity {
+        return Ok(());
+    }
+    Err("Docker environment startup needs its identity, volumes, and proxy")
+}
 pub(crate) use crate::core_volume::DRIVER_VOLUME as GUEST_VOLUME;
 pub(crate) use store::DIRECTORY;
 
@@ -184,3 +201,12 @@ impl ImageDescriptor {
 pub(crate) const GUEST_ENV: &str = "LUNA_DOCKER_ENVIRONMENT";
 /// Informational ID for shells, separate from the guest core's startup markers.
 pub(crate) const SESSION_ENV: &str = "LUNA_DOCKER_ENVIRONMENT_ID";
+
+#[cfg(test)]
+#[test]
+fn a_core_starts_with_all_of_an_environments_setup_or_none() {
+    for bits in 0..8 {
+        let (proxy, volumes, identity) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        assert_eq!(whole_setup(proxy, volumes, identity).is_ok(), bits == 0 || bits == 7, "{proxy} {volumes} {identity}");
+    }
+}

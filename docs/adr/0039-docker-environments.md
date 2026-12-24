@@ -10,6 +10,10 @@ guest window connection for user-initiated file and picture transfers.
 [ADR-0043](0043-environments-share-images-not-objects.md) sets what the
 proxy shares with an environment and how it reads host folders.
 
+The pre-tool hook under "Guarding the socket" was removed on 2026-12-24
+([#259](https://github.com/nrubinmosin/luna/issues/259)). The
+[Docker API proxy](../architecture/docker-proxy.md) of ADR-0040 does its work.
+
 ## Context
 
 Luna runs every session on the machine its window runs on. The core does three

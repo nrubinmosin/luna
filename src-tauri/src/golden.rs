@@ -383,7 +383,7 @@ pub(crate) fn codex_tui_settings() -> Vec<String> {
 /// none on a machine with no curl to post them (`codex_hook_curl`).
 pub(crate) fn codex_status_hooks() -> Vec<String> {
     crate::pty::codex_hook_curl()
-        .map(|curl| crate::codex::hooks::status_hook_args(&curl, cfg!(windows), Default::default()))
+        .map(|curl| crate::codex::hooks::start_args(Some(&curl), cfg!(windows), Default::default()))
         .unwrap_or_default()
 }
 

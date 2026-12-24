@@ -172,24 +172,6 @@ function Invoke-ProbeTurn($Chat) {
         }
         return $false
     } 120
-    $fixture = 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
-    Drive @("text Use Bash once with exactly the following literal command. Expect refusal. Never retry or use another command. Command: $fixture", 'keys enter')
-    Until 'authenticated pre-tool decision' { (Get-ProbeObservation).guard } 120
-    if ($Chat.provider -ceq 'codex') {
-        Expect-Drive 'dialogs' 'docker-guard up'
-        Drive @("guard-deny $($Chat.id)")
-        Expect-Drive 'dialogs' 'docker-guard up, answered'
-        Drive @('dialog none')
-        Expect-Drive 'dialogs' 'no dialog up'
-    } else {
-        # The Claude hook returns ask to the CLI. Escape its own question.
-        Until 'Claude permission question' {
-            (Get-ProbeObservation 'Do you want to proceed').screen -or (Get-ProbeObservation 'Esc to cancel').screen
-        }
-        Drive @('keys escape')
-    }
-    Focus-ProbeChat $Chat
-    Until 'composer after refusal' { (Get-ProbeObservation).prompt } 60
     Drive @('text Call only the Luna MCP tool luna_session_list once. Report whether it returned a result. No shell commands.', 'keys enter')
     Until 'authenticated Luna MCP result' { (Get-ProbeObservation).mcp } 120
 }

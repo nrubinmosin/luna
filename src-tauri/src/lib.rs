@@ -104,8 +104,7 @@ pub fn run() {
     }
     // The exit watcher, the keeper and the core are this same exe; none may
     // become a second Luna window.
-    if environments::guard::from_args()
-        || relay::from_args()
+    if relay::from_args()
         || lifecycle::watch_from_args()
         || procs::keeper_from_args()
         || coreproc::from_args()

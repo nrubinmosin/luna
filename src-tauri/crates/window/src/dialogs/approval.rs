@@ -36,7 +36,7 @@ pub const HELPER_APPROVAL_TITLE: &str = "A helper needs your approval";
 pub const HELPER_APPROVAL_BODY: &str = "Open Luna to allow or deny it. Without an answer within two minutes it is denied.";
 
 /// How many requests of one target wait here at most: what its core has open.
-const PER_TARGET: usize = 16;
+pub(super) const PER_TARGET: usize = 16;
 
 /// Longer than any core gives, and more text than one sends: not a request.
 const LEFT_MAX_MS: u64 = 10 * 60 * 1000;
@@ -356,7 +356,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
             }
             let until = Instant::now() + Duration::from_millis(left);
             l.approvals.push_back(Pending { scope: scope.clone(), id: id.clone(), q, until });
-            l.next_docker_ask(window, cx);
+            l.next_question(window, cx);
             l.watch_approval(id, scope.clone(), cx);
             true
         })

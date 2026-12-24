@@ -19,7 +19,6 @@ pub(crate) mod create;
 mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
-mod docker_guard;
 pub(crate) mod environment;
 pub mod held;
 pub(crate) mod helpers;
@@ -72,7 +71,6 @@ pub mod cmd {
     pub const BACKGROUND_PROMOTED: &str = "background_promoted";
     pub const BACKGROUND_TRANSCRIPT: &str = "background_transcript";
     pub const HELD_ANSWER: &str = "environment_held_answer";
-    pub const DOCKER_GUARD_ANSWER: &str = "docker_guard_answer";
     /// `{ id, allow }`: the person's answer to a core's request about a helper.
     pub const HELPER_APPROVAL_ANSWER: &str = "helper_approval_answer";
     /// `{}`: what the record of the run before says of how it ended, or null
@@ -100,7 +98,6 @@ pub mod cmd {
         BACKGROUND_PROMOTE,
         BACKGROUND_PROMOTED,
         BACKGROUND_TRANSCRIPT,
-        DOCKER_GUARD_ANSWER,
         HELPER_APPROVAL_ANSWER,
         HELD_ANSWER,
         CRASH_REPORT,
@@ -140,7 +137,6 @@ pub(crate) enum Dialog {
     Environment(Entity<environment::View>),
     NewEnvironment(Entity<environment::New>),
     Held(Entity<held::View>),
-    DockerGuard(Entity<docker_guard::View>),
     HelperApproval(Entity<approval::View>),
 }
 
@@ -154,7 +150,6 @@ impl Dialog {
             Dialog::Environment(v) => v.clone().into(),
             Dialog::NewEnvironment(v) => v.clone().into(),
             Dialog::Held(v) => v.clone().into(),
-            Dialog::DockerGuard(v) => v.clone().into(),
             Dialog::HelperApproval(v) => v.clone().into(),
         }
     }
@@ -168,7 +163,6 @@ impl Dialog {
             Dialog::Environment(_) => "environment-ask",
             Dialog::NewEnvironment(_) => "environment-new",
             Dialog::Held(_) => "docker-held",
-            Dialog::DockerGuard(_) => "docker-guard",
             Dialog::HelperApproval(_) => "helper-approval",
         }
     }
@@ -186,7 +180,7 @@ impl Dialog {
     /// Whether the person may answer a helper's request first and come back to
     /// it. Not so a question with a time limit of its own.
     fn may_wait(&self) -> bool {
-        !matches!(self, Dialog::Held(_) | Dialog::DockerGuard(_) | Dialog::HelperApproval(_))
+        !matches!(self, Dialog::Held(_) | Dialog::HelperApproval(_))
     }
 }
 
@@ -210,7 +204,6 @@ pub struct DialogLayer {
     window: gpui::AnyWindowHandle,
     held: std::collections::VecDeque<held::Pending>,
     approvals: std::collections::VecDeque<approval::Pending>,
-    docker_asks: std::collections::VecDeque<(std::time::Instant, docker_guard::Ask, crate::host::Attachment)>,
 }
 
 /// The window's layer, for whoever opens a dialog from outside its views.
@@ -266,7 +259,6 @@ impl DialogLayer {
             window: window.window_handle(),
             held: Default::default(),
             approvals: Default::default(),
-            docker_asks: Default::default(),
         }
     }
 
@@ -433,7 +425,7 @@ impl DialogLayer {
 
     /// The next question that waits for the person: those with the least time
     /// to answer first.
-    fn next_docker_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn next_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.as_ref().is_none_or(Dialog::gives_way) && self.raise_approval(window, cx) {
             return;
         }
@@ -442,18 +434,7 @@ impl DialogLayer {
             cx.notify();
             return;
         }
-        if self.next_held(window, cx) {
-            return;
-        }
-        while let Some((at, ask, scope)) = self.docker_asks.pop_front() {
-            if scope.ensure_current().is_ok() && at.elapsed() < std::time::Duration::from_secs(90) {
-                let Some(models) = crate::target_models(scope.target(), cx) else { continue };
-                let layer = cx.weak_entity();
-                let view = cx.new(|_| docker_guard::View::new(models, layer, ask, scope));
-                self.show(Dialog::DockerGuard(view), window, cx);
-                break;
-            }
-        }
+        self.next_held(window, cx);
     }
 
     /// Takes the dialog down, at once: what asks first has asked already. The
@@ -472,7 +453,7 @@ impl DialogLayer {
         }
         if let Some((dialog, deleting)) = self.under.take() {
             self.put_up(dialog, deleting, window, cx);
-            self.next_docker_ask(window, cx);
+            self.next_question(window, cx);
             return;
         }
         let before = self.before.take().and_then(|f| f.upgrade());
@@ -494,7 +475,7 @@ impl DialogLayer {
             }
         }
         cx.notify();
-        self.next_docker_ask(window, cx);
+        self.next_question(window, cx);
     }
 
     /// Takes down the dialog `id`, which is done, and none that has come over
@@ -560,7 +541,6 @@ impl DialogLayer {
             Some(
                 Dialog::Delete(_)
                 | Dialog::Crash(_)
-                | Dialog::DockerGuard(_)
                 | Dialog::Held(_)
                 | Dialog::HelperApproval(_)
                 | Dialog::Environment(_)
@@ -584,29 +564,6 @@ impl DialogLayer {
             _ => {}
         }
     }
-}
-
-pub(crate) fn valid_docker_ask(payload: &serde_json::Value) -> bool {
-    <docker_guard::Ask as serde::Deserialize>::deserialize(payload).is_ok_and(|ask| ask.valid_wire())
-}
-
-pub(crate) fn docker_ask(payload: serde_json::Value, scope: crate::host::Attachment, cx: &mut App) {
-    let Ok(ask) = serde_json::from_value::<docker_guard::Ask>(payload) else { return };
-    if !ask.bounded() {
-        return;
-    }
-    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
-    let handle = layer.read(cx).window;
-    let _ = handle.update(cx, |_, window, cx| {
-        layer.update(cx, |l, cx| {
-            l.docker_asks.retain(|(at, _, owner)| at.elapsed() < std::time::Duration::from_secs(90) && owner.ensure_current().is_ok());
-            let pending = l.docker_asks.iter().filter(|(_, _, owner)| owner.target() == scope.target()).count();
-            if pending < 32 && scope.ensure_current().is_ok() {
-                l.docker_asks.push_back((std::time::Instant::now(), ask, scope));
-                l.next_docker_ask(window, cx);
-            }
-        });
-    });
 }
 
 pub(crate) fn showing(cx: &App) -> bool {
@@ -792,7 +749,7 @@ impl Render for DialogLayer {
         // The popover hangs from what opened it (helpers.rs `place`) over a
         // scrim that hardly shows, in the bottom right corner where no such
         // control is known; a dialog is in the middle. Crash notices, held
-        // chats, and Docker guard questions appear right away.
+        // Docker requests and helpers' requests appear right away.
         let layer = if popover {
             layer.items_end().justify_end().bg(crate::kit::scrim(&p).opacity(0.2)).child(open.view())
         } else if let Some(banner) = self.waiting_banner(&p, open.may_wait(), cx) {
@@ -803,7 +760,7 @@ impl Render for DialogLayer {
         } else {
             layer.items_center().justify_center().bg(crate::kit::scrim(&p)).child(open.view())
         };
-        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::DockerGuard(_) | Dialog::HelperApproval(_)) {
+        if matches!(open, Dialog::Crash(_) | Dialog::Held(_) | Dialog::HelperApproval(_)) {
             layer.into_any_element()
         } else {
             crate::motion::fade_in(open.name(), layer)
@@ -832,7 +789,6 @@ pub(crate) fn describe(cx: &App) -> String {
                 v.said(cx).map(|(text, _)| text).unwrap_or_default()
             )
         }
-        Some(Dialog::DockerGuard(v)) if v.read(cx).settled() => "docker-guard up, answered".into(),
         Some(d) => format!("{} up", d.name()),
     }
 }
@@ -891,23 +847,15 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 }),
                 "docker-held" => layer.update(cx, |l, cx| {
                     l.held.push_back(held::example(crate::host::Attachment::capture(&l.models.host)));
-                    l.next_docker_ask(window, cx);
+                    l.next_question(window, cx);
                 }),
                 "docker-network-join" => layer.update(cx, |l, cx| {
                     l.held.push_back(held::network_example(crate::host::Attachment::capture(&l.models.host)));
-                    l.next_docker_ask(window, cx);
+                    l.next_question(window, cx);
                 }),
                 "helper-approval" => layer.update(cx, |l, cx| {
                     l.approvals.push_back(approval::example(arg, crate::host::Attachment::capture(&l.models.host)));
-                    l.next_docker_ask(window, cx);
-                }),
-                "docker-guard" => layer.update(cx, |l, cx| {
-                    l.docker_asks.push_back((
-                        std::time::Instant::now(),
-                        docker_guard::sample(),
-                        crate::host::Attachment::capture(&l.models.host),
-                    ));
-                    l.next_docker_ask(window, cx);
+                    l.next_question(window, cx);
                 }),
                 _ => layer.update(cx, |l, cx| l.close(window, cx)),
             }
@@ -919,11 +867,6 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             for key in rest.split_whitespace().filter_map(|k| gpui::Keystroke::parse_with_os(k, gpui::OperatingSystem::Linux).ok()) {
                 window.dispatch_keystroke(key, cx);
             }
-            true
-        }
-        #[cfg(any(test, luna_test))]
-        ("guard-deny", Some(Dialog::DockerGuard(v))) => {
-            v.update(cx, |v, cx| v.deny_probe(rest, cx));
             true
         }
         ("approval-show", Some(_)) => {

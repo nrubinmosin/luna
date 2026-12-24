@@ -805,7 +805,6 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
     // person's, read from disk.
     let texts = crate::library::role_texts(role);
     let compact_tokens = crate::settings::delegate_auto_compact_tokens(crate::settings::get().delegate_auto_compact_tokens);
-    use crate::environments::guard::{Launch, Mode, URL_ENV};
     // Whether it still may run as it was let to, and what this process is
     // known by, both off the lock as well: the registry's goes first.
     crate::agents::authority::hold_to_parent(id);
@@ -816,8 +815,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
         }
         standing
     });
-    let guard = Launch::for_session(id, if provider == Provider::Claude { Mode::ClaudeHelper } else { Mode::CodexHelper })?;
-    let (mut args, mut dir, mut envs, provider, on_stdin, line, account, mut open, effort, mut applied, folder, project_hook_grants) = {
+    let (mut args, mut dir, envs, provider, on_stdin, line, account, mut open, effort, mut applied, folder, project_hook_grants) = {
         let r = lock();
         if r.closed {
             return Err("Luna is stopping".into());
@@ -826,7 +824,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
         if e.run.as_ref().is_some_and(|run| run.stopped) {
             return Err(STOPPED.into());
         }
-        let ((args, dir, envs, applied), open) = build_command(e, id, &texts, compact_tokens, guard.as_ref())?;
+        let ((args, dir, envs, applied), open) = build_command(e, id, &texts, compact_tokens)?;
         // A batch's own, on disk by now; what no batch carries needs only to be a uuid.
         let line = e.in_flight.first().map_or_else(new_id, |q| q.id.clone());
         (
@@ -873,10 +871,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
         }
         spec.check_environment_sandbox(&dir, resume.as_deref(), interrupted)?;
         let hook_state = hooks.launch_state(&library_hooks.grants);
-        args.extend(crate::codex::hooks::args_with_guard(None, cfg!(windows), hook_state, guard.as_ref().map(|g| g.command.as_str())));
-        if let Some(guard) = &guard {
-            envs.push((URL_ENV, guard.url.clone()));
-        }
+        crate::codex::hooks::append_trust(&mut args, &hook_state);
         left_out.project = hooks.skipped;
     }
     crate::agents::hook_skips(id, &left_out);
@@ -920,7 +915,6 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
         Option<std::process::ChildStdout>,
         Option<std::process::ChildStderr>,
         (crate::account_use::Running, Option<crate::cli::InUse>),
-        Option<Launch>,
     );
     let (hand, take) = std::sync::mpsc::channel::<Pipes>();
     {
@@ -929,7 +923,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
         std::thread::Builder::new()
             .name(format!("luna-bg-{id}"))
             .spawn(move || {
-                let Ok((mut child, stdout, stderr, _on_account, guard)) = take.recv() else { return };
+                let Ok((mut child, stdout, stderr, _on_account)) = take.recv() else { return };
                 // Each pipe on a thread of its own (see `OutReader`). Both are
                 // read to their end as bytes: `lines()` stops at the first line
                 // that is not UTF-8 — a hook's output in the console's code page
@@ -965,12 +959,10 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
                 }
                 let pid = child.id();
                 let code = child.wait().ok().and_then(|s| s.code());
-                let mut standing = None;
-                let finished_run =
-                    lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)).is_some_and(|run| {
+                let standing =
+                    lock().entries.get_mut(&id).and_then(|e| e.run.as_mut()).filter(|run| run.pid == Some(pid)).and_then(|run| {
                         run.exited = true;
-                        standing = run.standing.clone();
-                        !run.stopped
+                        run.standing.clone()
                     });
                 if let Some(standing) = standing {
                     crate::agents::turn_exited(&id, &standing);
@@ -988,9 +980,6 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
                 // code (a signal's end on Unix) is an error, and so is a Codex
                 // server that broke the protocol, whatever it exited with.
                 let broken = went_wrong(&id).is_some();
-                if let Some(guard) = guard {
-                    guard.finished(finished_run && code == Some(0) && !broken);
-                }
                 crate::cli::session_ended(&id, code != Some(0) || broken, || {
                     let received = *reader.account_received.lock().unwrap_or_else(|e| e.into_inner());
                     let stderr = said.lock().unwrap_or_else(|e| e.into_inner());
@@ -1140,7 +1129,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
     );
     // The reader waits on the other end; should it be gone, the turn still
     // ends here rather than with nobody to say so.
-    if let Err(std::sync::mpsc::SendError((child, _, _, _, _))) = hand.send((child, stdout, stderr, (on_account, on_version), guard)) {
+    if let Err(std::sync::mpsc::SendError((child, _, _, _))) = hand.send((child, stdout, stderr, (on_account, on_version))) {
         abandon(child, pid);
         turn_over(id, None);
     }

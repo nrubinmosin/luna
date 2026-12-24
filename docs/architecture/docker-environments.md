@@ -458,8 +458,7 @@ public. The kernel boot ID can be common to many guest processes.
 The native hello cross-checks discovery. Older builds without the field
 remain readable for replacement. UI relays require a valid incarnation
 alongside the expected guest identity. Only the inspected relay supplies
-the target. A payload cannot route a frame, and the guard environment
-must agree with that relay.
+the target. A payload cannot route a frame.
 
 The window checks the target, attachment generation, incarnation and
 connection revision again on delivery. A reconnect invalidates outstanding
@@ -799,7 +798,7 @@ explains the retry options, and the window offers its existing retry.
 The legacy socket grants the guest real authority over Docker Desktop, including
 other engine resources, configured Windows shares on Docker VMM, and all
 Windows drives on WSL 2. Either backend can reach host services exposed at
-`host.docker.internal`. Layout 2 installs no Docker pre-tool hook.
+`host.docker.internal`. Luna installs no Docker pre-tool hook.
 Direct clients and shell commands both use the [proxy](docker-proxy.md),
 which explains refusals in Docker error messages. Container user,
 capability and mount checks constrain the management container's

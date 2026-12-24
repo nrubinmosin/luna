@@ -1910,7 +1910,6 @@ pub(super) mod tests {
         std::thread::spawn(move || {
             crate::runtime::block_on(spawn(None, id.into(), "acc", None, None, move || {
                 Ok(Launch {
-                    guard: None,
                     account_sign_in: false,
                     codex_trust_key: None,
                     provider: Provider::Claude,

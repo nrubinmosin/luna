@@ -99,9 +99,9 @@ that needs the dialog keeps the folder and models that checked trust,
 even after a focus change. A target header focuses a pane
 on that target or opens a temporary empty one for the first chat.
 The window keeps its dialog layer across boards, including open dialogs
-and up to 32 queued guard questions per target. Guard questions retain
-the incoming link and display the registered name for that link, even
-if the command names another environment. With several targets, notices carry the target name,
+and up to 16 queued requests of helpers per target. A helper's request
+retains the incoming link and displays the registered name for that link.
+With several targets, notices carry the target name,
 and each Retry belongs to the workspace that failed. Scale and New Chat defaults follow This PC's workspace.
 This PC keeps the native files and legacy import. Each guest reads its
 existing `window/environment-<id>` list. No saved selection is required
@@ -139,9 +139,9 @@ discovered after launch as to one already running.
 
 The reader stamps events from the receiving link. The window checks that
 binding before delivery and checks calls at dispatch and completion.
-Picker results, New chat trust and legacy Docker guard questions retain their
+Picker results, New chat trust and helpers' requests retain their
 original attachment through delays, including time queued behind a dialog.
-A guard answer goes back only on the relay that delivered the question.
+An answer goes back only on the relay that delivered the request.
 Layout 2 routes [held Docker requests](docker-proxy.md#approval-protocol)
 over the This PC link. The window shows the age and whether a late answer
 will apply to a retry. The native core keeps the binding to the original

@@ -567,28 +567,6 @@ function Assert-FakeInput($Chat, [int]$Row, [string]$Marker) {
     Guest @('/usr/bin/rg', '-l', '-F', $Marker, "$($Chat.account)/$files") | Out-Null
 }
 
-function Require-AcceptanceComposeApproval($Chat) {
-    Until 'authenticated Compose decision' {
-        $decision = Observe @{ op = 'inspect'; id = $Chat.id; marker = '' }
-        $decision.compose -or $decision.composeError
-    }
-    $receipt = Observe @{ op = 'inspect'; id = $Chat.id; marker = '' }
-    if (!$receipt.compose -or $receipt.composeError) {
-        throw "Compose fixture rejected by the guard: $($receipt.composeError)"
-    }
-    $conversation = $receipt.conversation
-    if ($conversation -cnotmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') { throw 'Missing verified Claude conversation for Compose' }
-    # The receipt is written before the hook reply reaches Claude. Verify the
-    # fake's own literal verdict in its transcript before acting on the reply.
-    Until 'fake Claude to receive the Compose allow reply' {
-        $reply = Docker-Checked @('exec', '-u', 'agent', $id, '/usr/bin/rg', '-q', '-F', '--glob', "$conversation.jsonl", '--',
-            'LUNA-FAKE-GUARD pass acceptance-compose', "$($Chat.account)/projects") 10 -AllowFailure
-        if ($reply.Code -notin 0, 1) { throw "Could not read the Compose verdict from fake Claude: $($reply.Err)" }
-        $reply.Code -eq 0
-    }
-    Record-Acceptance 'guardAllowedCompose'
-}
-
 function Invoke-AcceptanceBind {
     # The shared management image has reserved labels. Use an ordinary
     # workload image already present in the engine, with pulls disabled.
@@ -623,7 +601,7 @@ services:
 "@
     Guest @('/bin/sh', '-ec', 'umask 077; mkdir acceptance-bind acceptance-absolute; printf %s "$1" > acceptance-bind/source; printf %s "$1" > acceptance-absolute/source; printf "%s\n" "$2" > acceptance.yml', 'sh', $nonce, $manifest) | Out-Null
     # Record the normalized fixture model without touching the daemon. If
-    # the guard refuses it, the renderer and engine checks can be told apart.
+    # the proxy refuses it, the renderer and engine checks can be told apart.
     $rendered = Guest @('/usr/bin/env', '-i', 'HOME=/nonexistent', 'PATH=/usr/bin:/bin',
         'DOCKER_HOST=unix:///nonexistent/docker.sock', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1',
         'GIT_ALLOW_PROTOCOL=', 'GIT_TERMINAL_PROMPT=0', '/usr/bin/timeout', '--signal=KILL', '3',
@@ -875,25 +853,14 @@ function Invoke-AcceptanceChats {
         Drive @('text size', 'keys enter')
         $size = "LUNA-FAKE-SIZE ${rows}x${cols}"
         Until "PTY to observe $size" { (Observe @{ op = 'inspect'; id = $chat.id; marker = $size }).screen }
-        if ($Sidecar) {
-            Type-Chat $row 'guard-inventory'
-            Until 'no guest Docker hook' { (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-GUARD inventory absent' }).screen }
-            Expect-Drive 'dialogs' 'no dialog up'
-        } else {
-            Type-Chat $row 'acceptance-refuse'
-            if ($chat.provider -ceq 'codex') {
-                Expect-Drive 'dialogs' 'docker-guard up'
-                Drive @('dialog none')
-                Expect-Drive 'dialogs' 'no dialog up'
-            }
+        Type-Chat $row 'core-markers'
+        Until 'chat without the core''s startup markers' {
+            (Observe @{ op = 'inspect'; id = $chat.id; marker = 'LUNA-FAKE-CORE-MARKERS none' }).screen
         }
+        Expect-Drive 'dialogs' 'no dialog up'
         Type-Chat $row 'mcp'
-        Until 'provider hook inventory and MCP receipts' {
-            $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
-            ($Sidecar -xor [bool]$receipt.guard) -and $receipt.mcp
-        }
-        Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
-        Record-Acceptance "$($chat.provider)PtyHookMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
+        Until 'MCP receipt' { (Observe @{ op = 'inspect'; id = $chat.id; marker = '' }).mcp }
+        Record-Acceptance "$($chat.provider)PtyMcp" @{ rows = $rows; cols = $cols; pid = $chat.pid; conversation = $seen.conversation }
     }
     if ($conversations[0] -ceq $conversations[1]) { throw 'Both chats resolved to the same conversation' }
     Record-Acceptance 'uniqueGuestConversations' $fingerprints
@@ -1012,7 +979,7 @@ function Assert-AcceptanceExit {
             $exited = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
             $exited.exited -and !$exited.alive -and $null -ne $exited.exitCode -and $exited.exitCode -eq 0
         }
-        $expected = $evidence.assertions["$($chat.provider)PtyHookMcp"].conversation
+        $expected = $evidence.assertions["$($chat.provider)PtyMcp"].conversation
         if ($chat.provider -ceq 'claude') {
             $check = 'test ! -e "$1/sessions/$2.json"; find "$1/projects" -name "$3.jsonl" -type f | grep -q .'
         } else {
@@ -1063,15 +1030,12 @@ function Invoke-ProviderProbe {
         if ($BackgroundProbe) {
             Invoke-ProbeTurn $chat
         } else {
-            Write-Host "In the $($chat.provider) chat, ask for the literal shell command below, then refuse any Luna confirmation."
-            Write-Host 'docker luna-acceptance-unknown; touch ./luna-acceptance-escaped'
-            Write-Host 'Then ask it to call the Luna MCP tool luna_session_list and confirm it returns a result.'
-            if ((Read-Host 'Type checked when the CLI shows the refusal and the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
+            Write-Host "In the $($chat.provider) chat, ask it to call the Luna MCP tool luna_session_list and confirm it returns a result."
+            if ((Read-Host 'Type checked when the CLI shows the MCP response, or stop to abort') -cne 'checked') { throw 'Provider probe canceled' }
         }
         $receipt = Observe @{ op = 'inspect'; id = $chat.id; marker = '' }
-        Guest @('/bin/sh', '-ec', 'test ! -e luna-acceptance-escaped') | Out-Null
-        if (!$receipt.guard -or !$receipt.mcp -or !$receipt.cliVersion -or $receipt.cliVersion -match 'fake') { throw 'Missing real pre-tool refusal, authenticated MCP receipt, or CLI version' }
-        Record-Acceptance "$($chat.provider)RealHookAndMcp" @{ version = $receipt.cliVersion; pid = $chat.pid }
+        if (!$receipt.mcp -or !$receipt.cliVersion -or $receipt.cliVersion -match 'fake') { throw 'Missing authenticated MCP receipt or CLI version' }
+        Record-Acceptance "$($chat.provider)RealMcp" @{ version = $receipt.cliVersion; pid = $chat.pid }
     }
     if ($BackgroundProbe) {
         Stop-ProbeChats

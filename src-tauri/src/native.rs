@@ -1451,7 +1451,6 @@ mod tests {
             include_str!("pty/mod.rs"),
             include_str!("power/machine.rs"),
             include_str!("background/rows.rs"),
-            include_str!("environments/guard/runtime.rs"),
             include_str!("environments/monitor.rs"),
             include_str!("library/exchange/host.rs"),
             include_str!("library/exchange/guest.rs"),

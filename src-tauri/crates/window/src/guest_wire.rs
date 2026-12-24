@@ -62,7 +62,6 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
         event::PTY_INPUT_REFUSED => crate::models::InputRefused::deserialize(value).is_ok_and(|v| id(&v.id)),
         event::HELPERS => typed::<Vec<crate::dialogs::rows::Helper>>(value),
         event::PTY_REMOVING => typed::<Vec<workspace::Removing>>(value),
-        event::DOCKER_GUARD_ASK => crate::dialogs::valid_docker_ask(value),
         event::HELPER_APPROVAL => crate::dialogs::approval::valid_wire(value),
         panels::event::CLI_STATUS => settings::CliStatus::deserialize(value).is_ok_and(|v| v.provider.is_some() && v.path.len() <= 4096),
         panels::event::CLI_CANARY => {
@@ -254,7 +253,6 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         | "account_usage"
         | "delete_account_checked"
         | "claude_trust_folder"
-        | "docker_guard_answer"
         | "helper_approval_answer"
         | "cli_update_now" => value.is_null(),
         _ => return None,

@@ -956,125 +956,6 @@ fn what_an_environment_may_use_is_taken_back_however_it_stands(cx: &mut TestAppC
     assert_eq!(d.calls(cmd::ENVIRONMENT_REVOKE_NETWORK), [json!({"id":"a","network":network})]);
 }
 
-#[gpui::test]
-fn probe_denies_the_displayed_session_once(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
-    d.settle();
-    d.drive("guard-deny", "another-session");
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-    d.drive("guard-deny", "c-parser");
-    d.drive("guard-deny", "c-parser");
-    let calls = d.calls(cmd::DOCKER_GUARD_ANSWER);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["session"], "c-parser");
-    assert_eq!(calls[0]["command"], "docker stop shared-db");
-    assert_eq!(calls[0]["allow"], false);
-}
-
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn docker_approval_needs_an_explicit_click_for_the_displayed_command(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
-    d.settle();
-    assert_eq!(d.name(), Some("docker-guard"));
-    d.cx.dispatch_action(super::Confirm);
-    d.settle();
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-    d.click("docker-guard-allow");
-    let called = d.calls(cmd::DOCKER_GUARD_ANSWER);
-    assert_eq!(called.len(), 1);
-    assert_eq!(called[0]["command"], "docker stop shared-db");
-    assert_eq!(called[0]["session"], "c-parser");
-    assert_eq!(called[0]["allow"], true);
-}
-
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn guard_answers_with_colliding_ids_use_the_named_origin_even_after_focus_changes(cx: &mut TestAppContext) {
-    use crate::Host;
-    let mut d = open_as(cx, |host| host.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null));
-    let guest = FakeHost::new();
-    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
-    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
-    guest.answer(cmd::DOCKER_GUARD_ANSWER, Value::Null);
-    d.mailbox.attachment(1, "work".into(), guest.clone());
-    d.settle();
-    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
-    d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
-    d.settle();
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
-    d.settle();
-    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing guest question") };
-    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "work");
-    d.click("docker-guard-allow");
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-    d.click("docker-guard-dismiss");
-    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
-    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
-    d.settle();
-    let Some(Dialog::DockerGuard(question)) = d.dialog() else { panic!("missing native question") };
-    assert_eq!(question.read_with(d.cx, |q, cx| q.target(cx)), "This PC");
-    d.click("docker-guard-deny");
-    let calls = guest.calls_of(cmd::DOCKER_GUARD_ANSWER);
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0]["allow"], true);
-    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER).len(), 1);
-    assert_eq!(d.calls(cmd::DOCKER_GUARD_ANSWER)[0]["allow"], false);
-}
-
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn a_queued_guard_question_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.reconnect(1));
-    d.new_chat();
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
-    d.settle();
-    d.host.reconnect(2);
-    d.escape();
-    assert_eq!(d.name(), None);
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-}
-
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn changing_boards_keeps_open_dialogs_and_reserves_questions_per_target(cx: &mut TestAppContext) {
-    use crate::Host;
-    let mut d = open(cx);
-    d.new_chat();
-    let guest = FakeHost::new();
-    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
-    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
-    d.mailbox.attachment(1, "guest".into(), guest.clone());
-    d.settle();
-    let ask = serde_json::to_value(super::docker_guard::sample()).unwrap();
-    for _ in 0..33 {
-        d.mailbox.scoped_event(guest.binding(), crate::event::DOCKER_GUARD_ASK, ask.clone(), 64, || true);
-    }
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, ask);
-    d.settle();
-    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
-    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
-    d.settle();
-    assert_eq!(d.name(), Some("new-chat"));
-    assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).docker_asks.len()), 33);
-    d.escape();
-    assert_eq!(d.name(), Some("docker-guard"));
-}
-
-#[gpui::test]
-#[cfg(debug_assertions)]
-fn a_guard_answer_cannot_follow_a_reconnect(cx: &mut TestAppContext) {
-    let mut d = open_as(cx, |host| host.reconnect(1));
-    d.mailbox.event(crate::event::DOCKER_GUARD_ASK, serde_json::to_value(super::docker_guard::sample()).unwrap());
-    d.settle();
-    assert_eq!(d.name(), Some("docker-guard"));
-    d.host.reconnect(2);
-    d.click("docker-guard-allow");
-    assert!(d.calls(cmd::DOCKER_GUARD_ANSWER).is_empty());
-}
-
 /// What the dialog's control for `field` shows.
 fn shown(d: &mut D<'_>, v: &Entity<super::NewChat>, field: &str) -> Option<String> {
     v.read_with(d.cx, |v, _| v.shown_for(field))
@@ -4924,6 +4805,81 @@ fn a_guests_helper_request_is_answered_to_that_guest(cx: &mut TestAppContext) {
     d.click("approval-allow");
     assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
     assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty(), "This PC's core heard nothing of it");
+}
+
+/// Two cores may give their requests the same id.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn requests_of_one_id_are_answered_each_to_its_own_core_after_a_change_of_focus(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open_as(cx, |host| host.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null));
+    let guest = attached_guest(&mut d);
+    guest.answer(cmd::HELPER_APPROVAL_ANSWER, Value::Null);
+    let event = crate::event::HELPER_APPROVAL;
+    d.mailbox.scoped_event(guest.binding(), event, super::approval::sample(false), 1024, || true);
+    d.settle();
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    d.arm_approval();
+    d.click("approval-allow");
+    assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": true })]);
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+    assert_eq!(d.name(), Some("helper-approval"), "this PC's is up next");
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    d.escape();
+    assert_eq!(guest.calls_of(cmd::HELPER_APPROVAL_ANSWER).len(), 1);
+    assert_eq!(d.calls(cmd::HELPER_APPROVAL_ANSWER), vec![json!({ "id": "e".repeat(32), "allow": false })]);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_queued_request_does_not_take_the_link_at_display_time(cx: &mut TestAppContext) {
+    let mut d = open_as(cx, |host| host.reconnect(1));
+    d.new_chat();
+    d.mailbox.event(crate::event::HELPER_APPROVAL, super::approval::sample(false));
+    d.settle();
+    assert!(d.drawn("approval-show"));
+    d.host.reconnect(2);
+    d.escape();
+    assert_eq!(d.name(), None);
+    assert!(d.calls(cmd::HELPER_APPROVAL_ANSWER).is_empty());
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn changing_boards_keeps_open_dialogs_and_reserves_requests_per_target(cx: &mut TestAppContext) {
+    use crate::Host;
+    let mut d = open(cx);
+    d.new_chat();
+    let guest = attached_guest(&mut d);
+    let event = crate::event::HELPER_APPROVAL;
+    let most = super::approval::PER_TARGET;
+    for n in 0..=most {
+        let mut ask = super::approval::sample(false);
+        ask["id"] = json!(format!("{n:032x}"));
+        d.mailbox.scoped_event(guest.binding(), event, ask, 64, || true);
+    }
+    d.mailbox.event(event, super::approval::sample(false));
+    d.settle();
+    let models = d.cx.update(|_, cx| crate::target_models(&guest.binding().target, cx).unwrap());
+    d.cx.update(|window, cx| crate::focus_target(models, None, window, cx));
+    d.settle();
+    assert_eq!(d.name(), Some("new-chat"));
+    assert_eq!(d.view.read_with(d.cx, |v, cx| v.dialogs.read(cx).approvals.len()), most + 1, "the guest's full share, and this PC's");
+    d.escape();
+    assert_eq!(d.name(), Some("helper-approval"));
+}
+
+#[cfg(debug_assertions)]
+fn attached_guest(d: &mut D<'_>) -> Arc<FakeHost> {
+    let guest = FakeHost::new();
+    guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    *guest.target.lock().unwrap() = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("a".repeat(32)).unwrap());
+    d.mailbox.attachment(1, "work".into(), guest.clone());
+    d.settle();
+    guest
 }
 
 #[gpui::test]

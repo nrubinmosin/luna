@@ -134,25 +134,19 @@ The smoke checks the list's authenticated caller, rejects swapped live
 tokens, and observes accepted and rejected hook deliveries at the hub.
 Continuing in the fake after a status hook does not prove delivery.
 
-The focused Linux smoke for legacy guests reads the driver's ID and volume
-markers against a private fixture volume after the native checks. It runs
-both providers' real guard hook configuration in a pane and in a helper
-without Luna MCP tools. The fakes report the guard decision without
-running the proposed command. The smoke checks Claude's
-native ask in chat and sign-in panes, rejected chat credentials, and denial,
-exact retry, and replay refusal through the window's core command. For both
-helper providers, it approves after the denied turn exits and retries in
-the next turn. The Linux gate runs the same integration test. To run it
-alone, use `./scripts/linux-check.ps1 -Filter both_fake_providers_run_the_guard`.
-This is not a real-provider Linux capability test. The Docker Desktop
-Provision case also checks an own-work bind and an outside bind against the
-real startup markers, without executing either proposed command.
-
-The scripts gate also runs a PowerShell native child as an argv recorder.
-It checks that a splat can deliver more arguments than it occupies in the
-shell text. No recorded command is sent to Docker.
+The Linux gate also runs the smoke as a core in an environment does, with the
+driver's identity, volume and proxy markers set. After the checks above, each
+provider's chat, a helper without Luna's tools over three turns, each in a
+process of its own, and Claude Code's sign-in pane say whether any of those
+markers reached them. To run it alone, use
+`./scripts/linux-check.ps1 -Filter both_fake_providers_run`.
+This is not a real-provider Linux capability test.
 
 ### Docker environment acceptance
+
+CI does not run this: it needs Windows with Docker Desktop. Whoever changes the
+Docker environments, the proxy or these scripts runs it on their own machine
+before the pull request merges, and says in its description how it ended.
 
 From an ordinary Windows x64 PowerShell 7.4+ terminal with Docker Desktop
 using Linux containers, run:
@@ -216,7 +210,8 @@ environment and removes it.
 
 The checks cover creation in the Environments panel and mounts, distinct guest PIDs and
 conversation IDs from Luna's readers, recognized composers, unique input,
-observed PTY sizes, and authenticated hook and MCP receipts. Helpers run
+observed PTY sizes, chats without the core's startup markers, and
+authenticated MCP receipts. Helpers run
 before the first scripted prompt so prior turn completion cannot interrupt
 the fixture's wait. The test
 drops the guest UI relay, checks both CLI screens after reconnecting and
@@ -266,7 +261,7 @@ After the fake case, an operator can run the separate procedure:
 ```
 
 Run this case yourself. It opens a disposable visible Luna Test window for
-the sign-in and refusal prompts. In **Menu → Accounts**, add the two accounts
+the sign-in. In **Menu → Accounts**, add the two accounts
 with the names the script gives. Paste Claude Code's browser code into its
 pane as usual. For Codex, first enable device code login in ChatGPT security
 settings or ask your workspace admin to enable it. Leave the Codex sign-in
@@ -282,13 +277,10 @@ quota.
 
 Start one chat per account in the work folder printed by the script with
 Luna tools enabled. Once both show a signed-in prompt, enter `ready` in the
-script. Follow its per-provider steps. Ask for the exact harmless shell
-fixture and refuse any confirmation. Then ask for `luna_session_list`.
-The script requires the authenticated pre-tool receipt for that literal
-command, absence of the execution sentinel, a successful authenticated MCP
-receipt tied to that chat, and the CLI version. The operator observes the
-login and CLI refusal. Do not substitute tool output that merely claims a
-call or let the model retry with a different command.
+script. In each chat, ask for `luna_session_list`.
+The script requires a successful authenticated MCP receipt tied to that chat
+and the CLI version. The operator observes the login. Do not substitute tool
+output that merely claims a call.
 
 End both chats and delete the two throwaway accounts using **Menu →
 Accounts** before confirming cleanup. The script checks that their guest
@@ -303,9 +295,8 @@ logs, credential files, device codes, or tokens. The existing native
 For an offscreen run, use
 `./scripts/environment-tests.ps1 -Case ProviderProbe -Build -BackgroundProbe`.
 This mode uses the same fresh guest, real quota and receipt checks. The
-test window drives Accounts, New chat and both chats. It declines Claude's
-permission question in that terminal and sends Deny for the corresponding
-Codex question in Luna. No interactive console answers are needed.
+test window drives Accounts, New chat and both chats. No interactive console
+answers are needed.
 
 The test window reads the named login PTY before rendering. For Claude
 it requires an OSC 8 destination on `https://claude.ai/oauth/authorize`
@@ -333,8 +324,8 @@ on normal exit and handled failures. After a failure it also attempts to
 exit each verified work chat and remove the disposable accounts, even if
 only one chat started. If interrupted, check for leftovers
 and follow the retained-volume guidance above. An unexpected CLI prompt
-can time out the run. The acceptance evidence records the two authenticated
-receipts per provider, never the sign-in text.
+can time out the run. The acceptance evidence records the authenticated MCP
+receipt of each provider, never the sign-in text.
 
 ## Fuzzing
 

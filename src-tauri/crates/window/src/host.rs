@@ -509,7 +509,6 @@ pub mod event {
     /// `publish_removals`), stamped with the core that sent it.
     pub const PTY_REMOVING: &str = "pty://removing";
     pub const DOCKER_HELD: &str = "docker-proxy://held";
-    pub const DOCKER_GUARD_ASK: &str = "docker-guard://ask";
     /// What only the person can settle about a helper (core
     /// agents/operator.rs): `{ id, leftMs, question }`, and `{ id }` once it
     /// is over.
@@ -531,7 +530,6 @@ pub mod event {
         STATE_SAVED,
         HELPERS,
         PTY_REMOVING,
-        DOCKER_GUARD_ASK,
         DOCKER_HELD,
         HELPER_APPROVAL,
     ];

@@ -49,12 +49,6 @@ function Docker-Checked([string[]]$Arguments, [int]$Seconds, [switch]$AllowFailu
             if ($Arguments[-1] -ceq "name=^$foreign$") { throw 'foreign volume query failed' }
             $volume
         }
-        'exec -u' {
-            if ($Arguments[-2] -cne 'LUNA-FAKE-GUARD pass acceptance-compose' -or $Arguments[-4] -cne "$conversation.jsonl") {
-                throw 'Compose verdict was not checked literally in the selected transcript'
-            }
-            @{ Code = $fakeReply; Err = '' }
-        }
         default { throw "Unexpected Docker command: $Arguments" }
     }
 }
@@ -114,22 +108,7 @@ if ($recorded.cleanup.retainedImages -cnotcontains $registryTag -or ($calls | Wh
     throw 'Registry tag without an image ID was not inventoried safely'
 }
 
-function Observe($Request) { @{ compose = $guardPass; composeError = $guardError; conversation = $conversation } }
 function Until($What, [scriptblock]$Ready) { if (!(& $Ready)) { throw "Timed out waiting for $What" } }
-$chat = @{ id = 'fixture'; account = '/fixture/claude' }
-$conversation = '00000000-0000-0000-0000-000000000001'
-$id = 'fixture'
-$guardPass = $false
-$guardError = 'denied'
-$fakeReply = 1
-Must-Refuse { Require-AcceptanceComposeApproval $chat } 'rejected by the guard'
-$guardPass = $true
-$guardError = $null
-Must-Refuse { Require-AcceptanceComposeApproval $chat } 'fake Claude to receive'
-if ($recorded.ContainsKey('guardAllowedCompose')) { throw 'Core receipt alone counted as Compose approval' }
-$fakeReply = 0
-Require-AcceptanceComposeApproval $chat
-if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not recorded' }
 & {
     Set-StrictMode -Version Latest
     $owner = 'owner'
@@ -193,21 +172,16 @@ if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not r
     function Expect-Drive($Command, $Pattern) { $commands.Add("$Command $Pattern") }
     function Observe($Request) {
         if ($Request.id -cne $expected) { throw 'Wrong probe session' }
-        @{ prompt = $true; guard = $true; mcp = $true; screen = $true }
+        @{ prompt = $true; mcp = $true; screen = $true }
     }
     foreach ($row in $live) {
         $commands.Clear()
         $expected = $row.id
         Invoke-ProbeTurn $row
-        $deny = if ($row.provider -ceq 'claude') { 'keys escape' } else { 'guard-deny second' }
-        $i = $commands.IndexOf($deny)
-        if ($i -lt 0 -or $commands[$i - 1] -eq 'dialog none' -or
-            ($commands -join ',') -notmatch 'luna-acceptance-unknown.*luna_session_list') {
-            throw 'Missing refusal or MCP request'
-        }
+        if (($commands -join ',') -notmatch 'luna_session_list') { throw 'Missing MCP request' }
     }
-    function Observe { @{ prompt = $true; guard = $false } }
-    Must-Refuse { Invoke-ProbeTurn $live[0] } 'authenticated pre-tool decision'
+    function Observe { @{ prompt = $true; mcp = $false } }
+    Must-Refuse { Invoke-ProbeTurn $live[0] } 'authenticated Luna MCP result'
     function Observe { @{ id = 'unrelated' } }
     $commands.Clear()
     Must-Refuse { Stop-InterruptedProbe } 'Incomplete probe chat identities'
@@ -294,4 +268,4 @@ if (!$recorded.guardAllowedCompose) { throw 'The verified fake receipt was not r
         [IO.Directory]::Delete($RepoRoot)
     }
 }
-Write-Host 'Environment cleanup, Compose approval and background probe tests passed'
+Write-Host 'Environment cleanup and background probe tests passed'

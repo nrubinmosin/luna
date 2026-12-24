@@ -35,7 +35,6 @@ const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 pub(super) const INHERITED_SESSION_VARS: &[&str] = &[
     "LUNA_MCP_TOKEN",
     "LUNA_HOOK_URL",
-    crate::environments::guard::URL_ENV,
     "LUNA_SESSION_ID",
     "LUNA_PARENT_ID",
     "CLAUDECODE",
@@ -179,7 +178,6 @@ impl Attached {
 
 /// Everything a spawn needs that is not the provider's business to work out.
 pub(super) struct Launch {
-    pub(super) guard: Option<crate::environments::guard::Launch>,
     pub(super) provider: Provider,
     pub(super) account_sign_in: bool,
     pub(super) codex_trust_key: Option<String>,
@@ -470,19 +468,7 @@ pub(super) async fn spawn(
         return Ok(Attached::fresh(generation, skills_unhidden));
     };
     let Launch {
-        provider,
-        account_sign_in,
-        codex_trust_key,
-        cwd,
-        account_path,
-        args,
-        envs,
-        resume,
-        describe,
-        reserved,
-        mut applied,
-        guard,
-        ..
+        provider, account_sign_in, codex_trust_key, cwd, account_path, args, envs, resume, describe, reserved, mut applied, ..
     } = launch;
 
     // portable-pty starts a process whose cwd is not there in the user
@@ -645,9 +631,7 @@ pub(super) async fn spawn(
             return Err(e.to_string());
         }
     };
-    let mut exit = ChatExit::new(child, &id, job.clone(), account_sign_in);
-    exit.guard = guard;
-    let child = Arc::new(Mutex::new(exit));
+    let child = Arc::new(Mutex::new(ChatExit::new(child, &id, job.clone(), account_sign_in)));
 
     // A respawn is a new process and, for Codex, a new rollout file.
     if provider == Provider::Codex {
@@ -1127,7 +1111,6 @@ pub(super) fn say_exit(
 /// explicit stops all poll it under the same lock. Until it has reaped the
 /// CLI its PID cannot belong to another child of the core.
 pub(super) struct ChatExit {
-    guard: Option<crate::environments::guard::Launch>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     job: Option<Arc<crate::procs::Job>>,
     id: String,
@@ -1145,7 +1128,6 @@ impl ChatExit {
         login: bool,
     ) -> Self {
         Self {
-            guard: None,
             child,
             job,
             id: id.to_string(),
@@ -1173,23 +1155,15 @@ impl ChatExit {
                 Ok(true) => self.sweep(Some(pid)),
                 Err(err) => {
                     self.lost_child = err.raw_os_error() == Some(libc::ECHILD);
-                    if self.lost_child {
-                        self.guard.take();
-                    }
                     return Err(err);
                 }
             }
-            let status = self.child.wait().inspect_err(|_| {
-                self.lost_child = true;
-                self.guard.take();
-            })?;
-            self.guard.take();
+            let status = self.child.wait().inspect_err(|_| self.lost_child = true)?;
             self.status = Some(status.clone());
             return Ok(Some(status));
         }
         let status = self.child.try_wait()?;
         if status.is_some() {
-            self.guard.take();
             self.sweep(self.child.process_id());
         }
         self.status = status.clone();

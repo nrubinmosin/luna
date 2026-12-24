@@ -43,7 +43,7 @@ own (2026-12-18).
   environment's CLI credentials. On WSL 2 every drive is shared.
 - **Nobody needs to want harm.** Compose files, Makefiles, Testcontainers
   and dependencies issue engine requests the session never reviewed
-  ([Docker guard](../architecture/docker-guard.md)).
+  (what [ADR-0039](0039-docker-environments.md)'s guard could not see).
 - **B's "use This PC's ordinary containers" also crosses the PC boundary.**
   Exec into a host container is held only when the container is privileged.
   A This PC gate container binds that tool folder's `gate-locks` read-write, and

@@ -809,19 +809,18 @@ port from a sibling container at `host.docker.internal:<port>`. WSL 2 was
 outside the scope of the probes.
 [#211](https://github.com/nrubinmosin/luna/issues/211)
 
-### Docker guard hook probe (Windows)
+### Pre-tool hook probe (Windows)
 
-Layout 2 omits the Docker pre-tool hook from both providers. Ordinary
-provider permissions are unchanged. The earlier guard probes below cover
-legacy sessions. On Windows, Claude Code 2.1.325 and 2.1.346 in print
+Luna gives neither provider a Docker pre-tool hook; these probes were made
+for one it had, and say how each CLI takes the answer of a `PreToolUse` hook.
+On Windows, Claude Code 2.1.325 and 2.1.346 in print
 mode and Codex 0.169.0 and 0.177.4 in exec mode accepted a PreToolUse
 response with only the event name and additional context. With a local
 scripted provider the marker command ran and the next request contained
-the explanation. Layout 2 sends no such response. Docker itself reports
-the proxy's decision.
+the explanation.
 
 Marker commands on disposable Windows accounts established the pre-execution
-contract. This probe did not exercise the Linux guest.
+contract. This probe did not exercise a Linux guest.
 
 - Claude Code 2.1.325 and 2.1.340 ran a synchronous `PreToolUse` hook for
   `Bash` with matcher `Bash|PowerShell`. An exit-zero JSON

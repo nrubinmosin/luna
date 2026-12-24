@@ -472,20 +472,13 @@ impl GuestLink {
         deliver(revision, luna_window::event::CORE_STATE, serde_json::to_value(state).unwrap_or_default(), 4096)
     }
 
-    pub(crate) fn request(&self, origin: &Binding, cmd: String, mut args: Value, within: Option<Duration>) -> Result<Value, String> {
+    pub(crate) fn request(&self, origin: &Binding, cmd: String, args: Value, within: Option<Duration>) -> Result<Value, String> {
         passes(&cmd, Lane::Call)?;
         let within = within.unwrap_or(LINK_WAIT);
         let started = Instant::now();
         let paste_action = (cmd == "account_settings_paste").then(|| args["action"].as_str().unwrap_or("").to_owned());
         let (conn, requested) = {
             let slot = self.lock();
-            if cmd == "docker_guard_answer" {
-                let expected = args.as_object_mut().and_then(|obj| obj.remove("expectedRelayRevision"));
-                if expected.and_then(|v| v.as_u64()) != Some(slot.state.revision) || args["environment"].as_str() != Some(self.id.as_str())
-                {
-                    return Err("The Docker approval belongs to a different core attachment.".into());
-                }
-            }
             let conn = slot.connection(origin)?.clone();
             let asked = submit(&conn, cmd.clone(), args)?;
             (conn, asked)
@@ -545,12 +538,6 @@ fn read(reader: &mut impl Read, conn: &Conn, environment: &EnvironmentId, revisi
                     // Power events and a few other local events are also
                     // emitted by an ordinary guest core. Ignore them all.
                     continue;
-                }
-                if event.event == luna_window::event::DOCKER_GUARD_ASK {
-                    if event.payload["environment"].as_str() != Some(environment.as_str()) {
-                        continue;
-                    }
-                    event.payload["relayRevision"] = revision.into();
                 }
                 luna_window::status::event::stamp(&event.event, &mut event.payload, revision);
                 if !deliver(revision, &event.event, event.payload, bytes.len()) {
@@ -732,7 +719,9 @@ mod tests {
             let inbox = mailbox.clone();
             let exit = |payload| ipc::encode(ipc::EVENT, &Event { event: luna_window::event::PTY_EXIT.into(), payload }).unwrap();
             let mut frames = exit(serde_json::json!({"id":"same","target":"ThisPc"}));
-            frames.extend(exit(serde_json::json!({"id":"same"})).repeat(count));
+            // Naming an environment is allowed, but only its own.
+            frames.extend(exit(serde_json::json!({"id":"same","environment":"f".repeat(32)})));
+            frames.extend(exit(serde_json::json!({"id":"same","environment":guest.id.as_str()})).repeat(count));
             read(&mut frames.as_slice(), &conn, &guest.id, 1, &move |_, name, payload, bytes| {
                 assert!(payload.get("target").is_none());
                 let ok = inbox.scoped_event(origin.clone(), name, payload, bytes, || true);
@@ -815,49 +804,6 @@ mod tests {
         release.send(()).unwrap();
         worker.join().unwrap();
         assert!(wire.recv_timeout(Duration::from_millis(100)).is_err(), "stale work was written to the replacement relay");
-        link.close();
-    }
-
-    #[test]
-    fn guard_questions_are_bound_to_the_attached_environment_and_relay() {
-        let link = link();
-        let conn = Conn::over(std::io::sink(), None);
-        let question = |environment: &str| {
-            serde_json::json!({"nonce":"a".repeat(32),"environment":environment,"session":"same","launch":"b".repeat(32),
-                "cwd":"/work","command":"docker version","reason":"Check the command"})
-        };
-        let mut stamped_by_guest = question(link.id.as_str());
-        stamped_by_guest["relayRevision"] = 9.into();
-        let mut frames = Vec::new();
-        for payload in [question(&"f".repeat(32)), stamped_by_guest, question(link.id.as_str())] {
-            frames.extend(ipc::encode(ipc::EVENT, &Event { event: luna_window::event::DOCKER_GUARD_ASK.into(), payload }).unwrap());
-        }
-        let received = Arc::new(Mutex::new(Vec::new()));
-        let recorded = received.clone();
-        let deliver = move |_, _: &str, payload, _| {
-            recorded.lock().unwrap().push(payload);
-            true
-        };
-        read(&mut frames.as_slice(), &conn, &link.id, 3, &deliver);
-        let received = received.lock().unwrap();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0]["relayRevision"], 3);
-    }
-
-    #[test]
-    fn a_guard_answer_cannot_wait_for_another_relay() {
-        let link = link();
-        let deliver = |_, _: &str, _, _| true;
-        let next = Conn::over(std::io::sink(), None);
-        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
-        let old = link.binding(1);
-        assert!(link.publish(LinkState { state: "up", ..Default::default() }, Some(&next), &deliver));
-        let answer = serde_json::json!({"environment":link.id.as_str(),"expectedRelayRevision":old.revision});
-        assert!(link
-            .request(&old, "docker_guard_answer".into(), answer, Some(Duration::ZERO))
-            .unwrap_err()
-            .contains("different core attachment"));
-        assert!(next.pending.lock().unwrap().as_ref().unwrap().is_empty());
         link.close();
     }
 }

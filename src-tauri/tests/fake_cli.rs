@@ -1,5 +1,6 @@
-//! Exercise the real test executable's launches and loopback guard hooks
-//! with disposable fake providers. No Docker workload or model is run.
+//! Exercise the real test executable's launches, hooks and MCP with disposable
+//! fake providers, as a core in a Docker environment starts them. No Docker
+//! workload or model is run.
 #![cfg(all(luna_test, target_os = "linux"))]
 
 use std::fs;
@@ -8,17 +9,13 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 #[test]
-fn both_fake_providers_run_the_guard_in_chats_and_helpers() {
-    let stage = tempfile::Builder::new().prefix("fake-cli-guard-").tempdir().unwrap();
+fn both_fake_providers_run_in_chats_and_helpers_without_the_cores_markers() {
+    let stage = tempfile::Builder::new().prefix("fake-cli-markers-").tempdir().unwrap();
     let data = stage.path().join("test-build");
     let accounts = data.join("accounts");
     let provision = data.join("luna-test-fake-root");
     let exe = data.join("luna");
-    let fixture = stage.path().join("fixture-luna-test");
-    let volume = fixture.join("_data");
-    let work = volume.join("work");
     fs::create_dir_all(&accounts).unwrap();
-    fs::create_dir_all(&work).unwrap();
     fs::write(&provision, b"luna disposable fake accounts v1\n").unwrap();
     fs::copy(env!("CARGO_BIN_EXE_luna"), &exe).unwrap();
 
@@ -28,7 +25,7 @@ fn both_fake_providers_run_the_guard_in_chats_and_helpers() {
     let root = unsafe { libc::geteuid() } == 0;
     let mut run = Command::new("/usr/bin/timeout");
     if root {
-        for path in [stage.path(), &data, &accounts, &provision, &exe, &fixture, &volume, &work] {
+        for path in [stage.path(), &data, &accounts, &provision, &exe] {
             chown(path, Some(65534), Some(65534)).unwrap();
         }
         run.uid(65534).gid(65534);
@@ -43,7 +40,8 @@ fn both_fake_providers_run_the_guard_in_chats_and_helpers() {
         .env("PATH", "/usr/bin:/bin")
         .env("LUNA_FAKE_CLI", "1")
         .env("LUNA_DOCKER_ENVIRONMENT", "0123456789abcdef0123456789abcdef")
-        .env("LUNA_ENVIRONMENT_VOLUME", &volume)
+        .env("LUNA_ENVIRONMENT_VOLUME", "/home/agent")
+        .env("LUNA_DOCKER_PROXY", "2")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -53,6 +51,6 @@ fn both_fake_providers_run_the_guard_in_chats_and_helpers() {
         panic!("{}\n{stdout}\n{}\n{tail}", output.status, String::from_utf8_lossy(&output.stderr));
     }
     for provider in ["claude", "codex"] {
-        assert!(stdout.contains(&format!("{provider} fake PTY and helper Docker guard passed")), "{stdout}");
+        assert!(stdout.contains(&format!("{provider} fake PTY and helper got no core markers")), "{stdout}");
     }
 }

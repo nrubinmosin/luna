@@ -74,7 +74,7 @@ $steps = @(
                 @{ Name = 'check-text tests and tracked files'; File = 'scripts/check-text.test.ps1' }
                 @{ Name = 'check-changes'; File = 'scripts/check-changes.ps1' }
                 @{ Name = 'environment image release tests'; File = 'scripts/env-image-verify.test.ps1' }
-                @{ Name = 'environment cleanup and Compose approval tests'; File = 'scripts/environment-cleanup.test.ps1' }
+                @{ Name = 'environment cleanup and probe tests'; File = 'scripts/environment-cleanup.test.ps1' }
                 # What ci-wait.ps1 decides on (the run for a commit, the failed
                 # jobs), on sample JSON: the script itself needs GitHub.
                 @{ Name = 'ci-wait-lib tests'; File = 'scripts/ci-wait-lib.test.ps1' }
@@ -88,7 +88,6 @@ $steps = @(
                 @{ Name = 'nothing private in the tracked files'; File = 'scripts/check-private.sh'; Args = '--tree' }
                 @{ Name = 'fake CLI exclusion tests'; File = 'scripts/fake-cli-exclusion.test.sh' }
                 @{ Name = 'fake CLI build isolation tests'; File = 'scripts/fake-cli-build.test.ps1' }
-                @{ Name = 'Docker guard native argv fixture'; File = 'scripts/docker-guard-argv.test.ps1' }
                 @{ Name = 'Linux Cargo lock-wait stream test'; File = 'scripts/linux-cargo.test.ps1'; Args = '-Shell', $shell }
                 @{ Name = 'trim-target tests'; File = 'scripts/trim-target.test.sh' }
                 @{ Name = 'stale build image tests'; File = 'scripts/build-images.test.ps1' }

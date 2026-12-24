@@ -276,6 +276,11 @@ socket and issuing commands, so even read-only engine binds are unsafe.
 | Image load and uploaded filesystem import | Allow after checking destination names. Refuse remote import and loads lacking `manifest.json` or containing `repositories` |
 | Image push, commit, image prune, build prune and engine-wide BuildKit calls | Refuse |
 
+A refusal of an unmapped bind reports the source as the Docker request spells
+it, with control characters escaped and long paths truncated. It explains the
+projects-folder limit for guest paths and suggests `TMPDIR` under projects for
+temporary sources. Windows paths keep their own diagnostic.
+
 The engine creates a missing named volume itself during a container create,
 with no label to tell whose it is. The proxy creates it first, with the
 environment's label and a stamp, and the receipt recorded before the call, so
@@ -361,8 +366,8 @@ Existing containers keep their mount configuration.
 
 A hold is an explicit exception. Granting it can expose host resources
 or defeat read-only mounts. The proxy refuses unknown
-options and foreign targets. Layout 2 installs no Docker guard hook for
-either CLI, including chat, helper and login paths. Only the proxy asks in
+options and foreign targets. Luna installs no Docker hook in either CLI,
+including chat, helper and login paths. Only the proxy asks in
 Luna. Provider permissions and This PC behavior are unchanged. Docker
 errors name the refused operation, reason and a safer alternative.
 Restart policies can bring workloads back without another approval.

@@ -47,13 +47,10 @@ list: they are the rows with `gap` under **MCP tool**.
 
 - `claude_trust_folder`: the trust a Claude Code account gives a folder cannot
   be listed or taken back.
-- `docker_guard_answer`: a dialog no release build opens.
 
 ## To be removed
 
-Rows that say `to be removed`: nothing reaches them.
-
-- `docker_guard_answer`, with the Docker guard behind it.
+Rows that say `to be removed`: nothing reaches them. There are none now.
 
 ## Core commands
 
@@ -87,7 +84,6 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `background_kill` | Stops a helper | Background helpers → **Stop** | `luna_session_stop` | both |
 | `background_delete` | Deletes a helper | Background helpers → **Delete**; the helper boxes in a chat's delete dialog | `luna_session_delete` | both |
 | `background_at_stake` | Says which helpers deleting a chat would stop | none: automatic in the delete dialog (window crate `dialogs/`) | none: the delete dialog's own check; `luna_session_list` shows each helper's state | both |
-| `docker_guard_answer` | Answers the old Docker guard's question | gap: the **Confirm Docker command** dialog is never opened, since only the Linux test fixture loads a guard policy (`environments/guard/runtime.rs` `POLICY`); to be removed with the guard | none: the guard is not an MCP tool (threat model B3) | environments |
 | `helper_approval_answer` | Answers a helper's request that only the operator may allow | **A helper needs your approval** → **Allow…** or **Deny** | none: a window command no tool offers (threat model B4) | both |
 | `background_transcript` | Reads a helper's transcript | Background helpers → **Watch** | `luna_message_list`, `luna_report_get` | both |
 | `chat_names` | Tells the core the chats' names and groups | none: automatic (window crate `workspace.rs`) | none: it is how `luna_session_list` learns the names | both |

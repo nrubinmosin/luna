@@ -166,17 +166,16 @@ impl DialogLayer {
         }
     }
 
-    pub(super) fn next_held(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn next_held(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         while let Some(ask) = self.held.pop_front() {
             if ask.current() {
                 let layer = cx.weak_entity();
                 let models = self.models.clone();
                 let view = cx.new(|_| View { models, layer, ask, sent: false, remembering: false, error: None });
                 self.show(Dialog::Held(view), window, cx);
-                return true;
+                return;
             }
         }
-        false
     }
 }
 
@@ -231,7 +230,7 @@ pub(crate) fn event(payload: Value, scope: Attachment, cx: &mut App) {
                 return;
             }
             l.held.push_back(Pending { scope, name, q, at: Instant::now() });
-            l.next_docker_ask(window, cx);
+            l.next_question(window, cx);
             // The proxy normally sends a cancellation first. Also dismiss on
             // a native disconnect, when that final event cannot be delivered.
             cx.spawn(async move |layer, cx| {
