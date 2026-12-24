@@ -104,6 +104,10 @@ function Get-WinBuildVolumes {
     )
 }
 
+# The workspace members, by name: a plain `cargo fmt` would take the root
+# package alone, and `--all` the vendored crates too (fmt.ps1, gate.ps1).
+$CargoFmt = 'cargo fmt -p luna -p luna-window -p luna-docker-proxy'
+
 # The test flavor's build environment (test-build.ps1, windows-tests.ps1), with
 # a cargo target dir of its own in test-build/, so a test build never overwrites
 # the release exe.
@@ -250,9 +254,13 @@ function Assert-ToolchainPins {
 # once break each other ("Failed to setup MSVC CRT"). Linux builds have their
 # own volumes but share the machine's CPU and Docker's disk. Off Windows a named
 # mutex reaches only the user's own processes, so the Linux check also locks its
-# volumes.
+# volumes. A test that runs a build script against a fake docker sets
+# $LunaBuildLockName to a name of its own, which the scripts it calls see: it
+# builds nothing, so it does not wait behind a build.
 function Use-BuildLock([scriptblock]$Body) {
-    $lock = [System.Threading.Mutex]::new($false, 'Global\luna-docker-build')
+    # Looked up in place: $Body would see a local of this function's.
+    $lock = [System.Threading.Mutex]::new($false,
+        (Get-Variable LunaBuildLockName -ValueOnly -ErrorAction SilentlyContinue) ?? 'Global\luna-docker-build')
     $held = $false
     try {
         try {

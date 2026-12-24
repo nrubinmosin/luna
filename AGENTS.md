@@ -96,12 +96,17 @@ Rules for anyone (person or agent) changing Luna.
     limit. Exits 0 on success, 1 on a failed run, 2 on timeout,
     3 when `gh` is missing or not logged in, the commit, branch or repository
     cannot be worked out, or `gh` fails five times in a row.
+  - `./scripts/fmt.ps1` — rustfmt of the pinned toolchain over the workspace,
+    writing to the tree, without the build lock (the gate only checks).
   - `./scripts/gate.ps1` — the steps CI runs, locally: formatting, lints,
     PowerShell checks and Linux unit tests (`-Windows`
-    adds clippy over the Windows build). `-Group` narrows it to one job's
-    steps, or several (`-Group scripts,rust`).
+    adds CI's Windows clippy and release-flavor check). `-Group` narrows it
+    to one job's steps, or several (`-Group scripts,rust`).
   - `./scripts/windows-tests.ps1 -Build -Run` — the unit tests built as
     Windows executables and run on this machine, as CI's Windows job does.
+    Before pushing a change to tests, run it with `-Check`: it type-checks
+    them in release, as CI builds them, where what `debug_assertions` gates
+    does not exist.
   - `./scripts/build-windows.ps1` — builds the release exe with `cargo xwin build`.
     `-Installer` also builds the NSIS setup.
   - `./scripts/test-build.ps1` — builds `test-build/rm-luna-test.exe`. `-Run`

@@ -125,5 +125,56 @@ check 2 MSYS_NT-10.0 '{
     "tool_name": "Bash"
 }'
 
+# With awk missing or failing the hook cannot judge a mount: it refuses what
+# mentions Docker and lets the rest through.
+tools=$(mktemp -d) || exit 1
+trap 'rm -rf "$tools"' EXIT
+mkdir "$tools/failing" "$tools/missing" "$tools/no-uname"
+printf '#!/bin/sh\nexit 3\n' >"$tools/failing/awk"
+printf '#!/bin/sh\nexit 1\n' >"$tools/no-uname/uname"
+chmod +x "$tools/failing/awk" "$tools/no-uname/uname"
+shell=$(command -v sh)
+
+unjudged() { # $1 = expected exit, $2 = PATH for the hook, $3 = uname -s, $4 = hook JSON
+    output=$(printf '%s\n' "$4" | PATH="$2" LUNA_HOOK_UNAME="$3" "$shell" "$here/docker-msys.sh" 2>&1)
+    status=$?
+    if [ "$status" -ne "$1" ]; then
+        printf 'FAIL (PATH=%s): expected %s, got %s for %s\n%s\n' "$2" "$1" "$status" "$4" "$output" >&2
+        fail=1
+    elif [ "$status" -eq 2 ]; then
+        case $output in
+            *'could not judge'*awk*pwsh*) ;;
+            *) printf 'FAIL: refusal did not say what failed and how to go on: %s\n' "$output" >&2; fail=1 ;;
+        esac
+    fi
+}
+
+tool_call() { # $1 = command escaped as JSON string content
+    printf '{"cwd":"/e/docker","tool_name":"Bash","tool_input":{"command":"%s"}}' "$1"
+}
+
+for path in "$tools/failing:$PATH" "$tools/missing"; do
+    unjudged 2 "$path" MINGW64_NT-10.0 "$bind"
+    unjudged 2 "$path" MINGW64_NT-10.0 "$(tool_call 'docker ps')"
+    unjudged 2 "$path" MSYS_NT-10.0 "$(tool_call 'cd x && Docker.exe build .')"
+    unjudged 2 "$path" MINGW64_NT-10.0 "$(tool_call '\u0064ocker ps')"
+    unjudged 2 "$path" MINGW64_NT-10.0 '{
+    "tool_name": "Bash",
+    "tool_input": {"command": "docker ps"}
+}'
+    unjudged 0 "$path" MINGW64_NT-10.0 "$(tool_call 'git status')"
+    unjudged 0 "$path" MINGW64_NT-10.0 '{"tool_name":"Bash","tool_input":{"command":"ls","description":"List docker files"}}'
+    unjudged 0 "$path" MINGW64_NT-10.0 '{"tool_name":"Bash","tool_input":{"command":"echo a\\","description":"docker"}}'
+    unjudged 2 "$path" MINGW64_NT-10.0 "$(tool_call 'echo \"a\" && docker ps')"
+    unjudged 2 "$path" MINGW64_NT-10.0 "$(tool_call 'echo a\\\" docker ps')"
+    unjudged 0 "$path" MINGW64_NT-10.0 "$(tool_call 'printf \u001b[0m')"
+    unjudged 0 "$path" Linux "$bind"
+done
+
+# With no uname the mounts are still judged, as Git Bash's.
+output=$(printf '%s\n' "$bind" | PATH="$tools/no-uname:$PATH" LUNA_HOOK_UNAME= sh "$here/docker-msys.sh" 2>&1)
+status=$?
+[ "$status" -eq 2 ] || { printf 'FAIL (no uname): expected 2, got %s\n%s\n' "$status" "$output" >&2; fail=1; }
+
 [ "$fail" -eq 0 ] && echo 'docker-msys: all cases passed'
 exit "$fail"

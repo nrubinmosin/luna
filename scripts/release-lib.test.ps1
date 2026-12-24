@@ -4,6 +4,8 @@
 # Run: pwsh scripts/release-lib.test.ps1 (the gate runs it with the scripts group)
 . "$PSScriptRoot/lib.ps1"
 . "$PSScriptRoot/release-lib.ps1"
+# The build scripts called below run against a fake docker.
+$LunaBuildLockName = "Local\luna-release-lib-tests-$PID"
 
 $failures = 0
 function Check([string]$Name, [scriptblock]$Test) {

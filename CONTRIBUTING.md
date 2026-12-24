@@ -21,7 +21,7 @@ See [docs/development.md](docs/development.md).
 ```powershell
 git config core.hooksPath .githooks     # once per clone
 ./scripts/gate.ps1                      # script checks, Rust formatting, lints and Linux tests
-./scripts/gate.ps1 -Windows             # plus clippy over the Windows build
+./scripts/gate.ps1 -Windows             # plus CI's Windows lints and release check
 ./scripts/linux-check.ps1               # Unix code and its tests
 ./scripts/test-build.ps1 -Run -Background   # try it on the isolated test build
 ```

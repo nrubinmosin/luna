@@ -6,12 +6,16 @@
 #   ./scripts/windows-tests.ps1 -Build      build them into test-build\windows-tests
 #   ./scripts/windows-tests.ps1 -Run        run what is there
 #   ./scripts/windows-tests.ps1 -Build -Run
+#   ./scripts/windows-tests.ps1 -Check      type-check them as -Build compiles them,
+#                                           without building: the release profile
+#                                           lacks what debug_assertions gates
 #   -Dir <path>                             another folder (relative to the repo root)
 #   -Filter <name>,<name>                    run tests whose names contain any filter
 #   -Package <crate>,<crate>                 build those crates' tests alone (gpui-pre-windows
 #                                            only when it is one of them), into a folder of
 #                                            their own, test-build\windows-tests-package;
 #                                            -Run runs theirs alone, from that folder
+#                                            (-Check takes -Package too)
 #
 # The results go to the output stream, so `> log` and `*> log` keep them.
 #
@@ -25,6 +29,7 @@
 # a stray '.' must not cost the checkout. -Run only reads, so its -Dir may be
 # anywhere, such as where CI downloads the build.
 param(
+    [switch]$Check,
     [switch]$Build,
     [switch]$Run,
     [string]$Dir = 'test-build/windows-tests',
@@ -34,7 +39,7 @@ param(
 )
 . "$PSScriptRoot/lib.ps1"
 
-if (-not ($Build -or $Run)) { throw 'say -Build, -Run or both' }
+if (-not ($Check -or $Build -or $Run)) { throw 'say -Check, -Build or -Run' }
 $packages = @($Package -split ',' | ForEach-Object { $_.Trim() })
 if ($PSBoundParameters.ContainsKey('Package')) {
     # The names go into the build's shell script as they are.
@@ -67,15 +72,30 @@ function Assert-StagingDir([string]$Path) {
     }
 }
 
+# What -Check and -Build compile. The patched GPUI crate is a dependency outside
+# the workspace, so it is taken on its own; the workspace's crates by name, or
+# all of them.
+$gpui = 'gpui-pre-windows'
+$members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
+$withGpui = -not $packages -or $gpui -in $packages
+$profileFlags = '--locked --release --target x86_64-pc-windows-msvc'
+
+if ($Check) {
+    Use-BuildLock {
+        $image = Build-Image luna-winbuild windows-build.Dockerfile
+        # --tests: the targets as test builds, the integration tests among
+        # them, which -Build leaves out.
+        $commands = @(
+            if ($members) { "cargo xwin check $profileFlags $members --tests" }
+            if ($withGpui) { "cargo xwin check $profileFlags -p $gpui --tests" }
+        ) -join "`n"
+        Invoke-WinBuild 'Windows test check' (Get-BuildStamp) $image "cd src-tauri`n$commands" $TestBuildEnv
+    }
+}
+
 if ($Build) {
     Assert-StagingDir $Dir
     $stamp = Get-BuildStamp
-
-    # The patched GPUI crate is a dependency outside the workspace, so it is
-    # built on its own; the workspace's crates by name, or all of them.
-    $gpui = 'gpui-pre-windows'
-    $members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
-    $withGpui = -not $packages -or $gpui -in $packages
 
     # stdout is cargo's JSON alone; the human-readable diagnostics go to
     # stderr. The messages file is this run's own, and the build, the reading
@@ -88,7 +108,7 @@ if ($Build) {
         New-Item -ItemType Directory -Force (Split-Path $messages) | Out-Null
         try {
             $image = Build-Image luna-winbuild windows-build.Dockerfile
-            $cargo = 'cargo xwin test --locked --release --no-run --target x86_64-pc-windows-msvc --message-format=json-render-diagnostics'
+            $cargo = "cargo xwin test $profileFlags --no-run --message-format=json-render-diagnostics"
             $commands = @(
                 if ($members) { "$cargo $members --lib --bins >> /app/test-build/$name" }
                 if ($withGpui) { "$cargo -p $gpui --lib >> /app/test-build/$name" }

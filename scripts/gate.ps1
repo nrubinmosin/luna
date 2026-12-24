@@ -3,10 +3,12 @@
 # PowerShell checks on the host. CI runs these groups by platform
 # (.github/workflows/ci.yml), and CI on GitHub is the gate a change passes
 # (scripts/ci-wait.ps1 reads it); a run here is for narrowing a failure down,
-# one group at a time, as it holds the machine's build lock throughout.
+# one group at a time, as a run that builds holds the machine's build lock
+# throughout. `-Group scripts` alone builds nothing and does not wait for it.
 #
 #   ./scripts/gate.ps1                    the scripts and Linux Rust checks
-#   ./scripts/gate.ps1 -Windows           and clippy over the Windows build too
+#   ./scripts/gate.ps1 -Windows           and CI's Windows clippy and
+#                                         release-flavor check
 #   ./scripts/gate.ps1 -Group scripts     script checks, with no Docker
 #   ./scripts/gate.ps1 -Group release     check the Windows release flavor
 #
@@ -22,7 +24,9 @@ param(
 
 if (-not $Group) {
     $Group = @('scripts', 'rust')
-    if ($Windows) { $Group += 'windows' }
+    # The other lints build the test flavor; only `release` sees what the
+    # plain one leaves unused.
+    if ($Windows) { $Group += 'windows', 'release' }
 }
 
 $build = Get-BuildStamp
@@ -38,22 +42,13 @@ $steps = @(
         Run   = { Assert-ToolchainPins }
     }
     @{
-        Name  = 'check-text tests and tracked files'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'check-text tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/check-text.test.ps1') }
-        }
-    }
-    @{
-        Name  = 'changelog fragments and check-changes tests'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'check-changes' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/check-changes.ps1') }
-            Invoke-Checked 'check-changes tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/check-changes.test.ps1') }
-        }
-    }
-    @{
-        Name  = 'shell script tests'
+        # The script checks, side by side: each is a process of its own and
+        # writes only into folders of its own. A process start is slow on
+        # Windows, so one after another they take minutes. All of them run
+        # whatever fails, each one's output comes whole as it ends, and the
+        # summary gives each its time. One that has not ended by the limit is
+        # stopped and fails, with what it had written.
+        Name  = 'script tests'
         Group = 'scripts'
         Run   = {
             $shell = (Get-Command sh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -65,69 +60,114 @@ $steps = @(
             if (-not $shell -or -not (Test-Path -LiteralPath $shell -PathType Leaf)) {
                 throw 'shell script tests need sh (included with Git for Windows)'
             }
-            Invoke-Checked 'check-commit-msg tests' { & $shell (Join-Path $RepoRoot 'scripts/check-commit-msg.test.sh') }
-            Invoke-Checked 'check-private tests' { & $shell (Join-Path $RepoRoot 'scripts/check-private.test.sh') }
-            Invoke-Checked 'check-private-event tests' { & $shell (Join-Path $RepoRoot 'scripts/check-private-event.test.sh') }
-            Invoke-Checked 'gh-private tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/gh-private.test.sh') }
-            Invoke-Checked 'nothing private in the tracked files' { Push-Location $RepoRoot; try { & $shell scripts/check-private.sh --tree } finally { Pop-Location } }
-            Invoke-Checked 'docker-msys tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/docker-msys.test.sh') }
-            Invoke-Checked 'fake CLI exclusion tests' { & $shell (Join-Path $RepoRoot 'scripts/fake-cli-exclusion.test.sh') }
-            Invoke-Checked 'Linux Cargo lock-wait stream test' {
-                pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/linux-cargo.test.ps1') -Shell $shell
+            # The longest first: they start in this order, a processor each.
+            $tests = @(
+                @{ Name = 'check-private tests'; File = 'scripts/check-private.test.sh' }
+                @{ Name = 'gh-private tests'; File = '.agents/hooks/gh-private.test.sh' }
+                @{ Name = 'check-commit-msg tests'; File = 'scripts/check-commit-msg.test.sh' }
+                @{ Name = 'check-changes tests'; File = 'scripts/check-changes.test.ps1' }
+                @{ Name = 'docker-msys tests'; File = '.agents/hooks/docker-msys.test.sh' }
+                # The release scripts' logic (release-lib.ps1) is PowerShell,
+                # run on the host like the scripts themselves.
+                @{ Name = 'release-lib tests'; File = 'scripts/release-lib.test.ps1' }
+                # These run check-text.ps1 over the tracked files too.
+                @{ Name = 'check-text tests and tracked files'; File = 'scripts/check-text.test.ps1' }
+                @{ Name = 'check-changes'; File = 'scripts/check-changes.ps1' }
+                @{ Name = 'environment image release tests'; File = 'scripts/env-image-verify.test.ps1' }
+                @{ Name = 'environment cleanup and Compose approval tests'; File = 'scripts/environment-cleanup.test.ps1' }
+                # What ci-wait.ps1 decides on (the run for a commit, the failed
+                # jobs), on sample JSON: the script itself needs GitHub.
+                @{ Name = 'ci-wait-lib tests'; File = 'scripts/ci-wait-lib.test.ps1' }
+                # What the third-party notices are made of (notices-lib.ps1), on
+                # a made-up tree: the notices script itself needs the registries.
+                @{ Name = 'notices-lib tests'; File = 'scripts/notices-lib.test.ps1' }
+                # How live-tests.ps1 finds the test build's managed CLIs, on
+                # made-up trees: the live suite itself needs signed-in accounts.
+                @{ Name = 'live-tests-lib tests'; File = 'scripts/live-tests-lib.test.ps1' }
+                @{ Name = 'check-private-event tests'; File = 'scripts/check-private-event.test.sh' }
+                @{ Name = 'nothing private in the tracked files'; File = 'scripts/check-private.sh'; Args = '--tree' }
+                @{ Name = 'fake CLI exclusion tests'; File = 'scripts/fake-cli-exclusion.test.sh' }
+                @{ Name = 'fake CLI build isolation tests'; File = 'scripts/fake-cli-build.test.ps1' }
+                @{ Name = 'Docker guard native argv fixture'; File = 'scripts/docker-guard-argv.test.ps1' }
+                @{ Name = 'Linux Cargo lock-wait stream test'; File = 'scripts/linux-cargo.test.ps1'; Args = '-Shell', $shell }
+            )
+            # The slowest takes about a minute on a busy machine here, and CI
+            # ends the whole job after ten.
+            $limit = [timespan]::FromMinutes(5)
+            Write-Host "side by side: $($tests.Name -join ', ')"
+            $broken = [Collections.Generic.List[string]]::new()
+            $tests | ForEach-Object -ThrottleLimit ([Environment]::ProcessorCount) -Parallel {
+                $test = $_
+                $timer = [Diagnostics.Stopwatch]::StartNew()
+                $lines = [Collections.Generic.List[string]]::new()
+                try {
+                    # A process of its own rather than a command of this
+                    # pipeline: Ctrl+C then reaches it as it does the gate, and
+                    # it cleans up after itself instead of being killed.
+                    $file = Join-Path $using:RepoRoot $test.File
+                    $start = [Diagnostics.ProcessStartInfo]::new()
+                    $stopAt = $using:limit
+                    if ($file -like '*.sh') {
+                        # A kill from here misses what Git's sh started, which
+                        # is no child of it to Windows: timeout stops the whole
+                        # group, and the limit below stands behind it.
+                        $start.FileName = $using:shell
+                        $ahead = '-c', 'command -v timeout >/dev/null && exec timeout -k 5 "$0" sh "$@"; exec sh "$@"',
+                            "$($stopAt.TotalSeconds)"
+                        $stopAt += [timespan]::FromSeconds(15)
+                    } else {
+                        $start.FileName = 'pwsh'
+                        $ahead = '-NoProfile', '-File'
+                    }
+                    foreach ($argument in @($ahead) + $file + @($test.Args | Where-Object { $_ })) { $start.ArgumentList.Add($argument) }
+                    $start.WorkingDirectory = $using:RepoRoot
+                    $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+                    $process = [Diagnostics.Process]::Start($start)
+                    # Both streams line by line as they come, so that a file
+                    # that hangs has still said how far it got.
+                    $open = [Collections.Generic.List[IO.StreamReader]]@($process.StandardOutput, $process.StandardError)
+                    $reads = [Collections.Generic.List[Threading.Tasks.Task]]::new()
+                    foreach ($reader in $open) { $reads.Add($reader.ReadLineAsync()) }
+                    $hung = $false
+                    while ($open.Count -or -not $process.HasExited) {
+                        if ($timer.Elapsed -gt $stopAt) {
+                            # What the kill misses can hold a stream open.
+                            if ($hung) { break }
+                            $hung = $true
+                            $process.Kill($true)
+                            $stopAt = $timer.Elapsed + [timespan]::FromSeconds(5)
+                        }
+                        if (-not $open.Count) { Start-Sleep -Milliseconds 100; continue }
+                        $i = [Threading.Tasks.Task]::WaitAny($reads.ToArray(), 200)
+                        if ($i -lt 0) { continue }
+                        $line = $reads[$i].Result
+                        if ($null -eq $line) {
+                            $open.RemoveAt($i)
+                            $reads.RemoveAt($i)
+                        } else {
+                            $lines.Add($line)
+                            $reads[$i] = $open[$i].ReadLineAsync()
+                        }
+                    }
+                    # 124 is timeout's own exit, 137 when it had to kill.
+                    if ($process.HasExited -and $process.ExitCode -in 124, 137 -and $timer.Elapsed -ge $using:limit) { $hung = $true }
+                    $result = if ($hung) { "FAILED: still running after $($using:limit.TotalSeconds) s, stopped" }
+                    elseif ($process.ExitCode) { "FAILED: exit $($process.ExitCode)" }
+                    else { 'ok' }
+                } catch {
+                    $result = "FAILED: $_"
+                }
+                [pscustomobject]@{ Name = $test.Name; Result = $result; Output = $lines; Time = $timer.Elapsed }
+            } | ForEach-Object {
+                Write-Host "-- $($_.Name)" -ForegroundColor Cyan
+                $_.Output | ForEach-Object { Write-Host $_ }
+                if ($_.Result -ne 'ok') {
+                    Write-Host "-- $($_.Name): $($_.Result)" -ForegroundColor Red
+                    $broken.Add($_.Name)
+                }
+                $script:results += [pscustomobject]@{ Step = "  $($_.Name)"; Result = $_.Result; Time = '{0:mm\:ss}' -f $_.Time }
             }
-        }
-    }
-    @{
-        # The release scripts' logic (release-lib.ps1) is PowerShell, run on
-        # the host like the scripts themselves; a pwsh of its own keeps the
-        # tests' state out of the gate's.
-        Name  = 'release-lib tests'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'release-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/release-lib.test.ps1') }
-            Invoke-Checked 'environment image release tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/env-image-verify.test.ps1') }
-            Invoke-Checked 'environment cleanup and Compose approval tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/environment-cleanup.test.ps1') }
-        }
-    }
-    @{
-        # What the third-party notices are made of (notices-lib.ps1), on a
-        # made-up tree: the notices script itself needs the registries.
-        Name  = 'notices-lib tests'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'notices-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/notices-lib.test.ps1') }
-        }
-    }
-    @{
-        # What ci-wait.ps1 decides on (the run for a commit, the failed jobs),
-        # on sample JSON: the script itself needs GitHub.
-        Name  = 'ci-wait-lib tests'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'ci-wait-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/ci-wait-lib.test.ps1') }
-        }
-    }
-    @{
-        # How live-tests.ps1 finds the test build's managed CLIs, on made-up
-        # trees: the live suite itself needs signed-in accounts.
-        Name  = 'live-tests-lib tests'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'live-tests-lib tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/live-tests-lib.test.ps1') }
-        }
-    }
-    @{
-        Name  = 'fake CLI build isolation tests'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'fake CLI build isolation tests' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/fake-cli-build.test.ps1') }
-        }
-    }
-    @{
-        Name  = 'Docker guard native argv fixture'
-        Group = 'scripts'
-        Run   = {
-            Invoke-Checked 'Docker guard native argv fixture' { pwsh -NoProfile -File (Join-Path $RepoRoot 'scripts/docker-guard-argv.test.ps1') }
+            if ($broken) { throw "failed: $($broken -join ', ')" }
         }
     }
     @{
@@ -158,9 +198,8 @@ $steps = @(
     @{
         Name  = 'cargo fmt --check'
         Group = 'rust'
-        # The workspace members, by name: a plain `cargo fmt` would
-        # take the root package alone, and `--all` the vendored crates too.
-        Run   = { Invoke-LinuxCargo 'cargo fmt' $build $images.linux 'cargo fmt -p luna -p luna-window -p luna-docker-proxy -- --check' }
+        # fmt.ps1 makes what this asks for.
+        Run   = { Invoke-LinuxCargo 'cargo fmt' $build $images.linux "$CargoFmt -- --check" }
     }
     @{
         Name  = 'cargo clippy (Linux)'

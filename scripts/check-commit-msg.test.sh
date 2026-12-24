@@ -105,6 +105,17 @@ long='The subject of this commit runs on and on past the seventy-two characters'
 check accept 'An elevated run takes back an open file it made, owned by Administrators'
 check refuse "$long"
 names "$long" 'longer than 72'
+# The limit counts characters, not bytes: 72 with one of two bytes among them.
+accented="Count $(printf '\303\251') as one character, however many bytes it takes to store it xxxxxx"
+check accept "$accented"
+check refuse "${accented}x"
+names "${accented}x" 'longer than 72 characters, 73'
+check accept "Fix the gate
+
+$accented"
+names "Fix the gate
+
+$accented and on" 'body line longer than 72 characters, 79'
 check refuse 'Fix the gate.'
 names 'Fix the gate.' 'ends in a period'
 check accept 'Fix the gate: step 2.0'
