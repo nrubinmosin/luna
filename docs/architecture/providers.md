@@ -325,10 +325,11 @@ those words anywhere else on the screen, a prompt or a folder's name, name
 nothing), or the failure holding, in any case, words either CLI ends a
 session with for want of a sign-in, of usage left, or of the network or the
 API (`OUTSIDE_ANYWHERE`: "please run /login", "not logged in", "invalid api
-key", "401 unauthorized", "sign in again", "you've hit your session limit",
+key", "401 unauthorized", "failed to authenticate. api error: 401",
+"sign in again", "you've hit your session limit",
 "you've hit your usage limit", "quota exceeded", "connection error", "api
-error: 5", "overloaded", "stream disconnected", "exceeded retry limit" and
-the like, as [cli-compatibility](../cli-compatibility.md) lists them). Only
+error: 5", "api error: request rejected (429)", "overloaded",
+"stream disconnected", "exceeded retry limit" and the like, as [cli-compatibility](../cli-compatibility.md) lists them). Only
 the failure, so such words above it (a reconnect got past, a prompt) do not
 hide a crash. Residual: a pane's failure is its last line, so a CLI that
 prints a footer after its error has that error counted (towards a rollback),

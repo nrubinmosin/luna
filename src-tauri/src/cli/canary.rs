@@ -85,6 +85,8 @@ const OUTSIDE_ANYWHERE: &[(&str, &str)] = &[
     ("invalid api key", SIGN_IN),
     ("authentication required", SIGN_IN),
     ("authentication error", SIGN_IN),
+    // Claude Code 2.1.356: "Failed to authenticate. API Error: 401 …".
+    ("failed to authenticate. api error: 401", SIGN_IN),
     // Codex: "Your access token could not be refreshed. Please log out and
     // sign in again.", "… Please sign in again.".
     ("token could not be refreshed", SIGN_IN),
@@ -104,6 +106,8 @@ const OUTSIDE_ANYWHERE: &[(&str, &str)] = &[
     ("connection error", SERVICE),
     ("request timed out", SERVICE),
     ("api error: 5", SERVICE),
+    // Claude Code 2.1.356: "API Error: Request rejected (429) · …".
+    ("api error: request rejected (429)", SERVICE),
     ("overloaded", SERVICE),
     ("error sending request", SERVICE),
     ("waiting for network", SERVICE),
@@ -972,6 +976,7 @@ mod tests {
             ("Session expired. Please run /login to sign in again.", SIGN_IN),
             ("Invalid API key · Fix external API key", SIGN_IN),
             ("Authentication required · Sign in again", SIGN_IN),
+            ("Failed to authenticate. API Error: 401 scripted", SIGN_IN),
             ("Error: Your access token could not be refreshed. Please log out and sign in again.", SIGN_IN),
             ("device code login is not enabled for this Codex server. Use the browser login or verify the server URL.", SIGN_IN),
             ("You've hit your session limit · resets 3pm", LIMIT),
@@ -983,6 +988,10 @@ mod tests {
             ("API Error: Request timed out.", SERVICE),
             ("API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", SERVICE),
             ("API Error: 500 Internal server error", SERVICE),
+            ("API Error: Request rejected (429) · scripted", SERVICE),
+            // Codex 0.180.0 on a 401 and a 429.
+            ("ERROR: unexpected status 401 Unauthorized: scripted, url: http://127.0.0.1:1/v1/responses", SIGN_IN),
+            ("ERROR: exceeded retry limit, last status: 429 Too Many Requests. Try again later.", SERVICE),
             ("Reconnecting... waiting for network", SERVICE),
             ("error: stream disconnected before completion: error sending request for url", SERVICE),
             ("ERROR: exceeded retry limit, last status: 503 Service Unavailable", SERVICE),
@@ -993,6 +1002,18 @@ mod tests {
         assert_eq!(screen("Reconnecting... 2/5\nunexpected status 401 Unauthorized"), Some(SIGN_IN));
         // An API refusal of what Luna sent is the version's to answer for.
         assert_eq!(screen("API Error: 400 due to tool use concurrency issues."), None);
+        // So is a fault that only mentions a 401 or a 429.
+        for fault in [
+            "TypeError: Cannot read properties of undefined (reading '401')",
+            "Error: unhandled status 429",
+            "Failed to authenticate. TypeError: x is not a function",
+            "API Error: 400 messages.401: unexpected field",
+            "API Error: 400 max_tokens: 429 is not allowed",
+            "Failed to authenticate. API Error: 401 scripted\nTypeError: x is not a function",
+            "API Error: Request rejected (429) · scripted\nthread 'main' panicked at src/main.rs:1:1",
+        ] {
+            assert_eq!(screen(fault), None, "{fault}");
+        }
         // Such words above the line the CLI ended on do not hide what it
         // died of: a retry it got past, a prompt that names them.
         let earlier = "API Error: Connection error.\nretrying\n> go on\n\nthread 'main' panicked at src/main.rs:1:1:\nindex out of range";
@@ -1011,6 +1032,8 @@ mod tests {
         assert_eq!(helper("Reconnecting... waiting for network\noverloaded, retrying", None), None);
         assert_eq!(helper("overloaded, retrying", Some("thread 'main' panicked")), None);
         assert_eq!(helper("", Some("Not logged in · Please run /login")), Some(SIGN_IN));
+        assert_eq!(helper("", Some("Failed to authenticate. API Error: 401 scripted")), Some(SIGN_IN));
+        assert_eq!(helper("", Some("API Error: Request rejected (429) · scripted")), Some(SERVICE));
         // Its stderr still names a worktree outside git, as `codex exec` says it.
         assert_eq!(
             helper("Error: git command failed: fatal: not a git repository", None),
