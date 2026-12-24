@@ -1,7 +1,10 @@
 use super::*;
+use crate::environments::store::{Removed, ReplacedImage};
 use crate::environments::update::{self as logic, Journal, Phase, Progress, Provisioning, Recover, RecoveryOffer, Request, Row};
 use crate::environments::{control, seed};
 use crate::ipc::GuestIdentity;
+use std::collections::BTreeSet;
+use std::path::Path;
 
 fn settings_row(e: Entry, image_usable: bool) -> Row {
     let fingerprint = lifecycle::fingerprint(&e);
@@ -140,6 +143,44 @@ impl Driver {
         engine.check_entry(old)?;
         progress(Progress::Restoring);
         reconcile(&engine, &mut store)
+    }
+
+    /// Removes the images updates have replaced, gigabytes that nothing would
+    /// read again. No environment waits for it, and what goes wrong is only
+    /// logged: one that stays is looked at again the next time.
+    pub(in crate::environments) fn clean_images(&self) -> Result<(), String> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let (images, removed) = Store::leftovers(&self.root)?;
+        if images.is_empty() {
+            return Ok(());
+        }
+        let engine = Engine::new(&self.docker)?;
+        let removed: Vec<_> = removed.into_iter().filter(|e| e.engine == engine.id).collect();
+        let mut gone = Vec::new();
+        for image in images.into_iter().filter(|image| image.engine == engine.id) {
+            let cleaned = replaced_image(&engine, &self.root, &image, &removed).and_then(|names| {
+                // By Luna's own name for it and never forced: a tag somebody
+                // gave the image keeps it, and Docker refuses what a container
+                // made since the look holds.
+                names.iter().try_for_each(|name| engine.call(&["image", "rm", name], Input::None, TRANSFER).map(drop))?;
+                Ok(!names.is_empty())
+            });
+            let digest = &image.digest;
+            match cleaned {
+                Ok(true) => crate::log::info("environments", &format!("removed the previous environment image {digest}")),
+                Ok(false) => crate::log::info("environments", &format!("the previous environment image {digest} is gone already")),
+                Err(why) => {
+                    crate::log::info("environments", &format!("kept the previous environment image {digest}: {why}"));
+                    continue;
+                }
+            }
+            gone.push(image);
+        }
+        // Read after the images, which its volumes may have held.
+        let left = volume_owners(&engine)?;
+        let removed: Vec<_> = removed.into_iter().filter(|e| !left.contains(&e.id)).collect();
+        Store::cleaned(&self.root, &gone, &removed)
     }
 
     fn update_with(
@@ -434,6 +475,83 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecor
         return Err(why);
     }
     Ok(store.entry.record.clone())
+}
+
+/// Luna's names for an image an update replaced, where nothing can still need
+/// it, or none where the image is gone; Err says what may need it, or what
+/// could not be told. Docker alone would not do: it refuses to remove an image
+/// a container uses, but knows nothing of an environment whose container is
+/// gone or not made yet, and its image stores differ in what they refuse.
+fn replaced_image(engine: &Engine<'_>, root: &Path, old: &ReplacedImage, removed: &[Removed]) -> Result<Vec<String>, String> {
+    let (id, digest) = (&old.id, &old.digest);
+    // This Luna's own, on every engine: another context can be another way to
+    // this same one. A proxy is of its environment's image or its update's
+    // (store.rs `Sidecar::valid`).
+    let entries = Store::snapshot(root)?;
+    let names = |e: &Entry| {
+        e.image_id == *id || e.record.image_digest == *digest || e.update.as_ref().is_some_and(|j| j.image_id == *id || j.digest == *digest)
+    };
+    if let Some(e) = entries.iter().find(|e| names(e)) {
+        return Err(format!("{} uses it", e.record.name.as_str()));
+    }
+    // Every container there, stopped ones and other people's too.
+    let ids = lines(engine.run(&["container", "ls", "--all", "--quiet", "--no-trunc"])?)?;
+    if ids.iter().any(|id| !hex(id, 64)) {
+        return Err("unexpected container list from Docker".into());
+    }
+    let mut housed = BTreeSet::new();
+    const DETAILS: &str = "[{{json .Image}},{{json .Config.Image}},{{json .Config.Labels}}]";
+    for some in ids.chunks(100) {
+        let mut args = vec!["container", "inspect", "--format", DETAILS];
+        args.extend(some.iter().map(String::as_str));
+        let found = lines(engine.run(&args)?)?;
+        if found.len() != some.len() {
+            return Err("unexpected container details from Docker".into());
+        }
+        for line in found {
+            let (image, reference, labels): (String, String, Value) = parse(line.as_bytes())?;
+            if image == *id || reference == *id || reference.contains(digest.as_str()) {
+                return Err("a container uses it".into());
+            }
+            let Some(owner) = labels[OWNER].as_str() else { continue };
+            housed.insert(owner.to_owned());
+        }
+    }
+    // Another Luna on this engine, a test build or one with a data folder of
+    // its own, has environments this one's list lacks. One with a container was
+    // answered for above; one with volumes alone may be made of any image,
+    // unless it was removed or forgotten here, which nothing starts again.
+    let ours = |owner: &String| entries.iter().any(|e| e.record.id.as_str() == owner) || removed.iter().any(|e| e.id == *owner);
+    if let Some(owner) = volume_owners(engine)?.iter().find(|owner| !housed.contains(*owner) && !ours(owner)) {
+        return Err(format!(
+            "volumes labeled {OWNER}={owner} have no container to tell by: they are another Luna's, or were left by a Forget \
+             before Luna kept note of those, and hold it until they are removed"
+        ));
+    }
+    let info = match engine.inspect("image", id) {
+        Err(why) if why.to_ascii_lowercase().contains("no such image") => return Ok(Vec::new()),
+        info => info?,
+    };
+    if info["Id"] != *id {
+        return Err("unexpected image details from Docker".into());
+    }
+    let named = info["RepoDigests"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let named: Vec<_> = named.filter(|name| pulled_reference(digest, name)).map(str::to_owned).collect();
+    if named.is_empty() {
+        return Err("it does not carry the name Luna pulled it by".into());
+    }
+    Ok(named)
+}
+
+/// The environments, anyone's, that have a volume on the engine.
+fn volume_owners(engine: &Engine<'_>) -> Result<BTreeSet<String>, String> {
+    let format = format!("{{{{.Label \"{OWNER}\"}}}}");
+    Ok(lines(engine.run(&["volume", "ls", "--filter", &format!("label={OWNER}"), "--format", &format])?)?.into_iter().collect())
+}
+
+fn lines(output: Vec<u8>) -> Result<Vec<String>, String> {
+    let text = String::from_utf8(output).map_err(|e| e.to_string())?;
+    Ok(text.lines().map(str::trim_end).filter(|line| !line.is_empty()).map(str::to_owned).collect())
 }
 
 fn finish(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecord, String> {

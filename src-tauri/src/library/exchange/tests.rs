@@ -203,6 +203,194 @@ fn first_seed_preserves_existing_guest_content_and_reject_waits_for_matching_ack
     assert_eq!(read(&g), "original");
 }
 
+const DAY: Duration = Duration::from_millis(LOOK);
+
+/// Makes everything kept there 400 days old.
+fn age_archives(f: &Fixture) {
+    for entry in fs::read_dir(f.dirs.data.join("library-conflicts")).unwrap().flatten() {
+        let mut open = fs::File::options();
+        #[cfg(windows)]
+        {
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for a folder.
+            use std::os::windows::fs::OpenOptionsExt;
+            open.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(entry.path()).unwrap().set_modified(std::time::SystemTime::now() - 400 * DAY).unwrap();
+    }
+}
+
+fn archives(f: &Fixture) -> Vec<String> {
+    let names = fs::read_dir(f.dirs.data.join("library-conflicts")).unwrap().flatten().map(|e| e.file_name().into_string().unwrap());
+    let mut names: Vec<_> = names.filter(|n| n.strip_suffix(".json").is_some_and(|s| hex(s, 64)) || n.starts_with("Review")).collect();
+    names.sort();
+    names
+}
+
+/// What a look a day from `days.start` to before `days.end` removes.
+fn looks(expire: fn(&Vault, std::time::SystemTime) -> Result<Vec<String>>, vault: &Vault, days: std::ops::Range<u32>) -> Vec<String> {
+    let start = std::time::UNIX_EPOCH + 20_000 * DAY;
+    let mut gone: Vec<_> = days.flat_map(|day| expire(vault, start + day * DAY).unwrap()).collect();
+    gone.sort();
+    gone
+}
+
+/// Each side's kept versions go 30 days after their edit was decided, and
+/// never while the edit waits, however long that is.
+#[test]
+fn kept_versions_go_thirty_days_after_their_edit_was_settled() {
+    let pc = fixture("expiry-pc");
+    pc.instructions("one", "original");
+    let g = fixture("expiry-guest");
+    deliver(&g, snapshot(&pc), vec![]);
+    g.instructions("one", "guest");
+    let edit = guest_save(&g);
+    let (v, gv) = (Vault::open(&pc.dirs).unwrap(), Vault::open(&g.dirs).unwrap());
+    let submitted = format!("{}.json", edit.op.submitted);
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, edit.clone());
+    q.commit(&v).unwrap();
+    // The same version was decided on once before.
+    v.archive(edit.bytes.as_ref()).unwrap();
+    age_archives(&g);
+    age_archives(&pc);
+    looks(guest::expire, &gv, 0..100);
+    looks(expire, &v, 0..100);
+    assert!(archives(&g).contains(&submitted) && archives(&pc).contains(&submitted), "the edit still waits");
+    assert!(rows(&q, &v, &pc)[0]["conflict"].is_boolean(), "and can be read");
+
+    // Decided on This PC, then heard of by the environment. Neither look may
+    // lean on a file written anew there: a core can end before it.
+    let view = Queue::view(&q.pending[&id], &snapshot(&pc));
+    q.decide(&pc.dirs, &v, &id, &view, false).unwrap();
+    q.commit(&v).unwrap();
+    let ack = q.acks["target"][&id].clone();
+    assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
+    age_archives(&g);
+    age_archives(&pc);
+    assert_eq!(looks(expire, &v, 100..131), Vec::<String>::new());
+    assert!(!looks(guest::expire, &gv, 100..131).contains(&submitted));
+    assert_eq!(looks(expire, &v, 131..132), std::slice::from_ref(&submitted));
+    assert!(looks(guest::expire, &gv, 131..132).contains(&submitted));
+    assert!(archives(&pc).is_empty() && archives(&g).is_empty());
+    assert_eq!(read(&pc), "original");
+    assert_eq!(read(&g), "original");
+}
+
+/// A write, a batch or a delivery cut short holds all that is kept, and once it
+/// is finished, months on and first thing in a new core, the versions it
+/// replaced have their 30 days from there. Nothing else in the folder is taken
+/// for one of Luna's.
+#[test]
+fn a_settling_cut_short_gives_its_versions_thirty_days_once_it_is_done() {
+    let unfinished = json!({"source":"s","key":"instructions/one.md","old":"","new":"","backup":""});
+    for (journal, value) in [(INTENT, &unfinished), (BATCH, &json!({"edits":[]})), (INSTALL, &json!({"before":"","next":{}}))] {
+        for looked_meanwhile in [true, false] {
+            let pc = fixture("expiry-cut-short");
+            pc.instructions("one", "original");
+            let v = Vault::open(&pc.dirs).unwrap();
+            let old = snapshot(&pc).items["instructions/one.md"].clone();
+            let dir = pc.dirs.data.join("library-conflicts");
+            // This version was replaced once before, and has 20 days behind it.
+            v.archive(Some(&old)).unwrap();
+            age_archives(&pc);
+            assert_eq!(looks(expire, &v, 0..21), Vec::<String>::new());
+
+            v.archive(Some(&old)).unwrap();
+            let batches = ["Review batch 2026-01-02 03-04-05", "Review batch 2026-01-02 03-04-05 (2)"];
+            let theirs = ["Review batch 2026-01-02 03-04-05 - Copy", "Review batch mine", "notes"];
+            for name in batches.iter().chain(&theirs) {
+                fs::create_dir_all(dir.join(name).join("skills/a")).unwrap();
+                fs::write(dir.join(name).join("skills/a/SKILL.md"), "previous").unwrap();
+            }
+            v.put(journal, value).unwrap();
+            if looked_meanwhile {
+                assert_eq!(looks(expire, &v, 21..100), Vec::<String>::new(), "{journal}");
+            }
+            v.put(journal, &None::<Value>).unwrap();
+            assert_eq!(looks(expire, &v, 100..131), Vec::<String>::new(), "{journal}, looked meanwhile: {looked_meanwhile}");
+            let mut all = vec![batches[0].to_owned(), batches[1].to_owned(), format!("{}.json", hash(&old))];
+            all.sort();
+            assert_eq!(looks(expire, &v, 131..132), all, "{journal}");
+            assert!(theirs.iter().all(|name| dir.join(name).join("skills/a/SKILL.md").exists()));
+        }
+    }
+}
+
+/// The clock put forward by months, or far behind at the first look, removes
+/// nothing before its 30 days, and neither does a record that makes no sense.
+#[test]
+fn a_clock_that_was_set_and_a_damaged_record_cost_no_kept_version() {
+    let pc = fixture("expiry-clock");
+    pc.instructions("one", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    v.archive(snapshot(&pc).items.get("instructions/one.md")).unwrap();
+    let none = Vec::<String>::new();
+    assert_eq!(looks(expire, &v, 1000..1010), none);
+    assert_eq!(looks(expire, &v, 5000..5001), none, "forward");
+    assert_eq!(looks(expire, &v, 1010..1030), none, "and right again");
+    assert_eq!(looks(expire, &v, 1030..1040).len(), 1);
+
+    v.archive(snapshot(&pc).items.get("instructions/one.md")).unwrap();
+    expire(&v, std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(looks(expire, &v, 2000..2030), none, "behind at the first look");
+
+    let record = pc.dirs.data.join("library-conflicts").join(EXPIRY);
+    let name = archives(&pc).remove(0);
+    let written = serde_json::from_slice::<Value>(&fs::read(&record).unwrap()).unwrap()["entries"][&name]["written"].clone();
+    for damaged in [
+        "{".to_owned(),
+        "18446744073709551615".to_owned(),
+        json!({"looked":0,"entries":{&name:{"written":written,"kept":u64::MAX}}}).to_string(),
+        json!({"looked":u64::MAX,"entries":{&name:{"written":u64::MAX,"kept":0}}}).to_string(),
+    ] {
+        fs::write(&record, &damaged).unwrap();
+        assert_eq!(looks(expire, &v, 2030..2061), none, "{damaged}");
+    }
+    assert_eq!(looks(expire, &v, 2061..2062), [name], "and it still goes in the end");
+}
+
+/// One entry another program holds costs only itself its turn: the rest go,
+/// and it goes once it is let go of.
+#[cfg(windows)]
+#[test]
+fn an_archive_held_open_holds_up_no_other() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let pc = fixture("expiry-held");
+    pc.instructions("one", "original");
+    pc.instructions("two", "other");
+    let v = Vault::open(&pc.dirs).unwrap();
+    for content in snapshot(&pc).items.values() {
+        v.archive(Some(content)).unwrap();
+    }
+    let all = archives(&pc);
+    assert_eq!(all.len(), 2);
+    assert_eq!(looks(expire, &v, 0..31), Vec::<String>::new());
+    // Shared with nobody it cannot even be read, shared for reading not removed.
+    let held =
+        |share: u32| fs::File::options().read(true).share_mode(share).open(pc.dirs.data.join("library-conflicts").join(&all[0])).unwrap();
+    let unreadable = held(0);
+    assert_eq!(looks(expire, &v, 31..32), all[1..]);
+    drop(unreadable);
+    let undeletable = held(1);
+    assert_eq!(looks(expire, &v, 32..33), Vec::<String>::new(), "one that could not be removed is not said to be gone");
+    drop(undeletable);
+    assert_eq!(looks(expire, &v, 33..34), all[..1]);
+}
+
+/// The sweep itself, on the folder the settings name: what pty/probe.rs calls.
+#[test]
+fn the_sweep_looks_at_what_is_kept_for_the_library() {
+    let pc = fixture("expiry-sweep");
+    pc.instructions("one", "original");
+    let v = Vault::open(&pc.dirs).unwrap();
+    v.archive(snapshot(&pc).items.get("instructions/one.md")).unwrap();
+    let start = std::time::UNIX_EPOCH + 20_000 * DAY;
+    let gone: usize = (0..32).map(|day| expire_in(&pc.dirs, start + day * DAY).unwrap().len()).sum();
+    assert_eq!((gone, archives(&pc)), (1, Vec::new()));
+}
+
 #[test]
 fn proposed_addition_cannot_be_paired_with_a_same_content_deletion() {
     let pc = fixture("proposal-rename-pc");
@@ -1257,6 +1445,7 @@ fn accept_all_takes_only_the_edits_single_accept_could_take_without_a_look_of_th
     // The previous versions sit at their Library paths, and the additions are listed.
     let saved = std::path::Path::new(done.archive());
     assert!(saved.parent().unwrap().ends_with("library-conflicts"));
+    assert!(is_batch(saved.file_name().unwrap().to_str().unwrap()), "it goes by itself, by its name");
     assert_eq!(fs::read_to_string(saved.join("skills/a/SKILL.md")).unwrap(), original);
     assert_eq!(
         fs::read_to_string(saved.join("skills/b/SKILL.md")).unwrap(),

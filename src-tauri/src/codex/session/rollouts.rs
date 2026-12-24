@@ -280,6 +280,13 @@ pub fn release(chat_id: &str) {
     children().lock().unwrap_or_else(|e| e.into_inner()).remove(chat_id);
 }
 
+/// A chat was deleted: its rollout, and where that stood as its process was
+/// spawned, which `release` leaves as it runs just after a spawn too.
+pub fn forget(chat_id: &str) {
+    release(chat_id);
+    at_spawn().lock().unwrap_or_else(|e| e.into_inner()).remove(chat_id);
+}
+
 /// Whether a rollout's cwd is this folder, or a worktree of it: under `--worktree`
 /// the rollout names the checkout Codex made, which points back at the folder the
 /// session was started in. That repository is in git's spelling (long names) and

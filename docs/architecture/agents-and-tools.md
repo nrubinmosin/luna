@@ -772,7 +772,7 @@ turn, stopped on a prompt (once per stop) or exited.
   leaves the turn unmarked, so later notices can proceed. Caller notice
   expiry leaves a report cursor available for a transcript line still being
   written.
-- Lines no debt brings (a helper taken over, an auto-delete, a queued text
+- Lines no debt brings (a helper taken over, a queued text
   refused, or a system notice) wait for a caller a restart has yet to bring back for as
   long as any caller is waited for (`CALLER_RETURN_MS`), and are saved with
   `chat-ties.json` until told.
@@ -1044,7 +1044,14 @@ A silent settlement keeps its unread cursor without holding up a lead.
 The notifier marks unread answers before checking whether their caller can
 take a notice. Unread text holds auto-delete until it is read or 24 hours elapse, even
 after the notifier stops waiting for a caller to reopen after a restart.
-A helper an agent killed mid-turn is left alone. On by default.
+A helper an agent stopped mid-turn (`Auto::stopped_at`) is given 72 idle hours
+instead of 30 minutes, until its next turn begins (`turn_began`): what it was in
+the middle of is there to go on from, but not for good. That count is saved with
+its ties and goes on in the next core, which leaves it at least 30 minutes; any
+other helper's starts over with a core. On by default; one spawned with
+`autoDelete: false` never goes by itself, stopped or not. An auto-delete is told
+as any delete is: `luna_run_list` has the helper as `auto-deleted`, and a call on
+its id says it is gone. No line is sent to its parent.
 
 The person's Delete on a helper, or on a chat with its helpers ticked
 (`delete_by_user`), refuses one at work (a turn, an ask held, what its turns

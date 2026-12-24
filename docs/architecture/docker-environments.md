@@ -436,6 +436,10 @@ for the bootstrap and verification steps. Release builds without a signed
 production baseline fail closed. Loopback fixtures and local dry runs do
 not exercise the production key, `env-release`, or GHCR publication.
 
+`environment-cores` in the data folder holds the downloaded core of this Luna
+version alone: once it is there, those of other versions are removed
+(`artifact.rs` `drop_other_versions`).
+
 The provisioner streams the verified Linux core bytes to a fixed guest
 installer, checks the staged hash and atomically renames the executable.
 It refuses to overwrite a different executable. Interrupted operations
@@ -550,6 +554,25 @@ that same receipt. An occupant with any other ID prevents recovery.
 A missing receipt, ambiguous stop, changed daemon, or unknown process is
 reported as recovery, never permission to delete or adopt a resource.
 Update and Refresh reuse both existing volumes with their original creation stamps.
+
+The save that ends an update to another image, by Update or by Recover, also
+notes the image it replaced in the registry (`replacedImages`). Once the
+environment is free again, off the update's own time, `clean_images`
+(update_driver.rs) removes the noted images, under the `repository@digest` names
+Luna pulls by and never forced, so an image somebody tagged themselves stays. It
+keeps one while anything may need it: an environment of the registry on any
+engine (its image, its pending update), any container on this engine, stopped
+ones included, and a volume of another Luna's environment (a test build, another
+data folder) that has no container to tell its image by. The volumes of an
+environment removed or forgotten here hold nothing: the registry keeps note of
+those (`removedEnvironments`) until their volumes are gone. Volumes a Forget
+left before it kept that note cannot be told from another Luna's and do hold; the
+log names their label. A Docker call that fails or answers in a form Luna does
+not know keeps the image too. One kept stays noted and is looked at again after
+the next update and with the sweep of session files, 15 minutes after the core
+starts and every 6 hours, which also catches up with a core that ended in
+between. luna.log says each time what became of it. Removing an environment
+leaves its image, which the next one is made of.
 
 ## Start, Stop and permanent removal
 
@@ -731,7 +754,9 @@ that a container pins a volume, Remove reports the retained resources.
 The window freezes and flushes the guest workspace writer before sending
 either action. It retires the writer only on success or confirmed absence.
 After the checks and any Docker removals, the native core
-deletes `window/environment-<id>` through a held directory before removing
+deletes `window/environment-<id>` and the environment's two draft files
+(`library-draft-<hash>.json`, `account-settings-draft-<hash>.json`, by the
+hash of its ID) through a held directory before removing
 the row. Window exit cannot interrupt this step. A cleanup error retains
 the row for retry. A crash before publishing the registry can leave a row
 whose local chat list is already gone.

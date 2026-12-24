@@ -124,7 +124,10 @@ it to helpers, and only a Claude Code chat or login is given it again.
 `hooks/<chat>/`, `media/`, a note's name) is the id as `paths::id_file_name`
 spells it: Luna's own ids as they are, any
 other byte as `.` and two hex digits, so the login pane's
-`login:<provider>:<name>` could never make a name Windows refuses. A login
+`login:<provider>:<name>` could never make a name Windows refuses. What a crash
+leaves of them for a session that neither runs nor is a helper goes with the
+periodic sweep (`pty/probe.rs` `prune_session_files`), ten minutes old at least;
+of `hooks/<chat>/` only a real folder with nothing but Luna's `CLAUDE.md`. A login
 session (its folder the account folder) is no chat and writes no file at all:
 no hooks, tools, notes or library, and its one setting, the
 core-folder deny and `tui`, goes inline as `--settings {"permissions":{…},"tui":"fullscreen"}`. A worktree chat whose worktree is known resumes from

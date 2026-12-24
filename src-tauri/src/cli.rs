@@ -58,6 +58,7 @@ pub(crate) use canary::{guest_sandbox_bootstrap, guest_sandbox_thread_open, sess
 pub use canary::{
     session_awaits_start, session_ended, session_exited, session_running, session_start_through, session_stopped, Canary, LastWords,
 };
+pub(crate) use in_use::forget_session;
 pub use in_use::{session_version, InUse};
 #[cfg(test)]
 pub(crate) use probe::covers as probe_covers;

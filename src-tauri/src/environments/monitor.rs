@@ -360,6 +360,9 @@ pub(super) fn refresh() {
     let snapshot = Store::monitored(&crate::paths::data_dir());
     let mut fleet = FLEET.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fleet) = fleet.as_mut() else { return };
+    if let Ok(Some(entries)) = &snapshot {
+        forget_containers(&mut STARTS.lock().unwrap_or_else(|e| e.into_inner()), entries);
+    }
     fleet.registry(snapshot);
 }
 
@@ -629,8 +632,25 @@ impl History {
 }
 
 type Histories = HashMap<(EnvironmentId, String), History>;
+static STARTS: LazyLock<Mutex<Histories>> = LazyLock::new(Default::default);
+
+/// Drops the history of each container that no receipt names any more, an
+/// update's candidate included: a rollback returns only to one still named.
+fn forget_containers(starts: &mut Histories, entries: &[Entry]) {
+    if starts.is_empty() {
+        return;
+    }
+    let named: std::collections::HashSet<_> = entries
+        .iter()
+        .flat_map(|e| {
+            let candidate = e.update.as_ref().and_then(|j| j.candidate.as_ref());
+            e.record.container_id.iter().chain(candidate).map(|c| (&e.record.id, c))
+        })
+        .collect();
+    starts.retain(|(id, container), _| named.contains(&(id, container)));
+}
+
 fn history<T>(entry: &Entry, f: impl FnOnce(&mut History) -> T) -> T {
-    static STARTS: LazyLock<Mutex<Histories>> = LazyLock::new(Default::default);
     let key = (entry.record.id.clone(), entry.record.container_id.clone().expect("pinned container"));
     f(STARTS.lock().unwrap_or_else(|e| e.into_inner()).entry(key).or_default())
 }
@@ -1185,6 +1205,58 @@ mod tests {
         let mut found = History::default();
         found.live();
         assert!(!found.should_start(GuestState::Idle).unwrap());
+    }
+
+    /// A container's history goes once no receipt names it. An update's
+    /// candidate and the container a rollback returns to are both named.
+    #[test]
+    fn a_replaced_containers_history_goes_and_a_rollbacks_stays() {
+        let mut starts = Histories::default();
+        let mut entry = super::super::driver::test_creation_entry("histories");
+        let id = entry.record.id.clone();
+        let [old, next, stray] = ["a", "b", "c"].map(|c| c.repeat(64));
+        for container in [&old, &next, &stray] {
+            starts.entry((id.clone(), container.clone())).or_default().live();
+        }
+        entry.record.container_id = Some(old.clone());
+        entry.update = Some(super::super::update::Journal {
+            phase: super::super::update::Phase::Probing,
+            was_running: true,
+            nonce: "d".repeat(32),
+            image_id: format!("sha256:{}", "e".repeat(64)),
+            digest: format!("sha256:{}", "f".repeat(64)),
+            version: 2,
+            core_hash: "0".repeat(64),
+            candidate: Some(next.clone()),
+            control: true,
+            seed_version: 0,
+            extra: Default::default(),
+        });
+        let kept = |starts: &Histories| {
+            let mut kept: Vec<_> = starts.keys().map(|(_, c)| c.clone()).collect();
+            kept.sort();
+            kept
+        };
+        forget_containers(&mut starts, std::slice::from_ref(&entry));
+        assert_eq!(kept(&starts), [old, next.clone()]);
+        entry.update = None;
+        entry.record.container_id = Some(next.clone());
+        forget_containers(&mut starts, std::slice::from_ref(&entry));
+        assert_eq!(kept(&starts), [next]);
+        forget_containers(&mut starts, &[]);
+        assert!(starts.is_empty(), "the environment was removed");
+    }
+
+    /// The monitor's own look at the registry is what lets a history go.
+    #[test]
+    fn a_look_at_the_registry_lets_go_of_what_it_no_longer_names() {
+        let _alone = crate::agents::stops_for_test();
+        let key = (super::super::fresh_id(), "a".repeat(64));
+        STARTS.lock().unwrap().entry(key.clone()).or_default().live();
+        *FLEET.lock().unwrap() = Some(Fleet::default());
+        refresh();
+        *FLEET.lock().unwrap() = None;
+        assert!(!STARTS.lock().unwrap().contains_key(&key));
     }
 
     #[test]

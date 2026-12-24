@@ -603,6 +603,37 @@ fn open_target(root: &std::path::Path, id: &EnvironmentId, kind: &Kind) -> Resul
 }
 
 fn maintain<T>(root: &std::path::Path, id: &EnvironmentId, kind: Kind, run: impl FnOnce(Target) -> Result<T, String>) -> Result<T, String> {
+    let replaced = matches!(kind, Kind::Replacement { .. });
+    let done = maintain_alone(root, id, kind, run)?;
+    if replaced {
+        #[cfg(test)]
+        tests::CLEANING.with_borrow(|clean| clean.iter().for_each(|clean| clean()));
+        // Its answers can take minutes, and the environment is usable now.
+        #[cfg(not(test))]
+        std::thread::spawn(clean_images);
+    }
+    Ok(done)
+}
+
+/// Removes the images updates have replaced: after each, and every few hours
+/// (pty/probe.rs) for one that was still needed then or whose core ended first.
+pub(crate) fn clean_images() {
+    let root = crate::paths::data_dir();
+    // Most often there is none, and Docker is not asked.
+    if Store::leftovers(&root).is_ok_and(|(images, _)| images.is_empty()) {
+        return;
+    }
+    if let Err(why) = Driver::new().and_then(|driver| driver.clean_images()) {
+        crate::log::info("environments", &format!("Cannot look at the previous environment images: {why}"));
+    }
+}
+
+fn maintain_alone<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    kind: Kind,
+    run: impl FnOnce(Target) -> Result<T, String>,
+) -> Result<T, String> {
     let _work = admit(&WORK, false)?.target(id);
     // A competing operation can refuse this lock. Leave the current
     // attachment intact unless maintenance actually owns the target.
@@ -1176,6 +1207,38 @@ fn create(name: EnvironmentName, work: &work::Operation) -> Result<super::Enviro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// What `maintain` runs in place of `clean_images`.
+        pub(super) static CLEANING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The images are looked at once an environment is replaced and free
+    /// again, and not after anything else.
+    #[test]
+    fn a_replacement_is_usable_before_the_previous_image_is_cleaned() {
+        let _alone = crate::agents::stops_for_test();
+        let root = tempfile::tempdir().unwrap();
+        let entry = super::super::driver::test_creation_entry("work");
+        let id = entry.record.id.clone();
+        drop(Target::insert(root.path(), entry).unwrap());
+        let cleaned = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (count, path, of) = (cleaned.clone(), root.path().to_owned(), id.clone());
+        CLEANING.set(Some(Box::new(move || {
+            assert!(!target_busy(&of));
+            drop(Target::open(&path, &of).expect("the target is free"));
+            drop(Store::relay_gate(&path, &of, true).expect("a relay can start"));
+            count.set(count.get() + 1);
+        })));
+        let replacement = || Kind::Replacement { wait: std::time::Duration::ZERO, abandoned: &|| false };
+        maintain(root.path(), &id, replacement(), |_| Err::<(), _>("failed".into())).unwrap_err();
+        maintain(root.path(), &id, Kind::of(Action::Stop), |_| Ok(())).unwrap();
+        assert_eq!(cleaned.get(), 0);
+        maintain(root.path(), &id, replacement(), |_| Ok(())).unwrap();
+        assert_eq!(cleaned.get(), 1);
+        CLEANING.set(None);
+        super::super::monitor::returned(&id, false);
+    }
 
     #[test]
     fn a_replacement_keeps_its_progress_and_result_for_the_next_window() {

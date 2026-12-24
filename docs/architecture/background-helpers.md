@@ -119,7 +119,13 @@ and live checks remain the oracle for those behaviors.
   inherited the pipe, so `OutReader` reads on its own thread and the turn ends
   with the process once the reader got through what the CLI wrote (it ended, or
   sat 500 ms in one read, 30 s at most for each pipe). An event is checked
-  under the lock against the turn being over.
+  under the lock against the turn being over. The reader thread itself stays
+  for as long as the job holds the pipe, and ends with it: with the job's own
+  end, a second stop or the helper's delete. So there are never more of them
+  than there are such jobs. It is not let go earlier on purpose: closing
+  Luna's end would break the pipe under the job, whose next write could kill
+  it, and one shared drain for all of them would put every helper's job behind
+  one thread to save an idle one each.
 - A turn about to start takes the helper's run under the same lock that found
   it free (`claim`), so text arriving before the process is up queues. In that
   hold it passes its line's places ([agents: places](agents-and-tools.md#spawning),
@@ -601,7 +607,7 @@ the same: they are let go.
 
 Every 2 s, as the core leaves (`stop_all`), and at once on what a killed core
 must not undo (a spawn, a conversation named, a delete, a question, a
-handover), the registry is written to `<data>/helpers.json` when changed, one
+handover, a stop mid-turn), the registry is written to `<data>/helpers.json` when changed, one
 save at a time. It holds the spec without its token, the session id, the
 turn count, queued text with each sender (`Queued`; a `send` or
 `interrupt` past 16 MB waiting for the helper, queued or joined on its stdin

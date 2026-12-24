@@ -45,7 +45,7 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - `scope: "all"` is a person's chat's only. A helper (a session with a parent) reaches only
   itself and the sessions under it, in every tool: what is for anyone else goes in its reply.
   Nor does it notify the person or set the PC's power.
-- `luna_session_stop` ends a helper's turn (no autoDelete after; a send goes on); between turns
+- `luna_session_stop` ends a helper's turn (autoDelete after 72 idle hours; a send goes on); between turns
   it ends what its turns left running. What outlives a stopped turn (on Windows a Git Bash
   command's processes, a `run_in_background` job's) shows in `leftRunning`, for a second stop.
 - `luna_session_delete` takes `id` or `ids`; one deleted already answers `already: "deleted"`.
@@ -180,7 +180,7 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
 - `autoDelete` (on by default): Luna deletes the helper 30 minutes after its answer reached you,
   not while a job or helper of its runs, however long idle; a read, a report or a send starts
   that over (`deletesInMin` in get diagnostics). Unread quiet answers hold deletion up to 24 hours. A worktree you made for it stays. One whose turn you
-  stopped is never deleted.
+  stopped goes after 72 idle hours.
 - A deleted session's transcript stays in its account's folder (`luna_run_list` names it). If a
   helper printed what it should not have, tell the user that path.
 

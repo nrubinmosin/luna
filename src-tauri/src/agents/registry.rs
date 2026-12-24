@@ -150,8 +150,9 @@ pub(super) struct Registry {
     pub(super) auto: HashMap<String, Auto>,
     /// Each account's usage as the window last showed it, by `provider/name`.
     pub(super) usage: HashMap<String, serde_json::Value>,
-    /// The last number taken from each sender of that usage (`account_usage`).
-    pub(super) usage_seqs: HashMap<String, u64>,
+    /// The last number taken from each of the latest senders of that usage, the
+    /// latest heard last (`account_usage`).
+    pub(super) usage_seqs: Vec<(String, u64)>,
     /// When each caller last raised a desktop notification (`notify`).
     pub(super) notified: HashMap<String, u64>,
     /// The tools a Claude Code session's hooks say are up for an answer
@@ -953,7 +954,7 @@ pub(super) fn authorize_send(caller: &str, target: &str) -> Result<Known, String
     // `reap` has let the lock go to remove it: text taken now would start a
     // turn that goes with it, and a question nobody hears the end of.
     if r.auto.get(target).is_some_and(|a| a.deleting) {
-        return Err(format!("{target} is being deleted (autoDelete, idle since its answer); spawn a helper again for more"));
+        return Err(format!("{target} is being deleted (autoDelete, idle too long); spawn a helper again for more"));
     }
     let known = r.known.get(target).cloned().ok_or_else(|| format!("unknown session {target}; luna_session_list lists them"))?;
     if let Err(why) = write_reach(&r, caller, target) {

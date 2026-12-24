@@ -93,11 +93,6 @@ impl Outbox {
 }
 
 static WINDOWS: Mutex<Vec<Window>> = Mutex::new(Vec::new());
-/// Events no window was there to take that the next one must still get: a
-/// chat an agent deleted would otherwise come back with the next window and
-/// resume, and a helper asked for would never be made.
-static HELD: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-const KEPT_FOR_A_WINDOW: [&str; 2] = ["agent://deleted", "agent://spawn"];
 /// Since when nothing has kept the core: no window, no session. Epoch ms.
 static ALONE_SINCE: AtomicU64 = AtomicU64::new(0);
 
@@ -588,10 +583,6 @@ fn broadcast(event: &str, payload: serde_json::Value) {
         let _time = crate::diagnostics::time("lock-wait", "broadcast-windows");
         WINDOWS.lock().unwrap_or_else(|e| e.into_inner())
     };
-    if windows.is_empty() && KEPT_FOR_A_WINDOW.contains(&event) {
-        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
-        return;
-    }
     windows.retain(|w| match w.tx.try_send(frame.clone()) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
@@ -677,7 +668,7 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
         && hello.guest.as_ref().is_some_and(|id| id.accepts(&welcome))
         && hello.version.as_deref() == Some(welcome.version.as_str())
         && hello.fingerprint.as_deref() == Some(welcome.fingerprint.as_str());
-    // A one-shot Quit never registers as a window or drains HELD.
+    // A one-shot Quit never registers as a window.
     let is_window = subscribes(&hello.role, guest_ui);
     let window = caller.filter(|_| is_window && !stop_only);
     if let Some(window) = window {
@@ -715,10 +706,6 @@ fn serve_mode(mut stream: Stream, slot: Slot, started: u64, probe: bool) -> io::
     // One let in only to stop the core hears none of its events either.
     if is_window && !stop_only {
         let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-        // Under the windows' lock, so nothing held can slip past in between.
-        for frame in HELD.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            let _ = tx.try_send(frame);
-        }
         windows.push(Window { id, native: coordinator.is_some(), tx: tx.clone(), stream: stream.try_clone()? });
         drop(windows);
         crate::agents::operator::show_open();
@@ -1211,17 +1198,6 @@ mod tests {
         assert!(tx.try_send(vec![0; 1]).is_ok());
         let (alone, _rx) = Outbox::new(QUEUE);
         assert!(alone.try_send(vec![0; QUEUE_BYTES as usize + 1]).is_ok(), "one frame alone may be larger");
-    }
-
-    #[test]
-    fn with_no_window_only_what_must_not_be_missed_is_held() {
-        broadcast("pty://output", serde_json::json!({ "id": "x", "data": "hi" }));
-        broadcast("agent://deleted", serde_json::json!({ "id": "x" }));
-        let held = HELD.lock().unwrap().len();
-        assert_eq!(held, 1, "a deleted chat waits for the next window; output does not");
-        broadcast("agent://spawn", serde_json::json!({ "id": "y" }));
-        assert_eq!(HELD.lock().unwrap().len(), 2, "and so does a spawn request");
-        HELD.lock().unwrap().clear();
     }
 
     /// `hello` on the core's end of a fresh connection to the endpoint, the

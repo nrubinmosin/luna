@@ -2802,6 +2802,12 @@ impl Workspace {
         }
     }
 
+    /// Whether `id` has exits counted, and a wait told.
+    #[cfg(test)]
+    pub(crate) fn kept_of(&self, id: &str) -> (bool, bool) {
+        (self.exits.contains_key(id), self.announced.contains(id))
+    }
+
     /// Whether `id`'s session ended since its pane started it; taken, so the
     /// next pane starts it anew.
     pub(crate) fn take_ended(&mut self, id: &str) -> bool {
@@ -2994,9 +3000,12 @@ impl Workspace {
         self._poll = None;
         let asked: Vec<(String, String)> =
             self.state.chats().filter_map(|c| self.account_path(c).map(|path| (c.id.clone(), path))).collect();
-        // A chat deleted leaves the titles looked up.
+        // A chat deleted leaves the titles looked up, and its exits: only
+        // here, between two rounds, as one under way tells its fence by them.
         let listed: HashSet<&str> = self.state.chats().map(|c| c.id.as_str()).collect();
         self.title_looked.retain(|id| listed.contains(id.as_str()));
+        self.announced.retain(|id| listed.contains(id.as_str()));
+        self.exits.retain(|id, _| listed.contains(id.as_str()));
         if asked.is_empty() {
             return;
         }

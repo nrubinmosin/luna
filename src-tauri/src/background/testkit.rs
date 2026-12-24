@@ -477,6 +477,12 @@ pub(crate) fn in_turn_for_test(id: &str) {
     }
 }
 
+/// A turn of the helper begins as `spawn_turn` records one, with no process.
+#[cfg(test)]
+pub(crate) fn turn_on_record_for_test(id: &str, started_ms: u64) {
+    on_record(id, started_ms, |e| e.run = Some(Run::claimed(None, started_ms))).unwrap();
+}
+
 #[cfg(test)]
 pub(crate) fn acknowledge_delivery_for_test(id: &str, q: &Queued) {
     received(lock().entries.get_mut(id).expect("a test helper"), q);

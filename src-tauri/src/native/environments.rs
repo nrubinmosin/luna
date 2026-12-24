@@ -1686,6 +1686,7 @@ fn retire_workspace(id: &EnvironmentId) {
     if let Some(save) = WRITERS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|map| map.remove(id.as_str())) {
         save.writer.retire();
     }
+    panels::retire_drafts(id.as_str());
 }
 
 fn check_workspace(id: &str, generation: u64) -> Result<(), String> {
@@ -1762,4 +1763,21 @@ pub(super) fn tell_saved(save: &super::Save, wrote: &Result<(), String>) {
         Target::Docker(id.clone())
     };
     inbox.local(target, event::STATE_SAVED, json!({"seq":save.seq,"error":wrote.as_ref().err()}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What is kept in memory for an environment goes with it: the writer of
+    /// its chat list and its drafts.
+    #[test]
+    fn a_removed_environments_writer_and_drafts_are_let_go() {
+        let id = EnvironmentId::try_from(crate::secret::random_hex(16)).unwrap();
+        workspace_writer(id.as_str());
+        panels::drafts_for(Some(id.as_str()));
+        retire_workspace(&id);
+        assert!(!WRITERS.lock().unwrap().as_ref().unwrap().contains_key(id.as_str()));
+        assert!(!panels::drafts_held_for_test(id.as_str()));
+    }
 }

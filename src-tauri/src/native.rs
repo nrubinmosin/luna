@@ -33,7 +33,7 @@ mod environments;
 pub(crate) mod files;
 mod import;
 mod pane_folder;
-mod panels;
+pub(crate) mod panels;
 #[cfg(all(luna_test, windows))]
 mod probe;
 pub(crate) mod state_file;
@@ -704,6 +704,10 @@ impl<T: Send + 'static> Writer<T> {
         let mut again: Option<(u64, T)> = None;
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
         loop {
+            // One whose writes keep failing ends here too.
+            if slot.retired {
+                return;
+            }
             if again.is_none() {
                 slot = self.changed.wait_while(slot, |s| !s.retired && s.next.is_none()).unwrap_or_else(|e| e.into_inner());
                 if slot.retired {
@@ -1647,6 +1651,23 @@ mod tests {
         assert_eq!(writer.flush(Duration::from_secs(5)), Err("denied".into()));
         assert!(started.elapsed() < RETRY_FIRST, "flush tried it at once");
         assert_eq!(*TRIED.lock().unwrap(), [1, 10], "the latest, once");
+    }
+
+    /// A writer let go ends its thread, one whose writes keep failing too:
+    /// that one has its value to try again and never waits for the next.
+    #[test]
+    fn a_retired_writer_lets_its_thread_go() {
+        for fails in [false, true] {
+            let writer = Writer::new("test", move |_: &u32| if fails { Err("denied".into()) } else { Ok(()) });
+            writer.put(1);
+            assert_eq!(writer.flush(Duration::from_secs(5)).is_err(), fails);
+            writer.retire();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while Arc::strong_count(&writer) > 1 {
+                assert!(std::time::Instant::now() < deadline, "its thread still holds it (fails: {fails})");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     /// The core's state as the core link holds it, read back as the window

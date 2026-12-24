@@ -613,6 +613,9 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
             baseline += 1;
         }
         if !owe_sent(caller, id, baseline, cursor, Some(handovers), &Asked { text, key, reply }, (queued, Some(qid.clone()), false)) {
+            if !reg().lock().unwrap_or_else(|e| e.into_inner()).known.contains_key(id) {
+                return Err(format!("{id} was deleted as this was sent: nothing will answer it"));
+            }
             return Err(format!(
                 "the person took {id} over as their own chat as this was sent: the text did not go in, and your next notice \
                  says where it is"

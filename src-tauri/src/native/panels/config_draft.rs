@@ -133,6 +133,10 @@ impl AccountDraft {
     pub(super) fn flush(&self, timeout: std::time::Duration) -> Result<(), String> {
         self.writer.flush(timeout)
     }
+
+    pub(super) fn retire(&self) {
+        self.writer.retire();
+    }
 }
 
 fn discard_reviewed(kept: &mut Stored, token: &str) -> Result<(), String> {

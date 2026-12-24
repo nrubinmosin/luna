@@ -422,6 +422,12 @@ mod tests {
             reg().lock().unwrap().news.retain(|(c, _)| *c != parent);
             crate::background::gone_for_test(&id);
             forget(&id);
+            {
+                let r = reg().lock().unwrap();
+                assert!(!r.handovers.contains_key(&id) && !r.hands_changed.contains_key(&id), "its counts go with it");
+            }
+            assert!(!owe_from_at(&parent, &id, 2, 0, before, &asked), "nor is a session deleted meanwhile owed for");
+            assert!(!reg().lock().unwrap().owed.contains_key(&(parent.clone(), id.clone())));
             forget(&parent);
         }
     }

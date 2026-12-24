@@ -5,7 +5,6 @@ use super::*;
 
 const JOURNAL: &str = "guest.json";
 const ENVIRONMENT_JOURNAL: &str = "guest-environment.json";
-const INSTALL: &str = "pending-bases.json";
 
 // The content may be published before guest.json is durable. Record
 // precisely which new bases this delivery can establish before moving
@@ -122,6 +121,12 @@ impl Journal {
             }
         }
         Ok((journal, migrate))
+    }
+
+    /// The versions of edits This PC has yet to answer.
+    fn waiting(&self) -> BTreeSet<String> {
+        let sent = self.pending.values().flat_map(|op| [&op.base, &op.submitted]);
+        sent.chain(self.proposed.values().map(|p| &p.submitted)).filter(|digest| !digest.is_empty()).cloned().collect()
     }
 
     fn take_environment(&mut self) -> EnvironmentJournal {
@@ -389,6 +394,12 @@ impl Journal {
         }
         Ok(Receipt { revision: self.revision.clone(), edits, outstanding: available().count(), inventory: None, skipped: vec![] })
     }
+}
+
+/// `Vault::expire` for an environment's own archives. Under the Library lock.
+pub(super) fn expire(vault: &Vault, now: std::time::SystemTime) -> Result<Vec<String>> {
+    let waiting = Journal::load(vault)?.waiting();
+    vault.expire(&waiting.iter().map(String::as_str).collect(), now)
 }
 
 pub(super) fn pending_keys(dirs: &Dirs, local: &Manifest) -> Result<BTreeSet<String>> {

@@ -1518,17 +1518,21 @@ fn container_state(c: &Value) -> Result<State, String> {
 fn record_image_reference(e: &Entry, reference: &Value) -> bool {
     let Some(reference) = reference.as_str() else { return false };
     #[cfg(luna_test)]
-    {
-        if e.record.image_version == 0 {
-            return reference == e.image_id;
-        }
-        if let Some((repo, hash)) = reference.split_once('@') {
-            if repo.strip_prefix("127.0.0.1:").and_then(|s| s.strip_suffix("/env-luna")).and_then(|s| s.parse::<u16>().ok()).is_some() {
-                return hash == e.record.image_digest;
-            }
+    if e.record.image_version == 0 {
+        return reference == e.image_id;
+    }
+    pulled_reference(&e.record.image_digest, reference)
+}
+
+/// Whether `reference` is the name Luna pulls the image of this digest by.
+fn pulled_reference(digest: &str, reference: &str) -> bool {
+    #[cfg(luna_test)]
+    if let Some((repo, hash)) = reference.split_once('@') {
+        if repo.strip_prefix("127.0.0.1:").and_then(|s| s.strip_suffix("/env-luna")).and_then(|s| s.parse::<u16>().ok()).is_some() {
+            return hash == digest;
         }
     }
-    reference == format!("{}@{}", super::REPOSITORY, e.record.image_digest)
+    reference == format!("{}@{digest}", super::REPOSITORY)
 }
 
 fn environment(list: &Value, key: &str, value: &str) -> bool {

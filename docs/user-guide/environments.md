@@ -118,6 +118,12 @@ while the core starts. If it is still not connected then, its page says how it
 stands. An update's download has five minutes, and an update waits up to 30
 seconds for an environment that is in other use, then reports it as busy.
 
+After an update Luna removes the image the environment was made of before, unless
+something may still need it: another environment, any container on that Docker,
+stopped ones too, or an environment of another Luna it cannot tell about.
+luna.log says which. Luna looks at a kept one again every few hours and removes it
+once nothing needs it.
+
 If something interrupts an update, the page says that it **broke off halfway**
 and has **Finish the update**. The environment can be used again after that.
 Its accounts and projects are safe. If another container has the name the update
@@ -131,8 +137,8 @@ once that is done.
 ## Removing and forgetting
 
 **Remove…**, under **More**, permanently deletes the environment's containers
-and volumes with its accounts, projects and Luna data, and its chat list on
-this PC. It names the Docker volume and cannot be undone. The shared image
+and volumes with its accounts, projects and Luna data, and its chat list and
+unsaved editor text on this PC. It names the Docker volume and cannot be undone. The shared image
 stays. Luna first saves the environment's pending Library edits on This PC for
 your review. If that fails, the removal stops: repair it and try again, or tick
 **Remove it without saving its Library edits**. A removal that broke off says
@@ -142,7 +148,7 @@ container was deleted in Docker Desktop, **Remove…** is still there when Luna
 verifies the remaining volume and confirms the container is gone.
 
 **Forget…** takes an environment off Luna's list and deletes its chat list
-here. What it has in Docker stays, and the question names it. Luna cannot take
+and unsaved editor text here. What it has in Docker stays, and the question names it. Luna cannot take
 it back in. Luna offers this where it may not remove the environment itself:
 
 - What Docker has under its name is not what Luna made, and the engine confirms

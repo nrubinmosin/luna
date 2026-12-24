@@ -41,7 +41,6 @@ const LAST_INSTRUCTIONS: &str = "This layout would remove the last instructions 
 const LAST_BOTH: &str = "This layout would remove the last skill and instructions copies. Confirm it separately.";
 const REPLACEMENT: &str = "This layout replaces the environment's Library. Confirm it separately.";
 const ADDED: &str = "Added files.txt";
-const BATCH: &str = "batch.json";
 /// The edits one batch takes; the rest wait for the next (`FULL`).
 const BATCH_EDITS: usize = 200;
 /// The files listed of an edit at once: in the plan, and in each page the
@@ -737,15 +736,15 @@ impl Vault {
     /// removing the listed files reverses the batch. Written in full before
     /// any Library file is.
     fn save_batch(&self, changes: &[Change], current: &Manifest) -> Result<(String, Dir)> {
-        let stamp = jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H-%M-%S").to_string();
-        let mut name = format!("Review batch {stamp}");
+        let stamp = jiff::ZonedDateTime::now();
         let mut n = 1;
+        let mut name = batch_folder(&stamp, n);
         while folder(&self.0, &name, false)?.is_some() {
             n += 1;
             if n > 99 {
                 return Err(INVALID.into());
             }
-            name = format!("Review batch {stamp} ({n})");
+            name = batch_folder(&stamp, n);
         }
         let dir = folder(&self.0, &name, true)?.ok_or(INVALID)?;
         for change in changes {

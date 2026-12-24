@@ -23,6 +23,11 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
         let Ok(entries) = std::fs::read_dir(crate::paths::data_dir().join(sub)) else { continue };
         for entry in entries.flatten() {
             let path = entry.path();
+            // A real folder, never a link to one.
+            if sub == "hooks" && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                removed += usize::from(prune_layers_folder(&path, &live));
+                continue;
+            }
             let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             if path.extension().and_then(|e| e.to_str()) != Some("json") || live.contains(name) {
                 continue;
@@ -75,40 +80,136 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
     removed
 }
 
+/// Removes a session's folder of role layers (start.rs `claude_instructions_dir`),
+/// under the rule of the files beside it: a delete takes it, a crash or a chat
+/// lost some other way leaves it. Only one that is nothing but that: a folder
+/// with anything else in it is not Luna's to judge.
+fn prune_layers_folder(dir: &std::path::Path, live: &std::collections::HashSet<String>) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else { return false };
+    if live.contains(name) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let Ok(names) = entries.map(|e| e.map(|e| e.file_name())).collect::<Result<Vec<_>, _>>() else { return false };
+    if names.iter().any(|n| n != "CLAUDE.md") {
+        return false;
+    }
+    // Written again at each start: in place, which leaves the folder's own
+    // time as it was, or by a rename, which leaves the file's.
+    let old = [dir.to_path_buf(), dir.join("CLAUDE.md")].iter().all(|path| match std::fs::symlink_metadata(path) {
+        Ok(m) => m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= std::time::Duration::from_secs(600)),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    });
+    let Some(hooks) = dir.parent().filter(|_| old) else { return false };
+    crate::held::Dir::open_itself(hooks).and_then(|hooks| hooks.remove_tree(name, None)).unwrap_or(false)
+}
+
+fn sweep() {
+    // The chats running and the background helpers, between turns too:
+    // a helper's plugin is read while its turn runs.
+    let live: std::collections::HashSet<String> = {
+        let state = manager();
+        let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.keys().cloned().chain(crate::background::ids()).collect()
+    };
+    let removed = prune_session_files(&live);
+    if removed > 0 {
+        crate::log::info("pty", &format!("removed {removed} hook, mcp and note file(s) no longer needed"));
+    }
+    crate::library::exchange::expire_archives();
+    crate::environments::coordinator::clean_images();
+}
+
 /// At startup and every few hours after, like the media sweep: the app can
 /// run for weeks without a restart.
 pub fn prune_session_files_periodically() {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(15 * 60));
-        // The chats running and the background helpers, between turns too:
-        // a helper's plugin is read while its turn runs.
-        let live: std::collections::HashSet<String> = {
-            let state = manager();
-            let sessions = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            sessions.keys().cloned().chain(crate::background::ids()).collect()
-        };
-        let removed = prune_session_files(&live);
-        if removed > 0 {
-            crate::log::info("pty", &format!("removed {removed} hook, mcp and note file(s) no longer needed"));
-        }
+        sweep();
         std::thread::sleep(std::time::Duration::from_secs(6 * 3600 - 15 * 60));
     });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod prune_tests {
     use super::*;
+
+    /// A sweep looks at the folders every test of the process shares.
+    static SWEEPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_sweep_looks_at_the_librarys_archives_too() {
+        let _alone = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let _data = crate::library::TestData::at(tmp.path());
+        let kept = tmp.path().join("library-conflicts");
+        crate::secret::private_dir(&kept).unwrap();
+        sweep();
+        assert!(kept.join("expiry.json").is_file(), "what is kept there was counted");
+    }
+
+    /// A session's role layers left by a crash go like its hook file; a live
+    /// session's, a fresh one's, a folder with something else in it and what a
+    /// link leads to stay.
+    #[test]
+    fn the_sweep_takes_role_layers_of_sessions_that_are_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hooks = tmp.path().join("hooks");
+        let make = |name: &str, old: bool| {
+            let dir = hooks.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("CLAUDE.md");
+            std::fs::write(&file, "layers").unwrap();
+            if old {
+                age(&file);
+                age(&dir);
+            }
+            dir
+        };
+        let live: std::collections::HashSet<String> = ["live".to_string()].into();
+        let (gone, live_one, fresh) = (make("gone", true), make("live", true), make("fresh", false));
+        let rewritten = make("rewritten", true);
+        std::fs::File::options().write(true).open(rewritten.join("CLAUDE.md")).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
+        let other = make("other", true);
+        std::fs::write(other.join("notes.txt"), "mine").unwrap();
+        age(&other);
+        assert!(prune_layers_folder(&gone, &live) && !gone.exists());
+        for (dir, why) in [
+            (&live_one, "a live session's"),
+            (&fresh, "a launch under way"),
+            (&rewritten, "written again a moment ago"),
+            (&other, "something of somebody else's in it"),
+        ] {
+            assert!(!prune_layers_folder(dir, &live) && dir.join("CLAUDE.md").exists(), "{why}");
+        }
+        // A link in the folder's place is no folder of Luna's.
+        let link = hooks.join("link");
+        crate::checkout::link_dir(&link, &live_one);
+        assert!(!prune_layers_folder(&link, &std::collections::HashSet::new()));
+        assert!(live_one.join("CLAUDE.md").exists(), "never through a link");
+    }
+
+    fn age(path: &std::path::Path) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mut open = std::fs::File::options();
+        #[cfg(windows)]
+        {
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS for a folder.
+            use std::os::windows::fs::OpenOptionsExt;
+            open.access_mode(0x0100).custom_flags(0x0200_0000);
+        }
+        #[cfg(not(windows))]
+        open.read(true);
+        open.open(path).unwrap().set_modified(old).unwrap();
+    }
 
     /// A session's folder-skill plugin that nothing runs and nobody has made
     /// for ten minutes goes; a running session's and a fresh one stay.
     #[test]
     fn the_sweep_takes_plugins_of_sessions_that_are_gone() {
+        let _alone = SWEEPING.lock().unwrap_or_else(|e| e.into_inner());
         let top = crate::paths::data_dir().join(crate::library::PLUGINS_DIR);
         let name = |s: &str| crate::paths::id_file_name(s);
-        let age = |dir: &std::path::Path| {
-            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-            std::fs::File::open(dir).unwrap().set_modified(old).unwrap();
-        };
         for s in ["sweep-gone", "sweep-live", "sweep-fresh"] {
             std::fs::create_dir_all(top.join(name(s)).join("repo")).unwrap();
         }

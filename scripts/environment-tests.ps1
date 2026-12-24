@@ -340,6 +340,12 @@ function Invoke-Switch {
             if ($account -cnotlike "$root/.luna/accounts/*/$provider-fake") { throw "Unexpected guest account path: $account" }
             $fixtureAccounts[$provider] = $account
         }
+        if ($Case -cne 'EndToEnd') {
+            # Docker blocks Codex's sandboxes: no Codex chat starts here until
+            # the account names the mode without one (EndToEnd sets it later).
+            $null = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
+                'umask 077; old=$(cat "$1" 2>/dev/null || :); printf "sandbox_mode = \"danger-full-access\"\n%s\n" "$old" > "$1"', 'sh', "$($fixtureAccounts.codex)/config.toml")
+        }
         if ($Case -in 'Update', 'EndToEnd') {
             $accountSentinel = "$account/luna-update-sentinel"
             $repoHead = Docker-Checked @('exec', '-u', 'agent', $id, '/bin/sh', '-ec',
@@ -412,9 +418,10 @@ function Invoke-Switch {
             function Send-IdleUpdate {
                 Wait-IdleUpdateFixture
                 # The row takes an Update only once its status and offer
-                # have been read again after the last operation.
+                # have been read again after the last operation, and not
+                # while it says it is connecting or being checked.
                 Drive @('panel close', 'panel environments')
-                Expect-Drive 'environment state' 'offered_digest: Some.*status: "Running".*\) Up error' 90
+                Expect-Drive 'environment state' 'offered_digest: Some.*status: "Running".*\) Up error.* said \[.*Some\(Update\)' 90
                 Drive @("environment update $name", 'environment-confirm yes')
             }
             foreach ($point in $failurePoints) {
@@ -456,6 +463,14 @@ function Invoke-Switch {
                 (Docker-Checked @('container', 'ls', '-aq', '--no-trunc', '--filter', "id=$id"))) {
                 throw 'Replacement did not preserve the environment and volume identity or retire the original container'
             }
+            # Another Luna's environment on this Docker may hold the image the
+            # update replaced; the log says so, and Docker has to agree.
+            $imageLine = "(removed|kept) the previous environment image $digest"
+            Until 'word of the replaced image' { Select-String -LiteralPath $log -Pattern $imageLine -Quiet } 60
+            $said = Select-String -LiteralPath $log -Pattern $imageLine | Select-Object -Last 1
+            $there = (Docker-Checked @('image', 'inspect', $imageId) -AllowFailure).Code -eq 0
+            if ($there -ne ($said.Matches[0].Groups[1].Value -ceq 'kept')) { throw "Docker disagrees about the replaced image: $($said.Line)" }
+            Write-Host $said.Line
             if ((Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/git', 'rev-parse', 'HEAD')) -cne $repoHead -or
                 (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', "$root/projects/update-sentinel")) -cne $nonce -or
                 (Docker-Checked @('exec', '-u', 'agent', $after, '/usr/bin/cat', $accountSentinel)) -cne $nonce -or

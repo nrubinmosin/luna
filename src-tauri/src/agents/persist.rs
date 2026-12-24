@@ -39,7 +39,15 @@ pub struct Ties {
     pub name: Option<String>,
     pub settings: serde_json::Value,
     pub tools: bool,
+    /// False for one an agent stopped (`stopped_at`): a core from before those
+    /// went by themselves keeps them, as it did, and not for 30 minutes.
     pub auto_delete: bool,
+    /// See `Auto::stopped_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stopped_at: Option<u64>,
+    /// `Auto::idle_since` of a stopped one, counted on by the next core.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stopped_idle_since: Option<u64>,
     /// See `Known::orphan`.
     #[serde(default)]
     pub orphan: bool,
@@ -120,12 +128,16 @@ pub fn ties_of_each(ids: &[&str]) -> Vec<Option<Ties>> {
 pub(super) fn ties_in(r: &Registry, id: &str) -> Option<Ties> {
     let k = r.known.get(id)?;
     let job_running = crate::activity::turn_state(id).map(|t| t.children_busy);
+    let auto = r.auto.get(id);
+    let stopped = auto.filter(|a| a.stopped_at.is_some());
     Some(Ties {
         parent: k.parent.clone(),
         name: r.names.get(id).cloned(),
         settings: k.settings.clone(),
         tools: k.tools,
-        auto_delete: r.auto.contains_key(id),
+        auto_delete: auto.is_some() && stopped.is_none(),
+        stopped_at: stopped.and_then(|a| a.stopped_at),
+        stopped_idle_since: stopped.and_then(|a| a.idle_since),
         orphan: k.orphan,
         owed: r.owed.iter().filter(|((_, s), o)| s == id && o.active()).map(|((c, _), o)| (c.clone(), o.baseline, o.cursor)).collect(),
         silent_owed: r
@@ -185,6 +197,9 @@ pub fn tie_back(id: &str, provider: Provider, folder: &str, account_path: &str, 
     // Its idle time counts afresh: nobody has had the chance to look at it.
     if ties.auto_delete {
         r.auto.insert(id.to_string(), Auto::default());
+    }
+    if let Some(at) = ties.stopped_at {
+        r.auto.insert(id.to_string(), Auto::stopped(at, ties.stopped_idle_since, now_ms()));
     }
     restore_answers(&mut r, id, &mut ties);
     if let Some(task) = ties.task {

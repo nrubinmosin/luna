@@ -1158,8 +1158,24 @@ changed.") until the first folder is selected again and the write settled.
 `library://incoming` event carries it as `pending`.
 
 Resolving or superseding a submission archives its bytes before the
-host acknowledges it. Both sides retain archives by content hash.
-The host sweeps only temporary submissions and index rows once the
+host acknowledges it. Both sides retain archives by content hash, and the
+`Review batch` folders by the names Luna gives them, for 30 days after they are
+settled. `expire_archives`, run by the core with the sweep of session files (15
+minutes after it starts, then every 6 hours) under the Library lock, counts
+those days in `expiry.json` (`disk.rs` `Counts`), never by a file's age, which
+says when the edit was made and not when it was settled. An entry's count
+starts at the first look that finds it settled: no pending row, unanswered
+guest operation or proposal names it, and `install.json`, `batch.json` and
+`pending-bases.json` hold no unfinished work, during which nothing is counted
+or removed. So a decision cut short and finished months later leaves its
+versions the whole time, with nothing to renew at any of the places that settle
+one. Written again, an entry begins again. A look adds the time since the one
+before, a day at most (`LOOK`), so no clock set wrong uses the days up, and a
+core seldom run keeps things longer. An entry goes at 31 counted days (`KEPT`),
+the last look's day allowed for. A damaged `expiry.json` starts every count over.
+An entry that cannot be read or removed is named in luna.log and tried again,
+and the others go on; each removal is logged as it is made.
+The host sweeps temporary submissions and index rows once the
 updated inbox is durable. Each replacement first archives both versions
 and records `install.json`. A rename records both names in the same intent
 and restores the source if the destination cannot be published.

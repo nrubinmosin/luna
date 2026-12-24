@@ -17,6 +17,8 @@ const SCHEMA: u32 = 6;
 const NEWER: &str = "This Docker environment registry needs a newer version of Luna.";
 const FAILURES: &str = "lifecycleFailures";
 const GRANTS: &str = "grants";
+const REPLACED: &str = "replacedImages";
+const REMOVED: &str = "removedEnvironments";
 #[cfg(windows)]
 const BIND_RESERVATIONS: &str = "hostBindReservations";
 
@@ -62,6 +64,40 @@ fn grants(extra: &Extra) -> EnvironmentGrants {
         .flatten()
         .filter_map(|(id, row)| serde_json::from_value(row.clone()).ok().map(|row| (id.clone(), row)))
         .collect()
+}
+
+/// An image an update replaced, until it is cleaned away (update_driver.rs
+/// `clean_images`). In the save that replaces it: whatever ends the core after
+/// that, the next look finds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ReplacedImage {
+    pub engine: String,
+    pub id: String,
+    pub digest: String,
+}
+
+/// An environment removed or forgotten here: what Docker still has of it
+/// belongs to no Luna, which the entries alone no longer say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Removed {
+    pub engine: String,
+    pub id: String,
+}
+
+fn rows<T: serde::de::DeserializeOwned>(extra: &Extra, key: &str) -> Vec<T> {
+    let rows = extra.get(key).and_then(serde_json::Value::as_array).into_iter().flatten();
+    rows.filter_map(|row| serde_json::from_value(row.clone()).ok()).collect()
+}
+
+/// Adds `row` to a list that stays short whatever becomes of its engines: the
+/// oldest go first.
+fn note<T: Serialize + serde::de::DeserializeOwned + PartialEq>(extra: &mut Extra, key: &str, row: T) -> Result<(), String> {
+    let mut all = rows::<T>(extra, key);
+    all.retain(|kept| *kept != row);
+    all.push(row);
+    all.drain(..all.len().saturating_sub(64));
+    extra.insert(key.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
+    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,6 +558,28 @@ impl Store {
         store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);
         store.save()
     }
+    /// The images updates replaced, and the environments removed.
+    pub(super) fn leftovers(root: &Path) -> Result<(Vec<ReplacedImage>, Vec<Removed>), String> {
+        let extra = Self::read(root)?.current()?.extra;
+        let images = rows::<ReplacedImage>(&extra, REPLACED).into_iter().filter(|image| digest(&image.id) && digest(&image.digest));
+        Ok((images.collect(), rows(&extra, REMOVED)))
+    }
+
+    /// Takes off the lists what is no longer on the engine.
+    pub(super) fn cleaned(root: &Path, images: &[ReplacedImage], removed: &[Removed]) -> Result<(), String> {
+        if images.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        let mut store = Self::open(root)?;
+        let mut left = rows::<ReplacedImage>(&store.extra, REPLACED);
+        left.retain(|image| !images.contains(image));
+        store.extra.insert(REPLACED.into(), serde_json::to_value(left).map_err(|why| why.to_string())?);
+        let mut left = rows::<Removed>(&store.extra, REMOVED);
+        left.retain(|environment| !removed.contains(environment));
+        store.extra.insert(REMOVED.into(), serde_json::to_value(left).map_err(|why| why.to_string())?);
+        store.save()
+    }
+
     /// Settings only needs the last committed registry. The writer renames
     /// whole files into place, so an attach holding the lock cannot hide
     /// either the selected target or the route back to This PC.
@@ -751,6 +809,12 @@ impl Target {
             return Err("The sidecar receipt does not match this environment.".into());
         }
         let (mut store, i) = self.current()?;
+        let before = &store.entries[i];
+        // A test build's local image is the developer's.
+        if before.ready && before.record.image_digest != self.entry.record.image_digest && before.record.image_version != 0 {
+            let (engine, id, digest) = (before.record.engine_id.clone(), before.image_id.clone(), before.record.image_digest.clone());
+            note(&mut store.extra, REPLACED, ReplacedImage { engine, id, digest })?;
+        }
         store.entries[i] = self.entry.clone();
         store.save()?;
         self.committed = serde_json::to_vec(&self.entry).map_err(|e| e.to_string())?;
@@ -762,7 +826,8 @@ impl Target {
         if store.entries.iter().any(|e| e.source().is_some_and(|(id, _)| id == &self.entry.record.id)) {
             return Err("The replacement still needs its source archive.".into());
         }
-        store.entries.remove(i);
+        let gone = store.entries.remove(i).record;
+        note(&mut store.extra, REMOVED, Removed { engine: gone.engine_id, id: gone.id.as_str().into() })?;
         let mut all = failures(&store.extra);
         if all.remove(self.entry.record.id.as_str()).is_some() {
             store.extra.insert(FAILURES.into(), serde_json::to_value(all).map_err(|why| why.to_string())?);

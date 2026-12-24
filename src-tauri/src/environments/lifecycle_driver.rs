@@ -4,7 +4,7 @@ use crate::environments::{
     store::{Removal, RemovalPhase},
     update::{self as logic, Progress},
 };
-use crate::native::state_file;
+use crate::native::{panels, state_file};
 use serde::Deserialize;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, serde::Serialize)]
@@ -284,8 +284,12 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
 }
 
 fn clear_workspace(root: &std::path::Path, id: &EnvironmentId) -> std::io::Result<()> {
-    if let Some(window) = crate::held::Dir::open_itself(root)?.child_dir(state_file::DIR, false)? {
+    let root = crate::held::Dir::open_itself(root)?;
+    if let Some(window) = root.child_dir(state_file::DIR, false)? {
         window.remove_tree(&format!("environment-{}", id.as_str()), None)?;
+    }
+    for draft in panels::target_files(id.as_str()) {
+        root.remove_single_file(&draft)?;
     }
     Ok(())
 }
@@ -299,8 +303,16 @@ fn lifecycle_clears_only_the_guest_workspace() {
     std::fs::create_dir_all(guest.join("window")).unwrap();
     std::fs::write(window.join("chats.json"), "native").unwrap();
     std::fs::write(guest.join("window/chats.json"), "guest").unwrap();
+    let drafts = panels::target_files(id.as_str()).map(|name| dir.path().join(name));
+    let others = panels::target_files(&"c".repeat(32)).map(|name| dir.path().join(name));
+    let own = dir.path().join(panels::DRAFT_FILE);
+    for file in drafts.iter().chain(&others).chain([&own]) {
+        std::fs::write(file, "{}").unwrap();
+    }
     clear_workspace(dir.path(), &id).unwrap();
     assert!(!guest.exists());
+    assert!(drafts.iter().all(|file| !file.exists()));
+    assert!(others.iter().chain([&own]).all(|file| file.exists()));
     assert!(window.join("chats.json").exists());
     clear_workspace(dir.path(), &id).unwrap();
 }

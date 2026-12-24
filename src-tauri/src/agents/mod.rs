@@ -107,7 +107,7 @@ pub use spawn::spawn;
 pub use spawn::{spawn_asking, Constraint, SpawnParams};
 #[cfg(test)]
 pub use teardown::news_for;
-pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_folder_skills, AtStake};
+pub use teardown::{at_stake, delete, delete_by_user, forget, kill, queued_refused, turn_began, turn_folder_skills, AtStake};
 pub use wait::{report_replies, report_reply, wait, wait_many, ReportPart};
 
 use held::held_sender;

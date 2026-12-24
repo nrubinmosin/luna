@@ -865,6 +865,13 @@ pub(super) fn pending_keys(dirs: &Dirs) -> Result<BTreeSet<String>> {
     Ok(Queue::load(&vault)?.pending.into_values().flat_map(|row| row.op.from.into_iter().chain([row.op.key])).collect())
 }
 
+/// `Vault::expire` for This PC's archives. Under the Library lock.
+pub(super) fn expire(vault: &Vault, now: std::time::SystemTime) -> Result<Vec<String>> {
+    let queue = Queue::load(vault)?;
+    let waiting = queue.pending.values().flat_map(|row| [row.op.base.as_str(), row.op.submitted.as_str()]).collect();
+    vault.expire(&waiting, now)
+}
+
 pub(super) fn propose(change: tools::Change, proposal: Proposal) -> Result<Option<String>> {
     update(|dirs, vault, queue| {
         let (root, current, _) = tools::read_source(dirs)?;

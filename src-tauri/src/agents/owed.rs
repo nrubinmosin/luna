@@ -794,7 +794,8 @@ pub(super) fn owe_sent(
 /// `owe_asked` for text a send put into a helper's queue, `handovers` being the
 /// count (handover.rs `handovers_of`) taken before it went in: none if the person
 /// has taken the helper over since, which took that text back out and told its
-/// sender, so nothing of the chat it is now is owed. False then.
+/// sender, so nothing of the chat it is now is owed; none either if it was
+/// deleted since. False then.
 #[cfg(test)]
 pub(super) fn owe_from_at(caller: &str, id: &str, baseline: u32, cursor: u64, handovers: u64, asked: &Asked) -> bool {
     owe(caller, id, baseline, cursor, Some(handovers), Some(asked))
@@ -855,7 +856,8 @@ pub(super) fn owe_in(
     if is_dev(caller) {
         return true;
     }
-    if handovers.is_some_and(|n| r.handovers.get(id).copied().unwrap_or(0) != n) {
+    // Deleted since, its count went with it (teardown.rs `forget`).
+    if handovers.is_some_and(|n| !r.known.contains_key(id) || r.handovers.get(id).copied().unwrap_or(0) != n) {
         return false;
     }
     let key = (caller.to_string(), id.to_string());

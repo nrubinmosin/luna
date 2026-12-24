@@ -2080,6 +2080,22 @@ fn stale_or_failed_looks_change_nothing(cx: &mut TestAppContext) {
     assert!(w.models.workspace.read_with(w.cx, |w, _| w.rounds) > rounds, "not stuck behind the hung one");
 }
 
+/// What is counted and told of a chat by its id goes at the look after the
+/// chat leaves the list, not under a look on its way.
+#[gpui::test]
+fn a_chat_off_the_list_leaves_no_count_behind(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    w.host.answer(cmd::SESSIONS_META, json!([{ "id": "c-parser", "meta": { "status": "waiting" } }]));
+    w.tick();
+    w.ws(|w, cx| w.on_exit("c-parser", cx));
+    w.tick();
+    let kept = |w: &mut W| w.models.workspace.read_with(w.cx, |w, _| w.kept_of("c-parser"));
+    assert_eq!(kept(&mut w), (true, true), "exited once, and told of its wait since");
+    w.ws(|w, cx| w.unlist_promoted("c-parser", cx));
+    w.tick();
+    assert_eq!(kept(&mut w), (false, false));
+}
+
 #[gpui::test]
 fn a_wait_is_told_once_and_rows_wait_for_the_core(cx: &mut TestAppContext) {
     let mut w = chats(cx, 1);

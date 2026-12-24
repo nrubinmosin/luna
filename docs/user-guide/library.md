@@ -165,7 +165,11 @@ the way closes only as Esc would close it, so a sign-in in progress stays. There
 often, and closing Review does not bring it back.
 
 Luna keeps replaced, rejected and superseded versions in `library-conflicts`
-in its data folder. It never cleans out these archives automatically.
+in its data folder for 30 days after the edit was decided, `Review batch` folders
+among them, then removes them and names each in luna.log. Days without Luna
+running may not count, so they can stay longer. What an edit still waiting
+in Review needs stays however long it waits. To keep a version longer, copy it to
+another folder, or give its `Review batch` folder another name.
 If an item on This PC is excluded, Review explains why Accept is
 unavailable. You can still review the other edits.
 

@@ -24,6 +24,25 @@ use recovery::*;
 pub(crate) use tools::{get, list, propose};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+/// Removes the versions kept in `library-conflicts` whose edits were settled 30
+/// days ago (`Vault::expire`), This PC's or this environment's. Called every
+/// few hours (pty/probe.rs).
+pub(crate) fn expire_archives() {
+    if let Err(error) = expire_in(&Dirs::current(), std::time::SystemTime::now()) {
+        crate::log::warn("library", &format!("Cannot clean out library-conflicts: {error}"));
+    }
+}
+
+fn expire_in(dirs: &Dirs, now: std::time::SystemTime) -> Result<Vec<String>> {
+    let _guard = super::lock()?;
+    let Some(vault) = Vault::existing(dirs)? else { return Ok(Vec::new()) };
+    #[cfg(target_os = "linux")]
+    if crate::core_volume::root().is_some() {
+        return guest::expire(&vault, now);
+    }
+    host::expire(&vault, now)
+}
+
 const INVALID: &str = "Unsafe or invalid Library item.";
 const CHANGED: &str = "The Library changed. Review the current diff before deciding.";
 const MAX_FILE: usize = 1 << 20;

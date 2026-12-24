@@ -197,10 +197,23 @@ static RESTORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// Writes the helpers out if they changed since the last write: every
 /// SAVE_EVERY, and at once on what a core killed now must not undo (a spawn, a
-/// delete, a question asked). Not to be called with the registry's lock or the
+/// delete, a question asked, a stop). Not to be called with the registry's lock or the
 /// agent layer's held.
 pub fn save() {
+    #[cfg(test)]
+    SAVES.set(SAVES.get() + 1);
     save_helpers();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many saves this test's thread asked for.
+    static SAVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn saves_for_test() -> u32 {
+    SAVES.get()
 }
 
 /// Whether the next core can read this snapshot as saved.

@@ -1,6 +1,7 @@
 //! Both sides use the same schema and path walk. No submitted path is
 //! passed to the OS as anything but one checked name on a held parent.
 use super::*;
+use serde_json::Value;
 
 const FILE_LIMIT: &str = "File exceeds the 1 MiB Library limit.";
 /// Why an item has no room beside those before it.
@@ -46,6 +47,65 @@ fn create(dir: &Dir, name: &str, bytes: &[u8]) -> Result<std::fs::File> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(file)
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+/// How long, in milliseconds, an archived version is kept from the first look
+/// that found the edit it is of decided. A day over the 30 the person is told:
+/// one look may add up to `LOOK` that never passed, the clock having been set.
+pub(super) const KEPT: u64 = 31 * DAY;
+/// The most a look adds, however far the clock went since the one before. A
+/// core that was off for weeks looked at nothing in them, and a clock put
+/// forward makes nothing old.
+pub(super) const LOOK: u64 = DAY;
+/// What the looks have counted (`Counts`).
+pub(super) const EXPIRY: &str = "expiry.json";
+
+/// How long each archive and batch folder has been seen settled. Counted here
+/// and not taken from the file's age: a file is as old as its edit, which may
+/// have waited for the person, or been cut short, for months.
+#[derive(Default, Serialize, Deserialize)]
+struct Counts {
+    /// When the last look was, by the clock.
+    looked: u64,
+    entries: BTreeMap<String, Count>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Count {
+    /// When the entry was written: archived again, it begins again.
+    written: u64,
+    kept: u64,
+}
+
+fn clock(at: std::time::SystemTime) -> u64 {
+    at.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+/// The journals of an unfinished Review batch (batch.rs) and of an
+/// environment's unfinished delivery (guest.rs).
+pub(super) const BATCH: &str = "batch.json";
+pub(super) const INSTALL: &str = "pending-bases.json";
+
+const BATCH_FOLDER: &str = "Review batch ";
+
+/// A batch's own folder, first of its second or `n`th.
+pub(super) fn batch_folder(stamp: &jiff::ZonedDateTime, n: u32) -> String {
+    let stamp = stamp.strftime("%Y-%m-%d %H-%M-%S");
+    if n < 2 {
+        format!("{BATCH_FOLDER}{stamp}")
+    } else {
+        format!("{BATCH_FOLDER}{stamp} ({n})")
+    }
+}
+
+/// Whether `batch_folder` made the name: one the person gave a folder there,
+/// a copy or a renamed batch, is theirs.
+pub(super) fn is_batch(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(BATCH_FOLDER) else { return false };
+    let Some((stamp, n)) = rest.split_at_checked(19) else { return false };
+    let dated = stamp.bytes().zip(*b"0000-00-00 00-00-00").all(|(c, form)| if form == b'0' { c.is_ascii_digit() } else { c == form });
+    let number = |n: &str| !n.is_empty() && n.len() < 3 && n.bytes().all(|c| c.is_ascii_digit());
+    dated && (n.is_empty() || n.strip_prefix(" (").and_then(|n| n.strip_suffix(')')).is_some_and(number))
 }
 
 pub(super) struct Vault(pub(super) Dir);
@@ -123,26 +183,111 @@ impl Vault {
         }
         Ok(())
     }
-    // Only uncommitted inbox copies are sweepable. The hash alone
-    // names a permanent archive on either side of the exchange.
+    // Uncommitted inbox copies go as soon as no row names them (`prune`).
+    // The hash alone names an archive on either side of the exchange, which
+    // stays `KEPT` past the last time it was archived (`expire`): it is written
+    // again though it is there, for its count to begin again.
     pub fn stage(&self, content: Option<&Content>) -> Result<()> {
-        self.store("pending-", content)
+        self.store("pending-", content, false)
     }
     pub fn archive(&self, content: Option<&Content>) -> Result<()> {
-        self.store("", content)
+        self.store("", content, true)
     }
-    fn store(&self, prefix: &str, content: Option<&Content>) -> Result<()> {
+    fn store(&self, prefix: &str, content: Option<&Content>, renew: bool) -> Result<()> {
         if let Some(value) = content {
             let key = format!("{prefix}{}.json", hash(value));
-            if let Some(bytes) = read(&self.0, &key, MAX_WIRE)? {
-                if bytes != serde_json::to_vec(value)? {
-                    return Err(INVALID.into());
-                }
-            } else {
+            let there = read(&self.0, &key, MAX_WIRE)?;
+            if there.as_ref().is_some_and(|bytes| serde_json::to_vec(value).ok().as_ref() != Some(bytes)) {
+                return Err(INVALID.into());
+            }
+            if there.is_none() || renew {
                 self.put(&key, value)?;
             }
         }
         Ok(())
+    }
+    /// What the looks before counted. A record that makes no sense counts for
+    /// nothing: all begins again, and nothing goes on its word.
+    fn counts(&self) -> Result<Counts> {
+        let Some(bytes) = read(&self.0, EXPIRY, MAX_WIRE)? else { return Ok(Counts::default()) };
+        match serde_json::from_slice::<Counts>(&bytes) {
+            Ok(counts) if counts.entries.values().all(|entry| entry.kept <= KEPT) => Ok(counts),
+            _ => {
+                crate::log::warn("library", "library-conflicts/expiry.json is damaged: the 30 days of what is kept there begin again");
+                Ok(Counts::default())
+            }
+        }
+    }
+    /// When a settled archive or batch folder was written; None for anything
+    /// that does not go by itself.
+    fn expires(&self, name: &str, kind: EntryKind, waiting: &BTreeSet<&str>) -> Result<Option<u64>> {
+        let archive = name.strip_suffix(".json").filter(|stem| hex(stem, 64));
+        Ok(match kind {
+            EntryKind::File if archive.is_some_and(|digest| !waiting.contains(digest)) => {
+                self.0.open_file(name)?.map(|file| file.metadata()?.modified()).transpose()?.map(clock)
+            }
+            EntryKind::Directory if is_batch(name) => folder(&self.0, name, false)?.map(|dir| dir.modified()).transpose()?.map(clock),
+            _ => None,
+        })
+    }
+    fn discard(&self, name: &str) -> Result<()> {
+        if is_batch(name) {
+            let id = folder(&self.0, name, false)?.ok_or(CHANGED)?.id()?;
+            self.0.remove_tree(name, Some(&id))?;
+        } else {
+            self.0.remove_single_file(name)?;
+            // The delete itself says nothing of how it went.
+            if self.0.open_file(name)?.is_some() {
+                return Err("the file is still there".into());
+            }
+        }
+        Ok(())
+    }
+    /// Removes the archives and the `Review batch` folders found settled for
+    /// `KEPT`, names each in the log and returns the names. What `waiting`
+    /// names, the versions of edits nobody has decided, stays however old and
+    /// counts nothing, and so does all of it while a write or a batch is
+    /// unfinished: recovery reads them.
+    pub(super) fn expire(&self, waiting: &BTreeSet<&str>, now: std::time::SystemTime) -> Result<Vec<String>> {
+        let unfinished = |journal: &str| Ok::<_, Box<dyn std::error::Error + Send + Sync>>(self.get::<Option<Value>>(journal)?.is_some());
+        if self.has_intent()? || unfinished(BATCH)? || unfinished(INSTALL)? {
+            return Ok(Vec::new());
+        }
+        let mut before = self.counts()?;
+        let mut after = Counts { looked: clock(now), entries: BTreeMap::new() };
+        let passed = after.looked.saturating_sub(before.looked).min(LOOK);
+        let mut over = Vec::new();
+        for (name, kind) in self.0.entries()? {
+            let counted = before.entries.remove(&name);
+            let count = match self.expires(&name, kind, waiting) {
+                Ok(None) => continue,
+                Ok(Some(written)) => {
+                    let kept = counted.filter(|c| c.written == written).map_or(0, |c| (c.kept + passed).min(KEPT));
+                    if kept == KEPT {
+                        over.push(name.clone());
+                    }
+                    Some(Count { written, kept })
+                }
+                // One held open is looked at again, and holds up no other.
+                Err(error) => {
+                    crate::log::warn("library", &format!("Cannot read library-conflicts/{name}: {error}"));
+                    counted
+                }
+            };
+            after.entries.extend(count.map(|count| (name, count)));
+        }
+        self.put(EXPIRY, &after)?;
+        over.retain(|name| match self.discard(name) {
+            Ok(()) => {
+                crate::log::info("library", &format!("removed library-conflicts/{name}, settled 30 days ago"));
+                true
+            }
+            Err(error) => {
+                crate::log::warn("library", &format!("Cannot remove library-conflicts/{name} yet: {error}"));
+                false
+            }
+        });
+        Ok(over)
     }
     pub fn blob(&self, digest: &str) -> Result<Option<Content>> {
         if digest.is_empty() {

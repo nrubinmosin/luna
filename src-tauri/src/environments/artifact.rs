@@ -181,6 +181,7 @@ fn obtain(
     let _ = dir.sweep_locked_temps(is_partial);
     // A corrupt cache can be replaced, but it is never used as a fallback.
     if matches!(read_cache(dir, release, pubkey), Ok(Some(_))) {
+        drop_other_versions(dir, release);
         return Ok(());
     }
     let (body, signature) = fetch(release)?;
@@ -196,7 +197,33 @@ fn obtain(
         } else {
             Err(e.to_string())
         }
-    })
+    })?;
+    drop_other_versions(dir, release);
+    Ok(())
+}
+
+/// Removes the cores of other Luna versions: only this one's is ever read, and
+/// each is tens of megabytes. Once this one's is there, so that a failed
+/// download removes nothing. Another version's a process still has open goes
+/// next time.
+fn drop_other_versions(dir: &Dir, release: &Release) {
+    let Ok(entries) = dir.entries() else { return };
+    for (name, kind) in entries {
+        if kind != crate::held::EntryKind::File || name == release.cache_name() || !is_record(&name) {
+            continue;
+        }
+        match dir.remove_single_file(&name) {
+            Ok(()) => crate::log::info("environments", &format!("removed the Linux core of another Luna version, {name}")),
+            Err(e) => crate::log::warn("environments", &format!("cannot remove the Linux core of another Luna version, {name}: {e}")),
+        }
+    }
+}
+
+/// Whether `Release::cache_name` made the name.
+fn is_record(name: &str) -> bool {
+    name.strip_prefix("rm-luna-")
+        .and_then(|s| s.strip_suffix(&format!("-{TARGET}.verified")))
+        .is_some_and(|version| semver::Version::parse(version).is_ok())
 }
 
 fn download(release: &Release) -> Result<(Vec<u8>, Vec<u8>), Error> {
@@ -320,6 +347,30 @@ pub(crate) mod tests {
 
     pub(crate) fn signed_core_frame(body: &[u8]) -> Vec<u8> {
         signed_bytes(body)
+    }
+
+    #[test]
+    fn only_this_versions_record_stays_once_it_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = Dir::open_itself(tmp.path()).unwrap();
+        let release = release();
+        let key = Key::new(*b"luna-key");
+        let sig = sign(&key, COMMENT);
+        let (old, newer) = ("rm-luna-0.19.0-linux-x86_64.verified", "rm-luna-0.21.0-beta.1-linux-x86_64.verified");
+        let theirs = ["rm-luna-mine-linux-x86_64.verified", "notes.verified"];
+        let write = |names: &[&str]| names.iter().for_each(|n| std::fs::write(tmp.path().join(n), b"core").unwrap());
+        let there = |name: &str| tmp.path().join(name).exists();
+        write(&[old, newer]);
+        write(&theirs);
+        assert!(obtain(&dir, &release, &key.public(), |_| Err("offline".into())).is_err());
+        assert!(there(old) && there(newer), "a failed download removes nothing");
+        obtain(&dir, &release, &key.public(), |_| Ok((BODY.to_vec(), sig.clone().into_bytes()))).unwrap();
+        assert!(!there(old) && !there(newer), "only one version's is ever read");
+        write(&[old]);
+        obtain(&dir, &release, &key.public(), |_| panic!("cache hit must not fetch")).unwrap();
+        assert!(!there(old), "on a hit too");
+        assert!(theirs.iter().all(|n| there(n)), "not Luna's naming");
+        assert_eq!(read_cache(&dir, &release, &key.public()).unwrap().unwrap(), BODY);
     }
 
     #[test]

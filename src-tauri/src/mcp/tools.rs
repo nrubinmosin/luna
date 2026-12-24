@@ -171,7 +171,7 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         },
         {
             "name": "luna_session_stop",
-            "description": "Stop your helper's turn (no autoDelete after; a send goes on); between turns, what its turns left running.",
+            "description": "Stop your helper's turn (a send goes on; autoDelete 72 h idle); between turns, what its turns left running.",
             "inputSchema": s(json!({ "id": string }), &["id"]),
             "annotations": ends
         },

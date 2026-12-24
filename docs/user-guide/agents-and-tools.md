@@ -616,8 +616,9 @@ that does not read as a model id (up to 256 letters, digits and `-._:/@+`) is gi
   even if its caller is slow to reopen after a restart. Get diagnostics show
   `deletesInMin`. It waits for jobs it left, however idle,
   and helpers of its own.
-- A helper stopped with `luna_session_stop` is never auto-deleted; one you opened as a
-  chat is yours and stays.
+- A helper stopped mid-turn with `luna_session_stop` stays 72 hours instead, to go on
+  from where it was; restarting Luna does not start that over. Its next turn makes it
+  30 minutes again. One you opened as a chat is yours and stays.
 - `luna_session_delete` removes the helper and nothing of a worktree: a
   `dropWorktree` argument is refused, saying Luna removes none, and a worktree the
   agent made for the helper is the agent's to remove.

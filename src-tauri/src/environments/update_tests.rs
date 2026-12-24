@@ -1521,3 +1521,215 @@ fn forget_after_journal_keeps_a_replacement_data_volume_and_docker_resources() {
         assert!(Store::snapshot(&f.driver.root).unwrap().is_empty());
     }
 }
+
+/// What Docker says of the engine a replaced image is looked at on.
+#[derive(Clone)]
+struct Shelf {
+    /// Id, image ID, image reference and the environment it belongs to.
+    containers: Vec<(String, String, String, Option<String>)>,
+    /// The environments the volumes there belong to.
+    volumes: Vec<String>,
+    names: Vec<String>,
+    /// The call Docker fails.
+    fails: Option<&'static str>,
+    /// The person removed the image.
+    gone: bool,
+}
+
+/// The registry after `old` was updated to another image, with what else is in
+/// it: the update's own save notes the image it replaced.
+fn updated(old: &Entry, others: &[Entry]) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = Store::open(root.path()).unwrap();
+    store.entries.push(old.clone());
+    store.entries.extend_from_slice(others);
+    store.save().unwrap();
+    drop(store);
+    let mut target = Target::open(root.path(), &old.record.id).unwrap();
+    target.entry.record.image_digest = format!("sha256:{}", "9".repeat(64));
+    target.entry.record.image_version += 1;
+    target.entry.image_id = format!("sha256:{}", "8".repeat(64));
+    target.save().unwrap();
+    root
+}
+
+/// The images a look over `shelf` removes after that update.
+fn replaced_on(shelf: &Shelf, old: &Entry, others: &[Entry]) -> Vec<String> {
+    cleaned(shelf, old, updated(old, others).path())
+}
+
+fn cleaned(shelf: &Shelf, old: &Entry, root: &Path) -> Vec<String> {
+    let removed = Arc::new(Mutex::new(Vec::new()));
+    let (log, shelf, id, engine) = (removed.clone(), shelf.clone(), old.image_id.clone(), old.record.engine_id.clone());
+    let docker = Docker::scripted(move |args| {
+        if shelf.fails.is_some_and(|call| args.join(" ").starts_with(call)) {
+            return Err("offline".into());
+        }
+        let text = |lines: Vec<String>| Ok(lines.join("\n").into_bytes());
+        match args {
+            ["info", ..] => Ok(engine_fixture(&engine).to_string().into_bytes()),
+            ["container", "ls", "--all", "--quiet", "--no-trunc"] => text(shelf.containers.iter().map(|c| c.0.clone()).collect()),
+            ["container", "inspect", "--format", _, ids @ ..] => text(
+                shelf
+                    .containers
+                    .iter()
+                    .filter(|c| ids.contains(&c.0.as_str()))
+                    .map(|(_, image, reference, owner)| {
+                        let labels = owner.as_ref().map(|id| json!({ (OWNER): id }));
+                        json!([image, reference, labels]).to_string()
+                    })
+                    .collect(),
+            ),
+            ["volume", "ls", "--filter", ..] => text(shelf.volumes.clone()),
+            ["image", "inspect", ..] if shelf.gone => Err(format!("Error response from daemon: No such image: {id}")),
+            ["image", "inspect", .., find] if *find == id => Ok(json!({ "Id": id, "RepoDigests": shelf.names }).to_string().into_bytes()),
+            ["image", "rm", name] => {
+                log.lock().unwrap().push(name.to_string());
+                Ok(vec![])
+            }
+            _ => panic!("unexpected Docker call: {args:?}"),
+        }
+    });
+    let _ = Driver { root: root.into(), docker }.clean_images();
+    let removed = removed.lock().unwrap().clone();
+    removed
+}
+
+fn made(name: &str) -> Entry {
+    let mut made = current_fixture(name);
+    made.record.container_id = Some(OLD.into());
+    made.volume_created = Some(verify_volume(&made, &volume(&made)).unwrap());
+    made.seed_id = Some("d".repeat(64));
+    (made.seeded, made.seed_removed, made.ready) = (true, true, true);
+    record_fixture_sidecar(&mut made);
+    made
+}
+
+fn updated_from() -> (Entry, Shelf, String) {
+    let old = made("work");
+    let name = format!("{}@{}", crate::environments::REPOSITORY, old.record.image_digest);
+    let next = format!("sha256:{}", "8".repeat(64));
+    let owner = old.record.id.as_str().to_owned();
+    let shelf = Shelf {
+        containers: vec![
+            (NEW.into(), next, format!("{}@sha256:{}", crate::environments::REPOSITORY, "9".repeat(64)), Some(owner.clone())),
+            (FOREIGN.into(), format!("sha256:{}", "7".repeat(64)), "postgres:18".into(), None),
+        ],
+        volumes: vec![owner.clone(), owner],
+        names: vec![name.clone(), format!("registry.example/copy@{}", old.record.image_digest)],
+        fails: None,
+        gone: false,
+    };
+    (old, shelf, name)
+}
+
+#[test]
+fn the_replaced_image_goes_by_the_name_luna_pulled_it_by() {
+    let (old, shelf, name) = updated_from();
+    assert_eq!(replaced_on(&shelf, &old, &[]), [name], "a name somebody else gave it stays");
+}
+
+#[test]
+fn a_replaced_image_stays_while_anything_may_need_it() {
+    let (old, shelf, name) = updated_from();
+    let kept = |change: &dyn Fn(&mut Shelf), others: &[Entry], why: &str| {
+        let mut shelf = shelf.clone();
+        change(&mut shelf);
+        assert!(replaced_on(&shelf, &old, others).is_empty(), "{why}");
+    };
+    // Another environment here, stopped or on another engine alike: only what
+    // the list has of it is asked.
+    let mut other = made("other");
+    other.record.engine_id = "another-context".into();
+    kept(&|_| {}, std::slice::from_ref(&other), "another environment is made of it");
+    other.record.image_digest = format!("sha256:{}", "6".repeat(64));
+    kept(&|_| {}, std::slice::from_ref(&other), "one by the image's ID alone");
+    other.image_id = format!("sha256:{}", "5".repeat(64));
+    let mut updating = made("updating");
+    updating.record.image_digest.clone_from(&other.record.image_digest);
+    updating.image_id.clone_from(&other.image_id);
+    updating.update = Some(Journal {
+        phase: Phase::Probing,
+        was_running: true,
+        nonce: "d".repeat(32),
+        image_id: old.image_id.clone(),
+        digest: old.record.image_digest.clone(),
+        version: 2,
+        core_hash: "0".repeat(64),
+        candidate: Some(NEW.into()),
+        control: true,
+        seed_version: 0,
+        extra: Default::default(),
+    });
+    kept(&|_| {}, &[updating], "an update that broke off is going to it");
+    assert_eq!(replaced_on(&shelf, &old, &[other]).as_slice(), std::slice::from_ref(&name), "one made of another image does not hold it");
+
+    let stranger = crate::environments::fresh_id().as_str().to_owned();
+    let container = |image: &str, reference: &str| ("e".repeat(64), image.to_owned(), reference.to_owned(), Some(stranger.clone()));
+    let elsewhere = format!("sha256:{}", "7".repeat(64));
+    kept(&|s| s.containers.push(container(&old.image_id, "x")), &[], "a container uses it, running or not");
+    kept(&|s| s.containers.push(container(&elsewhere, &name)), &[], "a container names it");
+    kept(&|s| s.volumes.push(stranger.clone()), &[], "another Luna's environment has no container to tell by");
+    let mut told = shelf.clone();
+    told.volumes.push(stranger.clone());
+    told.containers.push(container(&elsewhere, "ghcr.io/example/env@sha256:0"));
+    assert_eq!(
+        replaced_on(&told, &old, &[]).as_slice(),
+        std::slice::from_ref(&name),
+        "one whose container is of another image does not hold it"
+    );
+
+    kept(&|s| s.names.remove(0).clear(), &[], "Luna's name is not on it");
+    kept(&|s| s.containers.push(("odd".into(), elsewhere.clone(), "x".into(), None)), &[], "an answer that is no container ID");
+    for call in ["info", "container ls", "container inspect", "volume ls", "image inspect"] {
+        kept(&|s| s.fails = Some(call), &[], call);
+    }
+}
+
+/// The look an update's core did not live to have is had by the next one, one
+/// that kept the image is had again, and what is done is off the list.
+#[test]
+fn a_replaced_image_is_looked_at_until_it_is_gone() {
+    let (old, shelf, name) = updated_from();
+    let root = updated(&old, &[]);
+    let listed = || Store::leftovers(root.path()).unwrap().0.len();
+    let mut held = shelf.clone();
+    held.containers.push(("e".repeat(64), old.image_id.clone(), "x".into(), None));
+    assert!(cleaned(&held, &old, root.path()).is_empty());
+    assert_eq!(listed(), 1, "a container used it");
+    assert_eq!(cleaned(&shelf, &old, root.path()), [name]);
+    assert_eq!(listed(), 0);
+    assert!(cleaned(&shelf, &old, root.path()).is_empty());
+
+    let root = updated(&old, &[]);
+    assert!(cleaned(&Shelf { gone: true, ..shelf }, &old, root.path()).is_empty());
+    assert!(Store::leftovers(root.path()).unwrap().0.is_empty(), "removed by hand, it is not asked after again");
+}
+
+/// Volumes a Forget here left with no container hold no image; nothing is
+/// known of anybody else's. The note of the forgotten one goes with them.
+#[test]
+fn what_a_forget_left_holds_no_replaced_image() {
+    let (old, mut shelf, name) = updated_from();
+    let mut forgotten = current_fixture("forgotten");
+    forgotten.record.engine_id.clone_from(&old.record.engine_id);
+    let id = forgotten.record.id.clone();
+    shelf.volumes.push(id.as_str().into());
+    let root = updated(&old, &[forgotten]);
+    Target::open(root.path(), &id).unwrap().remove().unwrap();
+    let noted = || Store::leftovers(root.path()).unwrap().1.len();
+    assert_eq!(noted(), 1);
+    assert_eq!(cleaned(&shelf, &old, root.path()), [name]);
+    assert_eq!(noted(), 1, "its volumes are still there");
+}
+
+#[test]
+fn a_core_refresh_and_a_rolled_back_update_look_at_no_image() {
+    let (old, ..) = updated_from();
+    let root = tempfile::tempdir().unwrap();
+    let mut target = Target::insert(root.path(), old).unwrap();
+    target.entry.core_hash = "c".repeat(64);
+    target.save().unwrap();
+    let docker = Docker::scripted(|args| panic!("the image is still in use: {args:?}"));
+    Driver { root: root.path().into(), docker }.clean_images().unwrap();
+}

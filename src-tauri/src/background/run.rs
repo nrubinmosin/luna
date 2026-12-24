@@ -1074,51 +1074,37 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
             return Err(thread_err(e));
         }
     }
-    {
-        let mut r = lock();
-        let closed = r.closed;
-        // A stop that came while the process was starting found no pid to
-        // kill: the process goes here instead.
-        let refused = match r.entries.get_mut(id) {
-            _ if closed => Some("Luna is stopping"),
-            None => Some("the helper was deleted"),
-            Some(e) if e.run.as_ref().is_some_and(|run| run.stopped) => Some(STOPPED),
-            Some(e) => {
-                let claude = provider == Provider::Claude;
-                let opening_line = line.clone();
-                let rpc = open.map(|open| {
-                    let mut rpc = Rpc::starting(open, on_stdin.clone(), effort, opening_line.clone());
-                    rpc.properties_scrub = properties_scrub;
-                    rpc
-                });
-                e.run = Some(Run { feed: Some(feed), rpc, line: claude.then_some(line), standing, ..Run::claimed(pid, started_ms) });
-                e.properties = Some(properties);
-                e.mcp_servers = None;
-                e.effective_mode = None;
-                e.compaction = Some(crate::to_compact::Launch {
-                    provider,
-                    account_path: account.clone(),
-                    folder: dir.clone(),
-                    start: started_ms,
-                    claude_window: compact_tokens.filter(|_| claude),
-                    codex: None,
-                });
-                e.observed.begin_turn();
-                e.error = None;
-                e.cut_short = false;
-                e.interruption_warned = false;
-                note_opening(e, prompt, &opening_line);
-                note(e, &format!("› {}", one_line(prompt)));
-                None
-            }
-        };
-        if let Some(why) = refused {
-            drop(r);
-            abandon(child, pid);
-            return Err(why.into());
-        }
+    let begun = on_record(id, started_ms, |e| {
+        let claude = provider == Provider::Claude;
+        let opening_line = line.clone();
+        let rpc = open.map(|open| {
+            let mut rpc = Rpc::starting(open, on_stdin.clone(), effort, opening_line.clone());
+            rpc.properties_scrub = properties_scrub;
+            rpc
+        });
+        e.run = Some(Run { feed: Some(feed), rpc, line: claude.then_some(line), standing, ..Run::claimed(pid, started_ms) });
+        e.properties = Some(properties);
+        e.mcp_servers = None;
+        e.effective_mode = None;
+        e.compaction = Some(crate::to_compact::Launch {
+            provider,
+            account_path: account.clone(),
+            folder: dir.clone(),
+            start: started_ms,
+            claude_window: compact_tokens.filter(|_| claude),
+            codex: None,
+        });
+        e.observed.begin_turn();
+        e.error = None;
+        e.cut_short = false;
+        e.interruption_warned = false;
+        note_opening(e, prompt, &opening_line);
+        note(e, &format!("› {}", one_line(prompt)));
+    });
+    if let Err(why) = begun {
+        abandon(child, pid);
+        return Err(why.into());
     }
-    reg().1.notify_all();
     // A Codex turn that stops speaking is not left to hang (appserver.rs `stalled`).
     if let (Provider::Codex, Some(pid)) = (provider, pid) {
         watch(id, pid);
@@ -1133,6 +1119,25 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project
         abandon(child, pid);
         turn_over(id, None);
     }
+    Ok(())
+}
+
+/// Puts a turn whose process runs on its helper's record. An `Err` says why it
+/// goes no further, and the process is the caller's to end: a stop that came
+/// while it was starting found no pid to kill.
+pub(super) fn on_record(id: &str, started_ms: u64, begin: impl FnOnce(&mut Entry)) -> Result<(), &'static str> {
+    {
+        let mut r = lock();
+        let closed = r.closed;
+        match r.entries.get_mut(id) {
+            _ if closed => return Err("Luna is stopping"),
+            None => return Err("the helper was deleted"),
+            Some(e) if e.run.as_ref().is_some_and(|run| run.stopped) => return Err(STOPPED),
+            Some(e) => begin(e),
+        }
+    }
+    reg().1.notify_all();
+    crate::agents::turn_began(id, started_ms);
     Ok(())
 }
 
