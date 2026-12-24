@@ -174,6 +174,9 @@ at $home/jane.doe/x
 projects/C--$users-jane-work
 you@example.com jane${at}corp.io
 jane%4${zero}corp.io
+icon@125.png jane${at}corp.io
+icon@125.png,jane${at}corp.io.png
+jane${at}125.corp.io
 LINES
 cat >"$tmp/passes" <<LINES
 tomarrow and tobiasson
@@ -185,6 +188,8 @@ plugins.a@rm-luna.enabled
 noreply@anthropic.com
 1+x@users.noreply.github.com
 icon@2x.png
+icon@125.png
+shots/dialog-new-chat-light@175.png icon@10x.WEBP
 actions/checkout@v4.2.1
 @types/node
 C:\\Users\\me\\x

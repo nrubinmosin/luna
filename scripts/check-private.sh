@@ -189,9 +189,9 @@ collect() { # $1 = diff, plain or binary
         host = substr(address, at + 1)
         if (user ~ /^(git|user|no-?reply)$/) return 1
         if (host ~ /(^|[.])example([.][a-z]+)?$/ || host ~ /[.](test|invalid|localhost)$/) return 1
-        # A plugin id of Luna, a picture for a dense screen (icon@2x.png), a
+        # A plugin id of Luna, a picture at a scale (icon@2x.png, shot@125.png), a
         # package at its version, a unit of systemd, a host of no public name.
-        if (host ~ /[.](enabled|service|internal)$/ || host ~ /^[0-9]x[.](png|jpg|jpeg|gif|webp|svg)$/ || host ~ /^v?[0-9]+[.][0-9]/) return 1
+        if (host ~ /[.](enabled|service|internal)$/ || host ~ /^[0-9]+x?[.](png|jpg|jpeg|gif|webp|svg)$/ || host ~ /^v?[0-9]+[.][0-9]/) return 1
         return host ~ /^(users[.]noreply[.])?github[.]com$/ || address == "security@anthropic.com"
     }
     function ok_user(user) {

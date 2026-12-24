@@ -40,6 +40,18 @@ it from running.
   `cli/probe.rs` `COMMANDS`, lists them: `claude`, `codex`,
   `codex app-server` and so on) between the old and the new version; keep
   both outputs under `test-build/` as evidence.
+- **What Claude Code says and when: provoke it.** From 2.1.353 its binary holds
+  compiled code. A grep may still find a phrase among its strings, but not when
+  or where it is shown, so neither a hit nor a miss is evidence. Bring the
+  state about instead and read the screen or stderr and stdout: the
+  version's executable with `CLAUDE_CONFIG_DIR` on an empty throwaway folder,
+  `ANTHROPIC_BASE_URL` on a small server of your own on 127.0.0.1 that answers
+  what the state needs (a 401, a 429, a scripted turn), and a dummy
+  `ANTHROPIC_AUTH_TOKEN` (left out, the CLI is signed out); take every other `ANTHROPIC_*` and `CLAUDE*`
+  variable out of its environment. It spends nothing and needs no sign-in. A
+  phrase you could not bring about stays in Luna's lists, noted as not
+  observed: dropping it would cost whoever still meets it. Codex is open
+  source: read the code at the version's tag.
 - **The release notes.** Claude Code: `CHANGELOG.md` in
   github.com/anthropics/claude-code. Codex: github.com/openai/codex releases.
   Read every entry since the last version Luna was checked against
@@ -63,9 +75,9 @@ it from running.
 | Headless stream events (Claude Code's `-p` stream) | `background/events.rs` | recorded events in its tests |
 | Transcripts / rollouts | `claude/session/` (`transcript.rs`, `ending.rs`, `titles.rs`), `codex/session/` (`read.rs`, `rollouts.rs`, `scan.rs`) | fixtures "as version X writes it" |
 | Screen: dialogs, lists, composer, title | `pty/screen.rs`, `agents/ask.rs` | screen fixtures |
-| The composer's draft-stash mark and toast (2.1.330: `draft stashed`, `draft restored`; 2.1.325: `› stashed`, `Draft restored`) | `pty/screen.rs` `composer_on`, `agents/delivery.rs` `stash_and_type` | screen fixtures; grep the new binary for both phrases (`grep -a -o`), as a reworded mark makes Luna miss a person's stash and a later Ctrl+S overwrites it (`docs/cli-compatibility.md` has the row) |
+| The composer's draft-stash mark and toast (2.1.330: `draft stashed`, `draft restored`; 2.1.325: `› stashed`, `Draft restored`) | `pty/screen.rs` `composer_on`, `agents/delivery.rs` `stash_and_type` | screen fixtures; stash a draft (Ctrl+S) in a test-build chat and read the screen, as a reworded mark makes Luna miss a person's stash and a later Ctrl+S overwrites it (`docs/cli-compatibility.md` has the row) |
 | Trust prompts, defaults, models, limits | `*/trust.rs`, `*/defaults.rs`, `*/models.rs`, `*/limits.rs` | unit tests |
-| Words a session dies of that are not the version's (a sign-in, a usage limit, the network, a worktree outside git) | `cli/canary.rs` `NOT_THE_VERSION`, `OUTSIDE_ANYWHERE` | canary tests, each line as the binary carries it; grep the new binary for every phrase (`grep -a -o`), as a reworded one makes the canary roll back a sound version |
+| Words a session dies of that are not the version's (a sign-in, a usage limit, the network, a worktree outside git) | `cli/canary.rs` `NOT_THE_VERSION`, `OUTSIDE_ANYWHERE` | canary tests; provoke each (section 1; Codex: the tagged source), as a reworded one makes the canary roll back a sound version |
 | Download, layout and the floor | `claude/cli.rs`, `codex/cli.rs`, `cli.rs` (`floor`) | unit tests |
 
 To see a format for real, produce it on a throwaway account
@@ -104,9 +116,15 @@ first"). Then:
 
 - Update `docs/cli-compatibility.md`: each observation under its CLI with the
   version it was seen on, what Luna does about it, and the version now checked.
-- `./scripts/gate.ps1`, then `./scripts/windows-tests.ps1 -Build -Run`.
+  Write "observed" only for what a run showed, and how it was brought about;
+  what was read in source or notes says so.
+- `./scripts/fmt.ps1`, `./scripts/windows-tests.ps1 -Check`, and the tests you
+  touched (`-Build -Run -Package <crate> -Filter <name>`; Luna's own crate is
+  `luna`); then push, and CI is the gate (`./scripts/ci-wait.ps1`).
 - The live suite on the new version (`live-test` skill): it is the only level
-  that sees a CLI's real stream, MCP client and flags.
+  that sees a CLI's real stream, MCP client and flags. With one CLI's account
+  alone it exits 2 and names the other's tests as not run: enough for an
+  upgrade of that one CLI, if its own all ran.
 - `codex app-server` is experimental: for every new Codex version, run
   `live::codex_*` against it (turn, MCP, folder without git, steer,
   interrupt and resume, approval), compare the generated JSON schema
@@ -130,6 +148,6 @@ first"). Then:
 ## Report
 
 Per CLI: old → new version; each change found with its source (help diff,
-changelog line, observed output); what Luna changed or why nothing; tests and
-goldens touched and why; gate, Windows tests and live results; the floor, and
+changelog line, observed output) and what could not be observed; what Luna
+changed or why nothing; tests and goldens touched and why; CI, Windows tests and live results; the floor, and
 why it moved if it did.

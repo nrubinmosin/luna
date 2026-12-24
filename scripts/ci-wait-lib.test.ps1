@@ -229,7 +229,9 @@ function New-Job([int]$Id, [string]$Name, [string]$Status, [string]$Conclusion) 
 function Invoke-Wait([hashtable]$Replies, [hashtable]$Params = @{}) {
     $script:clock = [DateTime]'2026-01-01T00:00:00Z'
     $script:sleeps = @(); $script:calls = @(); $script:replies = $Replies
-    $out = Wait-Ci -Repo 'o/r' -Branch 'slice/x' -Sha 'aaaaaaa2' @Params 6>&1
+    $of = @{ Repo = 'o/r'; Branch = 'slice/x'; Sha = 'aaaaaaa2' }
+    foreach ($key in $Params.Keys) { $of[$key] = $Params[$key] }
+    $out = Wait-Ci @of 6>&1
     [pscustomobject]@{
         Code = [int]@($out | Where-Object { $_ -is [int] })[-1]
         Text = (@($out | Where-Object { $_ -isnot [int] }) | ForEach-Object { "$_" }) -join "`n"
@@ -366,6 +368,20 @@ Check 'a commit with no run yet is waited for' {
     }
     Assert-Equal $r.Code 0
     Assert-Equal ($r.Text -like '*no CI run on slice/x at all*') $true
+}
+Check 'without a branch the run is found by the commit, and its branch is named' {
+    $sha = 'aaaaaaa2222222222222222222222222222222bb'
+    $list = Ok "[{`"databaseId`":7,`"headSha`":`"$sha`",`"headBranch`":`"slice/other`",`"workflowName`":`"CI`"}]"
+    $r = Invoke-Wait @{ 'auth status' = $authOk; "--commit $sha" = @((Ok '[]'), $list); 'run view' = Get-View 1 'completed' 'success' $good } @{ Branch = ''; Sha = $sha }
+    Assert-Equal $r.Code 0
+    Assert-Equal ($r.Text -like '*no CI run for aaaaaaa2 on any branch yet*run 7 is on branch slice/other*Run 7: success*') $true
+    Assert-Equal (@($script:calls | Where-Object { $_ -like '*--branch*' }).Count) 0
+}
+Check 'a prefix is made a full sha from the checkout, or nothing where it names no commit' {
+    $head = "$(git -C $RepoRoot rev-parse HEAD)".Trim()
+    Assert-Equal (Resolve-CiSha $head.Substring(0, 12).ToUpperInvariant() $RepoRoot) $head
+    Assert-Equal ($null -eq (Resolve-CiSha '0000000' $RepoRoot)) $true
+    Assert-Equal (Resolve-CiSha ('0' * 40) $RepoRoot) ('0' * 40)
 }
 Check 'an ambiguous sha prefix exits 3 naming the commits' {
     $two = Ok '[{"databaseId":7,"headSha":"aaaaaaa2111111111111111111111111111111aa","workflowName":"CI"},{"databaseId":6,"headSha":"aaaaaaa2222222222222222222222222222222bb","workflowName":"CI"}]'

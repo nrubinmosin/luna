@@ -34,7 +34,8 @@ doubt, prepare and ask.
   -L 3`): the workflow refuses a tag whose commit CI has not passed as a
   push. CI is the gate; no full local gate is needed.
 - The live suite is recommended before a release (`docs/testing.md`; the
-  `live-test` skill). Say if it was not run.
+  `live-test` skill). Only exit 0 is a full run; 2 left tests out, which it
+  names. Say if it was not run, or what was left out.
 - Read `src-tauri/src/environments/image-baseline.json`. `null` means this
   release ships with Environments hidden; otherwise they are on. Say which, and
   before enabling them for the first time follow the reference above: that
@@ -225,7 +226,7 @@ gh release download v1.2.3 -D test-build/release-v1.2.3
   this version and file name, the check every installed Luna makes before it
   installs. Luna likewise verifies the core's `.sig` for its exact version
   before copying the core into an environment. `Assert-ReleaseSignature` makes
-  it with OpenSSL 3 (on PATH, or Git for Windows' own), no build: it holds
+  it with OpenSSL 3 or 4 (on PATH, or Git for Windows' own), no build: it holds
   `latest.json`'s version and signature to the `.sig`, the `.sig`'s form and
   trusted comment to this installer, version and core fingerprint, and verifies
   it under the key in `src-tauri/updater.json`. It then verifies the core's
@@ -287,7 +288,7 @@ attestations), with the key `-UpdaterKey` or
 `LUNA_UPDATER_KEY` names. The build runs in Docker on an export of the commit
 (`src-tauri/target/release-source`), never on the checkout, and never sees the
 key; nothing it made runs on this machine. `release-sign.ps1` alone reads the
-key, signing here with the OpenSSL 3 Git for Windows carries, found through
+key, signing here with the OpenSSL (3 or 4) Git for Windows carries, found through
 `HKLM\SOFTWARE\GitForWindows` (so Git for Windows must be installed for all
 users), and the release scripts, as the workflow does. `-SkipBuild` signs only
 an export of the same commit, and a `-Local` build starts from a cold target
