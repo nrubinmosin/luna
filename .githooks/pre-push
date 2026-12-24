@@ -1,0 +1,48 @@
+#!/bin/sh
+# Refuses to push something private (CONTRIBUTING.md, "Nothing private"): in
+# the messages, added lines and new paths of the commits the remote does not
+# have yet, in the name of a branch or tag, or in a tag's message. A rebase, a
+# cherry-pick and --no-verify all reach this with commits no hook has seen.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+#
+# Plain sh and git, so it runs the same from Git for Windows' sh. git gives the
+# remote's name (or its URL) as $1, and on stdin a line for each ref pushed:
+# <local ref> <local object> <remote ref> <remote object>.
+
+# A reader that is gone (| head) must not end the hook before its verdict: git
+# for Windows takes a hook killed that way for one that passed.
+trap '' PIPE
+
+check=$(git rev-parse --show-toplevel)/scripts/check-private.sh
+# What the remote has already is published. A bare URL, or a remote nothing was
+# fetched from or pushed to yet, has no refs here: there every remote's count.
+known=--remotes
+[ -z "$(git for-each-ref --count=1 "refs/remotes/$1/" 2>/dev/null)" ] || known=--remotes=$1
+
+bad=0
+while read -r _ local remote_ref remote; do
+    case $local in *[!0]*) ;; *) continue ;; esac # a deletion sends nothing
+    # A tag can hold another tag, each with a message of its own.
+    object=$local
+    while [ "$(git cat-file -t "$object")" = tag ]; do
+        git cat-file tag "$object" | sed '1,/^$/d' | sh "$check" --text - || bad=1
+        object=$(git cat-file tag "$object" | sed -n '1s/^object //p')
+    done
+    case $(git cat-file -t "$object") in
+        commit)
+            set -- --range "$object" --not "$known"
+            case $remote in
+                *[!0]*) ! git cat-file -e "$remote^{commit}" 2>/dev/null || set -- "$@" "$remote" ;;
+            esac
+            ;;
+        tree) set -- --tree "$object" ;;
+        *)
+            git cat-file blob "$object" | sh "$check" --text - || bad=1
+            set --
+            ;;
+    esac
+    sh "$check" --name "${remote_ref#refs/*/}" "$@" || bad=1
+done
+[ "$bad" = 0 ] || echo 'pre-push: nothing was pushed. Reword or amend the commits named above, or rename the branch.' >&2
+exit $bad

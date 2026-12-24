@@ -30,7 +30,8 @@ what it finds becomes a fixture at level 1 or a golden at level 2.
   variables set, so a test reads none of them: it passes the values it means, or
   clears or sets them in a process of its own.
 - **Scripts**: `gate.ps1 -Group scripts` runs the PowerShell checks and
-  `scripts/check-commit-msg.test.sh`. Run `./scripts/test-accounts.ps1 self-test`
+  the shell checks' tests (`scripts/check-commit-msg.test.sh`,
+  `scripts/check-private.test.sh`, `.agents/hooks/*.test.sh`). Run `./scripts/test-accounts.ps1 self-test`
   for the test-account checks.
 
 Run them:

@@ -22,7 +22,7 @@ container arguments.
 ## First clone
 
 ```powershell
-git config core.hooksPath .githooks   # pre-commit and commit-msg hooks
+git config core.hooksPath .githooks   # pre-commit, commit-msg and pre-push hooks
 ```
 
 - In Docker Desktop, add the main checkout's folder once under Settings >
@@ -54,6 +54,46 @@ git config core.hooksPath .githooks   # pre-commit and commit-msg hooks
   `--message FILE` (a pull request's title and description as one message);
   the check's own tests are `scripts/check-commit-msg.test.sh`, run in
   `gate.ps1 -Group scripts`.
+
+- All three hooks run `scripts/check-private.sh`, which refuses what is real of
+  a person ([CONTRIBUTING.md](../CONTRIBUTING.md#nothing-private)): pre-commit
+  over the staged lines and new paths, commit-msg over the message, and
+  pre-push over the commits the remote does not have yet, which is where a
+  rebase, a cherry-pick or a `--no-verify` is caught. By hand: `--staged`,
+  `--message FILE`, `--range A..B`, `--tree [REV]` for every tracked file, or
+  `--text FILE...` (`-` for stdin). The private names come from
+  `info/private-names` in the shared git folder, `--list FILE`,
+  `$PRIVATE_NAMES_FILE`, or the base64 in `$PRIVATE_NAMES`. It exits 1 on a find
+  and 2 when it could not check: a list it cannot read, that is not UTF-8 text
+  or has no expression in it, or, with `--need-list`, none at all.
+  What it does not see: text in the pixels or a compressed part of a picture or
+  an archive, a name split over two lines or spelled another way, and names no
+  list has.
+- An agent's `gh` command goes through `.agents/hooks/gh-private.sh` first, a
+  pre-tool hook of both CLIs. One that posts nothing passes at once. One that
+  posts passes only if the hook can read all of it as it stands: words written
+  out in full, and files that are there and that no other command on the line
+  may change (or change the folder of). A variable, a `$(...)`, a
+  here-document, standard input, a pattern, or letters of flags written together
+  with `-F` is refused. So is any `gh`, even one that only reads, in what
+  another shell on the line is given (`bash`, `sh`, `pwsh`, `cmd`, `eval` and
+  the like: its arguments, its here-document, a pipe into it). The way that
+  always works is to write the text to a file in one call and post it in the
+  next with `--body-file FILE`, alone on its line. Codex runs a project's hooks
+  only once they are trusted
+  ([cli-compatibility.md](cli-compatibility.md#the-hook-before-a-gh-command)).
+
+  The hook guards against a slip, not against someone set on getting past it.
+  It does not see a `gh` run by a script, an alias, a function's or a
+  variable's value (`$G issue create`), a name put together from pieces, a
+  program that is no shell (Python, `ssh`, `Start-Process`, `source <(...)`),
+  another program that posts (`curl`), or a web page. One more way to hide a
+  `gh` from it belongs in this list, not in the hook: what gets by is caught by
+  `posts.yml` after the fact.
+- The tests are `scripts/check-private.test.sh`,
+  `scripts/check-private-event.test.sh` (which needs `jq`, and is passed over
+  without it but in CI) and `.agents/hooks/gh-private.test.sh`, run in
+  `gate.ps1 -Group scripts`, which also checks every tracked file.
 
 ## Scripts
 
@@ -360,7 +400,7 @@ PR merged on the operator's yes. `./scripts/ci-wait.ps1` reads the outcome:
 
 | Job | Runs |
 | --- | --- |
-| `scripts` | `gate.ps1 -Group scripts` for the US English and changelog fragment checks and PowerShell tests, then the commit-message check over the pushed range |
+| `scripts` | `gate.ps1 -Group scripts` for the US English and changelog fragment checks and PowerShell tests, the tests of the shell checks and `check-private.sh --tree`, then the commit-message check and, on a push, `check-private.sh` over the pushed range and the branch name |
 | `rust-linux` | `gate.ps1 -Group rust` in `docker/linux-check.Dockerfile`'s image |
 | `windows-build` | `gate.ps1 -Group windows,release`, `windows-tests.ps1 -Build` and `third-party-notices.ps1` (as the release makes it on a Linux runner), then uploads the test executables |
 | `windows-tests` | runs those executables on a `windows-2025` runner |
@@ -375,7 +415,39 @@ code generation, linking, and installer packaging.
 `.github/workflows/pr.yml` runs `pr-message` on every pull request when it is
 opened, edited or pushed to: its title, with GitHub's ` (#N)`, and its
 description, checked as one commit message (`check-commit-msg.sh --message`),
-since a squash or a merge makes them the commit on master.
+since a squash or a merge makes them the commit on master. Its `private-names`
+job looks for anything private in the title, the body, the branch name and the
+commits. `.github/workflows/posts.yml` does so for issues, comments, reviews,
+discussions and releases: after the fact, since GitHub cannot refuse a post, so
+a red run is the notice. A release counts as the owner's text whoever its author
+is: `release.yml` drafts it as GitHub's bot.
+
+Both run `scripts/check-private-event.sh`, which reads the text from the
+event's file and checks the list only against what the owner's account wrote: a
+title only if the owner opened the item, a body only if the owner wrote it.
+Otherwise a stranger could put a guess at the list in a title and watch the run
+turn red. What the owner quotes of a stranger is the owner's text, and is
+checked: do not quote what looks like a guess.
+
+The names come from the repository secret `PRIVATE_NAMES`: the list in base64,
+on one line. A runner puts `***` for each line of a secret wherever its log
+shows that text, so a list in plain lines would mark the names in a public log.
+In base64 there is no such line, and the check never prints what it found: a log
+gives the place alone, neither the text nor the number of the list's line, which
+only a run on your machine shows. After a change to the list, set the secret
+again, in Git Bash or another POSIX shell:
+
+```sh
+base64 <"$(git rev-parse --git-common-dir)/info/private-names" | tr -d '\r\n' | gh secret set PRIVATE_NAMES
+```
+
+A secret that is not base64 of UTF-8 text, or has no expression in it, fails the
+check. So does a missing or empty one, on a push and on what the owner wrote.
+Only where GitHub gives a run no secrets (a fork's own CI, a pull request from a
+fork and the reviews of it, a push by Dependabot) do the general patterns run
+alone, and the log says so. After a find in the owner's text the log gives the post's address and the
+command that shows the name on a machine with the list.
+A run of `ci.yml` by hand checks every tracked file too.
 
 `.github/workflows/scorecard.yml` runs [OpenSSF
 Scorecard](https://github.com/ossf/scorecard) on pushes to master and weekly:

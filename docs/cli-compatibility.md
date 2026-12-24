@@ -736,3 +736,30 @@ contract. This probe did not exercise the Linux guest.
   `ask`, `approve`, and bare `allow` did not stop the command. Exit 2
   blocked only with a reason on stderr. On Windows the floor hook launcher
   needed `; exit $LASTEXITCODE` to propagate that exit status.
+
+### The hook before a gh command
+
+`.agents/hooks/gh-private.sh` runs before a shell command of either CLI. Seen on
+Windows on 2026-12-24 with a throwaway account folder, a scripted model on
+loopback and a stand-in for `gh` that noted each run.
+
+- Claude Code 2.1.357 (`-p`, `bypassPermissions`) ran the project's
+  `PreToolUse` hook for its `Bash` and its `PowerShell` tool, matcher
+  `Bash|PowerShell`. Exit 2 stopped the command and its stderr reached the
+  model. A hook given as a shell command runs in Git Bash. Where Claude Code
+  finds none, it offers no `Bash` tool and blocks every `PowerShell` call whose
+  hook is one ("blocking because Git Bash wasn't found"). With `args` the
+  command runs without a shell, `${CLAUDE_PROJECT_DIR}` is filled in, and it
+  worked with and without Git Bash. So the hook is `git` with an alias, as git
+  finds its own `sh`.
+- Codex 0.180.0 (`exec`) took the hook from the project's `.codex/config.toml`
+  (`[[hooks.PreToolUse]]`, matcher `Bash`) and passed it `exec_command` calls as
+  `Bash`. Exit 2 stopped the command with the reason, "Command blocked by
+  PreToolUse hook". The hook's own command ran in PowerShell, which needs
+  `; exit $LASTEXITCODE`.
+- Codex runs it only in a trusted project with the hook itself trusted. In a
+  trusted project without the hook's trust, `exec` ran the command and said
+  nothing. Luna grants it in its trusted folders (**Trust hooks in trusted Codex
+  folders**); elsewhere a chat shows "Hooks need review". Without the trust,
+  commits are still held by the pre-push hook and CI, and a post is only
+  reported after it is out, by `posts.yml`.

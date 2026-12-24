@@ -1,0 +1,14 @@
+# Codex's settings for this repository (AGENTS.md, "Agent setup"). Codex runs a
+# project's hooks only once they are trusted (docs/cli-compatibility.md).
+
+# Refuses a gh command that would send something private to GitHub. git finds
+# its own sh, which is on no PATH of PowerShell's on Windows, and runs an alias
+# from the top of the worktree. The line reads the same in sh and PowerShell,
+# which without the exit would turn the script's 2, a refusal, into a 1.
+[[hooks.PreToolUse]]
+matcher = "Bash"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "git -c alias.gh-private='!sh .agents/hooks/gh-private.sh codex' gh-private; exit $LASTEXITCODE"
+timeout = 60

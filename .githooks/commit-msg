@@ -1,10 +1,16 @@
 #!/bin/sh
-# Applies the branch's commit message rules (CONTRIBUTING.md, "Commits").
-# The rules live in scripts/check-commit-msg.sh, where CI uses them too.
+# Applies the branch's commit message rules (CONTRIBUTING.md, "Commits") and
+# refuses a message with something private in it ("Nothing private" there).
+# The rules live in scripts/check-commit-msg.sh and scripts/check-private.sh,
+# where CI uses them too.
 #
 # Enable once per clone:  git config core.hooksPath .githooks
 #
 # Plain sh and git, so it runs the same from Git for Windows' sh.
+
+# A reader that is gone (| head) must not end the hook before its verdict: git
+# for Windows takes a hook killed that way for one that passed.
+trap '' PIPE
 
 # A rebase detaches HEAD while rewriting the original branch.
 branch=$(git symbolic-ref --short -q HEAD)
@@ -17,5 +23,7 @@ if [ -z "$branch" ]; then
         esac
     done
 fi
+scripts=$(git rev-parse --show-toplevel)/scripts
+sh "$scripts/check-private.sh" --message "$1" || exit 1
 # Other detached HEADs use the full form.
-exec sh "$(git rev-parse --show-toplevel)/scripts/check-commit-msg.sh" --branch "$branch" "$1"
+exec sh "$scripts/check-commit-msg.sh" --branch "$branch" "$1"

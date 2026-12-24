@@ -40,6 +40,9 @@
 
 LC_ALL=C
 export LC_ALL
+# A reader that is gone (| head) must not end the check before its verdict: git
+# for Windows takes a hook killed that way for one that passed.
+trap '' PIPE
 
 robot=$(printf '\360\237\244\226')
 types='feat|fix|docs|chore|refactor|test|build|ci|perf|style'

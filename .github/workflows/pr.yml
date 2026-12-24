@@ -1,5 +1,6 @@
 # The PR title and body become the commit message on master. Check them on
-# edits as well as new commits, including the PR number GitHub appends.
+# edits as well as new commits, including the PR number GitHub appends. What is
+# private is looked for in them, in the branch's name and in its commits.
 name: PR
 
 on:
@@ -32,3 +33,21 @@ jobs:
           trap 'rm -f "$message"' EXIT
           printf '%s (#%s)\n\n%s\n' "$PR_TITLE" "$PR_NUMBER" "$PR_BODY" | sed 's/\r$//' >"$message"
           sh scripts/check-commit-msg.sh --message "$message"
+
+  # A fork's pull request has no secrets: there the general patterns run
+  # without the owner's list of names, and the log says so. The owner's own
+  # fails without the list. The script reads the
+  # text from the event's file: a step's env is printed in its log.
+  private-names:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the pull request's commits, and master to leave out
+      - name: Nothing private in the title, the body, the branch name and the commits
+        shell: sh
+        env:
+          PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+        run: sh scripts/check-private-event.sh

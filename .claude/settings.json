@@ -14,6 +14,16 @@
             "command": "sh \"$CLAUDE_PROJECT_DIR\"/.agents/hooks/docker-msys.sh"
           }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git",
+            "args": ["-C", "${CLAUDE_PROJECT_DIR}", "-c", "alias.gh-private=!sh .agents/hooks/gh-private.sh", "gh-private"]
+          }
+        ]
       }
     ]
   }

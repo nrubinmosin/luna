@@ -34,26 +34,26 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0 # commit messages and changelog fragments need origin/master and history
-      - run: ./scripts/gate.ps1 -Group scripts
       # Only the commits this push or PR brings, so history from before the rules
       # does not fail it: a PR from its base, a push from its old tip, a new
       # branch from master. Off master, what master already holds is left out
       # too: a branch that merged master in, or was force-pushed over its own
       # merge, has master's commits in its before..after. An old tip the clone
       # lacks (a force-push) is fetched; one that is gone fails the run, since
-      # a range from the new tip itself would check nothing and pass.
-      # The head branch sets the form rule. For a PR, use its source branch
-      # because github.ref_name names the synthetic merge ref.
-      - name: Commit messages follow the rules
+      # a range from the new tip itself would check nothing and pass. A run by
+      # hand has no old tip and takes what master does not hold.
+      - name: The commits this run brings
+        id: range
         shell: sh
         env:
           BEFORE: ${{ github.event.before }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
-          BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           if [ -n "$BASE" ]; then
             from=$BASE
+          elif [ -z "$BEFORE" ]; then
+            from=origin/master
           elif [ "$BEFORE" = 0000000000000000000000000000000000000000 ] && [ "$GITHUB_REF" != refs/heads/master ]; then
             from=origin/master
           else
@@ -61,12 +61,41 @@ jobs:
           fi
           git cat-file -e "$from^{commit}" 2>/dev/null || git fetch -q origin "$from" 2>/dev/null || true
           if ! git cat-file -e "$from^{commit}" 2>/dev/null; then
-            echo "commit-message check: the range's start $from is not in this clone (a force-push?), so the pushed commits cannot be told from history; fix the range by hand (sh scripts/check-commit-msg.sh --branch \"\$BRANCH\" --range A..B) rather than let this run check nothing" >&2
+            echo "the range's start $from is not in this clone (a force-push?), so the pushed commits cannot be told from history; check the range by hand (sh scripts/check-commit-msg.sh --branch BRANCH --range A..B, and sh scripts/check-private.sh --range A..B) rather than let this run check nothing" >&2
             exit 1
           fi
           not=
           [ "$GITHUB_REF" = refs/heads/master ] || not=^origin/master
-          sh scripts/check-commit-msg.sh --branch "$BRANCH" --range "$from..$HEAD" $not
+          echo "revs=$from..$HEAD $not" >>"$GITHUB_OUTPUT"
+      - run: ./scripts/gate.ps1 -Group scripts
+      # The head branch sets the form rule. For a PR, use its source branch
+      # because github.ref_name names the synthetic merge ref.
+      - name: Commit messages follow the rules
+        shell: sh
+        env:
+          REVS: ${{ steps.range.outputs.revs }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: sh scripts/check-commit-msg.sh --branch "$BRANCH" --range $REVS
+      # A pull request's commits are checked in pr.yml, with its title and body.
+      # The names come from a secret, in no log: the check names places alone.
+      # Without it the run fails, except where GitHub gives none (a fork's own CI,
+      # a push by Dependabot): there the general patterns run, and it says so.
+      # A run by hand, which on master brings no commits, looks at every file.
+      - name: Nothing private in the pushed commits and the branch name
+        if: ${{ !cancelled() && steps.range.outcome == 'success' && github.event_name != 'pull_request' }} # lang-check: allow
+        shell: sh
+        env:
+          REVS: ${{ steps.range.outputs.revs }}
+          PRIVATE_NAMES: ${{ secrets.PRIVATE_NAMES }}
+          NO_SECRETS: ${{ github.event.repository.fork || github.actor == 'dependabot[bot]' }}
+        run: |
+          need=--need-list
+          [ "$NO_SECRETS" != true ] || need=
+          failed=0
+          sh scripts/check-private.sh $need --name "$GITHUB_REF_NAME" --range $REVS || failed=1
+          [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || sh scripts/check-private.sh $need --tree || failed=1
+          [ "$failed" -eq 0 ] || echo "To see a name found, in a clone with your list: git fetch && sh scripts/check-private.sh --range $REVS" >&2
+          exit "$failed"
 
   # The Linux image (docker/linux-check.Dockerfile) rather than a setup action:
   # one definition of the toolchain and the system libraries for the local gate

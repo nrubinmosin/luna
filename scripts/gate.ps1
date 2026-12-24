@@ -66,6 +66,10 @@ $steps = @(
                 throw 'shell script tests need sh (included with Git for Windows)'
             }
             Invoke-Checked 'check-commit-msg tests' { & $shell (Join-Path $RepoRoot 'scripts/check-commit-msg.test.sh') }
+            Invoke-Checked 'check-private tests' { & $shell (Join-Path $RepoRoot 'scripts/check-private.test.sh') }
+            Invoke-Checked 'check-private-event tests' { & $shell (Join-Path $RepoRoot 'scripts/check-private-event.test.sh') }
+            Invoke-Checked 'gh-private tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/gh-private.test.sh') }
+            Invoke-Checked 'nothing private in the tracked files' { Push-Location $RepoRoot; try { & $shell scripts/check-private.sh --tree } finally { Pop-Location } }
             Invoke-Checked 'docker-msys tests' { & $shell (Join-Path $RepoRoot '.agents/hooks/docker-msys.test.sh') }
             Invoke-Checked 'fake CLI exclusion tests' { & $shell (Join-Path $RepoRoot 'scripts/fake-cli-exclusion.test.sh') }
             Invoke-Checked 'Linux Cargo lock-wait stream test' {

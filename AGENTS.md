@@ -2,6 +2,26 @@
 
 Rules for anyone (person or agent) changing Luna.
 
+## Nothing private
+- This repository and everything on its GitHub is public for good: files,
+  pictures, commit messages, branch names, issues, pull requests, comments,
+  release notes. Nothing real of a person goes there: no name of an account,
+  project, chat, environment, computer or person, no email address or profile
+  path, no transcript, log or screenshot of a Luna in use. The PC you run on is
+  full of them: do not take an example from it.
+- Examples, demo scenes, fixtures and mockups use invented names. A CLI is
+  recorded on a throwaway account and folder, or the recording is cleaned
+  before it is committed.
+- Every review reads the diff and looks at its pictures for this.
+- `scripts/check-private.sh` runs in the git hooks, before your `gh` commands
+  and in CI. It finds only what it has a pattern for, and nothing in a picture.
+  Refused for a name: use an invented one. Refused for text it cannot read:
+  write the text to a file in one call, and post it in the next with
+  `--body-file`. Never go around it.
+- Found something already published? Tell the owner at once; do not quietly edit
+  it away. Public on purpose: the owner's GitHub login, git's author field, the
+  repository's address. The rest is in CONTRIBUTING.md, "Nothing private".
+
 ## Plan first
 - An agent changes nothing before the plan is agreed. First it lays out what it
   found and what it would do — which files, what changes, what it leaves alone
@@ -177,7 +197,8 @@ one CLI only.
   `.claude/settings.json` or `.codex/config.toml`. Claude Code's turns off
   its commit and PR attribution and refuses `docker` with a bind mount from
   Git Bash (`.agents/hooks/docker-msys.sh`); Codex needs neither, since it
-  adds no trailer here and its shell on Windows is PowerShell.
+  adds no trailer here and its shell on Windows is PowerShell. Both run
+  `.agents/hooks/gh-private.sh` before a `gh` command.
 
 ## Issues
 - Search open and closed issues before filing; a comment or a sub-issue on

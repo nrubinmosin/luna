@@ -402,7 +402,7 @@ g branch -q -D other
 # --- a detached checkout uses the branch named by the active rebase ---
 
 mkdir "$repo/scripts"
-cp "$here/check-commit-msg.sh" "$repo/scripts/"
+cp "$here/check-commit-msg.sh" "$here/check-private.sh" "$repo/scripts/"
 g switch -q --detach "$base"
 check_detached_hook() { # $1 = refuse|accept, $2 = case description
     printf 'fixup! Clean up the gate\n' >"$tmp"
