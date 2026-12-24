@@ -81,7 +81,7 @@
  <div class="cell"><div class="stripe"><span class="an sp gl rm">Claude Code</span></div><b>4 · Rim</b><div class="d">1px solid #af3a03, the darker shade of the body, fully opaque, plus a faint dark line along the inner top edge.</div></div>
  <div class="cell"><div class="stripe"><span class="an sp gl rm sd">Claude Code</span></div><b>5 · Shadows and text</b><div class="d">Tight drop shadow (0 2px 3px, 25% black) + a longer one tinted with the body color (0 5px 9px −3px, 55%); text with a 1px soft shadow. Done.</div></div>
 </div>
-<div class="demo"><span class="lab">Pressed</span><div class="stripe"><span class="an sp gl rm sd pr">Claude Code</span></div><span class="dim">Scale .97, drop shadows collapse to a hairline (0 0 1px, 65%), an inset shadow appears inside, gloss fades to half, brightness .92. Hover does the opposite: lift 1px, caustic and glow brighter.</span></div>
+<div class="demo"><span class="lab">Pressed</span><div class="stripe"><span class="an sp gl rm sd pr">Claude Code</span></div><span class="dim">Scale .97, drop shadows collapse to a hairline (0 0 1px, 65%), an inset shadow appears inside, gloss fades to half, brightness .92. Hover does the opposite: lift 1px, a brighter glow, and a brighter caustic where the text is dark.</span></div>
 <div class="note"><b>Same recipe everywhere.</b> One set of custom properties drives it: <code>--c1 --c2 --c2s --c3</code> (top edge, body, step, bottom), <code>--a</code> body alpha (95%), <code>--rim</code>, <code>--tc</code> text, <code>--sp</code> gloss alpha, <code>--gh</code> gloss height, <code>--gf</code> gloss lower-edge factor, <code>--gl</code> glow. Buttons, pills, badges, the on-state of toggles, checkboxes and radios, and the selected segment / nav item all use it. Highlights are white alpha, shadows are black alpha or the gel's color; only the body is Gruvbox.</div></div>
 
 <div class="card"><h3>Before / after <span class="dim" style="font-weight:400">the same gels on a striped ground: the first opaque recipe vs the Aqua-faithful one (live, follows the theme)</span></h3>
@@ -121,13 +121,12 @@
 <tr><td>Region → card / pane / terminal</td><td>#ebdbb2 → #fbf1c7: <b>1.21</b> + highlight line + soft shadow (card used to be 1.03 on the ground)</td><td>#282828 → #32302f: 1.2 + shadow</td></tr>
 <tr><td>Neutral gel body → card</td><td>#bdae93 → #fbf1c7: <b>1.9</b>; rim #7c6f64 vs card: 4.1</td><td>#504945 → #32302f: <b>1.5</b>; rim #665c54 vs card: 2.0</td></tr>
 <tr><td>Neutral gel body → region</td><td>#bdae93 → #ebdbb2: <b>1.6</b> + rim + shadow</td><td>#504945 → #282828: 1.7 + rim</td></tr>
-<tr><td>Field / toggle-off / checkbox well → card</td><td>#ebdbb2 → #fbf1c7: 1.21; with the inset shadow and the 55% #7c6f64 ring ≈ <b>2.0</b></td><td>#1d2021 → #32302f: 1.4 + inset shadow</td></tr>
+<tr><td>Field / toggle-off / checkbox well → card</td><td>#ebdbb2 → #fbf1c7: 1.21; the 1 px line round it, #7c6f64: <b>4.3</b> on the card, <b>3.6</b> on its own well and on a region</td><td>#1d2021 → #32302f: 1.4; the line, #928374: <b>3.6</b> on the card, <b>4.5</b> on its own well, <b>3.2</b> on a menu</td></tr>
 <tr><td>Meter track → card</td><td>#d5c4a1 → #fbf1c7: <b>1.51</b> + inset shadow</td><td>#1d2021 → #32302f: 1.4 + inset shadow</td></tr>
 <tr><td>Meter fill → track</td><td>#79740e / #b57614 / #cc241d on #d5c4a1: <b>2.8 / 2.2 / 3.2</b></td><td>#b8bb26 / #fabd2f / #fb4934 on #1d2021: 8+</td></tr>
 <tr><td>Row / list / nav hover → card</td><td>#d5c4a1 vs #fbf1c7: <b>1.5</b> (bg0 → bg2: three steps) (tonal step only)</td><td>#504945 vs #32302f: <b>1.5</b> (bg0_s → bg2: two steps), tonal step only</td></tr>
-<tr><td>Selection bar → list ground</td><td>#458588 → #076678 on #f9f5d7: <b>3.8 → 6.0</b>. Inactive #bdae93 → #a89984: <b>2.0 → 2.5</b></td><td>#458588 → #076678 on #1d2021: <b>3.9 → 2.5</b> (+ the lighter top line). Inactive #665c54 → #504945: <b>2.5 → 1.9</b></td></tr>
-<tr><td>Text on the selection bar</td><td>#fbf1c7 on #458588 (top edge) <b>3.7</b>, mid-line (where the text sits) ≈ <b>4.7</b>, on #076678 (bottom) <b>5.8</b>. Inactive: #1d2021 on #bdae93 / #a89984: <b>7.5 / 5.9</b></td><td>same blue bar, same numbers; inactive: #fbf1c7 on #665c54 / #504945: <b>5.7 / 7.7</b></td></tr></table>
-<div class="note">Edge case, as with the light-text gels: the top 1–2 px of a capital sits where the bar is lightest (3.7:1). Bold weight and the 1 px lighter top line are what carry it; if that is not enough, deepen --sel1 to #3a7a7e (4.3:1 at the top edge).</div></div>
+<tr><td>Selection bar → list ground</td><td>#20727e → #076678 on #f9f5d7: <b>5.1 → 6.0</b>. Inactive #bdae93 → #a89984: <b>2.0 → 2.5</b></td><td>#20727e → #076678 on #1d2021: <b>2.9 → 2.5</b> (+ the lighter top line). Inactive #665c54 → #504945: <b>2.5 → 1.9</b></td></tr>
+<tr><td>Text on the selection bar</td><td>#fbf1c7 on #20727e (top edge) <b>4.9</b>, mid-line (where the text sits) ≈ <b>5.4</b>, on #076678 (bottom) <b>5.8</b>. Inactive: #1d2021 on #bdae93 / #a89984: <b>7.5 / 5.9</b></td><td>same blue bar, same numbers; inactive: #fbf1c7 on #665c54 / #504945: <b>5.7 / 7.7</b></td></tr></table></div>
 
 <div class="card"><h3>Hover on rows, cards and navigation <span class="dim" style="font-weight:400">one treatment everywhere: a plain tonal step, nothing else (left column live, right column frozen)</span></h3>
 <div class="cols2">
@@ -156,7 +155,7 @@
  <div><div class="dim" style="margin-bottom:4px">Menu: the item under the pointer is the same bar</div>
   <div style="height:150px"><span class="dd open left"><button class="btn" data-dd>Menu <span class="car" style="display:inline-block">▾</span></button><span class="menu"><div class="mi">Accounts</div><div class="mi hov">Library <span class="k">hover</span></div><div class="mi">Settings</div></span></span></div></div>
 </div>
-<div class="note"><b>Recipe.</b> Vertical gradient #458588 → #076678 (--sel1 → --sel2), a 1 px lighter inset line along the top (white 38%), a soft inner shadow along the bottom, bold #fbf1c7 text with a 1 px dark text shadow, radius 5, inset 2 px from the list edges, full width. Inactive window: gray gradient (dark #665c54 → #504945, light #bdae93 → #a89984), text #fbf1c7 (dark) / #1d2021 (light). Hover on anything that is not selected: background → --raise, no bar, no line, no glow. Library rows, the sidebar's chat rows (<code>.sbrow.sel</code>) and the side navigation all use it.</div></div>
+<div class="note"><b>Recipe.</b> Vertical gradient #20727e → #076678 (--sel1 → --sel2), a 1 px lighter inset line along the top (white 38%), a soft inner shadow along the bottom, bold #fbf1c7 text with a 1 px dark text shadow, radius 5, inset 2 px from the list edges, full width. Inactive window: gray gradient (dark #665c54 → #504945, light #bdae93 → #a89984), text #fbf1c7 (dark) / #1d2021 (light). Hover on anything that is not selected: background → --raise, no bar, no line, no glow. Library rows, the sidebar's chat rows (<code>.sbrow.sel</code>) and the side navigation all use it.</div></div>
 
 <div class="card"><h3>Aqua scrollbar <span class="dim" style="font-weight:400">every scrolling area in every mockup · live below: scroll, hover the lane, drag the thumb</span></h3>
 <div class="cols2" style="grid-template-columns:1fr 1fr 1fr">
@@ -298,10 +297,10 @@
 <div class="card"><h3>Motion <span class="dim" style="font-weight:400">to carry into the gpui code: property · duration · easing</span></h3>
 <div class="pad dim">Curves: <b class="t2">ease-out</b> = cubic-bezier(.2,.7,.2,1) for movement and fades; <b class="t2">spring</b> = cubic-bezier(.34,1.56,.64,1) (about 8% overshoot) for pops and swells; <b class="t2">ease-in</b> for presses and closes. Durations 60–200 ms, two loops (the working-dot pulse, the prompt cursor blink). With reduced motion on, every duration is 0 and nothing pulses.</div>
 <table class="t"><tr><th style="width:190px">Where</th><th>What changes</th><th style="width:110px">Duration</th><th style="width:130px">Easing</th></tr>
-<tr><td>Gel button, hover</td><td>translateY(−1px), drop shadow 2 → 9 px, glow 12 px in the lozenge's own bright color, caustic brighter (inset 45% → 80%), brightness 1.07</td><td>140 ms</td><td>ease-out</td></tr>
+<tr><td>Gel button, hover</td><td>translateY(−1px), drop shadow 2 → 9 px, glow 12 px in the lozenge's own bright color, brightness 1.07 (not a red one), caustic brighter under dark text alone (inset 45% → 80%)</td><td>140 ms</td><td>ease-out</td></tr>
 <tr><td>Gel button, press</td><td>translateY(+1px) scale .97, shadows collapse to a hairline (0 0 1px, 65%), inset shadow inside, gloss .5, brightness .92</td><td>60 ms in, 140 ms out</td><td>ease-in, then ease-out</td></tr>
 <tr><td>Focus (any control, keyboard)</td><td>Aqua ring: 3 px #83a598 (#076678 in light) + 10 px soft glow; fields get it on :focus</td><td>120 ms</td><td>ease-out</td></tr>
-<tr><td>Pill, hover / press</td><td>scale 1.06 + glow in its color + brightness 1.08; clickable pill press: scale .95</td><td>160 ms / 60 ms</td><td>spring / ease-in</td></tr>
+<tr><td>Pill, hover / press</td><td>scale 1.06 + glow in its color + brightness 1.08 (not a red one); clickable pill press: scale .95</td><td>160 ms / 60 ms</td><td>spring / ease-in</td></tr>
 <tr><td>Window button</td><td>hover: background → bg2 (close: red #cc241d, glyph #fbf1c7); press: one step deeper (close: #9d0006); no movement</td><td>100 ms</td><td>linear</td></tr>
 <tr><td>Segmented, select</td><td>selected lozenge pops: scale .86 → 1.08 → 1; unselected hover: tonal step + lift shadow</td><td>200 ms</td><td>ease-out (keyframes)</td></tr>
 <tr><td>Checkbox, radio</td><td>on: pop keyframe; check mark scales 0 → 1; hover ring 4 px; press scale .88</td><td>200 / 180 / 120 ms</td><td>ease-out / spring</td></tr>
@@ -325,7 +324,8 @@
 <tr><td>Pane title bar vs terminal</td><td>4 px gap; header is a gradient capsule, terminal is an inset well (light: same bg0 as the pane, separated by the inset shadow)</td></tr>
 <tr><td>Prompt block vs terminal</td><td>Tonal step (dark bg0 on bg0_h; light bg1 on bg0) and rounded corners; no border</td></tr>
 <tr><td>Cards, menus, dialogs</td><td>Tonal step + soft drop shadow (light: stronger 10 px / 20 px shadow and a white highlight line)</td></tr>
-<tr><td>Fields, tracks, editors, checkboxes</td><td>Inset shadow + a thin soft ring (visible in the light theme)</td></tr>
+<tr><td>Fields, dropdowns, checkboxes and toggles that are off</td><td>Inset shadow + a 1 px line round it (--edge, 3:1 on every ground but a lit row's)</td></tr>
+<tr><td>Tracks, editors, lists</td><td>Inset shadow + a thin soft ring (visible in the light theme)</td></tr>
 <tr><td>Pills, gel buttons</td><td>Opaque rim in the darker shade of their own color (neutral light: #7c6f64) plus a tinted drop shadow</td></tr>
 <tr><td>Rows in a list or a card</td><td>Fade line (transparent ends) or zebra tint; hover = a plain tonal step</td></tr>
 <tr><td>Side navigation, sidebar, lists</td><td>Darker inset region; the selected row is the Snow Leopard selection bar (blue gradient, full width, inset 2 px, radius 5; gray when inactive); no accent bars anywhere</td></tr>

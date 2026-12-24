@@ -3,7 +3,7 @@
 //! springs in when on, the label beside.
 
 use super::button::{OnClick, id_of};
-use super::paint::{Gel, H, R, Ringed, disabled_text, hover_glow, r, sunk};
+use super::paint::{Gel, H, R, Ringed, disabled_text, hover_glow, r, sunk, sunk_edged};
 use crate::glow::{Look, drawn, gel};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -46,7 +46,7 @@ fn mark(id: &str, p: &Palette, label: SharedString, tick: Tick, enabled: bool, r
         on: tick == Tick::On,
         gel: Gel::mark(p),
         well: p.well,
-        sunk: sunk(p),
+        sunk: sunk_edged(p),
         ring: hover_glow(p),
         mark: p.sel_fg,
         dash: (tick == Tick::Part).then_some(fg),
@@ -83,7 +83,7 @@ fn mark(id: &str, p: &Palette, label: SharedString, tick: Tick, enabled: bool, r
 /// behind it when on.
 #[cfg_attr(not(feature = "shots"), allow(dead_code))]
 pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
-    let look = Look::Switch { on, gel: Gel::mark(p), well: p.well, sunk: sunk(p), ring: hover_glow(p) };
+    let look = Look::Switch { on, gel: Gel::mark(p), well: p.well, sunk: sunk_edged(p), ring: hover_glow(p) };
     let selector = id.to_owned();
     div()
         .id(id_of(id))

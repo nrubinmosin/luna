@@ -7,7 +7,7 @@
 use super::button::{OnClick, id_of};
 use super::paint::{
     H, R, R_MENU, R_WELL, Ringed, bar_edges, disabled_text, fade, hover_glow, menu_danger_text, menu_ground, menu_highlight, menu_shadow,
-    ring, sunk, vgrad,
+    ring, sunk, sunk_edged, vgrad,
 };
 use super::scroll::scroll;
 use super::tip::Tipped;
@@ -347,7 +347,7 @@ impl Dropdown {
     fn draw(self, p: &Palette, fitted: Option<(Pixels, bool)>) -> Stateful<Div> {
         let Dropdown { id, face, open, enabled, width, items, on_toggle, on_close } = self;
         let fg = if enabled { p.text } else { disabled_text(p) };
-        let look = Look::Well { well: p.well, sunk: sunk(p), glow: hover_glow(p), ring: ring(p) };
+        let look = Look::Well { well: p.well, sunk: if enabled { sunk_edged(p) } else { sunk(p) }, glow: hover_glow(p), ring: ring(p) };
         let inner = div()
             .relative()
             .flex()

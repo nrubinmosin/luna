@@ -2424,12 +2424,16 @@ the editor.
 
 Nothing is ruled off with a line. A level is told from the one below by its
 tone and a soft shadow (a card, a pane, a menu, a dialog), by an inset
-shadow and a thin soft ring (a well: a field, a track, a checkbox off, a
-list's ground), or by a fade line (`kit::fade`: a hairline whose ends fade
+shadow and a thin soft ring (a well: a track, a list's ground, a row of
+choices), or by a fade line (`kit::fade`: a hairline whose ends fade
 out, between a section's heading and its rows). The radius ladder is the
 window 8 (the OS's) > region 14 (a dialog, a panel) > pane and card 10 >
 inner well, row, header 6 > selection bar and control 5 > capsule; a child
 that hugs its parent's corner takes the parent's radius less its padding.
+What a click or a key changes is told by a line all round it, 3:1 on its own
+well and on every ground but a lit row's (`paint::sunk_edged`, held by a
+test): a box or a switch that is off, a field and a drop-down's face. One that
+is disabled has none.
 
 Motion is the window's own (`motion.rs`, ADR-0036). A dialog fades in with
 its scrim (`fade_in`), a panel's question comes down as a sheet and the
@@ -2458,7 +2462,8 @@ tokens: the heights (a control's 22, a small button's 20, a capsule's 19, a
 badge's 16), the radius ladder, the shadows (a card's, a well's, a dialog's,
 a menu's, under a bar), the focus ring (`Ringed`) and the
 `Gel`: the Aqua lozenge's colors for each use (neutral, the blue gel for
-what is chosen or main, the red one, the status fills, Claude Code's
+what is main, the same with less light for the chosen one of a row of choices,
+the red one, the status fills, Claude Code's
 orange, Codex's gray). `glow.rs` paints a gel as the recipe has it: a body
 at 95% that is deep at its top edge, steps to a deeper band at the half and
 lightens toward the bottom (the silhouette painted twice, under a mask of
@@ -2466,7 +2471,10 @@ each half, which gpui's two-stop gradients need), a white gloss capsule over
 the upper half, a caustic pooled inside the bottom edge (an ellipse of light
 drawn as columns that each fade upward, since gpui has no radial gradient), a
 rim one shade darker round the outside and a tight drop shadow beside one
-tinted with the gel's own color. The numbers are the mockups' CSS, and three
+tinted with the gel's own color. Under the pointer the glow round it deepens,
+and the body and the caustic brighten only as far as its words keep 4.5:1: no
+caustic does under light words, and a red body stays as it is (a test in
+`glow.rs` works both out for the buttons). The numbers are the mockups' CSS, and three
 things of CSS's are not gpui's, which `paint::shadow`, `paint::stack` and
 glow.rs's `drop_shadows` settle: a blur radius is twice the standard
 deviation gpui takes, the first shadow listed is the topmost, and a spread

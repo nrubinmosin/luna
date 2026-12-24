@@ -9,7 +9,7 @@ use super::badge::dot;
 use super::button::{Button, OnClick, close_box, id_of};
 use super::paint::{
     H, R_CARD, R_FRAME, R_WELL, alert_shadow, card_shadow, cast, fade, fade_line, fill_edge, head, hover_glow, meter_fill, ring, scrim,
-    sunk, sunk_deep, sunk_track, under_bar, vgrad,
+    sunk, sunk_deep, sunk_edged, sunk_track, under_bar, vgrad,
 };
 use super::tip::Tipped;
 use crate::SessionPaths;
@@ -393,7 +393,7 @@ fn track(p: &Palette, used: Option<f32>, fill: Hsla) -> Div {
 /// lit under the pointer and ringed while it has the keyboard.
 pub fn field(p: &Palette, input: &Entity<InputState>, enabled: bool) -> Div {
     let state = input.clone();
-    let look = Look::Well { well: p.well, sunk: sunk(p), glow: hover_glow(p), ring: ring(p) };
+    let look = Look::Well { well: p.well, sunk: if enabled { sunk_edged(p) } else { sunk(p) }, glow: hover_glow(p), ring: ring(p) };
     let face = drawn(look, u(R_WELL)).focus(Rc::new(move |window, cx| state.focus_handle(cx).is_focused(window)));
     div()
         .relative()

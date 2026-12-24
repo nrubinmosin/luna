@@ -232,7 +232,7 @@ impl Segmented {
         let (h, lit) = (u(H - 2.), p.text);
         div().flex().flex_none().flex_wrap().gap(u(2.)).p(u(2.)).rounded(u(7.)).bg(p.well).shadow(sunk(p)).children(items.into_iter().map(
             |s| {
-                let g = gel_of(p, Kind::Gel, enabled);
+                let g = if enabled { Gel::segment(p) } else { Gel::neutral(p) };
                 let fg = match (enabled, s.on) {
                     (false, _) => off_text(p),
                     (true, true) => g.text,

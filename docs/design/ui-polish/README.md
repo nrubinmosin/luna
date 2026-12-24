@@ -31,9 +31,8 @@ the same is meant:
   blink.
 - **Contrast** (ADR-0036: body text 7:1, text on a fill 4.5:1). Secondary text is
   `--text2` where the mockups use `--dim`; Settings' and Properties' labels keep
-  `--dim`, which steps to `--text2` on a lit row. A menu's lit line starts from
-  a deeper blue than the selection bar. A tag's ground in the dark theme is 3%
-  cream, not 5%. A name an agent chose, in the dialog
+  `--dim`, which steps to `--text2` on a lit row. A tag's ground in the dark
+  theme is 3% cream, not 5%. A name an agent chose, in the dialog
   that asks for a yes, stands in a box with a line round it (3:1), not in a tag.
 - **Dots** are at 3:1 on every ground: in the light theme a deeper shade of the
   mockups' bright colors, and on the selection bar in a line of the bar's text,
@@ -48,7 +47,8 @@ the same is meant:
   menu's **Delete**, at 4.5:1 or more.
 - **A button that is off** is a faint plain gray whatever it is for, with a label
   that can still be read (3:1). The mockups fade its color and its label alike,
-  and a faded blue or red reads as one to press.
+  and a faded blue or red reads as one to press. A box, a switch, a field or a
+  menu's face that is off has no line round it, only its well.
 - **Focus.** Flat buttons, links and list rows, which have no face to put a ring
   round, are ringed inside their edge, and so is a box together with its label.
   The mockups give these no focus state.

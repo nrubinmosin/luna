@@ -4,7 +4,7 @@
 //! flat quiet capsule that only names a kind, a quoted name a box with a
 //! line round it, a dot a flat bead in a soft ring of shade, or a hollow one.
 
-use super::paint::{Gel, H_BADGE, H_PILL, R, dot_fill, selected_text, sunk_tag, tint};
+use super::paint::{Gel, H_BADGE, H_PILL, R, dot_fill, selected_text, soft_text, sunk_tag, tint};
 use crate::glow::{Look, drawn, gel};
 use crate::scale::u;
 use crate::state::Status;
@@ -65,7 +65,7 @@ pub fn capsule_gel(g: Gel, raised: bool, content: impl IntoElement) -> Div {
 /// A capsule for a reading rather than a status, its text a step quieter: how
 /// full a context is, when a limit resets.
 pub fn capsule_soft(p: &Palette, content: impl IntoElement) -> Div {
-    capsule(p, None, content).font_weight(FontWeight::NORMAL).text_color(p.text_dim)
+    capsule(p, None, content).font_weight(FontWeight::NORMAL).text_color(soft_text(p))
 }
 
 /// A chat's status as a capsule with its word.
