@@ -170,7 +170,7 @@ first button is what helps. The list marks such an environment with **!**.
 | it runs, but Luna has no contact with it | Luna keeps trying by itself. **Connect again** tries now, and starts a missing core in a running container. It never updates one. |
 | it runs another version of Luna | **Update…**, once the work in it is finished |
 | it did not start | **Try again**; the reason is under the sentence |
-| Docker Desktop does not answer | Start Docker Desktop. The environments stay listed, and Luna looks again by itself; **Check now** looks at once. |
+| it cannot be used now, and the line over the panel says that Docker Desktop does not answer | Start Docker Desktop. The environments stay listed, and Luna looks again by itself; **Check now** looks at once. |
 | it starts and stops again and again | Look at its log in Docker Desktop, then **Check again** |
 | it was made by an older version of Luna | Copy what you want to keep out of it, **Remove…** it, and make it again. One that runs can be stopped first. |
 | part of it is missing in Docker | It cannot be used as it is: **Remove…** or **Forget…**, whichever is offered |
@@ -188,7 +188,10 @@ a removal.
 You can close the panel or use another environment while Luna works. A notice
 tells you when something you started has ended, and the page keeps the last
 result. A stop or a removal that failed is kept until it succeeds or you try
-again.
+again. One refused because work still runs goes from the page once that work
+has ended, the environment has stopped, Docker stops answering, or you ask for
+something else. Luna does not see a sign-in or a process of your own end, so
+after a refusal for one of those, end it and try again.
 
 ## What This PC sends
 

@@ -487,7 +487,16 @@ pub(super) fn update(dirs: &Dirs, offer: &Offer, environment_text: bool) -> Resu
     let vault = Vault::open(dirs)?;
     let (mut journal, migrate) = Journal::read(&vault)?;
     let before = hash(&journal);
+    let waited = journal.waiting();
     let skipped = journal.reconcile(dirs, &vault, offer.manifest.as_ref(), &offer.decisions, environment_text)?;
+    // The base of an edit may have been archived long before it, and an edit
+    // sent and answered between two looks was never seen waiting: its count
+    // begins again here, while the journal still names it.
+    for digest in waited.difference(&journal.waiting()) {
+        if let Err(error) = vault.blob(digest).and_then(|content| vault.archive(content.as_ref())) {
+            crate::log::warn("library", &format!("Cannot renew archive {digest}: {error}"));
+        }
+    }
     if migrate || before != hash(&journal) {
         journal.save(&vault)?;
     }

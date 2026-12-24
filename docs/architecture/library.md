@@ -1168,11 +1168,15 @@ starts at the first look that finds it settled: no pending row, unanswered
 guest operation or proposal names it, and `install.json`, `batch.json` and
 `pending-bases.json` hold no unfinished work, during which nothing is counted
 or removed. So a decision cut short and finished months later leaves its
-versions the whole time, with nothing to renew at any of the places that settle
-one. Written again, an entry begins again. A look adds the time since the one
-before, a day at most (`LOOK`), so no clock set wrong uses the days up, and a
-core seldom run keeps things longer. An entry goes at 31 counted days (`KEPT`),
-the last look's day allowed for. A damaged `expiry.json` starts every count over.
+versions the whole time. An archive written again begins again; an environment
+writes an edit's base anew as the edit is settled (guest.rs `update`), as that
+may have been kept for weeks before the edit and no look may have seen it wait.
+A look adds the time since the one before, a day at most (`LOOK`), so a clock
+put forward once, by however much, adds one day that never passed, which the
+31 counted days (`KEPT`) an entry goes at allow for. It is no protection from a
+clock that keeps swinging: each swing forward a look meets adds up to a day, and
+the 30 days come out shorter by the rest of them. A core seldom run keeps things
+longer. A damaged `expiry.json` starts every count over.
 An entry that cannot be read or removed is named in luna.log and tried again,
 and the others go on; each removal is logged as it is made.
 The host sweeps temporary submissions and index rows once the

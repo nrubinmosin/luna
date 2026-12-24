@@ -4,7 +4,7 @@ use super::{
     artifact,
     driver::{
         lifecycle::{self, Action},
-        Driver,
+        Driver, ENGINE_UNAVAILABLE,
     },
     image,
     store::{Store, Target, BUSY},
@@ -546,9 +546,11 @@ pub(crate) fn record_lifecycle<T>(
     if removal {
         save(None);
     }
-    let result = run();
+    let result = run().map_err(super::control::in_words);
     if matches!(action, Action::Stop | Action::Remove) {
-        save(result.as_ref().err().map(String::as_str));
+        // One refused as work runs changed nothing, and holds no longer than
+        // that work: the window that asked says it for as long.
+        save(result.as_ref().err().map(String::as_str).filter(|why| !luna_window::held_by_work(why)));
     }
     result
 }
@@ -834,6 +836,9 @@ impl StartupGrace {
         };
         Some(if now.duration_since(*self.engine_unavailable.get_or_insert(now)) < DOCKER_STARTUP_GRACE {
             "Waiting for Docker Desktop…".into()
+        } else if error.starts_with(ENGINE_UNAVAILABLE) {
+            // What follows is the output of Docker's CLI.
+            "Docker Desktop is unavailable. Start it and retry.".into()
         } else {
             format!("Docker Desktop is unavailable. Start it and retry. {error}")
         })
@@ -891,6 +896,8 @@ fn docker_startup_grace_ends_with_the_probe_error_or_restart_guidance() {
     grace.show_row(end, &id, &mut engine, failed.as_deref());
     assert_eq!(engine["status"], "Engine unavailable");
     assert!(engine["statusDetail"].as_str().unwrap().contains("fixture row probe failed"));
+    let silent = grace.engine_status(end, Some(&format!("{ENGINE_UNAVAILABLE} docker info failed: no such pipe")), None);
+    assert_eq!(silent.as_deref(), Some("Docker Desktop is unavailable. Start it and retry."));
     assert_eq!(grace.engine_status(end, None, None), None);
     assert_eq!(grace.engine_status(end, None, Some(engine_error)), pending);
     grace.show_row(end, &id, &mut engine, pending.as_deref());

@@ -311,6 +311,28 @@ fn an_environment_in_contact_stays_usable_while_docker_is_silent() {
     }
 }
 
+/// The line over the panel is the one message about a silent Docker: no page
+/// repeats it, or shows what failed because of it.
+#[test]
+fn a_silent_docker_is_not_said_of_each_environment() {
+    let told = json!({
+        "statusDetail":"Docker Desktop is unavailable. Start it and retry.","statusRetry":true,
+        "lifecycleFailure":"No answer.","statusReadError":"No answer.",
+    });
+    for (docker, statuses, sentence) in [
+        (Docker::Down(String::new()), &["Engine unavailable", "Running", "Stopped"][..], "work cannot be used now."),
+        (Docker::Waiting, &["Engine unavailable", "Waiting for Docker Desktop"][..], "Luna does not know yet how work is."),
+    ] {
+        for status in statuses {
+            let mut case = Case { docker: docker.clone(), failed: Some(("No answer.", Some(cmd::ENVIRONMENT_STOP))), ..row(told.clone()) };
+            case.row["status"] = (*status).into();
+            let s = case.link(LinkState::Down).standing();
+            assert_eq!((say(&s).as_str(), s.why.len()), (sentence, 0), "{status}");
+            assert!(!s.word.contains("Docker") && !s.hint.contains("Docker"), "{status}");
+        }
+    }
+}
+
 #[test]
 fn a_failure_says_what_did_not_happen_once() {
     let why = |command, status: &str| {

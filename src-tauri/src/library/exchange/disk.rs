@@ -73,7 +73,8 @@ struct Counts {
 
 #[derive(Serialize, Deserialize)]
 struct Count {
-    /// When the entry was written: archived again, it begins again.
+    /// When an archive was written: archived again, it begins again. 0 for a
+    /// batch folder.
     written: u64,
     kept: u64,
 }
@@ -226,7 +227,9 @@ impl Vault {
             EntryKind::File if archive.is_some_and(|digest| !waiting.contains(digest)) => {
                 self.0.open_file(name)?.map(|file| file.metadata()?.modified()).transpose()?.map(clock)
             }
-            EntryKind::Directory if is_batch(name) => folder(&self.0, name, false)?.map(|dir| dir.modified()).transpose()?.map(clock),
+            // Written once, under a name of its own. Its date moves as a
+            // removal that breaks off takes the first of it.
+            EntryKind::Directory if is_batch(name) => folder(&self.0, name, false)?.map(|_| 0),
             _ => None,
         })
     }

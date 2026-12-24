@@ -66,6 +66,7 @@ mod tests;
 pub use desktop::{Desktop, Request};
 pub use dialogs::approval::{HELPER_APPROVAL_BODY, HELPER_APPROVAL_TITLE};
 pub use dto::ThemePref;
+pub use environments::held_by_work;
 pub use host::{
     Answer, FILE_MAX, FileRead, Host, Inbox, Mailbox, OutputBudget, OutputCharge, OutputSink, SessionPaths, cmd, event, mailbox,
 };

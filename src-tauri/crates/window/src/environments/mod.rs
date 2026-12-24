@@ -104,6 +104,15 @@ impl EnvironmentWork {
 
 const CREATE: &str = "";
 
+/// Whether `why` is the core's refusal to stop, update or remove an
+/// environment as something still runs in it: `BUSY` and `OUTSIDE_WORK` of
+/// its `environments/update.rs`, which has a test that they are these.
+pub fn held_by_work(why: &str) -> bool {
+    ["This environment still has work running.", "A process outside Luna's sessions is still running: "]
+        .iter()
+        .any(|held| why.contains(held))
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CoordinatorWork {

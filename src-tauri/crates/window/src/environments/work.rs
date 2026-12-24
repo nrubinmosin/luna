@@ -1,5 +1,5 @@
 //! The host workspace observes accepted work even when no panel is up.
-use super::{CREATE, CoordinatorWork, Doing, EnvironmentSettled, EnvironmentWork};
+use super::{CREATE, CoordinatorWork, Doing, EnvironmentSettled, EnvironmentWork, held_by_work};
 use crate::{
     host::Attachment,
     models::{CoreLink, Models, NewEpoch},
@@ -8,7 +8,7 @@ use crate::{
 };
 use gpui::{App, WeakEntity};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -20,6 +20,18 @@ pub(crate) struct EnvironmentOutcomes {
     /// The name last asked for, once an environment has had it: whatever
     /// became of the making, there was something of it.
     pub(super) had_row: Option<String>,
+    /// By ID, those refused something as work ran (`held_by_work`) whose
+    /// sessions were seen since, and those whose refusal is over.
+    refused_with_sessions: HashSet<String>,
+    refusal_over: HashSet<String>,
+}
+
+impl EnvironmentOutcomes {
+    /// Something else is asked of it, or came of it.
+    pub(super) fn begin(&mut self, id: &str) {
+        self.refused_with_sessions.remove(id);
+        self.refusal_over.remove(id);
+    }
 }
 
 impl CoreLink {
@@ -53,6 +65,40 @@ impl CoreLink {
         }
         self.environment_work.get(id).and_then(EnvironmentWork::pending)
     }
+
+    /// The last thing asked of it that failed: why, and the command, unless
+    /// only the core's own record tells of it. A refusal that is over is none.
+    pub(super) fn environment_failure(&self, id: &str) -> Option<(&str, Option<&'static str>)> {
+        let failed = match self.environment_work.get(id) {
+            Some(EnvironmentWork::Failed { reason, command, .. }) => (reason.as_str(), Some(*command)),
+            Some(_) => return None,
+            None => {
+                let recorded = self.coordinator_work.as_ref()?.iter().find(|entry| entry.key() == id)?;
+                (recorded.result.as_ref()?.as_ref().err()?.as_str(), None)
+            }
+        };
+        (!held_by_work(failed.0) || !self.environment_outcomes.refusal_over.contains(id)).then_some(failed)
+    }
+
+    /// Takes down a refusal as work ran in it once that no longer holds, for
+    /// good: work begun later did not refuse it. `idle`: nothing can run in
+    /// it, or it cannot be told. `running`: its sessions, where they are
+    /// known. A sign-in or a process of its own that held it is on no board,
+    /// so without sessions seen their number says nothing.
+    pub(super) fn weigh_refusal(&mut self, id: &str, idle: bool, running: Option<usize>) -> bool {
+        if !self.environment_failure(id).is_some_and(|(why, _)| held_by_work(why)) {
+            return false;
+        }
+        let outcomes = &mut self.environment_outcomes;
+        if running.is_some_and(|running| running > 0) {
+            outcomes.refused_with_sessions.insert(id.to_owned());
+        }
+        let over = idle || running == Some(0) && outcomes.refused_with_sessions.contains(id);
+        if over {
+            outcomes.refusal_over.insert(id.to_owned());
+        }
+        over
+    }
 }
 
 pub(super) fn report_environment_work(
@@ -78,6 +124,9 @@ pub(super) fn report_environment_work(
         false
     };
     seen.insert(entry.key().to_owned(), (entry.serial, revision));
+    if !already_seen {
+        core.environment_outcomes.begin(entry.key());
+    }
     if !entry.reported {
         if !already_seen && !entry.canceled_download && (!panels::environments_open(cx) || result.is_err()) {
             let body = result.as_ref().err().cloned().unwrap_or_else(|| entry.finished_label().into());

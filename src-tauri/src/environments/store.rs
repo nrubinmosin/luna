@@ -121,13 +121,19 @@ fn failures(extra: &Extra) -> Failures {
         extra.get(FAILURES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
     rows.into_iter()
         .map(|(id, row)| {
-            let row = match row {
+            let mut row = match row {
                 Stored::Previous { removal: true, message } => LifecycleFailures { remove: Some(message), ..Default::default() },
                 Stored::Previous { removal: false, message } => LifecycleFailures { stop: Some(message), ..Default::default() },
                 Stored::Current(row) => row,
             };
+            // Earlier builds kept a refusal as work ran, which no longer
+            // says how it is.
+            for why in [&mut row.stop, &mut row.remove] {
+                why.take_if(|why| luna_window::held_by_work(why));
+            }
             (id, row)
         })
+        .filter(|(_, row)| *row != LifecycleFailures::default())
         .collect()
 }
 
@@ -961,6 +967,13 @@ mod tests {
         drop(reopened);
         Store::note_lifecycle(root, &id, true, None).unwrap();
         assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+        // A refusal as work runs is over with that work, so none is kept.
+        let busy = super::super::update::BUSY;
+        let refused = record_lifecycle::<()>(root, &id, Action::Stop, || Err(format!("luna relay: maintenance refused: {busy}")));
+        assert_eq!(refused.unwrap_err(), busy);
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty());
+        Store::note_lifecycle(root, &id, false, Some(busy)).unwrap();
+        assert!(Store::lifecycle_failures(root).unwrap().is_empty(), "one an earlier build kept");
         Store::note_lifecycle(root, &id, true, Some("Still busy")).unwrap();
         Target::open(root, &id).unwrap().remove().unwrap();
         assert!(Store::lifecycle_failures(root).unwrap().is_empty());

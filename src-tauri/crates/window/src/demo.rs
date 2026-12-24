@@ -433,7 +433,7 @@ impl Scene {
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
                     "revision":0,"available":!down,"canCreate":!down,
-                    "statusError":down.then_some("Docker Desktop is unavailable. Start it and retry. The named pipe is not there."),
+                    "statusError":down.then_some("Docker Desktop is unavailable. Start it and retry."),
                     "environments":if down { vec![row("a", "research"), row("b", "staging")] } else { Vec::new() },
                 }),
             );

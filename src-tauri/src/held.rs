@@ -364,6 +364,7 @@ impl Dir {
         Ok(Some(child))
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn modified(&self) -> io::Result<std::time::SystemTime> {
         self.file.metadata()?.modified()
     }

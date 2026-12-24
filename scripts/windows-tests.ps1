@@ -10,7 +10,9 @@
 #                                           without building: the release profile
 #                                           lacks what debug_assertions gates
 #   -Dir <path>                             another folder (relative to the repo root)
-#   -Filter <name>,<name>                    run tests whose names contain any filter
+#   -Filter <name>,<name>                    run tests whose names contain any filter;
+#                                            one that no test's name contains fails
+#                                            before any test is run
 #   -Package <crate>,<crate>                 build those crates' tests alone (gpui-pre-windows
 #                                            only when it is one of them), into a folder of
 #                                            their own, test-build\windows-tests-package;
@@ -182,6 +184,13 @@ if ($Run) {
     Push-Location -LiteralPath $Dir
     try {
         $env:TEMP = $env:TMP = $temp
+        if ($filtered) {
+            # Each fragment names a test, or what it was to run would be
+            # missed with nothing said: a test's path is not always its file's.
+            $names = @(foreach ($exe in $exes) { @(& $exe.FullName --list) -clike '*: test' -creplace ': test$' })
+            $nothing = @($filters | Where-Object { $part = $_; -not $names.Where({ $_.Contains($part) }, 'First') })
+            if ($nothing) { throw "-Filter $($nothing -join ', ') matches no test in $Dir" }
+        }
         foreach ($exe in $exes) {
             Write-Output "== $($exe.Name)"
             $argsForTest = $filters

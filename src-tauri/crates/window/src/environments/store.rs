@@ -42,7 +42,7 @@ pub(crate) struct Store {
     /// The guest link revision an offer was last asked for, by environment:
     /// a mismatch that arrives later asks once more, never in a loop.
     offers_asked: HashMap<String, u64>,
-    guest_links: HashMap<String, (gpui::EntityId, Subscription)>,
+    guest_links: HashMap<String, (gpui::EntityId, [Subscription; 2])>,
     /// The one being made, and that it has been made: it has no row before
     /// the list is read again.
     last_making: Option<String>,
@@ -64,6 +64,13 @@ pub(super) enum Docker {
     Down(String),
 }
 
+impl Docker {
+    /// The one line over the panel says that it does not answer.
+    pub(super) fn silent(&self) -> bool {
+        matches!(self, Docker::Waiting | Docker::Down(_))
+    }
+}
+
 impl Store {
     pub(crate) fn new(models: Models, offers: bool, cx: &mut Context<Self>) -> Store {
         let subs = vec![
@@ -76,6 +83,7 @@ impl Store {
                 if let Some(name) = v.active(cx) {
                     v.last_making = Some(name);
                 }
+                v.weigh_refusals(cx);
                 cx.notify();
             }),
             cx.subscribe(&models.core, |v, _, settled: &EnvironmentSettled, cx| v.settled(settled, cx)),
@@ -163,7 +171,7 @@ impl Store {
         let core = self.models.core.read(cx);
         if let Some(name) = self.making(cx) {
             Some(format!("One is being made. Wait until {name} is ready."))
-        } else if matches!(self.docker(), Docker::Waiting | Docker::Down(_)) {
+        } else if self.docker().silent() {
             Some("Docker Desktop does not answer.".into())
         } else if core.coordinator_work.is_none() || !self.list.as_ref().is_some_and(|list| list.can_create) {
             Some("Luna is still looking at Docker.".into())
@@ -447,7 +455,29 @@ impl Store {
         }
         self.watch_guest_links(cx);
         self.ask_missing_offers(cx);
+        self.weigh_refusals(cx);
         retry
+    }
+
+    /// Lets go of each refusal as work ran that no longer holds: the
+    /// environment is stopped, Docker is silent, or its sessions have ended.
+    fn weigh_refusals(&mut self, cx: &mut Context<Self>) {
+        let silent = self.docker().silent();
+        let now: Vec<_> = self
+            .rows()
+            .iter()
+            .map(|row| {
+                let running = guest(&row.id, cx).and_then(|guest| guest.status.read(cx).running());
+                (row.id.clone(), silent || row.status == "Stopped", running)
+            })
+            .collect();
+        self.models.core.update(cx, |core, cx| {
+            for (id, idle, running) in now {
+                if core.weigh_refusal(&id, idle, running) {
+                    cx.notify();
+                }
+            }
+        });
     }
 
     /// Looks for updates again.
@@ -511,19 +541,18 @@ impl Store {
 
     /// Hears of a guest link's change while its environment is listed.
     fn watch_guest_links(&mut self, cx: &mut Context<Self>) {
-        let guests: HashMap<_, _> = self.rows().iter().filter_map(|row| Some((row.id.clone(), guest(&row.id, cx)?.core))).collect();
-        self.guest_links.retain(|id, (entity, _)| guests.get(id).is_some_and(|core| core.entity_id() == *entity));
-        for (id, core) in guests {
+        let guests: HashMap<_, _> = self.rows().iter().filter_map(|row| Some((row.id.clone(), guest(&row.id, cx)?))).collect();
+        self.guest_links.retain(|id, (entity, _)| guests.get(id).is_some_and(|guest| guest.core.entity_id() == *entity));
+        for (id, guest) in guests {
             self.guest_links.entry(id.clone()).or_insert_with(|| {
-                (
-                    core.entity_id(),
-                    cx.observe(&core, move |v, _, cx| {
-                        let scope = Attachment::capture(&v.models.host);
-                        v.check_status(Some(id.clone()), scope, cx);
-                        v.ask_missing_offers(cx);
-                        cx.notify();
-                    }),
-                )
+                let link = cx.observe(&guest.core, move |v, _, cx| {
+                    let scope = Attachment::capture(&v.models.host);
+                    v.check_status(Some(id.clone()), scope, cx);
+                    v.ask_missing_offers(cx);
+                    cx.notify();
+                });
+                let sessions = cx.observe(&guest.status, |v, _, cx| v.weigh_refusals(cx));
+                (guest.core.entity_id(), [link, sessions])
             });
         }
     }
@@ -818,6 +847,7 @@ pub(super) fn guest(id: &str, cx: &App) -> Option<Models> {
 
 fn begin(models: &Models, key: &str, work: EnvironmentWork, cx: &mut App) {
     models.core.update(cx, |core, cx| {
+        core.environment_outcomes.begin(key);
         core.environment_work.insert(key.to_owned(), work);
         cx.notify();
     });

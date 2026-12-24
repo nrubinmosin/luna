@@ -1329,6 +1329,11 @@ impl Vitals {
         Confirmation { core: self.running_core(cx), keep: self.keeps_sessions(offer, cx), running: self.running_sessions() }
     }
 
+    /// How many sessions the core's board has; None where it is not known.
+    pub(crate) fn running(&self) -> Option<usize> {
+        self.power_known.then_some(self.power.summary.sessions.len())
+    }
+
     /// The sessions on the core's board, by id, sorted; None where the board
     /// is not known (`power_known`): what was there before the core went, or
     /// before a new one was heard from, is not what runs.

@@ -627,6 +627,18 @@ independently in the registry metadata, including a refusal before guest
 maintenance. Stop success or a verified stopped receipt clears a Stop
 failure. A new Remove attempt or deletion clears a Remove failure.
 
+A refusal because work runs (`BUSY`, `OUTSIDE_WORK`) is not recorded there:
+it changed nothing and holds no longer than that work. The window says it
+without the relay's mark (`control.rs` `in_words`) and lets go of it for good
+(`environments/work.rs` `weigh_refusal`) once the environment is stopped,
+Docker stops answering, something else is asked of it, or the sessions seen
+in it since the refusal have ended. A sign-in or a process outside Luna's
+sessions is on no board, so a refusal for one of those alone stays until one
+of the other three.
+While Docker does not answer, the line over the panel is the one message
+about it: no page repeats it or shows what failed because of it, and the
+output of Docker's CLI is left out.
+
 Docker's pull CLI offers no structured byte count when its output is piped.
 Luna uses a quiet pull with a one-hour deadline for Create and five minutes
 for Update, Refresh, and Recover. A create can cancel only

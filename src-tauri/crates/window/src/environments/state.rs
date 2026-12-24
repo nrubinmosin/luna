@@ -111,6 +111,18 @@ pub(super) struct Seen<'a> {
     pub held: bool,
 }
 
+impl Seen<'_> {
+    /// Docker does not answer for this one either: the line over the panel
+    /// says so once.
+    fn docker_silent(&self) -> bool {
+        match self.docker {
+            Docker::Down(_) => true,
+            Docker::Waiting => matches!(self.row.status.as_str(), "Engine unavailable" | "Waiting for Docker Desktop"),
+            Docker::Unknown | Docker::Up => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
     Fine,
@@ -282,7 +294,16 @@ fn settled(seen: &Seen<'_>, up: bool, link: Option<LinkState>) -> Standing {
         s.main = Some(act);
         s
     };
-    if !up && (row.status == "Engine unavailable" || matches!(seen.docker, Docker::Down(_))) {
+    if !up && seen.docker_silent() {
+        // The line over the panel says why, for all of them.
+        if *seen.docker == Docker::Waiting {
+            return Standing::new(Tone::Busy, "not known yet", ("Luna does not know yet how ", " is."), SAFE);
+        }
+        let mut s = trouble("not usable now", ("", " cannot be used now."), SAFE);
+        s.grants = true;
+        return s;
+    }
+    if !up && row.status == "Engine unavailable" {
         let mut s = trouble("Docker does not answer", ("", " cannot be used now: Docker Desktop does not answer."), SAFE);
         s.grants = true;
         return s;
@@ -498,6 +519,10 @@ fn found(status: &str, s: &Standing) -> Option<String> {
 fn whys(seen: &Seen<'_>, s: &Standing, up: bool) -> Vec<String> {
     let row = seen.row;
     let runs = row.status == "Running";
+    // All of it is of Docker's silence or from before it.
+    if seen.docker_silent() {
+        return Vec::new();
+    }
     let mut whys: Vec<String> = Vec::new();
     let mut add = |why: String| {
         if !why.is_empty() && !whys.contains(&why) {
@@ -522,7 +547,6 @@ fn whys(seen: &Seen<'_>, s: &Standing, up: bool) -> Vec<String> {
         seen.start_failed.iter().for_each(|why| add((*why).to_owned()));
     }
     row.status_read_error.iter().for_each(|why| add(format!("Luna could not read how it is. {why}")));
-    // With Docker silent the line over the panel says so.
     if row.status != "Engine unavailable" {
         row.status_detail.iter().for_each(|why| add(why.clone()));
     }

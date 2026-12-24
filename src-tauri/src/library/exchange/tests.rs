@@ -278,6 +278,49 @@ fn kept_versions_go_thirty_days_after_their_edit_was_settled() {
     assert_eq!(read(&g), "original");
 }
 
+/// The base an environment's edit was made on may be kept there for weeks
+/// already. Edited, sent and answered between two looks, none of which saw it
+/// wait, it has its 30 days from the answer all the same.
+#[test]
+fn the_base_of_an_edit_answered_between_two_looks_has_its_thirty_days() {
+    let pc = fixture("expiry-base-pc");
+    pc.instructions("one", "original");
+    let g = fixture("expiry-base-guest");
+    deliver(&g, snapshot(&pc), vec![]);
+    let gv = Vault::open(&g.dirs).unwrap();
+    age_archives(&g);
+    assert_eq!(looks(guest::expire, &gv, 0..25), Vec::<String>::new());
+
+    g.instructions("one", "guest");
+    let edit = guest_save(&g);
+    let base = format!("{}.json", edit.op.base);
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let id = stage(&mut q, &v, edit);
+    let view = Queue::view(&q.pending[&id], &snapshot(&pc));
+    q.decide(&pc.dirs, &v, &id, &view, true).unwrap();
+    let ack = q.acks["target"][&id].clone();
+    assert!(deliver(&g, snapshot(&pc), vec![ack]).is_none());
+    assert_eq!(read(&g), "guest");
+    assert!(!looks(guest::expire, &gv, 25..56).contains(&base));
+    assert!(looks(guest::expire, &gv, 56..57).contains(&base));
+}
+
+/// A batch folder of which something is gone already does not start over.
+#[test]
+fn a_partly_removed_batch_folder_goes_when_it_would_have() {
+    let pc = fixture("expiry-part");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let batch = "Review batch 2026-01-02 03-04-05";
+    let dir = pc.dirs.data.join("library-conflicts").join(batch);
+    fs::create_dir_all(dir.join("skills/a")).unwrap();
+    fs::write(dir.join("Added files.txt"), "one").unwrap();
+    age_archives(&pc);
+    assert_eq!(looks(expire, &v, 0..31), Vec::<String>::new());
+    fs::remove_file(dir.join("Added files.txt")).unwrap();
+    assert_eq!(looks(expire, &v, 31..32), [batch]);
+}
+
 /// A write, a batch or a delivery cut short holds all that is kept, and once it
 /// is finished, months on and first thing in a new core, the versions it
 /// replaced have their 30 days from there. Nothing else in the folder is taken

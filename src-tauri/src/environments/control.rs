@@ -727,6 +727,16 @@ pub(super) fn maintenance_refused(error: &str) -> bool {
     error.starts_with(super::update::OUTSIDE_WORK) || error.contains(REFUSED)
 }
 
+/// An error as a person reads it: a refusal without the relay's mark and
+/// what Docker put before it, a silent Docker without its CLI's output.
+pub(super) fn in_words(error: String) -> String {
+    match error.split_once(REFUSED) {
+        Some((_, why)) => why.trim().to_owned(),
+        None if error.starts_with(super::driver::ENGINE_UNAVAILABLE) => "Docker Desktop does not answer.".into(),
+        None => error,
+    }
+}
+
 fn outside_process(detail: String) -> String {
     if detail.len() <= 280 && detail.bytes().all(|b| (b' '..=b'~').contains(&b)) {
         format!("{}{}", super::update::OUTSIDE_WORK, detail)
@@ -751,6 +761,23 @@ mod tests {
         assert!(maintenance_refused(&error));
         assert!(maintenance_refused(&refused()));
         assert!(!maintenance_refused(INVALID));
+    }
+
+    #[test]
+    fn a_refusal_is_said_without_the_relays_mark() {
+        use super::super::update::{BUSY, OUTSIDE_WORK};
+        let relayed = format!("docker exec failed (exit code: 1): {}\n", refused());
+        for error in [refused(), relayed] {
+            assert_eq!(in_words(error), BUSY);
+        }
+        assert_eq!(in_words(INVALID.into()), INVALID);
+        let silent = format!("{} docker info failed (exit code: 1): no such pipe", super::super::driver::ENGINE_UNAVAILABLE);
+        assert_eq!(in_words(silent), "Docker Desktop does not answer.");
+        // The window knows a refusal by these words.
+        for why in [BUSY.to_owned(), format!("{OUTSIDE_WORK}sleep. Close it and retry.")] {
+            assert!(luna_window::held_by_work(&why), "{why}");
+        }
+        assert!(!luna_window::held_by_work(INVALID));
     }
 
     fn open() -> Open {

@@ -209,11 +209,7 @@ impl EnvironmentsPanel {
         let start = guest.as_ref().map(|guest| &guest.workspace.read(cx).environment_start);
         let recorded = store.recorded(&row.id, cx);
         let not_made = store.not_made(cx).filter(|(name, _)| *name == row.name);
-        let failed = match core.environment_work.get(&row.id) {
-            Some(EnvironmentWork::Failed { reason, command, .. }) => Some((reason.as_str(), Some(*command))),
-            Some(_) => None,
-            None => recorded.and_then(|entry| Some((entry.result.as_ref()?.as_ref().err()?.as_str(), None))),
-        };
+        let failed = core.environment_failure(&row.id);
         let failed = failed.or_else(|| not_made.as_ref().map(|(_, why)| (why.as_str(), Some(cmd::ENVIRONMENT_CREATE))));
         let starting = start.is_some_and(|start| start.pending());
         let doing = store.pending(&row.id, cx).or(starting.then_some(Doing::Starting));
