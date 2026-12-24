@@ -466,6 +466,24 @@ pub(crate) fn watch() {
     }
 }
 
+/// Of the copies that are not there, those the next pass brings and those the
+/// last one could not write.
+pub(super) fn expect(overview: &mut super::Overview) {
+    #[cfg(target_os = "linux")]
+    guest::expect(overview);
+    #[cfg(not(target_os = "linux"))]
+    let _ = overview;
+}
+
+/// A pass has ended, or could not be made at all: an environment keeps what
+/// it left undone.
+pub(super) fn passed(seen: std::result::Result<&super::Overview, &String>) {
+    #[cfg(target_os = "linux")]
+    guest::passed(seen);
+    #[cfg(not(target_os = "linux"))]
+    let _ = seen;
+}
+
 pub(super) fn before_layout(dirs: &Dirs) -> std::result::Result<(), String> {
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {

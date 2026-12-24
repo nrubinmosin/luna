@@ -401,16 +401,23 @@ temporary files.
 
 ### An account's hooks (`account_settings/editor/hooks.rs`)
 
+The window shows and changes them in [Library](library.md#the-window).
+
 `account_hooks` lists the hooks in the account's own files, read through the
 same held folder: `settings.json`, or `config.toml` and `hooks.json`. It is
 bounded (`MAX_HOOKS`, `MAX_TEXT`, and a total), says when it was cut, and
-reports each file that cannot be read apart from the other. A file with more
+reports each file that cannot be read apart from the other. A `config.toml`
+that is not TOML is marked besides (`stops_cli`), since Codex exits on it and so
+runs none of the hooks in `hooks.json` either. A file with more
 than 100,000 brackets and separators is refused before it is parsed, for a
 listing and a change alike, since its tree would take many times its size. The
 sync warning, in Edit settings too, does not parse such a file of the account
 or its parent either, and says that a sync can replace it. A
 row is built only while there is room for it, and what its group gives it is
-formatted once. The hooks Luna
+formatted once. A field that is a list is told by its values, not as the file
+lays it out. What a listing does not say whole, such as a field that is a table
+or a value it cuts, is told apart by a digest (`Hook::others`), so that the
+window never takes two different hooks for one. The hooks Luna
 adds to a session travel in the launch and are in none of these files.
 
 `change_account_hook` adds, edits or removes one hook under the writer path of
@@ -444,6 +451,8 @@ that read project hooks) or while the feature is off. Nothing here writes
 `hooks.state`.
 
 Since that state goes by place, a removal or a move hands it to other hooks.
+A command too long to be told whole keeps its start, its end and its script's
+name (`account_hooks.rs` `shortened`, which the window uses too).
 `account_hook_effects` makes the change in memory, pairs each hook's old place
 with its new one, and reports those whose "off" or approval changes, "off"
 first, and the changed hook itself where Codex already trusts it. The window

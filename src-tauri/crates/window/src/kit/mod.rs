@@ -29,7 +29,7 @@ pub use badge::{
 };
 pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, link, primary, segmented, segmented_tipped, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
-pub use choice::{check, radio, stepper, switch};
+pub use choice::{Tick, check, check_part, radio, stepper, switch};
 pub use frame::{
     Confirm, Tone, account_meter, alert, card, field, frame, frame_title, frame_with_controls, inset, marked, meter, next_setting_row,
     note, path_text, row, section, setting_row, well,

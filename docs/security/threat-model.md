@@ -222,7 +222,7 @@ same-user peer limit in R3 also applies to the guest UI role.
 
 The Library editor and shared settings bind to This PC. The guest UI Call
 lane admits `library_folder_overview`, `library_set_folder`,
-`library_set_folder_skill`, and `library_widen_folder` for local Placement.
+`library_set_folder_skill`, and `library_widen_folder` for its own folder choices.
 `library_move_folder_rules` carries confirmed skill renames to a guest
 without changing its account rules.
 Only the selected target's captured attachment can receive its folder writes.
@@ -1642,7 +1642,7 @@ Library folder skill rules. The guest validates the names, takes the Library loc
 changes only `library.folders`. This call cannot rename source files, open
 desktop paths, or change shared policy. An unattached guest or lost reply
 can leave local folder rules on the old name, which the window names in
-its result (B2, B5). A newly selected guest Placement directory must exist
+its result (B2, B5). A newly selected guest project folder must exist
 and resolve inside the guest's projects folder.
 
 A settings parent edited in place has no transaction shared with Luna.

@@ -2,9 +2,49 @@
 
 Luna keeps a library of your own: instructions files, each with a name, and any
 number of skills, in a folder of its own (`library` in Luna's data folder) or
-one you choose, such as a repository of your dotfiles. Open **Menu → Library** in the title bar. **Placement** controls where each entry goes, **Files**
-creates and edits instructions and skills, and **System texts** edits Luna's
-own role and note texts.
+one you choose, such as a repository of your dotfiles. Open **Menu → Library**
+in the title bar. It has three views:
+
+- **Everything** lists your instructions, skills, the hooks of all your
+  accounts and Luna's own texts. Pick one to see its page: a sentence that says
+  who gets it, the boxes that change that, and its text.
+- **Check a session** answers what a session gets and why.
+- **Review** holds the edits sessions made, for you to accept or reject.
+
+## Who gets an item
+
+The page of a skill or an instructions file opens with one sentence, such as
+"Only claude/work gets this skill. Not in the shop folder." It says what
+sessions really get. Under it are the rows that decide it:
+
+- **Accounts**: a box for each account, by CLI, and one for its **new
+  accounts**, those you add to Luna later. A click changes that box and no
+  other. **Tick all** and **Clear all** replace the whole choice. An account
+  that only a stopped environment has is not shown: it goes by **new accounts**
+  and changes with it, and the row says so.
+- **Sessions**: **Chats** you start, **Leads** and **Helpers**
+  ([below](#whose-sessions-chats-leads-helpers)).
+- **Places**: **This PC** and **Environments** ([Where things run](#where-things-run)).
+- **Folders**, for skills: project folders with a choice of their own
+  ([Folders](#folders)).
+
+A box has three states. Ticked: the account gets it. Empty: it was not
+chosen. A dash: it was chosen, but the account does not get it, and the words
+beside it or below say why, such as "reads its own file". A click on a dash
+takes the choice back. For an account you have just added in an environment, a
+dash can also mean that its copy is being laid out. The page changes by itself
+once it is there.
+
+An account that is only in an environment has the environment's name beside
+it. An environment that is stopped or not connected is named with the reason
+where that matters, since Luna cannot tell what its folders say. **Start**
+starts a stopped one, **Try again** asks one that did not answer.
+
+**Check a session** asks the other way round: pick a kind of session, an
+account, a folder and a place, and read what it **Gets** and **Does not get**,
+each with the reason and **Change**, which opens the page or the folder where
+that is decided. Codex's settings in a project can still change how
+instructions arrive.
 
 ## Edits from Docker environments
 
@@ -17,12 +57,11 @@ Luna checks for edits when turns and sessions end, on connection, before
 layout and about once a minute. Changes on This PC reach clean items in
 connected environments automatically. Refresh older guest builds first.
 
-Open **Library → Review** on This PC to see incoming edits. The **Review**
-button at the end of the Library folder's row shows how many wait, and
-Review takes the place of the tabs until you **Close** it or pick a tab. It
-lists the pending items on the left; pick one to read it on the right. With
-nothing pending it reads "No edits awaiting review." Check the
-target, the item and the diff. Guest text may include instructions
+Open **Library → Review** on This PC to see incoming edits. The button shows
+how many wait. Review lists the pending items on the left; pick one to read
+it on the right. In a narrow window the list and the edit take turns, and
+**‹ Edits** goes back to the list. With nothing pending it reads "Nothing to
+review". Check the target, the item and the diff. Guest text may include instructions
 you did not write. The unit of review is the whole skill folder, one
 instructions file or one system text. Luna lists every changed path, size and
 SHA-256 before the text. Select **More** to see the rest. Accept stays
@@ -44,7 +83,7 @@ the list without moving the open edit.
 - **Confirm layout** names the environment and items involved in removing
   the last copies or using a replacement Library folder.
 
-**Accept all…** accepts every edit that a single **Accept** could take
+**Accept N simple edits…** accepts every edit that a single **Accept** could take
 without a look of its own, after one confirmation. "Accept all eligible
 edits?" gives the totals (edits, files added, updated and deleted), then
 under **Will accept** each item with its source (an environment or This PC)
@@ -81,8 +120,8 @@ items need separate review."), or when Luna cannot put the batch together,
 with the reason under the heading. **Accept N edits** applies exactly the
 versions listed. If anything changed meanwhile (a new or withdrawn edit, a
 file on This PC, the layout), Luna accepts nothing and shows "Review
-changed. Refresh the list before accepting."; a reach changed in
-Placement counts too. **Refresh list** shows the batch as it stands now.
+changed. Refresh the list before accepting."; a changed choice of accounts
+counts too. **Refresh list** shows the batch as it stands now.
 An item with many files lists the first 100; **Show more files** lists the
 next. The confirmation shows files, not their text: open an edit in Review
 to read it first. Before
@@ -182,10 +221,9 @@ to This PC and lets it reach other environments.
   target with that provider and account name. When you rename an account,
   choose **Move rules** to transfer those choices or **Keep old name**
   to leave them in place.
-- In **Placement**, skills and instructions for some roles can exclude an
-  account or provider. Use **Except…** at a broader scope, or clear the check
-  at the scope you want to keep out. **Use inherited** clears the scope's
-  choice. In `settings.json`, exclusions start with `!`.
+- Luna keeps the choice as short as it can. With everything ticked it is saved
+  as every account, those you add later too; clear one box and that account
+  is saved as an exclusion. In `settings.json`, exclusions start with `!`.
   For example, `["all", "!claude/home"]` includes every account except
   `claude/home`, including accounts added later. A named account takes
   priority over its provider, and a provider takes priority over `all`.
@@ -199,8 +237,10 @@ to This PC and lets it reach other environments.
   Where several take an account in, the one naming
   it wins over one for its CLI, and that over one for every account, so `main`
   for everyone and `work` for the work account just works.
-  At each scope choose **Inherit**, a file, or **None**. The account file's
-  choices use positive selectors.
+  Ticking an account on one file's page takes it from the file it read until
+  then. Clearing it leaves the account with no file: no other file steps in
+  unless it is ticked as well. A chosen file that is no longer in the library
+  gives nothing, and the next wider choice is read in its place.
   If a hand edit or downgrade leaves an exclusion in an account instructions
   reach, Luna reports it in the library and preserves affected account files
   and their ownership records until the reach is repaired. You can repair
@@ -225,34 +265,31 @@ to This PC and lets it reach other environments.
 
 ## Where things run
 
-Under **Runs on** on **Files**, or when you make a new file, choose **This PC**,
+Under **Places** on its page, or when you make a new one, choose **This PC**,
 **Environments**, or both. Environments means every Docker environment, those
 you add later too. Everything starts in both, and at least one place stays on.
-A file that runs in one place says **This PC only** or **Environments only** in
-the list.
+What runs in one place says so in the list.
 
 The place comes before accounts, folders and roles. A skill for environments
 only is on no account of This PC, whatever its reach or a folder's setting
 says, and its saved reach counts again when you turn This PC back on. So with
 two instructions files, one only for This PC and one only for Environments, you
-can choose both for **All accounts** in Placement: each account gets the one
-for where its session runs. If a scope's choice runs in one place only,
-Placement shows what the scope inherits for the other.
+can tick every account on both: each account gets the one for where its session
+runs.
 
 You can split one instructions file in two without a gap. Say `main` runs in
-both places and is the choice for **All accounts**. Make `pc-rules`, turn off
-**Environments** for it and choose it for **All accounts** too: sessions on
-This PC get `pc-rules` at once, and `main` goes on in environments. Placement
-then shows `main` as **used in Environments**. In the same scope a file for
-one place always goes before one for both, and before **None**. A closer scope
-still decides first. Select `main` again to use it in both places. A choice
-changes only the scope you make it in. If you then
-choose an Environments file as well, `main` has no place left in that scope
-and is no longer chosen there.
+both places and every account reads it. Make `pc-rules`, turn off
+**Environments** for it and choose **Tick all**: sessions on This PC get
+`pc-rules` at once, and `main` goes on in environments. The page of `main` then
+says that it is read in environments only. For the same accounts a file for
+one place always goes before one for both. A choice for one account still
+decides before one for all. Choose **Tick all** on `main` to use it in both
+places again. If you then choose an Environments file as well, `main` has no
+place left and nobody reads it.
 
 A change takes effect at once: Luna lays out copies where the file runs now
 and takes out those where it no longer does. If those are the last copies of
-their kind, layout waits for **Confirm removal** first
+their kind, layout waits for **Take them out…** first
 ([When it is laid out](#when-it-is-laid-out)). Until you confirm, sessions have
 the skills hidden, but still read the instructions file that is in their
 account. Two copies can outlast that:
@@ -267,10 +304,14 @@ Luna refuses a change that would give one scope two instructions files that run
 in the same places, or that would leave any file with no account, and says
 which. Change the accounts of one of them first.
 
-If you delete a file for one place from the library folder yourself, it keeps
-its scopes there: **Session preview** says that it is missing, and sessions in
-that place get no file from that scope. Choose another file for the scope, or
-select the one for both places again.
+If you delete a file for one place from the library folder yourself, the
+accounts it was chosen for keep that choice: **Check a session** says that the
+file is missing, and their sessions in that place get none. Tick those accounts
+on another file, or choose **Tick all** on the one for both places again.
+While such a file is missing, a click on **new accounts** cannot always leave
+the accounts you have as they are: Luna cannot save that an account reads a file
+for both places in one of them only. The row then says before you click which
+accounts would change and what they would read.
 
 Environments receive only the files that run there. For a file that runs only
 on This PC, an environment's deletion or rename, a file it made under the same
@@ -302,7 +343,7 @@ briefed by an agent rather than by you, so what you wrote for your own chat
 with you first) and a skill only your chat uses cost it context and mislead
 it, and a lead needs rules a helper does not.
 
-Each skill and instructions file has a **Written for** row on **Files**,
+Each skill and instructions file has a **Sessions** row on its page:
 **Chats**, **Leads** and **Helpers**, all on (every session) until you turn
 one off. At least one stays on.
 
@@ -319,8 +360,8 @@ one off. At least one stays on.
   gives them to each session of those roles as it starts it, along with what
   it tells the session of its role ([below](#what-a-session-is-told-of-its-role)):
   every such file whose accounts take the session's account, in name order.
-  They reach only sessions Luna starts, not one you start by hand. Their row
-  has a checkbox at each scope. More than one file can reach the same account.
+  They reach only sessions Luna starts, not one you start by hand. More than
+  one of them can reach the same account.
   Turning all three roles back on is refused, naming the other
   file, while other files for every session (or **None**) hold
   every account one of its choices takes in, as closely or more (an account
@@ -410,42 +451,49 @@ person do not apply. The note is a system text too.
 ## Folders
 
 A folder you add (a repository, say) is for what belongs to one project but not
-to everyone who works on it. On **Placement**, open **Where** and choose
-**Add folder…** to select a folder. Folder settings apply to skills only.
+to everyone who works on it. On a skill's page, choose **Add a folder** in the
+**Folders** row and pick a folder. Folder settings apply to skills only.
 Instructions follow the account and session role. Skill settings apply to
 everything inside, including repositories added later. Worktrees follow
 their original project's folder even when checked out elsewhere, and so do
 submodules and other repositories inside a worktree.
 When a listed folder inside sets a skill for itself, its setting decides
-there. Placement names those folders and previews repositories directly
-inside the selected folder. **Where** indents listed folders under their
-listed parents.
+there.
 
-With Docker environments, **Where** groups folders under **This PC** and
-each environment's name. **Add folder…** in an environment opens its own
+The **Folders** row names each folder where the skill is not the same as
+elsewhere, and who gets it there. **Change** opens its boxes: only the accounts
+on the side where the folder is. A folder inside another one that decides says
+"the same as" that one, with **Set apart** to give it a choice of its own.
+**Same as elsewhere** gives a folder's choice up.
+
+**Library folder → Project folders…** lists all of them, This PC's and each
+environment's, with what each one sets, the repositories found inside and
+**Remove**. **Add a folder…** there lists one before you set anything for it.
+
+In a Docker environment **Add a folder** opens the environment's own
 folder browser, with paths under its home displayed as `~`. Choose an
-existing folder under `~/projects` to edit its skill settings. Rules are
-ignored if the folder later resolves outside `~/projects`. Its accounts
-appear in **Scopes**, **Overview**, and **Session preview**. A stopped
-or connecting environment shows its state. An older build needs
-**Refresh** before you can edit its folder settings. If a folder read fails
-while connected, the group shows the reason and lets you retry.
+existing folder under `~/projects`. Its choices are ignored if the folder later
+resolves outside `~/projects`. A skill that only an environment's folder gives
+says so in its sentence: "Only in the shop folder in dev-box". An environment
+that is stopped, still connecting or on an older build is named with that
+reason. An older build needs **Refresh** before you can edit its folders.
 
-Choose **Everywhere** for shared reach. Skill files, instructions, and
-roles are edited on This PC and delivered to environments.
+The accounts, sessions and places of a skill, and its files, are edited on
+This PC and delivered to environments.
 If a skill rename cannot reach an environment, Luna names it in the result.
 Its folder settings can still use the old skill name. A This PC account
 rename names environments whose independent folder rules may need review.
 
 When a listed repository shares a parent with other repositories, choose
 **Use for all of <parent>** to move its skill settings to the parent in one
-step. If both folders set the same skill, each keeps its setting and
-Placement names the skills that stay on the repository. Luna removes the
+step. The link is in **Library folder → Project folders…**. If both folders set the
+same skill, each keeps its setting and the list names the skills that stay on
+the repository. Luna removes the
 repository from the list once all of its settings have moved. Skills that
 move use the parent's plugin name when delivered from that folder. Luna
 keeps the child listed and its Codex plugin available until the moved
-skills and their manifest are ready. If preparation fails, Placement shows
-the layout error and you can retry the widen. A parent folder that does
+skills and their manifest are ready. If preparation fails, Library shows
+the layout error and you can try again. A parent folder that does
 not answer in time is reported as one Luna could not check.
 
 If a listed folder does not answer when a session starts (a network drive
@@ -477,11 +525,10 @@ names the folder.
 - So every combination holds: a skill on one account everywhere and on another
   only in one repository; on every account but kept out of one folder; only in
   one folder and only on Claude Code there.
-- Select a folder in **Where**, then choose **Set for this folder** on a
-  skill to start with the accounts that currently inherit it. Tick the
-  scopes that should get it. An inherited tick shows which scope supplies it.
-  **Use inherited reach** restores the closest outer folder's reach or the
-  **Everywhere** reach when no outer folder has its own setting.
+- A folder's own choice starts with the accounts whose sessions there get the
+  skill now. With no account ticked, the folder keeps the skill out of every
+  session there. Giving the choice up restores the closest outer folder's, or
+  the skill's own accounts when no outer folder has one.
 
 Listed folders control skills on Claude Code and Codex. Both CLIs get library
 instructions by account and role. Luna logs old folder choices on first
@@ -493,9 +540,9 @@ been logged.
 The library is the source of truth and every place holds a copy. Luna remembers
 what it wrote where, and only that makes a copy Luna's: anything else in a
 place, a file of yours or of a CLI's that Luna did not write, stays as it is,
-and the library's copy does not go there while it is. Such a place says so in
-the window; it clears once the file is gone (the library's copy then goes
-there) or once you leave the place out.
+and the library's copy does not go there while it is. The account then has a
+dash and "reads its own file"; it clears once the file is gone (the library's
+copy then goes there) or once you clear the box.
 
 Luna lays out the library's current text before every session it starts.
 It restores missing copies that are still wanted and replaces edited copies
@@ -545,31 +592,41 @@ to an instructions file held open mid-save. Paths compare as the system compares
 case), so an account renamed in case only keeps its copies.
 
 If the library folder is missing or cannot be read, the window shows the
-problem and Luna pauses layout for every account. Use **Change…** to select
-another folder or **Default** to return to the default folder. This also happens
+problem and Luna pauses layout for every account. Use **Choose another…** to
+select another folder, **Use Luna's default** to return to the default folder or
+**Try again** once you have put it back. This also happens
 if `skills/` or `instructions/` disappears while Luna still tracks copies
 of that kind. A missing subfolder with no tracked copies of that kind is
 normal. Save and New are unavailable while the window shows a source
-problem. On first run, opening the default library folder or creating
+problem.
+
+If Luna's own `settings.json` cannot be read, Luna does not know who gets what,
+and Library says so with the file and the reason. No copy is written or taken
+out, and nothing can be changed, folders on This PC included, until you correct
+the file and choose **Try again**. Library shows no entries if the file was
+already broken when Luna's core started. If it broke later, the choices shown
+are the last ones Luna read.
+
+On first run, opening the default library folder or creating
 its first entry can make the folder.
 
 Luna remembers which directory you selected or last laid out from. If that
 directory is replaced, such as by retargeting a junction to a backup, or the
 configured path changes outside the window, Luna keeps existing copies and
-asks you to choose **Confirm replacement**. Folder skills and role-specific instructions
+asks you to choose **Replace them…**. Folder skills and role-specific instructions
 from the new source wait for confirmation too. Sessions use Luna's bundled
 role texts and note while waiting, and keep hiding installed skills according
-to their role. **Change…** requires a folder Luna can open and identify. It
+to their role. **Choose another…** requires a folder Luna can open and identify. It
 accepts that identity even if the inventories need repair. The
 first layout with a new or older ledger remembers the directory without asking.
 
 To clear the library on purpose, empty `skills/` and `instructions/` and
 leave both subfolders and the root in place. If there are tracked copies
 of a kind and no readable entries to lay out for that kind, the confirmation
-names the affected kinds of copies. Choose **Confirm removal** to proceed. All layout waits,
+names the affected kinds of copies. Choose **Take them out…** to proceed. All layout waits,
 including layout from other edits. Sessions still start with the copies
 already in their accounts. To delete the last skill in the window, use
-**Delete**, then choose **Confirm removal** when it appears. An ordinary
+**More → Delete…**, then choose **Take them out…** when it appears. An ordinary
 removal can still happen during a file-by-file move if a pass reads the
 library after some entries have already gone.
 
@@ -580,6 +637,116 @@ than the damaged file, Luna sets the damaged file aside as
 at the original path to resume it. You can also move the `.unreadable` file away to
 let Luna start a new ledger. The old ledger records which copies Luna
 owned. With a new ledger, Luna can adopt copies that match the library.
+
+## Hooks of your accounts
+
+A hook is a command a CLI runs on an event of its own, such as before it uses a
+tool. **Everything → Hooks** lists the hooks your accounts have, on This PC and
+in each environment that answers. **Hooks** on an account's card in Accounts
+opens Library there: on the first hook the account has, or on a page of its own
+where it has none. **New → Hook…** from there is for that account. Luna gives a
+hook the name of the script it runs.
+
+Hooks of several accounts are one entry only when everything they do is the
+same: the event, matcher, command, timeout and every other setting in the file.
+Each account still has its own copy: under **Accounts with this hook** every one
+has its state, **Edit…** and **Remove…**, and a change to one leaves the others
+as they are and makes it an entry of its own.
+
+**Add to another account…** opens the form with the same hook, for the accounts
+that can have it. It is there only where the new hook would do the same. The
+button is off, with the reason beside it, for a hook with settings the form does
+not have (such as `args`, `async` or `commandWindows`), for a command of more
+than one line, for an event the other CLI does not know, and between This PC and
+an environment where This PC is not Linux.
+
+**Reload** on the page reads the files again.
+
+A hook goes by the name of its script, or by its first word where it has none. A
+file the command only writes to or reads from does not count.
+
+The page shows each hook's event, matcher, command and timeout. Characters
+you could not see otherwise, such as a zero-width space, are shown by their
+code. Claude Code keeps hooks in `settings.json`. Codex reads both `config.toml`
+and the `hooks.json` beside it. Hooks of a project or a plugin, and those Luna
+gives a session for its status, are not in these files and are not listed.
+
+**New → Hook…** and **Edit…** open a form for a command hook. **Remove…**
+asks first. Each writes that one hook and leaves the rest of the file as it
+is: the order of keys, comments, line endings and anything Luna does not know.
+A comment goes only with the hook that it is in. Where a change to
+`config.toml` cannot keep another one, Luna makes no change and points you to
+**Edit settings** in Accounts.
+
+- A matcher belongs to a group of hooks. Changing it for one hook of several
+  moves that hook to a group of its own. Changing the event also moves the
+  hook, to the end of that event's list.
+- Other types of hook, and commands of more than one line, are listed with
+  their fields and can be removed. Change them in **Edit settings**, or for
+  `hooks.json` in another editor.
+- A Codex hook on Windows runs its `commandWindows` where it has one. On
+  Windows the page and the form then have that field, and
+  show `command` as one more field that is kept. Elsewhere it is the other way
+  round.
+- A new Codex hook goes to `hooks.json` when only that file has hooks, and
+  otherwise to `config.toml`.
+
+**Script missing** marks a command that names a script by its full path when
+no file is there. Luna looks only at a path it can read from the command
+without a shell, on the computer or in the environment the account is in. It
+gives no verdict on anything else: a variable, a relative path, a path with
+an escape or a doubled quote in it, a network share, or a drive that does not
+answer within a second. On Windows it also gives none on a mapped network
+drive, a removable drive or a path behind a link. No mark therefore does not
+mean that the script exists. Luna never runs the command.
+
+Codex runs a hook only after you approve it there, with `/hooks`. The page
+says **Needs review in Codex** for one that is new or was changed since, and
+**Turned off in Codex** for one you turned off. Where Luna cannot work out
+Codex's answer it says nothing. Luna does not approve hooks here.
+
+Codex keeps what you approved or turned off by a hook's place in the file, not
+by the hook. Take one out, and the next one of that event takes its place and
+what was kept for it. If that changes anything, Luna asks before it saves and
+names every hook with what happens to it. Those that will be turned off, or are
+no longer turned off, come first, and then those that need your review again.
+The same goes for a change of event or matcher that moves a hook, and for a new
+hook that lands on a place still turned off. A new or changed hook that Codex
+still trusts at its place runs at once, without a review, and Luna says that
+too.
+
+Some hooks never run, and the account's line says so:
+
+- Codex does not start with a `config.toml` that does not parse. Then nothing
+  runs on that account, hooks in `hooks.json` included, and **Check a session**
+  has nothing under **Gets** for it.
+- Codex does not run hooks of the types `prompt` and `agent`.
+- `disableAllHooks` is on in Claude Code's `settings.json`, or `hooks` is off
+  under `[features]` in Codex's `config.toml`. The second turns off the hooks in
+  `hooks.json` too.
+- Codex loads no hook at all from a file that has something in it that Codex
+  does not know, such as another type of hook, or a key like `$schema` at the
+  top of `hooks.json`. The line names it.
+
+**N to fix** lists what you would not expect: a missing script, a hook that waits
+for your review, one of a type Codex does not run, a file Codex loads no hook
+from, and hooks in `hooks.json` that `config.toml` turns off. Hooks turned off in
+their own file, or one by one in Codex, are not listed there, since you did
+that.
+
+A file that cannot be read, or that has more hooks than Luna lists, is named in
+the list, on the account's hooks, in **Check a session** and in **N to fix**. An
+account whose settings file cannot be read takes no new hook until you correct
+the file.
+
+Close any Luna session using the account before you change its hooks. If the
+file changes on disk while the form is open, Luna reads it again and keeps
+what you typed. The form also stays when accounts come and go. If its own
+account goes, such as when its environment stops, you cannot save, but your text
+stays: wait for the account to come back, choose another one for a new hook, or
+copy the text. A child account in Shared settings always shows the warning
+that the next sync can overwrite a change, or bring back a hook you removed.
+Sync does not copy `hooks.json`.
 
 ## System texts
 
@@ -627,75 +794,67 @@ Codex thread uses it immediately. On resume, Codex can retain the previous
 developer message from the conversation until it rebuilds context after
 compaction. Docker checks the current authorization on This PC independently.
 
-The **System texts** tab lists each text and shows which version serves now.
-The tab
-offers **Compare with Luna's** and **Back to Luna's...** for overrides, and
-the editor checks each text against the rules for its kind.
+**Everything → Luna's texts** lists each text and shows which version serves
+now. A text's page has **Show Luna's version** and, for overrides, **Go back to
+Luna's version…**, and the editor checks each text against the rules for its
+kind.
 
-- **Luna's own** is built in, of its version: the row says which, and the
+- **Luna's own** is built in, of its version: the page says which, and the
   first 12 characters of the text's SHA-256.
 - Picking a system text puts your override, `system/<name>/TEXT.md` in the
   library, in the editor; where there is none yet it starts from Luna's text, and saving
   makes it yours. The editor checks it as you type, as Luna checks it before
-  serving it. The row then says **Yours**, with its path and hash. Only that
+  serving it. The page then says that it is your version. Only that
   file is read and served.
 - **Yours is broken** when it does not do (too large, not UTF-8 text, a note
   of more than one line or with a bracket, a link, a file not of your own
   making): it is saved all the same, but Luna's own is served in its place,
-  and the row says why. A file over its cap is not saved from the editor at
+  and the page says why. A file over its cap is not saved from the editor at
   all.
-- **Compare with Luna's** shows Luna's own text beside yours, which stays in
+- **Show Luna's version** shows Luna's own text over yours, which stays in
   the editor (no diff), to see after an update what Luna's own has that yours
-  lacks; **Hide Luna's** puts it away.
-- **Back to Luna's...** asks first, then moves your override's folder into Luna's
+  lacks; **Hide Luna's version** puts it away.
+- **Go back to Luna's version…** asks first, then moves your override's folder into Luna's
   backups, kept 30 days like any file the library replaces. Where the backups
   are on another drive than the library, it is copied there and checked; if a
   save changed it meanwhile, it is kept aside in `system/` instead, not served,
-  and the tab names where, for you to move or delete.
+  and **N to fix** names where, for you to move or delete.
 
 ## The window
 
-The header shows the library folder, **Open**, **Change…**, **Default** and
-layout status. Open the problem count for details about files, settings or
-copies that need attention.
+The title bar has the three views, **N to fix** and **Library folder**.
 
-- **Placement:** select **Everywhere** or a project folder in **Where**,
-  then choose **All accounts**, a provider, or an account in **Scopes**.
-  Set a folder skill's reach to replace the outside reach, or choose
-  **Use inherited reach** to go by the closest outer folder with a setting
-  for that skill. A folder reach with no accounts keeps the skill out of
-  every session there. Folder pages hold skills for Claude Code and Codex.
-  A skill that does not run where the folder is says so in place of its reach,
-  with a link to its **Runs on** choice.
-  **Overview** shows the scope decisions for the selected location.
-- **Session preview:** choose a place, a role and an account. **Place** is
-  This PC or one of your environments, with its own accounts; a project folder
-  in **Where** fixes it. Each line says what the
-  session gets, where it comes from, or why it was left out: "Left out · This
-  PC only" and "Left out · Environments only" come before any reach or role.
-  Select **Show scope** to see the deciding placement, **File** to view the
-  roles and places of that entry, or **System text** for the `environment`
-  text. An environment that is stopped or not connected has no preview, and
-  the line says which. In a short window, choose **Show** to
-  expand the preview. Codex project configuration can affect delivery of
-  additional instructions.
-- **Files:** edit skills and instructions, and choose the roles they are
-  written for and [where they run](#where-things-run). **Source**, **Split**, and **Preview** switch between editing
-  and rendered Markdown. **Reload** reads the latest file from disk.
-  **Open Placement** opens the scope where the file is configured.
-  **Copy name** copies a name you can use in a chat. **Rename**
-  changes the file's name and follows its placement. A skill's folder and
-  its SKILL.md name go with it. **Delete…** moves the file into backups.
-- **System texts:** see which text is served, compare an override with Luna's
-  built-in text, or restore Luna's own text.
-- **Under it, the editor:** the entry's file, Markdown highlighted, with Save
-  (Ctrl+S, Cmd+S on macOS). A system text is checked a moment after you stop
-  typing and saved even when it does not do yet; a SKILL.md is not checked. Anything that
-  would replace or close the editor with unsaved text asks first: picking
-  another entry, a rename, Delete..., Back to Luna's..., Add folder..., another
-  library folder, closing the window. If the file was changed on disk since
-  you opened it (by another editor, say), Save writes nothing and keeps your
-  text: Reload takes the file as it is now, Overwrite saves yours over it.
+- **N to fix** is there when something does not work as you chose: an item no
+  session gets because it cannot be read, an account that reads a file of its
+  own, a hook whose script is missing, a file whose hooks cannot be read, a copy
+  Luna could not write. Each has
+  **Open**, which leads to where it is put right.
+- **Library folder** (**Folder** in a narrow window) shows the library's folder and whether every copy is up to date.
+  Under it: **Open it**, **Choose another…**, **Use Luna's default** and
+  **Project folders…** ([Folders](#folders)).
+- **The list** has one line under each name with who gets it. The row above it
+  narrows the list to one kind, **Find** to a name. **New** makes a skill, an
+  instructions file or a hook. A new skill starts with every account ticked, a
+  new instructions file with none, and you can change that before **Create**.
+  The sentence in the form says what the choice will do.
+- **More** on a page has **Rename…**, **Copy name** (a name you can use in a
+  chat), **Open its folder** for a skill and **Delete…**, which moves the item
+  into backups. A rename keeps the choices made for the item. A skill's folder
+  and the name in its SKILL.md go with it.
+- **In a narrow window** the list and the page take turns: pick a line to open
+  its page, and **‹ List** goes back.
+- **At the end of the page, the editor:** the item's text, Markdown highlighted,
+  with Save (Ctrl+S, Cmd+S on macOS). **Source**, **Split** and **Preview**
+  switch between editing and rendered Markdown. **Reload** reads the latest
+  file from disk. A system text is checked a moment after you stop
+  typing and saved even when it does not do yet; a SKILL.md is not checked.
+  Anything that would replace or close the editor with unsaved text asks first,
+  with **Save**, **Throw away** and **Cancel**: picking another item, Rename…,
+  Delete…, going back to Luna's version, another library folder, closing the
+  window. Switching to another view keeps the text. If the file was changed on
+  disk since you opened it (by another editor, say), Save writes nothing and
+  keeps your text: Reload takes the file as it is now, Overwrite saves yours
+  over it.
   If the library's folder is no longer the one the file was read from (a
   link there now leads elsewhere, or the folder was made again), nothing is
   saved, Overwrite included: Reload reads the file from the folder there

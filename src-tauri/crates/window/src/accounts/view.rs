@@ -5,7 +5,7 @@ mod selectors;
 mod targets;
 
 use super::editor::ConfigEditor;
-use super::hooks::HooksDialog;
+
 use super::login::{Closed, LoginWindow};
 use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState, badge, label};
 use crate::desktop::{Pick, PickKind};
@@ -85,7 +85,7 @@ pub struct AccountsPanel {
     /// The sign-in window over this one, and its end told.
     login: Option<(Entity<LoginWindow>, Subscription)>,
     editor: Option<Entity<ConfigEditor>>,
-    hooks: Option<Entity<HooksDialog>>,
+
     paste: Option<Entity<paste::Paste>>,
     paste_offer: Option<Account>,
     checking_login: bool,
@@ -108,9 +108,7 @@ impl AccountsPanel {
                 if let Some(editor) = &v.editor {
                     editor.update(cx, |e, cx| e.set_palette(palette, cx));
                 }
-                if let Some(hooks) = &v.hooks {
-                    hooks.update(cx, |h, cx| h.set_palette(palette, cx));
-                }
+
                 cx.notify();
             }),
             cx.subscribe(&models.core, |v, _, _: &NewEpoch, cx| v.reconcile(cx)),
@@ -152,7 +150,6 @@ impl AccountsPanel {
             deleting: None,
             login: None,
             editor: None,
-            hooks: None,
             paste: None,
             paste_offer: None,
             checking_login: false,
@@ -403,10 +400,7 @@ impl AccountsPanel {
             self.close_editor(window, cx);
             return false;
         }
-        if self.hooks.is_some() {
-            self.close_hooks(window, cx);
-            return false;
-        }
+
         !(self.choice.take().is_some() || self.deleting.take().is_some() || self.menu.take().is_some() || self.renaming.take().is_some())
     }
 
@@ -792,23 +786,14 @@ impl AccountsPanel {
         }
     }
 
+    /// The account's hooks, in Library in this window's place.
     fn open_hooks(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hooks.is_some() || self.changing_root || self.mutating_account {
+        if self.changing_root || self.mutating_account {
             return;
         }
         let Some(host) = self.current() else { return };
-        let p = self.models.shell.read(cx).palette();
-        let close = self.act(cx, Self::close_hooks);
-        self.hooks = Some(cx.new(|cx| HooksDialog::new(host, account, close, p, window, cx)));
-        cx.notify();
-    }
-
-    fn close_hooks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hooks.as_ref().is_some_and(|h| h.update(cx, |h, cx| h.may_close(window, cx))) {
-            self.hooks = None;
-            self.focus.focus(window, cx);
-            cx.notify();
-        }
+        let account = crate::library::AccountRef { provider: account.provider, name: account.name };
+        crate::panels::open_account_hooks(host.target().clone(), account, window, cx);
     }
 
     fn change_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -839,7 +824,6 @@ impl AccountsPanel {
             && !self.creating
             && !self.mutating_account
             && self.editor.as_ref().is_none_or(|editor| !editor.read(cx).saving())
-            && self.hooks.as_ref().is_none_or(|hooks| !hooks.read(cx).saving())
     }
 
     pub(crate) fn set_root(&mut self, path: String, cx: &mut Context<Self>) {
@@ -854,7 +838,6 @@ impl AccountsPanel {
         self.renaming = None;
         self.deleting = None;
         self.editor = None;
-        self.hooks = None;
         self.menu = None;
         self.changing_root = true;
         let scope = scope.clone();
@@ -984,7 +967,6 @@ impl Render for AccountsPanel {
             .children(self.deleting.clone().map(|(a, id, scope)| self.question(a, id, scope, cx).render(&p, "accounts-ask")))
             .children(self.login.as_ref().map(|(login, _)| login.clone()))
             .children(self.editor.clone())
-            .children(self.hooks.clone())
             .children(self.paste.clone())
     }
 }
@@ -1135,13 +1117,16 @@ impl AccountsPanel {
                 enabled,
                 self.act_on_display(cx, move |v, window, cx| v.open_editor(edit.clone(), window, cx)),
             ))
-            .child(ui::button(
-                &format!("accounts-hooks-{i}"),
-                p,
-                "Hooks",
-                enabled,
-                self.act_on_display(cx, move |v, window, cx| v.open_hooks(hooks.clone(), window, cx)),
-            ))
+            .child(
+                ui::button(
+                    &format!("accounts-hooks-{i}"),
+                    p,
+                    "Hooks",
+                    enabled,
+                    self.act_on_display(cx, move |v, window, cx| v.open_hooks(hooks.clone(), window, cx)),
+                )
+                .tip(tips, p, vec!["Opens Library on this account's hooks".into()]),
+            )
             .child(ui::button(
                 &format!("accounts-paste-{i}"),
                 p,
@@ -1429,24 +1414,9 @@ impl AccountsPanel {
     }
 
     #[cfg(any(test, luna_test, feature = "shots"))]
-    pub fn hooks_drive(&mut self, verb: &str, rest: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if verb == "open" {
-            let account = rest.parse::<usize>().ok().and_then(|i| self.accounts.as_ref()?.get(i).cloned());
-            let Some(account) = account else { return false };
-            self.open_hooks(account, window, cx);
-            return true;
-        }
-        self.hooks.as_ref().is_some_and(|hooks| hooks.update(cx, |h, cx| h.drive(verb, rest, window, cx)))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hooks_question(&self, cx: &gpui::App) -> Option<String> {
-        self.hooks.as_ref()?.read(cx).test_question()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn hooks_state(&self, cx: &gpui::App) -> Option<(bool, Option<String>)> {
-        self.hooks.as_ref().map(|hooks| hooks.read(cx).test_state(cx))
+    pub fn hooks_nth(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let account = self.accounts.as_ref().and_then(|accounts| accounts.get(i).cloned());
+        account.map(|account| self.open_hooks(account, window, cx)).is_some()
     }
 
     #[cfg(test)]

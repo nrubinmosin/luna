@@ -586,7 +586,7 @@ taller than that room, its rows scrolling. The peek's strip cuts its first
 words short with an ellipsis and has no hint under 900 px, so To board and
 Close stay in the window. The status bar's panels are no taller than the
 window above the bar, their body scrolling under the title, and the
-library's file info shrinks (it scrolls) before the editor and Save do.
+library's page scrolls to its editor and Save.
 
 The core banner (`banner.rs`) explains the core state for
 `down`, `mismatch` and `elevated`, with Restart the core where a restart
@@ -1831,9 +1831,9 @@ unless a question, a drop-down list or a rename is open, which goes first,
 or the library's editor holds text not saved, which asks once. Every way
 the editor's text is replaced or closed goes through that one question
 (`LibraryPanel::guard`, `Next`): picking another entry, a rename, Delete...,
-Back to Luna's..., Make it the override..., Add folder..., the library's
-folder changed or set back to Luna's own (which then leaves nothing picked
-and nothing in the editor), restoring a draft, and Esc. The editor takes no
+Go back to Luna's version..., the library's
+folder changed or set back to Luna's own (its first item is picked then),
+restoring a draft, and Esc. Another view of the panel leaves the text. The editor takes no
 input until its file is read. The title bar's Menu opens Accounts, Library,
 and Settings through `panels::open`. The demo scenes and the test driver use
 the same entry point. The layer starts below the title bar, keeping the
@@ -1844,9 +1844,9 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 
 | Module | Shows | Commands |
 | --- | --- | --- |
-| `library/` | scope-based Placement, a session preview, Files and System texts with gpui-component's Markdown editor | `library_*`, `set_library_draft` (sent) |
+| `library/` | a list and a page for each skill, instructions file, hook of an account and text of Luna's, with gpui-component's Markdown editor; **Check a session**; Review ([Library](library.md#the-window)) | `library_*`, `set_library_draft` (sent), `account_hooks`, `account_hook_effects`, `change_account_hook` |
 | `settings/` | General (editor, scale, sound, G-SYNC status), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
-| `accounts/` | target selector, account cards grouped by provider, usage, sign-in, per-account settings editor and the list of an account's hooks (`hooks.rs`). This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands, `account_hooks`, `account_hook_effects` and `change_account_hook` |
+| `accounts/` | target selector, account cards grouped by provider, usage, sign-in, per-account settings editor. An account's **Hooks** opens Library on them. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
 Session Properties opens for the exact ID picked in the pane or chat row
@@ -1920,7 +1920,7 @@ reaches replace the outside reach. The window seeds a new folder reach from
 the accounts with effective inherited placement and edits it with positive
 ticks. Older folder reaches with exclusions still resolve until edited.
 The overview includes the nearest outer folders in layout order,
-so the preview names the folder that actually supplies the reach. It
+so a page names the folder that actually supplies the reach. It
 reports saved placement decisions alongside the matching host copy status
 and known source or role-specific problems. Codex role instructions carry
 a project-config qualification because launch resolves settings with the
@@ -1936,19 +1936,16 @@ displayed removal or replacement action. The backend validates the token
 against the current source identity and removal candidates.
 
 The native design uses the existing desktop folder picker for adding one
-folder at a time. Overview and Layout problems temporarily occupy the main
-Library area and preserve its placement and preview scroll positions.
-The preview scrolls within Placement and starts collapsed in short windows.
-The overview breaks wide matrices into groups of columns at narrow widths.
-Files can switch between source, a native Markdown preview, or both. Split
-keeps the panes side by side in short windows and limits the file details
-above them so both panes have room. Preview
+folder at a time. A page scrolls as one, the editor at its end with a height
+of its own. Under 800 units of width the list and the page take turns, and so
+do Review's list and an edit. What to fix, the project folders, New, Rename, a
+hook's form and every question are dialogs over the panel.
+The editor can switch between source, a native Markdown preview, or both. Split
+keeps the panes side by side in short windows. Preview
 links are inert and images use a fixed bundled placeholder. System texts use
-the regular source editor with Luna's read-only text beside it, or below it
-at narrow widths, when comparison is enabled. When a role
-change moves a file between account and per-session instructions, the
-window displays configured placement before and after the move using the host's account
-selection and refusal rules. The backend keeps the whole reach on a
+the regular source editor with Luna's read-only text above it when it is
+shown. When a role change moves a file between account and per-session
+instructions, the backend keeps the whole reach on a
 successful role change.
 
 The panel commands include the following. Their owners are listed above.
@@ -2148,10 +2145,11 @@ The test build's driver (`drive.rs`, compiled in under `luna_test` alone):
 `sync`, `page updates`, `setting sound off`, `cli-check claude`, `add-account
 claude <name>`, `delete <n>`, `signin <n>` (the nth account's login
 terminal), `edit-account <n>` (the nth account's settings editor),
-`config check|format|save|reload|overwrite|yes`, `hooks open <n>` (the nth
-account's hooks), `hooks add|edit <n>|remove <n>|event <name>|matcher
-<text>|command <text>|timeout <text>|save|reload|yes`, and `yes` for the
-library's and the accounts' questions;
+`config check|format|save|reload|overwrite|yes`, `hooks <n>` (the nth
+account's hooks in Library), `library-hook find <text>|add|edit <n>|remove
+<n>|account <key>|event <name>|matcher <text>|command <text>|timeout
+<text>|save|reload|yes`, `library-check <session>`, `library-rule <environment>|pc
+[folder]`, and `yes` for the library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
 with no global input. No line answers a question of Settings': Luna's update takes a
 person's click, and so does a CLI's rollback.

@@ -6,7 +6,8 @@
 //! this module cannot change safely is refused with nothing written.
 
 use luna_window::account_hooks::{Change, Draft, Place};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 pub(super) const LAYOUT: &str = "Luna cannot change this hook without touching the rest of the file. Edit the file itself.";
@@ -227,6 +228,51 @@ fn toml_value(value: &toml_edit::Value) -> Node {
         _ => Kind::Other,
     };
     Node { span: value.span().unwrap_or_default(), form, kind }
+}
+
+/// A digest of `members`, the same for equal values whatever their order,
+/// layout and syntax.
+pub(super) fn digest<'n>(doc: &Doc<'_>, members: impl Iterator<Item = &'n Member>) -> String {
+    let mut hash = Sha256::new();
+    hash_members(doc, members, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
+/// The same of one value.
+pub(super) fn digest_of(doc: &Doc<'_>, node: &Node) -> String {
+    let mut hash = Sha256::new();
+    hash_node(doc, node, &mut hash);
+    format!("{:x}", hash.finalize())
+}
+
+fn hash_text(kind: u8, text: &str, hash: &mut Sha256) {
+    hash.update([kind]);
+    hash.update((text.len() as u64).to_le_bytes());
+    hash.update(text);
+}
+
+fn hash_members<'n>(doc: &Doc<'_>, members: impl Iterator<Item = &'n Member>, hash: &mut Sha256) {
+    // Of a key JSON repeats, both CLIs take the last.
+    let members: BTreeMap<_, _> = members.map(|m| (m.key.as_str(), &m.value)).collect();
+    hash.update(b"{");
+    for (key, value) in members {
+        hash_text(b'k', key, hash);
+        hash_node(doc, value, hash);
+    }
+    hash.update(b"}");
+}
+
+fn hash_node(doc: &Doc<'_>, node: &Node, hash: &mut Sha256) {
+    match &node.kind {
+        Kind::Table(members) => hash_members(doc, members.iter(), hash),
+        Kind::List(items) => {
+            hash.update(b"[");
+            items.iter().for_each(|i| hash_node(doc, i, hash));
+            hash.update(b"]");
+        }
+        Kind::Text(text) => hash_text(b't', text, hash),
+        Kind::Other => hash_text(b'o', doc.raw(&node.span), hash),
+    }
 }
 
 /// New text of a container.

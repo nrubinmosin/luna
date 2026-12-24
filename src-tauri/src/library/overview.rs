@@ -55,6 +55,9 @@ pub struct Overview {
     pub source_problem: Option<String>,
     /// That is a write to the library cut short, which another pass may finish.
     pub unfinished_write: bool,
+    /// The settings file does not read now: this goes by what was read of it
+    /// last, and `source_problem` says why.
+    pub settings_unread: bool,
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<InstructionsInfo>,
@@ -113,8 +116,13 @@ pub(super) fn link_is_news(link: &Path) -> bool {
 
 pub(super) fn overview(act: bool) -> Result<Overview, String> {
     // Only a pass that lays out needs the lock file (`lock_to_read`).
-    let _guard = if act { lock()? } else { lock_to_read() };
+    let _guard = if act { lock_to_lay_out()? } else { lock_to_read() };
     overview_locked(act)
+}
+
+/// `lock` for a pass: one it refuses has failed as a whole, and is kept as that.
+pub(super) fn lock_to_lay_out() -> Result<Locked, String> {
+    lock().inspect_err(|why| exchange::passed(Err(why)))
 }
 
 pub(super) fn overview_locked(act: bool) -> Result<Overview, String> {
@@ -141,8 +149,19 @@ pub(super) fn select_source(dirs: &Dirs, save: impl FnOnce() -> Result<(), Strin
 }
 
 pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'_>>) -> Result<Overview, String> {
-    // A pass goes by settings as the file has them now, or not at all.
-    let mut lib = if act { crate::settings::get_checked()?.library } else { crate::settings::get().library };
+    let seen = look_or_lay_out(act, confirmation);
+    if act {
+        exchange::passed(seen.as_ref());
+    }
+    seen
+}
+
+fn look_or_lay_out(act: bool, confirmation: Option<Confirmation<'_>>) -> Result<Overview, String> {
+    let unread = |e: String| format!("Luna's settings cannot be read, so nothing in the library can be changed or laid out. {e}");
+    // A pass goes by settings as the file has them now, or not at all. A look
+    // may go by what was read last, and says so.
+    let (settings, why) = if act { (crate::settings::get_checked()?, None) } else { crate::settings::get_to_show().map_err(unread)? };
+    let mut lib = settings.library;
     let dirs = Dirs::for_source(lib.source.as_deref());
     // Folders listed before they kept their names keep the ones they have
     // gone by, which is what is on disk.
@@ -153,10 +172,12 @@ pub(super) fn overview_confirming(act: bool, confirmation: Option<Confirmation<'
     if act {
         exchange::before_layout(&dirs)?;
     }
-    let result = overview_for(&dirs, lib, crate::accounts::list_accounts()?, act, confirmation)?;
-    #[cfg(target_os = "linux")]
-    if act {
-        exchange::guest::remember(&result);
+    let mut result = overview_for(&dirs, lib, crate::accounts::list_accounts()?, act, confirmation)?;
+    if let Some(e) = why {
+        result.source_problem = Some(unread(e));
+        result.settings_unread = true;
+        result.unfinished_write = false;
+        result.removal_confirmation = None;
     }
     Ok(result)
 }
@@ -412,6 +433,7 @@ fn overview_with_stage(
         found,
         source_problem,
         unfinished_write,
+        settings_unread: false,
         settings_problems,
         removal_confirmation,
         instructions: instructions.as_ref().map(|i| i.iter().map(|(name, text)| info(name, text)).collect()).unwrap_or_default(),

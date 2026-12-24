@@ -75,10 +75,10 @@ impl Edit {
     }
 
     fn source_summary(&self) -> String {
-        let target = ui::text::visible(&self.target);
+        let target = visible(&self.target);
         let mut sources = Vec::new();
         if let Some(session) = self.session.as_deref().filter(|_| !self.reported_session) {
-            sources.push(format!("Session {}", ui::text::visible(session)));
+            sources.push(format!("Session {}", visible(session)));
         }
         let reported = self
             .session
@@ -86,7 +86,7 @@ impl Edit {
             .filter(|_| self.reported_session)
             .into_iter()
             .chain(self.authors.iter().map(|author| author.session.as_str()))
-            .map(ui::text::visible)
+            .map(visible)
             .collect::<Vec<_>>();
         if !reported.is_empty() {
             let label = if reported.len() == 1 { "Session" } else { "Sessions" };
@@ -284,6 +284,8 @@ pub(super) struct Inbox {
     accepting: bool,
     receipt: Option<Receipt>,
     saved_open: bool,
+    /// In a narrow window: the edit is up, not the list of them.
+    opened: bool,
     /// Where the keyboard goes on the next frame: Review's heading on entry,
     /// Cancel when the confirmation opens.
     focus: Option<Focus>,
@@ -297,6 +299,10 @@ enum Focus {
 }
 
 impl Inbox {
+    pub(super) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
     fn current(&self) -> Option<&Edit> {
         self.rows.get(self.selected?)
     }
@@ -394,6 +400,7 @@ impl Inbox {
         self.confirm = None;
         self.reconfirm = false;
         self.saved_open = false;
+        self.opened = false;
     }
 }
 
@@ -408,8 +415,7 @@ impl LibraryPanel {
     }
 
     pub(crate) fn show_incoming(&mut self, cx: &mut Context<Self>) {
-        self.show_overview = false;
-        self.show_problems = false;
+        self.sheet = None;
         self.menu = None;
         if !self.inbox.open
             && self.inbox.replaced.is_none()
@@ -667,11 +673,11 @@ impl LibraryPanel {
 
     fn ensure_page(&mut self, cx: &mut Context<Self>) {
         if self.inbox.open && self.inbox.current().is_some_and(|e| e.load) {
-            self.page(0, cx);
+            self.diff_page(0, cx);
         }
     }
 
-    fn page(&mut self, page: usize, cx: &mut Context<Self>) {
+    fn diff_page(&mut self, page: usize, cx: &mut Context<Self>) {
         let Some(row) = self.inbox.current() else { return };
         if self.inbox.busy || page > row.page + 1 || page > row.page && (!row.confirmed() || page >= row.pages) {
             return;
@@ -705,20 +711,9 @@ impl LibraryPanel {
 
     fn open_edit(&mut self, row: &Edit, cx: &mut Context<Self>) {
         self.inbox.select(row);
+        self.inbox.opened = true;
         self.ensure_page(cx);
         cx.notify();
-    }
-
-    /// The source bar's end: Review with its count, or its name while open.
-    pub(super) fn review_control(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
-        if self.inbox.open {
-            return div().flex_none().font_weight(FontWeight::BOLD).child("Review").into_any_element();
-        }
-        let n = self.inbox.rows.len();
-        let label = if n > 0 { format!("Review {n}") } else { "Review".into() };
-        ui::button("lib-incoming", p, label, !self.models.host.session_paths().is_guest(), self.act(cx, |v, _, cx| v.show_incoming(cx)))
-            .tip(self.tips, p, vec![plural(n, "pending review item").into()])
-            .into_any_element()
     }
 
     fn focus_on(&self, which: Focus, window: &mut Window, cx: &mut Context<Self>) {
@@ -730,9 +725,9 @@ impl LibraryPanel {
         window.defer(cx, move |window, cx| handle.focus(window, cx));
     }
 
-    /// Review, in place of the tabs' content: the pending edits listed, the
-    /// chosen one's diff and decisions, Accept all and its confirmation.
-    pub(super) fn review(&mut self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Review, in place of the list and its page: the pending edits listed,
+    /// the chosen one's diff and decisions, Accept all and its confirmation.
+    pub(super) fn review(&mut self, narrow: bool, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> Div {
         if let Some(which) = self.inbox.focus.take() {
             let which = if which == Focus::AcceptAll && !self.inbox.batch_ready() { Focus::Heading } else { which };
             self.focus_on(which, window, cx);
@@ -748,6 +743,10 @@ impl LibraryPanel {
         let n = self.inbox.rows.len();
         let plan = self.inbox.plan.as_ref();
         let locked = n > 0 && plan.is_some_and(|p| p.accept.is_empty() && p.covers(n));
+        // In a narrow window the list and the edit take turns, and the edit
+        // has the height the line over them takes.
+        let paged = narrow && self.inbox.opened && (self.inbox.current().is_some() || self.inbox.replaced.is_some());
+        let simple = plan.map_or(0, |plan| plan.accept.len());
         let heading = div()
             .flex()
             .items_center()
@@ -757,32 +756,29 @@ impl LibraryPanel {
                     .id("lib-review-heading")
                     .selector(|| "lib-review-heading".into())
                     .track_focus(&self.review_focus)
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
+                    .flex_none()
                     .font_weight(FontWeight::BOLD)
-                    .child(if n > 0 { plural(n, "pending item") } else { "Review".into() }),
+                    .child(if n > 0 { format!("{} from sessions", plural(n, "edit")) } else { "Nothing to review".into() }),
             )
+            .child(div().flex_1().min_w_0().truncate().text_color(p.text_dim).child(if n > 0 {
+                "Nothing changes on This PC until you accept."
+            } else {
+                ""
+            }))
             .when(n > 0, |d| {
+                let label = if simple > 0 { format!("Accept {}…", plural(simple, "simple edit")) } else { "Accept all…".into() };
                 d.child(div().id("lib-accept-all-wrap").track_focus(&self.accept_all_focus).child(ui::button(
                     "lib-accept-all",
                     p,
-                    "Accept all…",
+                    label,
                     self.inbox.batch_ready(),
                     self.act(cx, |v, _, cx| v.open_batch(cx)),
                 )))
-            })
-            .child(ui::button(
-                "lib-review-close",
-                p,
-                "Close",
-                true,
-                self.act(cx, |v, _, cx| {
-                    v.inbox.close();
-                    cx.notify();
-                }),
-            ));
-        let mut view = div().flex().flex_col().flex_1().min_h_0().gap(u(8.)).child(heading.flex_none());
+            });
+        let mut view = div().flex().flex_col().flex_1().min_h_0().gap(u(8.));
+        if !paged {
+            view = view.child(heading.flex_none());
+        }
         if let Some(receipt) = &self.inbox.receipt {
             view = view.child(
                 div()
@@ -810,60 +806,52 @@ impl LibraryPanel {
             return view.child(ui::alert(p, Tone::Trouble, error.clone()));
         }
         if n == 0 {
-            return view.child(ui::card(p).p(u(16.)).child("No edits awaiting review."));
+            let text = "When a session changes a skill or an instructions file, its edit waits here for you. Nothing changes on This PC until you accept it.";
+            return view.child(ui::note(p, text));
         }
-        if locked {
+        if locked && !paged {
             view = view.child(ui::note(p, "These items need separate review."));
         }
-        if let Some(error) = &self.inbox.plan_error {
+        if let Some(error) = self.inbox.plan_error.as_ref().filter(|_| !paged) {
             view = view.child(ui::note(p, wrap(&format!("Accept all isn't available. {error}"))).selector(|| "lib-plan-error".into()));
         }
-        let mut list = div().flex().flex_col().py(u(4.));
+        let mut list = div();
         for (i, row) in self.inbox.rows.iter().enumerate() {
             let chosen = self.inbox.selected == Some(i);
             let held = plan.is_some_and(|plan| plan.held(&row.id));
-            let subtitle = if held { format!("{} · Review separately", row.target) } else { row.target.clone() };
+            let subtitle = if row.refused.is_some() {
+                format!("{} · Reject only", row.target)
+            } else if held {
+                format!("{} · Review separately", row.target)
+            } else {
+                row.target.clone()
+            };
+            let look = (held || row.refused.is_some() || row.conflict).then_some(Tone::Attention);
             let open = row.clone();
             let id = format!("lib-review-row-{i}");
-            let selector = id.clone();
-            list = list.child(
-                ui::list::row(p, chosen)
-                    .h(u(38.))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().child(row.item.clone()))
-                            .child(div().truncate().font_weight(FontWeight::NORMAL).text_size(u(11.)).child(subtitle.clone())),
-                    )
-                    .id(SharedString::from(id))
-                    .selector(move || selector.clone())
-                    .focusable()
-                    .tab_stop(true)
-                    .ring_inside(p, ui::R)
-                    .tip(self.tips, p, vec![row.item.clone().into(), subtitle.into()])
-                    .on_click({
-                        let act = self.act(cx, move |v, _, cx| v.open_edit(&open, cx));
-                        move |_, window, cx| act(window, cx)
-                    }),
-            );
+            let act = self.act(cx, move |v, _, cx| v.open_edit(&open, cx));
+            list = list.child(self.list_row(&id, &row.item, &subtitle, look, chosen, p, cx, act));
         }
         view.child(
             div()
                 .flex()
                 .flex_1()
                 .min_h_0()
-                .gap(u(8.))
-                .child(self.source_list("lib-review-list", p, list, None))
-                .child(self.edit_detail(p, cx)),
+                .gap(u(10.))
+                .when(!paged, |d| d.child(self.source_list("lib-review-list", p, list, &self.review_scroll, narrow)))
+                .when(!narrow || paged, |d| d.child(self.edit_detail(narrow, p, cx))),
         )
     }
 
-    fn edit_detail(&self, p: &Palette, cx: &Context<Self>) -> Div {
+    fn edit_detail(&self, narrow: bool, p: &Palette, cx: &Context<Self>) -> Div {
         let mut content = div().flex().flex_col().gap(u(6.));
+        if narrow {
+            let back = self.act(cx, |v, _, cx| {
+                v.inbox.opened = false;
+                cx.notify();
+            });
+            content = content.child(div().flex().child(self.button("lib-review-list-back", p, "‹ Edits", true, back)));
+        }
         let mut footer = None;
         let enabled = !self.inbox.busy;
         if let Some(edit) = self.inbox.current() {
@@ -888,7 +876,7 @@ impl LibraryPanel {
                     .flex()
                     .flex_col()
                     .gap(u(4.))
-                    .child(div().font_weight(FontWeight::BOLD).child(wrap(&edit.item)))
+                    .child(div().text_size(u(14.)).font_weight(FontWeight::BOLD).child(wrap(&edit.item)))
                     // Where it goes, who asked and who wrote it on one line:
                     // a short window keeps the diff's first lines in view.
                     .child(ui::note(p, wrap(&heading)).selector(|| "lib-edit-sources".into()))
@@ -906,8 +894,8 @@ impl LibraryPanel {
             if self.inbox.show_reasons {
                 content = content.child(div().flex().flex_col().gap(u(4.)).selector(|| "lib-edit-reasons".into()).children(
                     edit.reasons().map(|(session, reported, reason)| {
-                        let session = ui::text::visible(session);
-                        let source = if reported { format!(" (reported by {})", ui::text::visible(&edit.target)) } else { String::new() };
+                        let session = visible(session);
+                        let source = if reported { format!(" (reported by {})", visible(&edit.target)) } else { String::new() };
                         ui::note(p, wrap(&format!("Session {session}{source} • Untrusted reason — {reason}")))
                     }),
                 ));
@@ -922,7 +910,8 @@ impl LibraryPanel {
                     },
                 ));
             }
-            content = content.child(ui::card(p).p(u(6.)).debug_selector(|| "lib-diff-text".into()).child(wrap(&edit.diff)));
+            content = content
+                .child(ui::card(p).p(u(6.)).gap(u(0.)).debug_selector(|| "lib-diff-text".into()).children(diff_lines(p, &edit.diff)));
             for (i, file) in edit.binary.iter().enumerate() {
                 let binding = (edit.id.clone(), edit.view.clone(), edit.page);
                 let check = self.act(cx, move |v, _, cx| {
@@ -976,7 +965,7 @@ impl LibraryPanel {
                             p,
                             "Back",
                             enabled && page > 0,
-                            self.act(cx, move |v, _, cx| v.page(page.saturating_sub(1), cx)),
+                            self.act(cx, move |v, _, cx| v.diff_page(page.saturating_sub(1), cx)),
                         ))
                         .child(format!("{}/{}", page + 1, edit.pages))
                         .child(ui::button(
@@ -984,7 +973,7 @@ impl LibraryPanel {
                             p,
                             "More",
                             enabled && page + 1 < edit.pages && edit.confirmed(),
-                            self.act(cx, move |v, _, cx| v.page(page + 1, cx)),
+                            self.act(cx, move |v, _, cx| v.diff_page(page + 1, cx)),
                         ))
                         .child(div().flex_1())
                     })
@@ -1186,6 +1175,12 @@ impl LibraryPanel {
         true
     }
 
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_edit(&mut self, i: usize, cx: &mut Context<Self>) -> bool {
+        let row = self.inbox.rows.get(i).filter(|_| self.inbox.open).cloned();
+        row.map(|row| self.open_edit(&row, cx)).is_some()
+    }
+
     /// Accept all…, then its confirmation's Accept, as the driver and the
     /// demo scenes take them: `open` stops at the confirmation.
     #[cfg(any(test, luna_test, feature = "shots"))]
@@ -1215,6 +1210,20 @@ impl LibraryPanel {
         cx.notify();
         true
     }
+}
+
+/// The diff a line at a time, what goes and what comes on its own ground.
+fn diff_lines(p: &Palette, diff: &str) -> impl Iterator<Item = Div> {
+    let (gone, new) = (p.error.opacity(0.22), p.ok.opacity(0.22));
+    diff.lines().map(move |line| {
+        let ground = match line.chars().next() {
+            Some('-' | '−') => Some(gone),
+            Some('+') => Some(new),
+            _ => None,
+        };
+        let text = if line.is_empty() { " ".to_owned() } else { wrap(line) };
+        div().w_full().px(u(4.)).when_some(ground, |d, ground| d.bg(ground)).child(text)
+    })
 }
 
 /// Each file with what is done to it, the path wrapping where it must.

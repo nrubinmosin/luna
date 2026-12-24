@@ -56,7 +56,7 @@ With default settings:
 A role text of yours goes with every request of its sessions.
 
 What a session is told of its role and the note after its task are yours
-to change in the library's System texts. The
+to change in the library, under **Luna's texts**. The
 whole list, channel by channel, with what each costs and how to turn it off:
 [What Luna adds to a model's context](docs/user-guide/context.md).
 

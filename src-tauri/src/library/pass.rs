@@ -62,6 +62,10 @@ pub struct Place {
     pub instructions: Option<String>,
     pub status: Status,
     pub problem: Option<String>,
+    /// Missing, and an environment's next pass brings it (exchange/guest.rs
+    /// `Left`): nothing is known to keep it from that.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub due: bool,
 }
 
 #[derive(Default)]
@@ -143,6 +147,7 @@ pub(super) fn pass_with_cleanup(
             instructions: u.instructions.clone(),
             status,
             problem,
+            due: false,
         };
         let source = match &u.source {
             Ok(s) => s,

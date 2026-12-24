@@ -67,7 +67,8 @@ Run them:
   window's demo scenes off screen.
 - **Fit on small screens**: the window crate's `fit_tests.rs` opens every demo
   scene and popup at small screen sizes and fails on a control off the window,
-  squeezed to nothing, or cut off inside a frame with no scrolling to it
+  squeezed to nothing, or cut off inside a frame with no scrolling to it, and on
+  a line of explanation that loses its end
   ([development](development.md#fit-on-small-screens)).
 
 The golden, hub and fit tests run in the gate and in CI with the rest of the

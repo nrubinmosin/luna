@@ -84,6 +84,7 @@ fn controls(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
     let choices = line("Choices")
         .child(check("k-c1", p, "Play a sound", true, true, none()))
         .child(check("k-c2", p, "Ask first", false, true, none()))
+        .child(check_part("k-c4", p, "Kept out", Tick::Part, true, none()))
         .child(radio("k-r1", p, "Light", true, true, none()))
         .child(radio("k-r2", p, "Dark", false, true, none()))
         .child(check("k-c3", p, "Off", true, false, none()))
@@ -164,6 +165,7 @@ fn states(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
             .items_center()
             .child(check(&format!("{id}-c1"), p, "", false, on, none()))
             .child(check(&format!("{id}-c2"), p, "", true, on, none()))
+            .child(check_part(&format!("{id}-c3"), p, "", Tick::Part, on, none()))
             .child(radio(&format!("{id}-r1"), p, "", false, on, none()))
             .child(radio(&format!("{id}-r2"), p, "", true, on, none()))
     };

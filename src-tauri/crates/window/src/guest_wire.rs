@@ -74,7 +74,7 @@ pub fn valid_event(name: &str, value: &Value, max_output: usize) -> bool {
             }
             Canary::deserialize(value).is_ok_and(|v| panels::Provider::ALL.contains(&v.provider) && v.version.len() <= 128)
         }
-        panels::event::ACCOUNT_HEALTH => value.is_null(),
+        panels::event::ACCOUNT_HEALTH | event::LIBRARY_LAID_OUT => value.is_null(),
         _ => false,
     }
 }
@@ -278,6 +278,9 @@ mod tests {
         ] {
             assert!(!valid_event(name, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         }
+        // It says that a pass ended, and nothing of what it did.
+        assert!(valid_event(event::LIBRARY_LAID_OUT, &Value::Null, 64));
+        assert!(!valid_event(event::LIBRARY_LAID_OUT, &serde_json::json!({ "written": [] }), 64));
         assert!(valid_event(event::PTY_OUTPUT, &serde_json::json!({"id":"same","data":"test","offset":0}), 64));
         let timing = serde_json::json!({
             "id": 13, "received_us": 1000, "read_us": 4000, "receive_to_write_us": 2000, "write_to_read_us": 1000,

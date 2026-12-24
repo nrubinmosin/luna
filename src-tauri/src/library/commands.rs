@@ -14,7 +14,9 @@ pub fn library_folder_overview() -> Result<Overview, String> {
     if crate::core_volume::root().is_none() {
         return Err("Environment folder placement requires a guest core.".into());
     }
-    library_overview()
+    let mut found = library_overview()?;
+    exchange::expect(&mut found);
+    Ok(found)
 }
 
 /// A name already changed by the operator. Carry only the guest's own
@@ -67,7 +69,7 @@ pub(crate) fn rename_folder_account(lib: &mut LibrarySettings, from: &str, to: &
 
 /// Lays the library out: everything that needs no asking.
 pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
-    let _guard = lock()?;
+    let _guard = lock_to_lay_out()?;
     if confirmation.is_some() && crate::core_volume::root().is_some() {
         return Err("Confirm guest inventory on This PC.".into());
     }
@@ -1817,6 +1819,54 @@ mod tests {
         LOCK_AT.with(|l| *l.borrow_mut() = None);
         DATA_AT.with(|p| *p.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Settings that do not read are nobody's choice of nothing: a core that
+    /// never read them shows no library, one that did shows what it read last,
+    /// and no answer to a removal, right or made up, takes a copy out.
+    #[test]
+    fn settings_that_do_not_read_take_no_copy_out() {
+        let f = Fixture::new("settings-unread");
+        f.skill("review", "v1");
+        let (data, base) = (f.dirs.data.clone(), f.base.clone());
+        LOCK_AT.with(|l| *l.borrow_mut() = Some(data.join("lock")));
+        DATA_AT.with(|p| *p.borrow_mut() = Some(data.clone()));
+        let settings = data.join("settings.json");
+        let good = serde_json::json!({
+            "accountsRoot": base.join("accounts"),
+            "library": { "source": f.dirs.root, "skills": { "review": ["all"] } }
+        });
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(&settings, good.to_string()).unwrap();
+        let o = library_sync(None).unwrap();
+        let copies: Vec<_> = o.places.iter().map(|p| PathBuf::from(&p.dest)).collect();
+        assert!(!copies.is_empty() && copies.iter().all(|c| c.exists()), "{copies:?}");
+
+        // The answer the defaults would ask for, had they been taken as a choice.
+        let dirs = Dirs::for_source(f.dirs.root.to_str());
+        let made_up = overview_for(&dirs, LibrarySettings::default(), crate::accounts::list_accounts().unwrap(), false, None).unwrap();
+        let broken = &good.to_string()[..28];
+        std::fs::write(&settings, broken).unwrap();
+        let o = library_overview().unwrap();
+        assert!(o.settings_unread && o.removal_confirmation.is_none());
+        assert_eq!(o.skills[0].accounts, ["all"], "what was read last");
+        assert!(o.source_problem.unwrap().contains("settings.json"));
+
+        crate::settings::forget_for_test();
+        let why = library_overview().err().expect("nothing is shown for a choice");
+        assert!(why.starts_with("Luna's settings cannot be read") && why.contains("settings.json"), "{why}");
+        for token in [None, made_up.removal_confirmation.map(|p| p.token), Some("made-up".into())] {
+            assert!(library_sync(token).is_err());
+        }
+        assert!(library_set_accounts("review".into(), vec![]).is_err());
+        assert!(copies.iter().all(|c| c.exists()), "every copy stays");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), broken, "and the file is as it was");
+
+        std::fs::write(&settings, good.to_string()).unwrap();
+        assert!(!library_overview().unwrap().settings_unread);
+        LOCK_AT.with(|l| *l.borrow_mut() = None);
+        DATA_AT.with(|p| *p.borrow_mut() = None);
+        crate::settings::forget_for_test();
     }
 
     /// A start on either kind of account, waiting for the lock a rename holds:

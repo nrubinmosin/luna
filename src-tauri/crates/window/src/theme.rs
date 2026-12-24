@@ -212,6 +212,20 @@ impl Palette {
     pub(crate) fn markdown_heading(&self) -> Hsla {
         c(if self.dark { gb::BRIGHT_YELLOW } else { gb::FADED_ORANGE })
     }
+
+    /// Words and marks that say all is well. `ok` is a fill, too bright to
+    /// read on a light card.
+    pub(crate) fn good(&self) -> Hsla {
+        if self.dark { self.ok } else { crate::kit::mix(c(gb::FADED_GREEN), self.text, 0.25) }
+    }
+}
+
+/// As gpui-component's highlight styles read a color, which have no other way
+/// to be made.
+fn color(c: Hsla) -> String {
+    let c = gpui::Rgba::from(c);
+    let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
 }
 
 /// gpui-component's theme to match: the editor and whatever else of its
@@ -235,6 +249,9 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         let editor = &mut std::sync::Arc::make_mut(&mut t.highlight_theme).style;
         editor.editor_gutter_background = Some(crate::kit::mix(p.well, p.text, 0.045));
         editor.editor_active_line = Some(crate::kit::mix(p.well, p.sel_bg, 0.12));
+        // A heading in the source reads as one, not in the registered
+        // theme's blue, which the well does not carry.
+        editor.syntax.title = serde_json::from_value(serde_json::json!({ "color": color(p.markdown_heading()), "font_weight": 700 })).ok();
         let m = &mut t.motion;
         for d in [&mut m.duration_instant, &mut m.duration_fast, &mut m.duration_normal, &mut m.duration_slow] {
             *d = Duration::ZERO;
@@ -272,6 +289,20 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         k.list_hover = p.surface;
         k.list_active = sel_bg;
         k.list_active_border = p.frame;
+        k.link = p.accent();
+        // A Markdown preview's front matter, then its tables.
+        k.description_list_label = p.surface;
+        k.description_list_label_foreground = p.text_dim;
+        k.table = p.well;
+        k.table_even = p.well;
+        k.table_hover = p.surface;
+        k.table_active = sel_bg;
+        k.table_active_border = p.frame;
+        k.table_head = p.surface;
+        k.table_head_foreground = p.text;
+        k.table_foot = p.surface;
+        k.table_foot_foreground = p.text;
+        k.table_row_border = p.frame;
         k.title_bar = p.title_bg;
         k.title_bar_border = p.frame;
         k.window_border = p.frame;
@@ -339,6 +370,7 @@ mod tests {
         for p in [Palette::dark(), Palette::light()] {
             assert!(contrast(p.text, p.surface) >= 7.0, "{p:?}");
             assert!(contrast(p.text_dim, p.surface) >= 7.0, "{p:?}");
+            assert!(contrast(p.good(), p.surface) >= 4.5, "{p:?}");
             assert!(contrast(p.title_fg, p.title_bg) >= 7.0, "{p:?}");
             // Bold and short, on a gel: AA.
             assert!(contrast(p.sel_fg, p.sel_bg) >= 4.5, "{p:?}");

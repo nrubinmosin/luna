@@ -411,9 +411,6 @@ impl Scene {
         if self.name.starts_with("accounts-editor-") {
             crate::panels::demo::account_editor(&host, self.name);
         }
-        if self.name.starts_with("accounts-hooks") {
-            crate::panels::demo::account_hooks(&host, self.name);
-        }
         crate::dialogs::demo::answer_all(&host);
         if self.name.starts_with("dialog-new-chat-guest-folder") {
             host.session_paths_as(crate::SessionPaths::GuestLinux(1));
@@ -522,9 +519,9 @@ impl Scene {
                 | "accounts-paste-review"
                 | "accounts-paste-confirmation"
         );
-        let folder_placement_demo = self.name.starts_with("library-environment-");
+        let library_demo = self.name.starts_with("library");
         if accounts_demo
-            || folder_placement_demo
+            || library_demo
             || matches!(
                 self.name,
                 "chats-targets"
@@ -572,7 +569,7 @@ impl Scene {
                 }
             }
             if accounts_demo
-                || folder_placement_demo
+                || crate::library::demo::has_stopped(self.name)
                 || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting")
             {
                 crate::dialogs::demo::answer_all(&guest);
@@ -595,7 +592,8 @@ impl Scene {
                 saved.find_mut("c-parser").unwrap().name = "Site layout".into();
                 stopped.answer(cmd::WINDOW_STATE, kept(&saved));
                 // Attach out of order. The registry puts work first.
-                mailbox.attachment(2, "staging".into(), stopped);
+                let name = if library_demo { crate::library::demo::STOPPED } else { "staging" };
+                mailbox.attachment(2, name.into(), stopped);
             }
             let saved = if self.name == "chats-targets-notices" {
                 json!({"readError":"Access denied reading /home/agent/.luna/window-state.json."})
@@ -603,18 +601,6 @@ impl Scene {
                 kept(&catalog)
             };
             guest.answer(cmd::WINDOW_STATE, saved);
-            if folder_placement_demo {
-                let split = self.name.starts_with("library-environment-runs-on");
-                let overview =
-                    if split { crate::panels::demo::guest_runs_on_overview() } else { crate::panels::demo::guest_folder_scope_overview() };
-                guest.answer(crate::panels::cmd::LIBRARY_FOLDER_OVERVIEW, overview);
-                guest.answer(
-                    cmd::FOLDER_CHILDREN,
-                    json!({
-                        "path":"/home/agent/projects","parent":"/home/agent","entries":["Shop"],"next":null,"id":"projects"
-                    }),
-                );
-            }
             if accounts_demo {
                 crate::panels::demo::answer_all(&guest);
                 if self.name.starts_with("accounts-paste-") {
@@ -648,13 +634,17 @@ impl Scene {
                     }),
                 );
             }
+            if library_demo {
+                crate::library::demo::answer(&host, &guest, self.name);
+            }
             let mut observed = looks();
             observed[0]["meta"]["cwd"] = json!("/home/agent/projects/parser");
             guest.answer(cmd::SESSIONS_META, observed);
             guest.answer(cmd::ENSURE_CODEX_SESSION, attached("", 1));
             #[cfg(feature = "shots")]
             let _ = host.guest.set(guest.clone());
-            mailbox.attachment(1, "work".into(), guest);
+            let name = if library_demo { crate::library::demo::ENV } else { "work" };
+            mailbox.attachment(1, name.into(), guest);
         }
         (host, mailbox, inbox)
     }
@@ -1129,107 +1119,12 @@ pub fn scenes() -> Vec<Scene> {
             scene.window_act = Some(act);
             out.push(scene);
         }
-        for (name, drive) in crate::panels::demo::scenes().into_iter().chain(crate::dialogs::demo::scenes()) {
+        for (name, drive) in
+            crate::panels::demo::scenes().into_iter().chain(crate::library::demo::scenes()).chain(crate::dialogs::demo::scenes())
+        {
             let mut scene = Scene { drive, ..one(name, up.clone(), vec![]) };
             match name {
                 n if n.starts_with("properties-") => scene.kept = kept(&chats_state(2, true)),
-                n if n.starts_with("library-runs-on") || n.starts_with("library-environment-runs-on") => {
-                    let split = n == "library-runs-on-split";
-                    let overview = if split { crate::panels::demo::split_overview() } else { crate::panels::demo::runs_on_overview() };
-                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
-                    if n == "library-runs-on-review" {
-                        scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
-                        scene.answers.push((
-                            crate::panels::cmd::LIBRARY_BATCH,
-                            json!({"token":"demo","accept":[],"hold":[{"id":"1","view":"shown","target":"work","item":"skills/release",
-                                "paths":[["Delete","SKILL.md"]],
-                                "reason":"This item runs only on This PC. An environment cannot delete it."}]}),
-                        ));
-                        scene.answers.push((
-                            crate::panels::cmd::LIBRARY_INBOX,
-                            json!([{"id":"1","target":"work","item":"skills/release","view":"shown","page":0,"pages":1,
-                                "refused":"This item runs only on This PC. An environment cannot delete it.",
-                                "diff":"Deleted SKILL.md\n- Cut the release from master."}]),
-                        ));
-                    }
-                }
-                "library-except" | "library-preview-account" | "library-create" => {
-                    let mut overview = crate::panels::demo::overview();
-                    overview["accounts"].as_array_mut().expect("demo accounts").push(json!({
-                        "provider": "codex", "name": "a-very-long-account-name-for-testing-narrow-placement-lists"
-                    }));
-                    overview["folders"].as_array_mut().expect("demo folders").push(json!({
-                        "path": "E:\\Projects\\A very long project folder for narrow placement menus", "found": true
-                    }));
-                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
-                }
-                "library-folder-project" | "library-folder-widen" => {
-                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, crate::panels::demo::folder_scope_overview()));
-                }
-                "library-incoming" | "library-review-confirm" | "library-review-saved" => {
-                    scene.answers.push((crate::panels::cmd::ENVIRONMENT_LIST, json!({})));
-                    // One answer for the plan and for its acceptance: each
-                    // reads the fields it knows.
-                    scene.answers.push((
-                        crate::panels::cmd::LIBRARY_BATCH,
-                        json!({
-                            "token":"demo",
-                            "accept":[{"id":"2","view":"second","target":"sandbox","item":"instructions/project.md",
-                                       "paths":[["Add","instructions/project.md"]]},
-                                      {"id":"3","view":"third","target":"sandbox","item":"skills/api-reference",
-                                       "paths":[["Update","SKILL.md"],["Add","references/accounts.md"],["Add","references/billing.md"]],
-                                       "more":[24,0,0]}],
-                            "hold":[{"id":"1","view":"shown","target":"work","item":"skills/code-review",
-                                     "paths":[["Update","SKILL.md"]],"reason":"A newer version is on This PC."}],
-                            "accepted":1,
-                            "items":[{"id":"2","target":"sandbox","item":"instructions/project.md",
-                                      "paths":[["Added","instructions/project.md"]]}],
-                            "archive":"C:\\Users\\me\\AppData\\Luna\\library-conflicts\\Review batch 2026-12-22 14-32-05"
-                        }),
-                    ));
-                    scene.answers.push((
-                        crate::panels::cmd::LIBRARY_INBOX,
-                        json!([
-                            {"id":"1","target":"work","item":"skills/code-review","conflict":true,
-                            "request":"notes requested Accept","view":"shown","ageSeconds":42,
-                            "authors":[{"session":"notes","why":"Give reviewers a way to reproduce the issue."},
-                                       {"session":"checks","why":"Record the tests that ran."}],"moreAuthors":2,"directEdits":true,
-                            "page":0,"pages":2,"diff":"Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n- Check the tests.\n+ Run the tests and include a reproduction."},
-                            {"id":"2","target":"sandbox","item":"instructions/project.md","view":"second","diff":"Added\n+ Review changes."},
-                            {"id":"3","target":"sandbox","item":"skills/api-reference","view":"third","diff":"Changed SKILL.md\n+ Read references first."}
-                        ]),
-                    ));
-                }
-                "library-paused" | "library-replacement" => {
-                    let mut overview = crate::panels::demo::overview();
-                    let replacement = name == "library-replacement";
-                    let message = if replacement {
-                        "The library folder is a different folder than last time."
-                    } else {
-                        "The library has no readable skills to lay out. Confirm removal of copies no longer wanted."
-                    };
-                    overview["removalConfirmation"] = json!({ "token": "demo", "message": message, "replacement": replacement });
-                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
-                }
-                "library-unfinished" => {
-                    let mut overview = crate::panels::demo::overview();
-                    overview["unfinishedWrite"] = json!(true);
-                    overview["sourceProblem"] = json!(
-                        "Luna has not finished writing skills/review to the Library. Layout is paused and the copies in accounts stay as \
-                         they are. C:\\Users\\me\\AppData\\Luna\\library\\skills\\review is in the way. Skill is missing SKILL.md. Move it \
-                         out of the library folder or repair it, then choose Try again. The previous version is at \
-                         C:\\Users\\me\\AppData\\Luna\\library\\skills\\.luna-3f1c8ab2946d70e5b1c2d3e4f5a60718.old."
-                    );
-                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
-                }
-                "library-source-missing" => {
-                    let overview = json!({
-                        "root": "D:\\Library",
-                        "found": false,
-                        "sourceProblem": "The library folder D:\\Library is not there. Layout is paused."
-                    });
-                    scene.answers.push((crate::panels::cmd::LIBRARY_OVERVIEW, overview));
-                }
                 "accounts-rules" => {
                     scene.answers.push((crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS, json!(["claude/work"])));
                     scene.answers.push((

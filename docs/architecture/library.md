@@ -42,7 +42,7 @@ are private window files scoped to the target, separate from the source files.
 | `library/overview.rs` | what the window is shown |
 | `library/commands.rs` | the window's commands |
 | `library/system.rs` | the system texts (the roles' defaults and the note): each resolved, Luna's own or the override in `system/`; the override read, written, compared and sent to the backups; 0.21's overrides of `note-lead` and `note-helper` made `note`'s as a core starts (`merge_old_notes`) |
-| `src-tauri/crates/window/src/library/` | the Library panel, reach and role controls, folder overrides, system texts and editor |
+| `src-tauri/crates/window/src/library/` | the Library panel ([below](#the-window)) |
 
 ## Reaches
 
@@ -123,8 +123,8 @@ with their saved reach and their place (`runsOn` in the overview).
 - **A file missing from the library** that ran in one place still takes its
   selectors there in `at`, which reads settings only (an environment is sent
   its result). The overview lists it in `missing_instructions`; the window
-  counts it as its scope's choice, says in Session preview that it is missing,
-  and lets the file for both places be selected again.
+  counts it as its scope's choice, says in **Check a session** that it is
+  missing, and lets the file for both places take the accounts back.
 - **A change** saves the setting and runs a pass at once under the usual
   confirmation of the last copies. While that waits, `left_behind` goes
   through the skills Luna's ledger notes in the account, and a session has
@@ -148,11 +148,22 @@ with their saved reach and their place (`runsOn` in the overview).
   the exchange ([below](#environment-working-copies)).
 - **The window** takes places from This PC's overview. An environment's
   overview lacks what it is not sent, so `Overview::placed_by` adds those
-  entries from This PC's and puts This PC's place on the rest. **Session
-  preview** keeps the environment it looks at apart from **Where**, reads its
+  entries from This PC's and puts This PC's place on the rest. **Check
+  a session** keeps the environment it asks about, reads its
   folder overview again when picked and after each delivery
   (`environment://delivery`, which the monitor sends for every settings
   revision an environment applied), and stays on it when the link goes.
+- **Copies on their way.** A pass comes to an environment on a timer, at a save
+  point (`exchange::save_point`) and right after an account is made there. Until
+  it does, a look finds the new account's copies missing. `exchange/guest.rs`
+  keeps what the last pass could not write (`Left`), so
+  `library_folder_overview` can say which missing copy the next one brings
+  (`Place::due`) and which one failed, and why. A pass that fails as a whole
+  (no lock, settings that do not read, a ledger that is not saved) counts as
+  every missing copy's failure, until one comes through. When a pass ends with
+  something else to show, the environment's core sends `library://laid-out`, and
+  the window reads that overview again. The event carries nothing, and an
+  environment with an older core neither sends it nor says what is due.
 
 ## Audiences
 
@@ -318,22 +329,23 @@ worktree (a submodule, a clone) maps with the worktree around it
 that sets a skill decides, and an exclusion wins when two aliases of one
 directory both set it. Windows compares directory identity.
 
-A skill that does not run where a folder is has no reach controls there, only
-its place and a link to it.
+A folder's own choice for a skill that does not run where the folder is can
+only be given up, with the reason beside it.
 
-**Where** groups targets in the host window. Each connected guest is asked
+Each connected guest is asked
 for `library_folder_overview` through its UI attachment, and the window keeps
 that answer with that attachment. It reads again when the panel opens and
 before it seeds a folder's first explicit skill rule from inherited reach.
-A disconnected target loses its active selection. A core without the command
-shows a Refresh hint in its group. A transient read failure offers a retry
-with the reason while still attached.
+A target that is stopped, connecting, on an older core without the command or
+that did not answer is named with that reason wherever its folders matter
+(`view/places.rs` `standing`). Only what a click can bring back has a link: a
+start, or another read.
 Guest folder mutations use `library_set_folder`, `library_set_folder_skill`,
 and `library_widen_folder` on that same attachment. They change only the
 guest's own `library.folders`, which shared settings delivery preserves.
 Guest placements must resolve inside `~/projects` both when saved and when
-matched for a session. Placement marks a rule whose path now escapes as ignored.
-**Everywhere**, file editing, and shared reaches and audiences use This PC.
+matched for a session. The window says of a rule whose path now escapes that it
+is not used. File editing, accounts, audiences and places use This PC.
 A guest account's rename moves its own folder selectors in its account
 transaction. A This PC account rename leaves guest account rules alone and
 names environments whose selectors may need review. After a successful
@@ -342,7 +354,7 @@ guest for local skill names and names guests that did not confirm.
 Folder rules affect skills alone. Guest refresh and native saves log removed
 legacy instruction choices before they can replace the settings document.
 
-Placement gets repository hints from the core that owns the overview.
+The window's list of project folders gets repository hints from the core that owns the overview.
 `folder_scope` checks up to 256 direct entries and looks for a plain `.git`
 file or directory. It skips links and junctions and returns up to two
 sorted names and the count of other repositories it found. The window
@@ -474,8 +486,8 @@ listing in place, and a subsequent layout failure is returned as `layoutError`.
   the rest stay visible in chats. The launch records them as
   `library.hidden-trimmed` (`SessionSkills::unhidden`). The pane shows the
   count from the PTY's attach response, including when reopening a running chat.
-  Placement shows the closest folder that sets each skill's reach. Setting
-  a folder's own reach starts with the accounts that currently inherit it.
+  The skill's page names the closest folder that decides for each other one.
+  A folder's own reach starts with the accounts that currently inherit it.
 - Settings from before reaches (`folders_only`, a folder's ticked `skills` and
   `off`) read as reaches: a tick is `all`, or the skill's reach for one that was
   folders only (and then none as a whole); off is none.
@@ -676,7 +688,7 @@ each command returns.
   path or its identity disagrees with that binding. Launches read role and
   note overrides through the confirmed root handle and use the bundled
   texts while waiting. The account's installed skills still get session
-  hiding rules. **Confirm replacement** accepts the new
+  hiding rules. **Replace them…** accepts the new
   path and identity with a token tied to the old binding. Choosing the source
   explicitly binds its opened directory even if an inventory fails. A
   separate confirmation for removing all copies of a kind still applies.
@@ -785,7 +797,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 - `system/` is read only for what Luna serves (`library/system.rs`): no pass
   lays anything of it out, and a skill under `skills/` of a system text's
   name is no override of it.
-- The window's System texts section reaches only `system/<name>` for a name
+- The page of one of Luna's texts reaches only `system/<name>` for a name
   `luna_text` knows, and Luna's backups: the editor through `library_read` and
   `library_write_checked` with `{"system": name}` (Luna's own text where there is no
   override; a save over the text's cap refused, a draft that will not do saved
@@ -828,11 +840,74 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | A copy saved again while the pass is at it | left for the next pass, logged; nothing of it lost |
 | `library-backups` is a link or junction | no backup written, so no changed copy written over or taken out; the sweep takes nothing |
 | Files added inside a skill's folder of Luna's | not part of the copy: never compared, backed up or removed |
-| Settings unreadable | no pass (`get_checked`) |
+| Settings unreadable | no pass, whatever is confirmed (`get_checked`), and no change. A look goes by what this core read last, with `settingsUnread` set, the reason in `sourceProblem` and no removal to confirm. A core that has read none answers an error: the defaults would say that nobody gets anything (`get_to_show`) |
 | The lock file cannot be opened or locked (tried three times, 50 ms apart; a disk that cannot lock files) | changes and layout passes are refused with `Nothing laid out: no lock on ...`. A session or a helper's turn starts without its pass and Luna logs it. The overview still reads |
 | A listed folder, or the session's own, does not answer at a start | its rules go by the path's spelling: exclusions hold, nothing is given; logged once until it answers |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |
+
+## The window
+
+The panel (`src-tauri/crates/window/src/library/`) shows one page for each
+item. What it says and what it writes are worked out apart from what is drawn:
+
+| Path | What it does |
+| --- | --- |
+| `gets.rs` | `World`: This PC's overview, those of the environments that answered and the names of those that did not. Who gets an item, as ticks, as a sentence and for one session, always from the same functions |
+| `change.rs` | the commands behind a click on a box |
+| `hooks.rs` | the accounts' hooks read from every attached core, equal ones as one entry, the form and its questions |
+| `placement.rs` | which selector decides (`reach_from`, `file_from`) |
+| `view.rs`, `view/` | the list, a page, folders, **Check a session**, **New**, **Review** |
+
+- **A tick is what arrives.** `World::tick` answers on, off or dash: chosen,
+  with a reason why the account does not get it (a file of its own, another
+  file for that place, a copy that failed, an item that cannot be read). The
+  sentence, the list's line and **Check a session** use the same answer, so
+  they cannot disagree.
+- **A click changes one box.** The new choice is not written back from what the
+  screen shows. For a skill it is the saved reach with one selector turned. For
+  a main file each command is first tried on a copy of the overview
+  (`change.rs` `Trial`), and every other account that would change gets a choice
+  of its own that keeps it (`Trial::settle`): by name, or any other the core can
+  write. Two states have none: a file for both places read in only one, which a
+  missing file brings about, and a file for both beside one for each place,
+  whose dash goes. `beside` compares every account before and after, and the row
+  says it before the click (`lib-beside-note`), as **New** does. Tests click at
+  random and compare every box before and after: one that changed must have been
+  told, and no choice may have kept it.
+  **Tick all** and **Clear all** replace the whole choice.
+- **New accounts** are the CLI's own selector. Turning it names the accounts
+  there are first, so theirs stay as they were. Accounts of an environment that
+  was not read cannot be named, and the row says so (`World::new_note`).
+- **A box ticked again follows the wider choice.** Where giving up an account's
+  own choice brings the file back, `Trial::take` writes that instead of its
+  name, so the account goes along when the wider choice changes.
+- **A chosen file the library no longer has** keeps its place from another file
+  of the same scope and then gives nothing, so the next wider choice is read, as
+  in the core (`LibrarySettings::at`, `chosen`).
+- **A folder's choice is told only where it differs** from what holds without it,
+  or where an outer folder's does (`World::told_rules`).
+- **A session that does not start gets nothing.** Where Codex exits on the
+  account's `config.toml` (`Source::stopped_by`), its hooks are in no better
+  standing (`Standing::NoStart`), and **Check a session** answers no to all it
+  would have said yes to.
+- **What is not known is said.** An environment that did not answer is never
+  counted as one with no rule: it is named with the reason
+  (`World::unread_said`).
+- **Hooks** are read and changed only through `account_hooks`,
+  `account_hook_effects` and `change_account_hook` of the core the account is
+  on, each change bound to the account's identity as it was when the form or the
+  question opened, and to the file's revision. An account that went and came
+  back is read again before a form on it can be saved.
+  Entries are equal when everything a hook does is (`key_of`): what the
+  listing leaves out counts by its digest (`Hook::others`). A page follows the
+  hook it changed. A form, a question and an answer on its way hold the account
+  itself (`Owner`), never its place in the list, which changes with the
+  accounts. Hooks kept in the library and shared by accounts
+  ([ADR-0049](../adr/0049-shared-hooks-run-only-what-the-person-approved.md)) will have their place in **New** and
+  on a hook's page.
+- The world is worked out once for each change of the overviews or the hooks
+  (`Shown`), not for each frame: a key typed in the editor draws the panel too.
 
 ## Environment working copies
 

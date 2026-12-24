@@ -760,6 +760,19 @@ pub fn get_checked() -> Result<Settings, String> {
     look(&mut cached(), &file())
 }
 
+/// The settings for a look at what they say: as the file has them, or as they
+/// were read last, with why the file does not read now. An error where none
+/// were read before: the defaults are nobody's choice, and shown as one they
+/// would say that nobody gets anything.
+pub fn get_to_show() -> Result<(Settings, Option<String>), String> {
+    let mut c = cached();
+    match look(&mut c, &file()) {
+        Ok(s) => Ok((s, None)),
+        Err(e) if c.2 == Seen::Read => Ok((c.0.clone(), Some(e))),
+        Err(e) => Err(e),
+    }
+}
+
 /// This process's settings, for its environments. The read cannot follow a
 /// link or silently substitute defaults for an unreadable file: with none
 /// there, they are what was read last or a first run's (`look`). Do not copy

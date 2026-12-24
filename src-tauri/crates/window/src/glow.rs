@@ -61,7 +61,7 @@ pub enum Look {
         ring: (Hsla, Hsla),
     },
     /// A checkbox or a radio: a sunken well, or the blue gel with a drawn
-    /// mark when `on`.
+    /// mark when `on`; `dash`, a bar across the well while it is off.
     Mark {
         round: bool,
         on: bool,
@@ -70,6 +70,7 @@ pub enum Look {
         sunk: Vec<BoxShadow>,
         ring: Hsla,
         mark: Hsla,
+        dash: Option<Hsla>,
     },
     /// A toggle: a sunken track and a knob that slides, the blue gel behind
     /// it when on.
@@ -608,7 +609,7 @@ fn paint(
             window.paint_quad(fill(bounds, back.opacity(e.raw_lit)).corner_radii(Corners::all(radius)));
             control_glyph(window, bounds.center(), *which, *maximized, mix(*fg, *lit, e.raw_lit));
         }
-        Look::Mark { round, on, gel, well, sunk, ring, mark } => {
+        Look::Mark { round, on, gel, well, sunk, ring, mark, dash } => {
             let s = pop_scale(e.pop) * (1. - 0.12 * e.held);
             let b = transformed(bounds, s, px(0.));
             let radius = if *round { b.size.height / 2. } else { radius };
@@ -633,6 +634,10 @@ fn paint(
             let t = e.pos;
             if t > 0.01 {
                 paint_mark(window, b, *round, mark.opacity(alpha), t);
+            } else if let Some(color) = dash {
+                let (c, w, h) = (b.center(), u(8.), u(2.));
+                let bar = Bounds::new(point(c.x - w / 2., c.y - h / 2.), size(w, h));
+                window.paint_quad(fill(bar, color.opacity(alpha)));
             }
         }
         Look::Switch { gel, well, sunk, ring, .. } => {

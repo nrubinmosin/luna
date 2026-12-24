@@ -12,6 +12,9 @@
 //! - reached by a click at its middle: a hit test there finds its hitbox, so
 //!   nothing drawn over it that takes the mouse (`occlude`) is in the way.
 //!
+//! A line of explanation (`ui::note`) must be no wider than the room it is
+//! given: one that does not wrap loses its end.
+//!
 //! A scene that opens something names what it opens (`OPENS`), which must be
 //! drawn at every size before and after the check, its frame fitting as it
 //! opened, with nothing scrolled; a drop-down whose face scrolls out of view,
@@ -156,42 +159,63 @@ const OPENS: &[Opens] = &[
     opens("orphan-list", "orphan-kill-1"),
     opens("orphan-ask-one", "orphan-kill-yes-1"),
     popup("library", "library-close", "library"),
-    popup("library-skill", "lib-save", "library"),
-    popup("library-instructions", "lib-save", "library"),
-    popup("library-where", "lib-where-0", "lib-where-list"),
-    popup("library-environment-where", "lib-where-0", "lib-where-list"),
-    popup("library-environment-folder", "lib-folder-widen", "library"),
-    popup("library-environment-browser", "guest-folder-current", "lib-guest-folder"),
-    popup("library-except", "lib-except-skill-review-0", "lib-except-skill-review-list"),
-    popup("library-preview-account", "lib-preview-account-0", "lib-preview-account-list"),
-    popup("library-preview-role", "lib-preview-role-0", "lib-preview-role-list"),
-    popup("library-runs-on", "lib-save", "library"),
-    popup("library-runs-on-system", "lib-save", "library"),
-    popup("library-runs-on-placement", "lib-where", "library"),
-    popup("library-runs-on-split", "lib-instructions-choice-0", "library"),
-    popup("library-runs-on-folder", "lib-folder-remove", "library"),
-    popup("library-runs-on-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
-    popup("library-runs-on-review", "lib-reject", "library"),
-    popup("library-environment-runs-on-folder", "lib-folder-remove", "library"),
-    popup("library-environment-runs-on-place", "lib-preview-place-0", "lib-preview-place-list"),
-    popup("library-environment-runs-on-preview", "lib-where", "library"),
-    popup("library-environment-runs-on-stopped", "lib-where", "library"),
-    popup("library-create", "lib-create", "lib-create-sheet"),
+    popup("library-everyone", "lib-save", "library"),
+    popup("library-everyone-end", "lib-save", "library"),
+    popup("library-only-work", "lib-save", "library"),
+    popup("library-place", "lib-save", "library"),
+    popup("library-helpers", "lib-save", "library"),
+    popup("library-inner", "lib-rule-change-1", "library"),
+    popup("library-broken", "lib-save", "library"),
+    popup("library-new-account", "lib-save", "library"),
+    popup("library-environment-only", "lib-add-folder", "library"),
+    popup("library-stopped-skill", "lib-rules-start-ci", "library"),
+    popup("library-long", "lib-save", "library"),
+    popup("library-rule", "lib-rule-done", "library"),
+    popup("library-rule-environment", "lib-rule-done", "library"),
+    popup("library-folder-browser", "guest-folder-current", "lib-guest-folder"),
+    popup("library-folders", "lib-folders-done", "lib-folder-list"),
+    popup("library-group", "lib-new", "library"),
+    popup("library-new-menu", "lib-new-skill", "lib-new-list"),
+    popup("library-more-menu", "lib-delete", "lib-more-list"),
+    popup("library-folder-menu", "lib-change", "lib-source-menu-list"),
     popup("library-split", "lib-save", "library"),
-    popup("library-folder", "lib-folder-remove", "library"),
-    popup("library-folder-project", "lib-folder-remove", "library"),
-    popup("library-folder-widen", "lib-folder-widen", "library"),
     popup("library-system", "lib-compare", "library"),
-    popup("library-incoming", "lib-accept", "library"),
+    popup("library-system-environment", "lib-compare", "library"),
+    popup("library-hook", "lib-hook-shared", "library"),
+    popup("library-hook-environment", "lib-hook-shared", "library"),
+    popup("library-hook-missing", "lib-hook-shared", "library"),
+    popup("library-hook-codex", "lib-hook-shared", "library"),
+    popup("library-hook-http", "lib-hook-shared", "library"),
+    popup("library-hook-form", "lib-hook-save", "lib-hook-form"),
+    popup("library-hook-events", "lib-hook-events-0", "lib-hook-events-list"),
+    popup("library-hook-conflict", "lib-hook-save", "lib-hook-form"),
+    popup("library-hook-none", "lib-hooks-of-new", "library"),
+    popup("library-hook-broken", "lib-hook-reload", "library"),
+    popup("library-hook-remove", "lib-hook-yes", "lib-hook-question"),
+    popup("library-session", "lib-check-role", "library"),
+    popup("library-session-own", "lib-check-role", "library"),
+    popup("library-session-environment", "lib-check-role", "library"),
+    popup("library-session-broken", "lib-check-role", "library"),
+    popup("library-session-account", "lib-check-account-0", "lib-check-account-list"),
+    popup("library-stopped", "lib-check-start", "library"),
+    popup("library-create", "lib-create", "lib-create-sheet"),
+    popup("library-create-instructions", "lib-create", "lib-create-sheet"),
+    popup("library-review", "lib-accept", "library"),
+    popup("library-review-list", "lib-accept-all", "library"),
+    popup("library-review-refused", "lib-reject", "library"),
     popup("library-review-confirm", "lib-batch-accept", "library"),
     popup("library-review-saved", "lib-saved-back", "library"),
-    popup("library-review-empty", "lib-review-close", "library"),
-    popup("library-overview", "lib-overview-sheet-close", "lib-overview-sheet"),
-    popup("library-problems", "lib-problem-list-close", "lib-problem-list"),
+    popup("library-review-empty", "lib-view-0", "library"),
+    popup("library-problems", "lib-problems-close", "lib-problem-list"),
     popup("library-paused", "lib-confirm-layout", "library"),
     popup("library-replacement", "lib-confirm-layout", "library"),
+    popup("library-confirm", "lib-ask-yes", "lib-ask"),
     popup("library-unfinished", "lib-try-again", "library"),
-    popup("library-source-missing", "lib-change", "library"),
+    popup("library-source-missing", "lib-source-change", "library"),
+    popup("library-settings-unread", "lib-read-again", "library"),
+    popup("library-missing-file", "lib-save", "library"),
+    popup("library-empty", "lib-empty-ins", "library"),
+    popup("library-from-accounts", "lib-hook-shared", "library"),
     popup("settings", "settings-close", "settings"),
     popup("settings-environments", "environment-host-read-remove-0-0", "settings"),
     popup("settings-environments-empty-grants", "environment-host-read-add-0", "settings"),
@@ -227,14 +251,6 @@ const OPENS: &[Opens] = &[
     popup("accounts-shared-single", "accounts-parent-codex", "accounts"),
     popup("accounts-delete", "accounts-ask-yes", "accounts-ask"),
     popup("accounts-signin", "login-close", "login"),
-    popup("accounts-hooks", "hooks-add", "account-hooks"),
-    popup("accounts-hooks-none", "hooks-add", "account-hooks"),
-    popup("accounts-hooks-codex", "hooks-add", "account-hooks"),
-    popup("accounts-hooks-unloaded", "hooks-add", "account-hooks"),
-    popup("accounts-hooks-form", "hook-save", "account-hooks"),
-    popup("accounts-hooks-events", "hook-events-0", "hook-events-list"),
-    popup("accounts-hooks-conflict", "hook-save", "account-hooks"),
-    popup("accounts-hooks-remove", "hooks-question-yes", "hooks-question"),
     popup("accounts-editor-json", "config-check", "account-editor"),
     popup("accounts-editor-toml", "config-check", "account-editor"),
     popup("accounts-editor-invalid", "config-question-yes", "config-question"),
@@ -711,12 +727,12 @@ fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut Tes
     cx.executor().allow_parking();
     let scene = demo::scenes()
         .into_iter()
-        .find(|scene| scene.name == "library-incoming" && scene.theme == ThemePref::Light)
+        .find(|scene| scene.name == "library-review" && scene.theme == ThemePref::Light)
         .expect("Library incoming scene");
     for at in SIZES {
         let (_view, vcx) = open(cx, &scene, at);
         let window = size(px(at.0), px(at.1));
-        for id in ["library", "lib-review-close", "lib-accept-all", "lib-reject", "lib-accept", "lib-edit-sources", "lib-source-details"] {
+        for id in ["library", "lib-view-2", "lib-reject", "lib-accept", "lib-edit-sources", "lib-source-details"] {
             let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
             assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
             assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
@@ -988,6 +1004,11 @@ fn every_control_is_in_reach(cx: &mut TestAppContext, shard: usize) {
             let opened = opened.filter(|o| !o.narrow || wsize.width < px(NARROW_BELOW));
             let (_view, vcx) = open(cx, scene, at);
             let mut found = Vec::new();
+            for (text, b, mask) in clips::lines() {
+                if b.right() > mask.right() + px(SLACK) || b.left() < mask.left() - px(SLACK) {
+                    problems.push(format!("{} at {named}: a line is cut off at its side, {}: {text}", scene.name, rect(b)));
+                }
+            }
             if let Some(o) = opened {
                 if vcx.debug_bounds(o.shows).is_none() {
                     found.push(Finding { selector: o.shows, kind: Kind::NotOpen, why: "not drawn: the scene opened nothing".into() });
@@ -1104,20 +1125,36 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                     || matches!(selector, "environment-name" | "environment-create"))
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
-        Some(
-            "selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept" | "account-hooks"
-            | "hooks-question" | "hook-events-list",
-        ) => {
+        Some("selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept") => {
             selector == "accounts"
                 || selector.starts_with("accounts-")
                 || (frame == Some("config-question") && selector.starts_with("config-") && !selector.starts_with("config-question-"))
-                || (frame == Some("hooks-question")
-                    && (selector.starts_with("hook-") || (selector.starts_with("hooks-") && !selector.starts_with("hooks-question-"))))
-                || (frame == Some("hook-events-list") && !selector.starts_with("hook-events-"))
         }
         Some("accounts-parent-claude-list") => selector.starts_with("accounts-") && !selector.starts_with("accounts-parent-claude"),
-        Some("lib-guest-folder") => selector == "library" || (selector.starts_with("lib-") && !selector.starts_with("lib-guest-folder-")),
-        _ => false,
+        Some(frame) => {
+            let own: &[&str] = match frame {
+                "lib-guest-folder" => &["lib-guest-folder"],
+                "lib-folder-list" => &["lib-folder"],
+                "lib-problem-list" => &["lib-problem"],
+                "lib-create-sheet" => &["lib-create"],
+                "lib-ask" => &["lib-ask"],
+                "lib-hook-question" => &["lib-hook-question", "lib-hook-yes", "lib-hook-no"],
+                "lib-hook-events-list" => &["lib-hook-events"],
+                "lib-hook-form" => &[
+                    "lib-hook-form",
+                    "lib-hook-account",
+                    "lib-hook-events",
+                    "lib-hook-matcher",
+                    "lib-hook-command",
+                    "lib-hook-timeout",
+                    "lib-hook-save",
+                    "lib-hook-cancel",
+                ],
+                _ => return false,
+            };
+            selector == "library" || (selector.starts_with("lib-") && !own.iter().any(|own| selector.starts_with(own)))
+        }
+        None => false,
     }
 }
 
@@ -1148,15 +1185,15 @@ fn the_paste_review_scrolls_to_the_last_key_and_keeps_its_footer(cx: &mut TestAp
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn the_hooks_question_scrolls_to_its_last_line(cx: &mut TestAppContext) {
-    let scene = demo::scenes().into_iter().find(|s| s.name == "accounts-hooks-remove" && s.theme == ThemePref::Light).unwrap();
+    let scene = demo::scenes().into_iter().find(|s| s.name == "library-hook-remove" && s.theme == ThemePref::Light).unwrap();
     let at = *SIZES.last().unwrap();
     let (_, vcx) = open(cx, &scene, at);
     let bounds = size(px(at.0), px(at.1));
-    let yes = vcx.debug_bounds("hooks-question-yes").unwrap();
-    let last = vcx.debug_bounds("hooks-question-last").unwrap();
+    let yes = vcx.debug_bounds("lib-hook-yes").unwrap();
+    let last = vcx.debug_bounds("lib-hook-question-last").unwrap();
     assert!(last.bottom() > yes.top(), "the lines fit, so nothing is checked: {}", rect(last));
-    assert_eq!(out_of_reach(vcx, scene.name, &["hooks-question-last"], bounds, Reach::Within("hooks-question")), []);
-    assert_eq!(vcx.debug_bounds("hooks-question-yes"), Some(yes));
+    assert_eq!(out_of_reach(vcx, scene.name, &["lib-hook-question-last"], bounds, Reach::Within("lib-hook-question")), []);
+    assert_eq!(vcx.debug_bounds("lib-hook-yes"), Some(yes));
 }
 
 #[cfg(debug_assertions)]

@@ -458,6 +458,9 @@ pub mod event {
     pub const SETTINGS_UNREAD: &str = "settings://unread";
     pub const LIBRARY_INCOMING: &str = "library://incoming";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
+    /// An environment's pass over its accounts has ended with something else
+    /// to show than before (core library/exchange/guest.rs `passed`): null.
+    pub const LIBRARY_LAID_OUT: &str = "library://laid-out";
     /// A session's output: `{ id, data }`. Never in the inbox: the host hands
     /// it to the session's `OutputSink`, when one is routed (`Host::route_output`).
     pub const PTY_OUTPUT: &str = "pty://output";
@@ -498,6 +501,7 @@ pub mod event {
         SETTINGS_UNREAD,
         ENVIRONMENT_DELIVERY,
         LIBRARY_INCOMING,
+        LIBRARY_LAID_OUT,
         PTY_EXIT,
         PTY_INPUT_REFUSED,
         START_OVER,

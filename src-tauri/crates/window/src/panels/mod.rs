@@ -568,8 +568,7 @@ impl PanelLayer {
     }
 
     /// The keyboard to the panel's frame, as opening it gives it.
-    #[cfg(test)]
-    pub(crate) fn focus_for_test(&self, window: &mut Window, cx: &mut App) {
+    pub(crate) fn take_keyboard(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
     }
 
@@ -661,6 +660,25 @@ pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
             }
         });
     }
+}
+
+/// Library, on the hooks of `account`: Accounts' Hooks. Accounts goes only as
+/// Esc would take it. Called from its own handler, so once that is over.
+pub(crate) fn open_account_hooks(target: crate::identity::Target, account: crate::library::AccountRef, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| {
+        let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+        layer.update(cx, |l, cx| {
+            if let Some(Open::Accounts(v)) = &l.open
+                && !v.update(cx, |v, cx| v.may_close(window, cx))
+            {
+                return;
+            }
+            l.open(Panel::Library, window, cx);
+            if let Some(Open::Library(v)) = &l.open {
+                v.update(cx, |v, cx| v.show_hooks_of(target, account, window, cx));
+            }
+        });
+    });
 }
 
 /// Whether Library is up on Review.
@@ -770,13 +788,16 @@ pub(crate) fn describe(cx: &App) -> String {
 
 /// The driver's lines for the panels (drive.rs, and the shots' scenes):
 /// `panel library|settings|accounts|none`, `select instructions|skill|
-/// system|folder <name>` (the editor focused on it), `new instructions|skill
+/// system <name>` (the editor focused on it), `new instructions|skill
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
 /// (the library's folder), `sync`, `menu <id>` (the library's or the
-/// accounts' drop-down open), `library-overview`, `library-problems`,
-/// `library-runs-on` (as the entry picked's link from Placement does),
-/// `library-preview-place <name>|pc`, `library-placement-end`, `compare <system text>`,
+/// accounts' drop-down open), `library-problems`, `library-group
+/// all|instructions|skills|hooks|luna|folders`, `library-rule <environment>|pc
+/// [folder]` (a folder's own choice for the skill picked), `library-check
+/// [chat|lead|helper] [<cli>/<account>] [at=<environment>|pc] [in=<folder>]`
+/// (Check a session), `library-hook <action> [text]` (view/hooks.rs),
+/// `library-page-end`, `library-confirm-layout`, `library-edit <n>` (Review's nth), `compare <system text>`,
 /// `page <key>`, `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
@@ -814,7 +835,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 "instructions" => Sel::Instructions(name.to_owned()),
                 "skill" => Sel::Skill(name.to_owned()),
                 "system" => Sel::System(name.to_owned()),
-                "folder" => Sel::Folder(name.to_owned()),
+
                 _ => return false,
             };
             v.clone().update(cx, |v, cx| {
@@ -879,32 +900,39 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.update(cx, |v, cx| v.show_incoming(cx));
             true
         }
-        ("library-guest-place", Some(Open::Library(v))) => {
+        ("library-group", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_group(rest, window, cx)),
+        ("library-rule", Some(Open::Library(v))) => {
             let (name, path) = rest.split_once(' ').map_or((rest, None), |(name, path)| (name, Some(path)));
-            v.update(cx, |v, cx| v.drive_guest_place(name, path, window, cx))
+            v.update(cx, |v, cx| v.drive_rule(name, path, window, cx))
         }
-        ("library-runs-on", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_runs_on(window, cx)),
-        ("library-placement-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_placement_end(cx)),
-        ("library-preview-place", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_preview_place(rest, cx)),
+        ("library-check", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_check(rest, cx)),
+        ("library-hook", Some(Open::Library(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.update(cx, |v, cx| v.drive_hook(action, text, window, cx))
+        }
+        ("library-confirm-layout", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_layout_question(cx)),
+        ("library-page-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_page_end(cx)),
+        ("library-edit", Some(Open::Library(v))) => match rest.parse::<usize>() {
+            Ok(i) => v.update(cx, |v, cx| v.drive_edit(i, cx)),
+            Err(_) => false,
+        },
         ("library-accept", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept(rest, cx)),
         ("library-accept-all", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_accept_all(rest == "open", cx)),
         ("library-saved", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_saved(cx)),
-        ("library-overview" | "library-problems", Some(Open::Library(v))) => {
-            v.clone().update(cx, |v, cx| if verb == "library-overview" { v.show_map(cx) } else { v.show_layout_problems(cx) });
+        ("library-problems", Some(Open::Library(v))) => {
+            v.clone().update(cx, |v, cx| v.show_layout_problems(cx));
             true
         }
         ("library-create", Some(Open::Library(v))) => {
-            v.clone().update(cx, |v, cx| v.demo_creation(rest, window, cx));
-            true
+            let (kind, name) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.clone().update(cx, |v, cx| v.demo_creation(kind == "skill", name, window, cx));
+            matches!(kind, "skill" | "instructions")
         }
         ("library-split", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.demo_split(cx));
             true
         }
-        ("library-except", Some(Open::Library(v))) => {
-            v.clone().update(cx, LibraryPanel::demo_except);
-            true
-        }
+
         ("yes", Some(Open::Library(v))) => {
             v.clone().update(cx, |v, cx| v.answer_yes(window, cx));
             true
@@ -984,8 +1012,8 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             v.clone().update(cx, |v, cx| v.editor_drive(action, text, window, cx))
         }
         ("hooks", Some(Open::Accounts(v))) => {
-            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
-            v.clone().update(cx, |v, cx| v.hooks_drive(action, text, window, cx))
+            let Ok(i) = rest.parse::<usize>() else { return false };
+            v.clone().update(cx, |v, cx| v.hooks_nth(i, window, cx))
         }
         ("accounts-target", Some(Open::Accounts(v))) => {
             v.update(cx, |v, cx| v.pick_target(rest, window, cx));

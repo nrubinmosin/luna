@@ -12,7 +12,12 @@
 //! every command answers it; `LibraryPanel` (view.rs) shows it, and
 //! `EditorDoc` (editor.rs) is one file open in the editor.
 
+mod change;
+#[cfg(any(test, feature = "shots"))]
+pub(crate) mod demo;
 mod editor;
+mod gets;
+mod hooks;
 mod placement;
 pub(crate) mod signal;
 mod view;
@@ -92,6 +97,8 @@ pub struct Overview {
     pub source_problem: Option<String>,
     /// That is a write to the library cut short, which another pass may finish.
     pub unfinished_write: bool,
+    /// Luna's settings do not read now: the choices here are the last read.
+    pub settings_unread: bool,
     pub settings_problems: Vec<String>,
     pub removal_confirmation: Option<RemovalConfirmation>,
     pub instructions: Vec<Instructions>,
@@ -111,6 +118,8 @@ pub struct Overview {
     pub accounts: Vec<AccountRef>,
     pub folders: Vec<Folder>,
     pub selected_folder: Option<String>,
+    /// Main files Luna did not write, of the accounts that get none from it.
+    pub found_instructions: Vec<FoundFile>,
     /// Codex accounts whose AGENTS.override.md hides the AGENTS.md Luna writes.
     pub overridden: Vec<String>,
     pub system: Vec<SystemText>,
@@ -133,6 +142,11 @@ pub struct RemovalConfirmation {
     pub message: String,
     #[serde(default)]
     pub replacement: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct FoundFile {
+    pub target: PlaceTarget,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -163,6 +177,9 @@ pub struct Place {
     pub target: Option<PlaceTarget>,
     pub instructions: Option<String>,
     pub skill: Option<String>,
+    /// Missing, and on its way with the environment's next pass.
+    #[serde(default)]
+    pub due: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -291,25 +308,6 @@ impl SystemText {
         self.state != "luna"
     }
 
-    /// The one text of these that only some sessions' place decides.
-    pub fn runs_on(&self) -> RunsOn {
-        if self.name == "environment" { RunsOn::Environments } else { RunsOn::Both }
-    }
-
-    /// Whose text is served, in words.
-    pub fn state_words(&self) -> String {
-        let sha = &self.sha256[..self.sha256.len().min(12)];
-        match self.state.as_str() {
-            "library" => format!("Yours: {}, sha {sha}", self.path),
-            "broken" => format!(
-                "Yours is broken: {}. Luna's own is used ({}, sha {sha})",
-                self.problem.as_deref().unwrap_or("it will not do"),
-                self.version
-            ),
-            _ => format!("Luna's own: {}, sha {sha}", self.version),
-        }
-    }
-
     /// What it is, as the page says it.
     pub fn what(&self) -> &'static str {
         match self.name.as_str() {
@@ -423,12 +421,6 @@ impl RunsOn {
             RunsOn::ThisPc => Some("This PC only"),
             RunsOn::Environments => Some("Environments only"),
         }
-    }
-
-    /// `text`, with its place where that is one alone.
-    pub fn qualify(self, text: impl Into<String>) -> String {
-        let text = text.into();
-        self.only().map_or_else(|| text.clone(), |only| format!("{text} · {only}"))
     }
 }
 
@@ -590,25 +582,6 @@ pub struct SystemCompare {
     pub yours: Option<String>,
 }
 
-/// How a reach takes in an account, the closest first (library/reach.rs
-/// `closeness`): the closest reach wins it.
-pub fn how(reach: &[String], a: &AccountRef) -> Option<String> {
-    let key = a.key();
-    for (selector, label) in [
-        (key.as_str(), "named for it".to_owned()),
-        (a.provider.key(), format!("as every {} account", a.provider.label())),
-        (ALL, "as every account".to_owned()),
-    ] {
-        if selector != ALL && excluded(reach, selector) {
-            return None;
-        }
-        if reach.iter().any(|r| r == selector) {
-            return Some(label);
-        }
-    }
-    None
-}
-
 fn excluded(reach: &[String], selector: &str) -> bool {
     reach.iter().any(|r| r.strip_prefix('!') == Some(selector))
 }
@@ -633,43 +606,6 @@ pub fn tidy(mut reach: Vec<String>) -> Vec<String> {
         }
     }
     out
-}
-
-/// What a reach picker's face says.
-pub fn describe(reach: &[String]) -> String {
-    let excludes: Vec<_> = reach.iter().filter_map(|r| r.strip_prefix('!')).collect();
-    let (reincluded, includes): (Vec<_>, Vec<_>) = reach
-        .iter()
-        .map(String::as_str)
-        .filter(|r| !r.starts_with('!') && !excludes.contains(r))
-        .partition(|r| r.split_once('/').is_some_and(|(provider, _)| excludes.contains(&provider)));
-    if includes.is_empty() && reincluded.is_empty() {
-        return "Nowhere".into();
-    }
-    if includes.contains(&ALL) && excludes.is_empty() {
-        return "All accounts".into();
-    }
-    fn label(selector: &str) -> &str {
-        match selector {
-            ALL => "All accounts",
-            "claude" => "All Claude Code",
-            "codex" => "All Codex",
-            other => other,
-        }
-    }
-    if includes.is_empty() {
-        return reincluded.join(", ");
-    }
-    let mut text = includes.into_iter().map(label).collect::<Vec<_>>().join(", ");
-    if !excludes.is_empty() {
-        text.push_str(" except ");
-        text.push_str(&excludes.into_iter().map(label).collect::<Vec<_>>().join(", "));
-    }
-    if !reincluded.is_empty() {
-        text.push_str(", but ");
-        text.push_str(&reincluded.join(", "));
-    }
-    text
 }
 
 /// Where a layout pass of the library stands.
@@ -799,6 +735,16 @@ impl Library {
 
     pub fn busy(&self) -> bool {
         self.pending > 0
+    }
+
+    /// Luna's settings do not read: what is shown was read before that.
+    pub fn settings_unread(&self) -> bool {
+        self.overview.as_ref().is_some_and(|o| o.settings_unread)
+    }
+
+    /// No choice can be changed now.
+    pub fn locked(&self) -> bool {
+        self.busy() || self.settings_unread()
     }
 
     /// Runs a command that answers with the overview and keeps it; the task
@@ -979,20 +925,6 @@ impl Library {
         self.run(cmd::LIBRARY_CHOOSE_INSTRUCTIONS, choice, cx)
     }
 
-    /// Back to what `scope` inherits: its choices taken out, one for each
-    /// place where it has two.
-    fn inherit_account_files(&mut self, files: Vec<placement::AccountFile>, scope: placement::Scope, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            for file in files {
-                let Ok(task) = this.update(cx, |l, cx| l.choose_account_file(&file, &scope, false, cx)) else { return };
-                if !task.await {
-                    return;
-                }
-            }
-        })
-        .detach();
-    }
-
     pub fn set_audience(&mut self, entry: &Entry, audience: Audience, cx: &mut Context<Self>) -> Task<bool> {
         self.run(cmd::LIBRARY_SET_AUDIENCE, json!({ "entry": entry, "audience": audience }), cx)
     }
@@ -1045,40 +977,12 @@ impl Library {
 mod tests {
     use super::*;
 
-    fn acc(p: Provider, n: &str) -> AccountRef {
-        AccountRef { provider: p, name: n.into() }
-    }
-
     #[test]
-    fn a_reach_takes_an_account_in_by_its_closest_entry_and_is_kept_tidy() {
-        let work = acc(Provider::Claude, "work");
+    fn a_reach_is_kept_tidy_with_its_exclusions() {
         let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(how(&r(&["claude/work", "all"]), &work).as_deref(), Some("named for it"));
-        assert_eq!(how(&r(&["claude"]), &work).as_deref(), Some("as every Claude Code account"));
-        assert_eq!(how(&r(&["all"]), &work).as_deref(), Some("as every account"));
-        assert_eq!(how(&r(&["codex"]), &work), None);
         assert_eq!(tidy(r(&["claude/work", "all", "codex"])), r(&["all"]));
         assert_eq!(tidy(r(&["claude/work", "claude", "codex/x", "codex/x"])), r(&["claude", "codex/x"]));
-        assert_eq!(describe(&[]), "Nowhere");
-        assert_eq!(describe(&r(&["claude", "codex/home"])), "All Claude Code, codex/home");
-    }
-
-    #[test]
-    fn reach_exclusions_survive_tidy_and_control_the_accounts_shown() {
-        let work = acc(Provider::Claude, "work");
-        let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let except_work = r(&["all", "!claude/work"]);
-        assert_eq!(tidy(r(&["all", "!claude/work", "!claude/work"])), except_work);
-        assert_eq!(describe(&except_work), "All accounts except claude/work");
-        assert_eq!(
-            describe(&r(&["!claude", "all", "!codex/home", "claude/work"])),
-            "All accounts except All Claude Code, codex/home, but claude/work"
-        );
-        assert_eq!(describe(&r(&["all", "!claude", "claude/work"])), "All accounts except All Claude Code, but claude/work");
-        assert_eq!(describe(&r(&["!claude", "!codex/home"])), "Nowhere");
-        assert_eq!(how(&except_work, &work), None);
-        assert_eq!(how(&r(&["all", "claude/work", "!claude/work"]), &work), None);
-        assert_eq!(how(&r(&["all", "!claude", "claude/work"]), &work).as_deref(), Some("named for it"));
+        assert_eq!(tidy(r(&["all", "!claude/work", "!claude/work"])), r(&["all", "!claude/work"]));
     }
 
     #[test]
@@ -1123,8 +1027,6 @@ mod tests {
         assert_eq!(RunsOn::Both.flipped(RunPlace::ThisPc), Some(RunsOn::Environments));
         assert_eq!(RunsOn::ThisPc.flipped(RunPlace::ThisPc), None);
         assert_eq!(RunsOn::ThisPc.flipped(RunPlace::Environments), Some(RunsOn::Both));
-        assert_eq!(RunsOn::Environments.qualify("Set here"), "Set here · Environments only");
-        assert_eq!(RunsOn::Both.qualify("Set here"), "Set here");
     }
 
     /// An environment is sent nothing that runs only on This PC, and one

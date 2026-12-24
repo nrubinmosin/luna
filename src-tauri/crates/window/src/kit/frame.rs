@@ -19,8 +19,8 @@ use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
-    Styled, div, hsla, relative,
+    Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div,
+    hsla, relative,
 };
 use gpui_component::input::{Input, InputState};
 use std::borrow::Cow;
@@ -197,22 +197,6 @@ impl Confirm {
     /// Over the whole panel, which it keeps from being clicked: a sheet
     /// coming down from the top of it.
     pub fn render(self, p: &Palette, id: &str) -> Div {
-        self.sheet(p, id, None)
-    }
-
-    /// With lines below the body that scroll where they do not fit, so that the
-    /// answers stay in reach.
-    pub fn listing(self, p: &Palette, id: &str, lines: Vec<String>) -> Div {
-        let last = format!("{id}-last");
-        let mut lines: Vec<_> = lines.into_iter().map(|line| div().flex_none().child(line)).collect();
-        if let Some(line) = lines.pop() {
-            lines.push(line.selector(move || last));
-        }
-        let area = div().min_h_0().flex().flex_col().gap(u(4.)).children(lines);
-        self.sheet(p, id, Some(super::scroll(SharedString::from(format!("{id}-lines")), p, area).into_any_element()))
-    }
-
-    fn sheet(self, p: &Palette, id: &str, lines: Option<AnyElement>) -> Div {
         let Confirm { title, body, yes, on_yes, on_no } = self;
         let no = on_no.clone();
         let buttons = div()
@@ -221,15 +205,7 @@ impl Confirm {
             .gap(u(6.))
             .child(Button::new(format!("{id}-no"), "Cancel").on_click(move |w, cx| no(w, cx)).render(p))
             .child(Button::new(format!("{id}-yes"), yes).gel().on_click(move |w, cx| on_yes(w, cx)).render(p));
-        let body = div()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap(u(10.))
-            .p(u(10.))
-            .child(div().flex_none().child(body))
-            .children(lines)
-            .child(buttons.flex_none());
+        let body = div().flex().flex_col().min_h_0().gap(u(10.)).p(u(10.)).child(div().flex_none().child(body)).child(buttons.flex_none());
         div()
             .absolute()
             .top_0()
@@ -265,7 +241,11 @@ pub fn card(p: &Palette) -> Div {
 
 /// A line of explanation, in the dim text.
 pub fn note(p: &Palette, text: impl Into<SharedString>) -> Div {
-    div().text_color(p.text_dim).child(text.into())
+    let text = text.into();
+    let note = div().text_color(p.text_dim);
+    #[cfg(test)]
+    let note = note.child(crate::selector::clips::line(text.to_string()));
+    note.child(text)
 }
 
 /// Words that say what is wrong, or wants a look: a dot in the tone's color

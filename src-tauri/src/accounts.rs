@@ -208,7 +208,10 @@ pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount
     let root = accounts_root()?;
     #[cfg(target_os = "linux")]
     if crate::core_volume::root().is_some() {
-        return guest_sync::create(&root, provider, name);
+        let made = guest_sync::create(&root, provider, name)?;
+        // Its copies come with the next pass: now, not within a minute.
+        crate::library::exchange::save_point();
+        return Ok(made);
     }
     create_in(&root, provider, name)
 }

@@ -372,6 +372,9 @@ must be in reach. It fails on a control that is
   is meant: in a scene that opens a frame, only what is inside the frame is
   held to this, in one that opens a menu only what the menu must show.
 
+A line of explanation (`ui::note`) fails when it is laid out wider than the room
+it is given, as one in a wrapping row that does not shrink: its end is lost.
+
 A scene that opens anything names what it must then show, and the frame
 that must fit where it opened with nothing scrolled (`OPENS`), at every size
 (the status bar's "..." list only below 800 px, the only place it is) and

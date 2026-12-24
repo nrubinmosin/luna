@@ -166,6 +166,9 @@ gave for `hooks/list` on a signed-out account. No hook was run.
   `prompt` and `agent` handlers are skipped one by one. A TOML date where text
   is wanted is taken as its text, since Codex reads the file through
   `toml::Value` (toml 0.9.11). All of this was read in the source.
+- Codex 0.180.0 does not start with a `config.toml` that is not TOML: a chat prints
+  the error with its line and exits. Claude Code opens with a Settings Error
+  dialog and can go on without the file.
 - `[features] hooks = false` (older name `codex_hooks`) turns off Codex's hooks.
   `disableAllHooks` does so for Claude Code, and a project's settings can
   turn it back.

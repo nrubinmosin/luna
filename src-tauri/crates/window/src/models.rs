@@ -156,6 +156,10 @@ pub(crate) struct DeliveryChanged {
 }
 impl EventEmitter<DeliveryChanged> for CoreLink {}
 
+/// The library was laid out in the environment this core is in.
+pub(crate) struct LaidOut;
+impl EventEmitter<LaidOut> for CoreLink {}
+
 /// The window's own furniture: for now the theme.
 pub struct Shell {
     pref: ThemePref,
@@ -459,6 +463,7 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
             Ok(change) => models.core.update(cx, |_, cx| cx.emit(change)),
             Err(e) => log::warn!("{name}: {e}"),
         },
+        event::LIBRARY_LAID_OUT => models.core.update(cx, |_, cx| cx.emit(LaidOut)),
         event::CORE_STATE => match serde_json::from_value::<CoreState>(payload) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),

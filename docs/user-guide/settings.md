@@ -63,8 +63,8 @@ Each environment keeps its own sign-ins and account settings in its home
 volume and its projects in a separate volume. The shared Library has
 an editable copy in every environment. Changes from an environment
 reach This PC after you accept them in [Library Review](library.md#edits-from-docker-environments).
-Edit an environment's local skill rules under **Library → Placement → Where**
-by choosing a folder in its `~/projects` directory. When you rename a This PC account, Luna names the environments whose own
+Edit an environment's local skill rules in Library, under **Folders** on the
+skill's page, by choosing a folder in its `~/projects` directory. When you rename a This PC account, Luna names the environments whose own
 folder rules may need review.
 Release builds do not offer environments until Luna ships a
 verified baseline for the production image channel.
@@ -123,8 +123,8 @@ Before resuming work, each guest checks the settings it receives from
 **This PC**. Changes to helper limits, delegate compaction, blocked agent
 accounts, copy-on-select and shared library choices also reach running
 guests. Account locations, trust, folder paths and power settings stay
-local. Edit an environment's folder skill settings from its group in
-**Library → Placement → Where**.
+local. Edit an environment's folder skill settings in **Library**, under
+**Folders** on the skill's page.
 
 **This PC** owns what it sends. In an environment's `settings.json`
 (`/home/agent/.luna/settings.json`), these are overwritten by every delivery,

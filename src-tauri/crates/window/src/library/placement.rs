@@ -1,4 +1,4 @@
-//! The decisions shown in Placement, using the core's closest-scope rules.
+//! The library's choices, by the core's closest-scope rules.
 
 use super::{ALL, AccountRef, Folder, Overview, RunPlace, RunsOn};
 use crate::panels::Provider;
@@ -12,25 +12,13 @@ pub(super) fn folder_order(folders: &[Folder]) -> Vec<&Folder> {
     ordered
 }
 
-pub(super) fn folder_summary_text(folder: &Folder) -> String {
-    let caption = "Skill settings cover everything inside, including new repositories. Worktrees follow their project.";
-    if folder.repositories.is_empty() {
-        return caption.into();
-    }
-    let names = folder.repositories.join(", ");
-    if folder.more_repositories == 0 {
-        format!("{caption} Repositories: {names}")
-    } else {
-        format!("{caption} Repositories: {names}, +{}", folder.more_repositories)
-    }
-}
-
-pub(super) fn folder_overrides<'a>(folder: &Folder, folders: &'a [Folder]) -> Vec<&'a str> {
-    folder_order(folders)
-        .into_iter()
-        .filter(|f| !f.skills.is_empty() && f.parents.contains(&folder.path))
-        .map(|f| f.path.as_str())
-        .collect()
+/// The closest listed folder with a choice for `skill`: `folder`, or one it
+/// lies in.
+pub(super) fn setting_folder<'a>(o: &'a Overview, folder: Option<&'a Folder>, skill: &str) -> Option<&'a Folder> {
+    let f = folder.filter(|f| !f.ignored)?;
+    std::iter::once(f)
+        .chain(f.parents.iter().filter_map(|path| o.folders.iter().find(|f| f.path == *path)))
+        .find(|f| !f.ignored && f.skills.contains_key(skill))
 }
 
 #[cfg(test)]
@@ -46,9 +34,7 @@ fn folder_scope_orders_listed_ancestors_and_accepts_an_older_overview() {
     let ordered = folder_order(&folders);
     assert_eq!(ordered.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["/alpha", "/work", "/work/app", "/work/app/tools"]);
     assert!(ordered[2].scope_parent.is_none());
-    assert!(folder_summary_text(ordered[2]).contains("including new repositories. Worktrees follow their project."));
-    assert!(folder_summary_text(ordered[1]).ends_with("Repositories: app, landing, +2"));
-    assert_eq!(folder_overrides(ordered[1], &folders), ["/work/app/tools"]);
+    assert_eq!((ordered[1].repositories.len(), ordered[1].more_repositories), (2, 2));
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -97,11 +83,11 @@ impl Scope {
         std::iter::successors(Some(self.clone()), Self::parent)
     }
 
-    pub fn contains(&self, account: &AccountRef) -> bool {
+    pub fn provider(&self) -> Option<Provider> {
         match self {
-            Self::All => true,
-            Self::Provider(p) => *p == account.provider,
-            Self::Account(a) => a == account,
+            Self::All => None,
+            Self::Provider(p) => Some(*p),
+            Self::Account(a) => Some(a.provider),
         }
     }
 }
@@ -116,29 +102,6 @@ pub(super) fn reach_at(reach: &[String], scope: &Scope) -> Option<bool> {
 
 pub(super) fn reach_from(reach: &[String], scope: &Scope) -> Option<(Scope, bool)> {
     scope.ancestors().find_map(|s| Some((s.clone(), reach_at(reach, &s)?)))
-}
-
-pub(super) fn positive_accounts(reach: &[String], o: &Overview) -> Vec<String> {
-    o.accounts.iter().filter(|a| super::how(reach, a).is_some()).map(AccountRef::key).collect()
-}
-
-pub(super) fn folder_ticks<'a>(reach: &'a [String], o: &Overview) -> std::borrow::Cow<'a, [String]> {
-    if reach.iter().any(|selector| selector.starts_with('!')) {
-        std::borrow::Cow::Owned(positive_accounts(reach, o))
-    } else {
-        std::borrow::Cow::Borrowed(reach)
-    }
-}
-
-pub(super) fn change_reach(reach: &[String], scope: &Scope, decision: Option<bool>) -> Vec<String> {
-    let key = scope.key();
-    let mut next: Vec<_> = reach.iter().filter(|r| **r != key && r.strip_prefix('!') != Some(key.as_str())).cloned().collect();
-    match decision {
-        Some(true) => next.push(key),
-        Some(false) if scope != &Scope::All => next.push(format!("!{key}")),
-        _ => {}
-    }
-    next
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,37 +155,36 @@ pub(super) fn account_files(o: &Overview, scope: &Scope) -> Vec<AccountFile> {
 }
 
 /// The choices of `scope` that count at `place`: a file for that place alone
-/// goes before a choice for both, which is used in the other place.
+/// goes before a choice for both, which is used in the other place. One that
+/// the library no longer has still takes that place from the others, and then
+/// gives nothing itself (the core's `LibrarySettings::at` and `chosen`).
 fn account_files_at(o: &Overview, scope: &Scope, place: RunPlace) -> Vec<AccountFile> {
     let mut files: Vec<_> = account_files(o, scope).into_iter().filter(|file| file.runs_on(o).takes(place)).collect();
     if files.iter().any(|file| file.runs_on(o) != RunsOn::Both) {
         files.retain(|file| file.runs_on(o) != RunsOn::Both);
     }
+    files.retain(|file| !file.missing(o));
     files
 }
 
-/// Where a choice of `scope` for both places is used in one alone: that
-/// place, and the choice that has the other.
-pub(super) fn used_in(o: &Overview, scope: &Scope, file: &AccountFile) -> Option<(RunPlace, AccountFile)> {
-    let mut at = RunPlace::ALL.map(|place| (place, account_files_at(o, scope, place)));
-    if file.runs_on(o) != RunsOn::Both {
-        return None;
-    }
-    at.sort_by_key(|(_, files)| !files.contains(file));
-    let [(place, own), (_, others)] = at;
-    if !own.contains(file) || others.contains(file) {
-        return None;
-    }
-    Some((place, others.into_iter().next()?))
+/// The choices of the closest scope that has any at `place`, one that another
+/// goes before included.
+pub(super) fn closest_files(o: &Overview, scope: &Scope, place: RunPlace) -> Vec<AccountFile> {
+    let at = |s: Scope| {
+        let here: Vec<_> = account_files(o, &s).into_iter().filter(|f| f.runs_on(o).takes(place) && !f.missing(o)).collect();
+        (!here.is_empty()).then_some(here)
+    };
+    scope.ancestors().find_map(at).unwrap_or_default()
 }
 
-/// A choice of `scope` as its list has it: its name and, where that is one
-/// alone, the place it counts in.
-pub(super) fn choice_label(o: &Overview, scope: &Scope, file: &AccountFile) -> String {
-    match used_in(o, scope, file) {
-        Some((place, _)) => format!("{} · used in {}", file.label(), place.label()),
-        None => file.runs_on(o).qualify(file.label()),
+/// The missing file that keeps `scope` from its closest choice at `place`,
+/// where nothing is read there for it.
+pub(super) fn missing_at(o: &Overview, scope: &Scope, place: RunPlace) -> Option<AccountFile> {
+    if file_from(o, scope, place).is_some() {
+        return None;
     }
+    let missing = |s: Scope| account_files(o, &s).into_iter().find(|f| f.missing(o) && f.runs_on(o).takes(place));
+    scope.ancestors().find_map(missing)
 }
 
 /// Two choices of one scope compete only where both run.
@@ -230,25 +192,22 @@ pub(super) fn competing(o: &Overview, scope: &Scope) -> bool {
     RunPlace::ALL.into_iter().any(|place| account_files_at(o, scope, place).len() > 1)
 }
 
-/// `scope` has a choice already where a file with these places would run.
-pub(super) fn slot_taken(o: &Overview, scope: &Scope, runs_on: RunsOn) -> bool {
-    RunPlace::ALL.into_iter().any(|place| runs_on.takes(place) && !account_files_at(o, scope, place).is_empty())
-}
-
 /// The choice an account's sessions get at `place`: one that does not run
-/// there is passed over, and a wider scope's stands.
+/// there, or that the library no longer has, is passed over, and a wider
+/// scope's stands.
 pub(super) fn file_from(o: &Overview, scope: &Scope, place: RunPlace) -> Option<(Scope, AccountFile)> {
     scope.ancestors().find_map(|s| Some((s.clone(), account_files_at(o, &s, place).into_iter().next()?)))
 }
 
-/// What `scope` comes to, in words: once where both places have the same,
-/// else each place with its own.
-pub(super) fn files_in_words(o: &Overview, scope: &Scope, say: impl Fn(Option<(Scope, AccountFile)>) -> String) -> String {
-    let [pc, env] = RunPlace::ALL.map(|place| file_from(o, scope, place));
-    if pc == env {
-        return say(pc);
+pub(super) fn change_reach(reach: &[String], scope: &Scope, decision: Option<bool>) -> Vec<String> {
+    let key = scope.key();
+    let mut next: Vec<_> = reach.iter().filter(|r| **r != key && r.strip_prefix('!') != Some(key.as_str())).cloned().collect();
+    match decision {
+        Some(true) => next.push(key),
+        Some(false) if scope != &Scope::All => next.push(format!("!{key}")),
+        _ => {}
     }
-    format!("{}: {} · {}: {}", RunPlace::ThisPc.label(), say(pc), RunPlace::Environments.label(), say(env))
+    next
 }
 
 #[cfg(test)]
@@ -307,9 +266,6 @@ mod tests {
         assert_eq!(named(&o, &account(), RunPlace::ThisPc).as_deref(), Some("mine"));
         assert_eq!(named(&o, &account(), RunPlace::Environments).as_deref(), Some("env"));
         assert!(!competing(&o, &Scope::All));
-        assert!(slot_taken(&o, &account(), RunsOn::Both) && !slot_taken(&o, &account(), RunsOn::Environments));
-        let say = |f: Option<(Scope, AccountFile)>| f.map_or("none".into(), |(_, f)| f.label().to_owned());
-        assert_eq!(files_in_words(&o, &Scope::All, say), "This PC: pc · Environments: env");
         o.instructions.push(file("pc-too", RunsOn::ThisPc, &["all"]));
         assert!(competing(&o, &Scope::All));
     }
@@ -324,39 +280,26 @@ mod tests {
         assert!(!competing(&o, &Scope::All));
         assert_eq!(file_from(&o, &account(), RunPlace::ThisPc), Some((Scope::All, pc.clone())));
         assert_eq!(file_from(&o, &account(), RunPlace::Environments), Some((Scope::All, main.clone())));
-        assert_eq!(used_in(&o, &Scope::All, &main), Some((RunPlace::Environments, pc.clone())));
-        assert_eq!(choice_label(&o, &Scope::All, &main), "main · used in Environments");
-        assert_eq!(choice_label(&o, &Scope::All, &pc), "pc-rules · This PC only");
-        assert_eq!(used_in(&o, &account(), &main), None, "nothing is chosen there");
-        // Gone from the library, it has its place all the same.
+        // Gone from the library, it keeps its place from the other and gives
+        // nothing there, as the core has it
+        // (`a_missing_file_for_one_place_is_named_in_the_overview`).
         let gone = o.instructions.pop().unwrap();
         o.missing_instructions.push(gone);
-        assert_eq!(choice_label(&o, &Scope::All, &main), "main · used in Environments");
         assert!(pc.missing(&o) && !main.missing(&o));
-        o.missing_instructions[0].runs_on = RunsOn::Environments;
-        assert_eq!(choice_label(&o, &Scope::All, &main), "main · used in This PC");
-        o.missing_instructions[0].runs_on = RunsOn::ThisPc;
+        assert_eq!(file_from(&o, &account(), RunPlace::ThisPc), None);
+        assert_eq!(missing_at(&o, &account(), RunPlace::ThisPc), Some(pc.clone()));
+        assert_eq!(file_from(&o, &account(), RunPlace::Environments), Some((Scope::All, main.clone())));
+        // Chosen closer than another, it is passed over for that one.
+        let mut wider = o.clone();
+        wider.missing_instructions[0].accounts = vec![account().key()];
+        for place in RunPlace::ALL {
+            assert_eq!(file_from(&wider, &account(), place), Some((Scope::All, main.clone())));
+            assert_eq!(missing_at(&wider, &account(), place), None);
+        }
         o.instructions = std::mem::take(&mut o.missing_instructions);
         o.no_instructions = vec![ALL.into()];
-        assert_eq!(choice_label(&o, &Scope::All, &AccountFile::None), "None · used in Environments");
+        assert_eq!(file_from(&o, &account(), RunPlace::ThisPc), Some((Scope::All, pc)));
+        assert_eq!(file_from(&o, &account(), RunPlace::Environments), Some((Scope::All, AccountFile::None)));
         assert!(!competing(&o, &Scope::All));
-    }
-
-    #[test]
-    fn a_folder_seeds_from_effective_accounts_and_can_label_an_empty_override() {
-        let Scope::Account(work) = account() else { unreachable!() };
-        let home = AccountRef { provider: Provider::Claude, name: "home".into() };
-        let codex = AccountRef { provider: Provider::Codex, name: "main".into() };
-        let o = Overview { accounts: vec![work, home, codex], ..Default::default() };
-        let old = vec![ALL.into(), "!claude".into(), "claude/work".into()];
-        assert_eq!(positive_accounts(&old, &o), ["claude/work", "codex/main"]);
-        let ticks = folder_ticks(&old, &o);
-        assert_eq!(reach_at(&ticks, &Scope::All), None);
-        assert_eq!(reach_at(&ticks, &account()), Some(true));
-        assert_eq!(change_reach(&ticks, &account(), None), ["codex/main"]);
-
-        let all = super::super::tidy(change_reach(&ticks, &Scope::All, Some(true)));
-        assert_eq!(folder_ticks(&all, &o).as_ref(), ["all"]);
-        assert!(change_reach(&all, &Scope::All, None).is_empty());
     }
 }

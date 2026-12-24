@@ -4,6 +4,9 @@
 
 mod accounts_targets;
 mod library_environment;
+mod library_hooks;
+#[cfg(debug_assertions)]
+mod library_questions;
 mod library_runs_on;
 
 use super::{Open, Panel, cmd, demo};
@@ -215,70 +218,75 @@ fn opening_the_library_lays_out_only_pending_removals_without_confirmation(cx: &
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn placement_account_file_radio_activates_from_the_keyboard(cx: &mut TestAppContext) {
+fn library_boxes_and_links_work_from_the_keyboard(cx: &mut TestAppContext) {
     let mut f = open(cx);
-    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
-    f.library();
-    press(&mut f, "lib-instructions-choice-0");
-    f.cx.simulate_keystrokes("tab tab"); // Edit for this file, then the next choice.
+    roomy(&mut f);
+    let lib = f.library();
+    f.select(&lib, Sel::Instructions("terse".into()));
+    press(&mut f, "lib-more");
+    press(&mut f, "lib-more");
+    f.cx.simulate_keystrokes("tab tab tab tab"); // Tick all, Clear all, work, home.
     press_enter(&mut f);
-    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": "terse", "scope": "all", "chosen": true })]);
+    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": "terse", "scope": "claude/home", "chosen": true })]);
+
+    // Check a session: from its questions to what an answer leads to.
+    lib.update(f.cx, |v, cx| assert!(v.drive_check("chat claude/work", cx)));
+    f.cx.run_until_parked();
+    press(&mut f, "lib-check-place");
+    press(&mut f, "lib-check-place");
+    f.select(&lib, Sel::Skill("review".into()));
+    lib.update(f.cx, |v, cx| assert!(v.drive_check("chat", cx)));
+    f.cx.run_until_parked();
+    press(&mut f, "lib-check-place");
+    press(&mut f, "lib-check-place");
+    f.cx.simulate_keystrokes("tab");
+    press_enter(&mut f); // Change, of the first it gets.
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Instructions("terse".into())));
 }
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn library_placement_links_activate_from_the_keyboard(cx: &mut TestAppContext) {
+fn library_removes_a_listed_folder_from_the_keyboard(cx: &mut TestAppContext) {
     let mut f = open(cx);
-    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
+    roomy(&mut f);
     let lib = f.library();
-    press(&mut f, "lib-preview-account");
-    press(&mut f, "lib-preview-account");
-    f.cx.simulate_keystrokes("tab");
-    press_enter(&mut f); // Show scope for the preview's account instructions.
-    assert!(f.cx.debug_bounds("lib-instructions-inherit").is_some());
-    f.cx.simulate_keystrokes("tab");
-    press_enter(&mut f); // File for the preview's lead-only instructions.
-    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Instructions("lead-rules".into())));
-
-    press(&mut f, "lib-skill-review");
-    f.cx.simulate_keystrokes("tab tab tab"); // The remaining skills, then Open Placement.
-    press_enter(&mut f);
-    assert!(f.cx.debug_bounds("lib-scope-all").is_some());
-    assert!(f.cx.debug_bounds("lib-instructions-inherit").is_none());
-}
-
-#[cfg(debug_assertions)]
-#[gpui::test]
-fn library_remove_folder_activates_from_the_keyboard(cx: &mut TestAppContext) {
-    let mut f = open(cx);
-    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
-    let lib = f.library();
-    f.select(&lib, Sel::Folder("E:\\Projects\\luna".into()));
-    press(&mut f, "lib-where");
-    press(&mut f, "lib-where");
-    f.cx.simulate_keystrokes("tab");
+    // The folder is picked outside, so its button only takes the keyboard.
+    *f.host.desktop.picked.lock().unwrap() = None;
+    lib.update_in(f.cx, |v, window, cx| assert!(v.drive_group("folders", window, cx)));
+    f.cx.run_until_parked();
+    press(&mut f, "lib-folder-add-pc");
+    f.cx.simulate_keystrokes("tab tab"); // E:\Projects, then the folder in it.
     press_enter(&mut f);
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "E:\\Projects\\luna", "listed": false })]);
 }
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn library_widen_folder_picks_the_parent_from_the_core_reply(cx: &mut TestAppContext) {
+fn library_widen_folder_goes_on_with_the_parent_from_the_core_reply(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| {
         let mut o = demo::folder_scope_overview();
+        o["folders"][1]["skills"] = json!({});
         host.answer(cmd::LIBRARY_OVERVIEW, o.clone());
         o["folders"].as_array_mut().unwrap().remove(0);
+        o["folders"][0]["skills"] = json!({ "review": ["codex"] });
         host.answer(cmd::LIBRARY_WIDEN_FOLDER, json!({ "selectedPath": demo::PROJECT_GROUP, "overview": o }));
     });
-    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
-    f.library();
-    press(&mut f, "lib-where");
-    press(&mut f, "lib-where-2");
-    press(&mut f, "lib-folder-widen");
+    roomy(&mut f);
+    let lib = f.library();
+    f.select(&lib, Sel::Skill("review".into()));
+    lib.update_in(f.cx, |v, window, cx| {
+        assert!(v.drive_rule("pc", Some(demo::PROJECT_REPO), window, cx));
+        assert!(v.drive_group("folders", window, cx));
+    });
+    f.cx.run_until_parked();
+    assert!(f.cx.debug_bounds("lib-folder-widen-0").is_none(), "no folder over it is listed");
+    press(&mut f, "lib-folder-widen-1");
     assert_eq!(f.calls(cmd::LIBRARY_WIDEN_FOLDER), vec![json!({ "path": demo::PROJECT_REPO })]);
-    assert!(f.cx.debug_bounds("lib-folder-widen").is_none());
-    press(&mut f, "lib-folder-remove");
-    assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": demo::PROJECT_GROUP, "listed": false })]);
+    assert!(f.cx.debug_bounds("lib-folder-widen-1").is_none());
+    press(&mut f, "lib-folders-done");
+    assert!(f.cx.debug_bounds("lib-rule-done").is_some(), "the choice that was open is the wider folder's now");
+    press(&mut f, "lib-rule-same-0");
+    assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER_SKILL), vec![json!({ "path": demo::PROJECT_GROUP, "skill": "review", "accounts": null })]);
 }
 
 #[gpui::test]
@@ -297,38 +305,40 @@ fn opening_the_library_leaves_a_pending_replacement_for_the_operator(cx: &mut Te
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn placement_preserves_a_broad_account_file_when_an_account_chooses_none(cx: &mut TestAppContext) {
+fn an_account_gives_up_a_file_that_every_account_has_by_itself(cx: &mut TestAppContext) {
     let mut f = open(cx);
-    f.library();
-    press(&mut f, "lib-scope-claude/work");
-    press(&mut f, "lib-instructions-choice-2");
-    assert_eq!(f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS), vec![json!({ "name": null, "scope": "claude/work", "chosen": true })]);
-    press(&mut f, "lib-instructions-inherit");
+    roomy(&mut f);
+    let lib = f.library();
+    f.select(&lib, Sel::Instructions("main".into()));
+    press(&mut f, "lib-acc-claude-home");
+    f.select(&lib, Sel::Instructions("terse".into()));
+    press(&mut f, "lib-acc-claude-work");
     assert_eq!(
-        f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS).last(),
-        Some(&json!({ "name": "terse", "scope": "claude/work", "chosen": false }))
+        f.calls(cmd::LIBRARY_CHOOSE_INSTRUCTIONS),
+        vec![
+            json!({ "name": null, "scope": "claude/home", "chosen": true }),
+            json!({ "name": "terse", "scope": "claude/work", "chosen": false }),
+            json!({ "name": null, "scope": "claude/work", "chosen": true }),
+        ],
+        "the file every account has stays the others', and no other file's box changes"
     );
 }
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn placement_can_exclude_a_provider_and_reinclude_one_account(cx: &mut TestAppContext) {
+fn a_skill_is_taken_from_one_account_and_given_back(cx: &mut TestAppContext) {
     let mut f = open(cx);
-    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
-    f.library();
-    press(&mut f, "lib-scope-claude");
+    roomy(&mut f);
+    let lib = f.library();
     let mut o = demo::overview();
-    o["skills"][0]["accounts"] = json!(["all", "!claude"]);
-    f.host.answer(cmd::LIBRARY_SET_ACCOUNTS, o.clone());
-    press(&mut f, "lib-place-skill-review");
-    press(&mut f, "lib-scope-claude/work");
-    press(&mut f, "lib-place-skill-review");
+    o["skills"][0]["accounts"] = json!(["all", "!claude/work"]);
+    f.host.answer(cmd::LIBRARY_SET_ACCOUNTS, o);
+    f.select(&lib, Sel::Skill("review".into()));
+    press(&mut f, "lib-acc-claude-work");
+    press(&mut f, "lib-acc-claude-work");
     assert_eq!(
         f.calls(cmd::LIBRARY_SET_ACCOUNTS),
-        vec![
-            json!({ "skill": "review", "accounts": ["all", "!claude"] }),
-            json!({ "skill": "review", "accounts": ["all", "!claude", "claude/work"] }),
-        ]
+        vec![json!({ "skill": "review", "accounts": ["all", "!claude/work"] }), json!({ "skill": "review", "accounts": ["all"] })]
     );
 }
 
@@ -546,9 +556,9 @@ fn a_save_that_held_is_not_failed_by_the_layout_after(cx: &mut TestAppContext) {
 }
 
 /// Every way the editor's text is replaced or closed asks first while it is
-/// not saved: a rename, Delete..., Back to Luna's..., Add folder..., the
-/// library's folder changed or back to Luna's own. A changed folder leaves
-/// nothing picked.
+/// not saved: a rename, Delete..., Go back to Luna's..., the library's
+/// folder changed or back to Luna's own. A changed folder leaves nothing of
+/// the old one picked.
 #[gpui::test]
 fn every_transition_that_replaces_the_editor_asks_first(cx: &mut TestAppContext) {
     use crate::library::Next;
@@ -563,7 +573,6 @@ fn every_transition_that_replaces_the_editor_asks_first(cx: &mut TestAppContext)
         Next::Rename(Entry::Skill("review".into()), "audit".into()),
         Next::Delete(Entry::Skill("review".into())),
         Next::Reset("role-lead".into()),
-        Next::AddFolder("D:\\work".into()),
         Next::Source("D:\\other-library".into()),
         Next::Source(String::new()),
     ] {
@@ -579,18 +588,19 @@ fn every_transition_that_replaces_the_editor_asks_first(cx: &mut TestAppContext)
     f.cx.run_until_parked();
     assert!(lib.read_with(f.cx, |v, _| v.asking_discard()));
     f.escape();
-    // Yes: the text goes, and the library's folder changes, nothing picked.
+    // Yes: the text goes, and the library's folder changes, its first picked.
     lib.update_in(f.cx, |v, window, cx| v.guard(Next::Source("D:\\other-library".into()), window, cx));
     lib.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_SET_SOURCE), vec![json!({ "path": "D:\\other-library" })]);
-    assert!(lib.read_with(f.cx, |v, _| v.selected.is_none() && v.editor.is_none()));
+    let first = Some(Sel::Instructions("main".into()));
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), first);
     // Clean, it goes at once.
     f.select(&lib, Sel::Skill("review".into()));
     lib.update_in(f.cx, |v, window, cx| v.guard(Next::Source(String::new()), window, cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_SET_SOURCE).last(), Some(&json!({ "path": "" })));
-    assert!(lib.read_with(f.cx, |v, _| v.editor.is_none()));
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), first);
 }
 
 #[gpui::test]
@@ -639,7 +649,8 @@ fn rename_and_delete_go_to_the_host_by_kind(cx: &mut TestAppContext) {
     lib.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_DELETE_SKILL), vec![json!({ "name": "draft" })]);
-    assert!(lib.read_with(f.cx, |v, _| v.selected.is_none() && v.editor.is_none()));
+    // What is first is picked in its place.
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Instructions("main".into())));
     library.update(f.cx, |l, cx| l.delete(&Entry::Instructions("terse".into()), cx).detach());
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_DELETE_INSTRUCTIONS), vec![json!({ "name": "terse" })]);
@@ -653,8 +664,10 @@ fn an_entrys_copy_button_puts_its_name_on_the_clipboard(cx: &mut TestAppContext)
     let mut f = open(cx);
     let lib = f.library();
     f.select(&lib, Sel::Skill("review".into()));
+    press(&mut f, "lib-more");
     press(&mut f, "lib-copy-name");
     f.select(&lib, Sel::Instructions("terse".into()));
+    press(&mut f, "lib-more");
     press(&mut f, "lib-copy-name");
     assert_eq!(*f.host.desktop.written.lock().unwrap(), ["review", "terse"]);
 }
@@ -703,37 +716,37 @@ fn reach_and_audience_go_to_the_host(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_folder_is_added_through_the_picker_and_says_its_own(cx: &mut TestAppContext) {
+fn a_folder_is_added_through_the_picker_with_a_choice_of_its_own(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let lib = f.library();
+    f.select(&lib, Sel::Skill("review".into()));
     *f.host.desktop.picked.lock().unwrap() = Some("D:\\work\\repo".into());
     let mut reply = demo::overview();
-    reply["selectedFolder"] = json!("E:\\Projects\\luna");
+    reply["folders"].as_array_mut().unwrap().push(json!({ "path": "D:\\work\\repo", "found": true, "skills": {} }));
+    reply["selectedFolder"] = json!("D:\\work\\repo");
     f.host.answer(cmd::LIBRARY_SET_FOLDER, reply);
-    lib.update_in(f.cx, |v, window, cx| v.add_folder(window, cx));
+    lib.update_in(f.cx, |v, window, cx| assert!(v.drive_rule("pc", None, window, cx)));
     f.cx.run_until_parked();
     assert_eq!(f.host.desktop.picks.lock().unwrap().len(), 1);
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "D:\\work\\repo", "listed": true })]);
-    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Folder("E:\\Projects\\luna".into())));
+    // From what its sessions get now: every account.
+    assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER_SKILL), vec![json!({ "path": "D:\\work\\repo", "skill": "review", "accounts": ["all"] })]);
+    assert_eq!(lib.read_with(f.cx, |v, _| v.selected.clone()), Some(Sel::Skill("review".into())));
     // Canceled: nothing.
     *f.host.desktop.picked.lock().unwrap() = None;
-    lib.update_in(f.cx, |v, window, cx| v.add_folder(window, cx));
+    lib.update_in(f.cx, |v, window, cx| assert!(v.drive_rule("pc", None, window, cx)));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER).len(), 1);
 
     let library = lib.read_with(f.cx, |v, _| v.library.clone());
     library.update(f.cx, |l, cx| {
-        l.set_folder_skill("E:\\Projects\\luna", "review", Some(vec!["claude/work".into()]), cx).detach();
         l.set_folder_skill("E:\\Projects\\luna", "release", None, cx).detach();
         l.set_folder("E:\\Projects\\luna", false, cx).detach();
     });
     f.cx.run_until_parked();
     assert_eq!(
-        f.calls(cmd::LIBRARY_SET_FOLDER_SKILL),
-        vec![
-            json!({ "path": "E:\\Projects\\luna", "skill": "review", "accounts": ["claude/work"] }),
-            json!({ "path": "E:\\Projects\\luna", "skill": "release", "accounts": null }),
-        ]
+        f.calls(cmd::LIBRARY_SET_FOLDER_SKILL).last(),
+        Some(&json!({ "path": "E:\\Projects\\luna", "skill": "release", "accounts": null }))
     );
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER).last(), Some(&json!({ "path": "E:\\Projects\\luna", "listed": false })));
 }
@@ -807,8 +820,9 @@ fn only_the_confirmation_action_sends_the_token_already_shown(cx: &mut TestAppCo
     assert_eq!(f.calls(cmd::LIBRARY_SYNC), vec![json!({}), json!({}), json!({ "confirmation": "seen" })]);
 }
 
-/// A write the core could not finish keeps layout paused: the alert has the
-/// one button that tries it again, and other problems of the source none.
+/// A write the core could not finish keeps layout paused: what is said of it
+/// has the one button that tries it again. Another problem of the source has
+/// the ways to another folder beside it.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn an_unfinished_write_can_be_tried_again_from_its_alert(cx: &mut TestAppContext) {
@@ -826,6 +840,7 @@ fn an_unfinished_write_can_be_tried_again_from_its_alert(cx: &mut TestAppContext
         f.cx.simulate_click(at, gpui::Modifiers::none());
         f.cx.run_until_parked();
     };
+    assert!(!shown(f.cx, "lib-source-change"));
     // Still unfinished, now with another reason.
     let mut still = missing.clone();
     still["sourceProblem"] = json!("Luna has not finished writing skills/review to the Library. Disk full.");
@@ -836,7 +851,7 @@ fn an_unfinished_write_can_be_tried_again_from_its_alert(cx: &mut TestAppContext
     assert!(problem.unwrap().ends_with("Disk full."));
     again(&mut f, missing);
     assert_eq!(f.calls(cmd::LIBRARY_SYNC).len(), 2);
-    assert!(!shown(f.cx, "lib-try-again"));
+    assert!(shown(f.cx, "lib-try-again") && shown(f.cx, "lib-source-change"));
 }
 
 /// Sync is the core's pass alone (ADR-0030): one command, after which it
@@ -1366,25 +1381,40 @@ fn accounts_editor_overwrite_rechecks_the_reported_revision_and_force_needs_conf
 }
 
 fn hooks_act(f: &mut Fixture<'_>, action: &str, text: &str) {
-    let panel = f.accounts();
-    assert!(panel.update_in(f.cx, |v, window, cx| v.hooks_drive(action, text, window, cx)), "{action} {text}");
+    let panel = f.library();
+    assert!(panel.update_in(f.cx, |v, window, cx| v.drive_hook(action, text, window, cx)), "{action} {text}");
     f.cx.run_until_parked();
 }
 
 fn hooks_state(f: &mut Fixture<'_>) -> (bool, String) {
-    let panel = f.accounts();
-    let (can_save, said) = panel.read_with(f.cx, |v, cx| v.hooks_state(cx)).unwrap();
+    let panel = f.library();
+    let (can_save, said) = panel.read_with(f.cx, |v, cx| v.hook_state(cx));
     (can_save, said.unwrap_or_default())
+}
+
+/// The library with one account's hooks and none of the others'.
+fn hooks_of<'a>(cx: &'a mut TestAppContext, scene: &'static str, account: &'static str) -> Fixture<'a> {
+    let mut f = open_as(cx, move |host| {
+        demo::account_hooks(host, scene);
+        let mut o = demo::overview();
+        o["accounts"].as_array_mut().unwrap().retain(|a| a["name"] == account);
+        host.answer(cmd::LIBRARY_OVERVIEW, o);
+    });
+    f.library();
+    f
 }
 
 #[gpui::test]
 fn a_hook_is_edited_with_what_the_file_had_and_follows_a_changed_file(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks"));
-    hooks_act(&mut f, "open", "0");
+    let mut f = hooks_of(cx, "claude", "work");
     let binding = json!({ "provider": "claude", "name": "work", "accountId": "f00d:01" });
     assert_eq!(f.calls(cmd::ACCOUNT_HOOKS), vec![binding]);
     // Another type of hook has no form here.
-    hooks_act(&mut f, "edit", "2");
+    hooks_act(&mut f, "find", "hooks.example.com");
+    hooks_act(&mut f, "edit", "0");
+    let panel = f.library();
+    assert!(!panel.read_with(f.cx, |v, cx| v.hook_form_open(cx)));
+    hooks_act(&mut f, "find", "check_command.py");
     hooks_act(&mut f, "edit", "0");
     assert!(!hooks_state(&mut f).0, "nothing changed yet");
     hooks_act(&mut f, "command", " ");
@@ -1410,19 +1440,108 @@ fn a_hook_is_edited_with_what_the_file_had_and_follows_a_changed_file(cx: &mut T
     assert!(!can_save && said.contains("This hook changed on disk"), "{said}");
 }
 
+/// Equal hooks of several accounts are one entry; a change goes to the one
+/// account it was made for, and the page follows the hook it became.
+#[gpui::test]
+fn equal_hooks_are_one_entry_and_each_account_changes_its_own(cx: &mut TestAppContext) {
+    let saved = json!({ "status": "saved", "revision": "saved", "willOverwriteOnSync": false, "durabilityError": null });
+    let mut f = open_as(cx, |host| {
+        demo::account_hooks(host, "claude");
+        host.answer(cmd::CHANGE_ACCOUNT_HOOK, saved);
+    });
+    let lib = f.library();
+    let hooks = |f: &mut Fixture<'_>| {
+        let listed = f.library().read_with(f.cx, |v, cx| v.listed(cx));
+        listed.into_iter().filter(|(name, _)| name == "check_command.py").collect::<Vec<_>>()
+    };
+    assert_eq!(hooks(&mut f), [("check_command.py".into(), "claude/work, claude/home and codex/main".into())]);
+    hooks_act(&mut f, "find", "check_command.py");
+    let entry = lib.read_with(f.cx, |v, _| v.selected.clone());
+    hooks_act(&mut f, "edit", "1");
+    hooks_act(&mut f, "timeout", "45");
+    f.host.respond(cmd::ACCOUNT_HOOKS, |args| {
+        let timeout = if args["name"] == "home" { "45" } else { "30" };
+        json!([{ "file": "settings.json", "revision": "opened", "error": null, "cut": false, "off": false, "willOverwriteOnSync": false, "hooks": [{
+            "at": { "event": "PreToolUse", "group": 0, "handler": 0 }, "matcher": "Bash|Edit", "kind": "command", "timeout": timeout,
+            "runs": "python3 C:\\Users\\me\\hooks\\check_command.py --strict", "fields": ["statusMessage x"], "others": "a1", "editable": true, "removable": true,
+            "missing": null, "review": null }] }])
+    });
+    hooks_act(&mut f, "save", "");
+    let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK);
+    assert_eq!((sent.len(), &sent[0]["name"], &sent[0]["change"]["hook"]["timeout"]), (1, &json!("home"), &json!("45")));
+    // It does something else now: an entry of its own, which the page follows.
+    assert_ne!(lib.read_with(f.cx, |v, _| v.selected.clone()), entry);
+    assert!(lib.read_with(f.cx, |v, cx| v.sentence(cx)).starts_with("Runs on claude/home before"));
+    let listed = lib.read_with(f.cx, |v, cx| v.listed(cx));
+    assert_eq!(listed.iter().filter(|(name, _)| name.starts_with("check_command.py")).count(), 2, "{listed:?}");
+}
+
+/// Every account's hooks on both hosts, each entry saying where it runs and
+/// what keeps it from running.
+#[gpui::test]
+fn library_says_where_each_hook_runs(cx: &mut TestAppContext) {
+    let answers = FakeHost::new();
+    let mut f = open_as(cx, |host| crate::library::demo::answer(host, &answers, "library"));
+    let (_, guest) = accounts_targets::add(&mut f, "dev-box", 'b', "up");
+    crate::library::demo::answer(&FakeHost::new(), &guest, "library");
+    let lib = f.library();
+    let said = |f: &mut Fixture<'_>, name: &str| {
+        hooks_act(f, "find", name);
+        lib.read_with(f.cx, |v, cx| v.sentence(cx))
+    };
+    let when = "before a tool runs, only for";
+    assert_eq!(said(&mut f, "check_command.py"), format!("Runs on claude/work, claude/home and claude/lab {when} Bash and Edit."));
+    assert_eq!(said(&mut f, "check_paths.sh"), format!("Runs on claude/work and claude/box in dev-box {when} Bash."));
+    assert_eq!(said(&mut f, "notify.ps1"), "Should run on claude/home when a turn ends, but its script is missing.");
+    assert_eq!(said(&mut f, "codex_done.py"), "Will run on codex/main when a turn ends, once you review it in Codex.");
+    assert_eq!(said(&mut f, "write_log.py"), "Runs nowhere now. On codex/main: it is turned off in Codex.");
+    let fix = lib.read_with(f.cx, |v, cx| v.to_fix(cx));
+    let texts: Vec<_> = fix.iter().map(|(name, text)| (name.as_str(), text.as_str())).collect();
+    assert_eq!(
+        texts,
+        [
+            ("pc-rules", "claude/lab reads its own CLAUDE.md instead."),
+            ("draft-notes", "It has no SKILL.md file. No session gets it."),
+            ("codex_done.py", "Codex runs it only after your review."),
+            ("notify.ps1", "Its script is missing, so the hook fails."),
+        ]
+    );
+}
+
+/// Accounts' Hooks opens Library in its place, on that account's.
+#[gpui::test]
+fn an_accounts_hooks_open_in_library(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        demo::account_hooks(host, "claude");
+        host.respond(cmd::ACCOUNT_HOOKS, |args| {
+            let runs = format!("python3 {}.py", args["name"].as_str().unwrap());
+            json!([{ "file": "settings.json", "revision": "opened", "error": null, "cut": false, "off": false, "willOverwriteOnSync": false, "hooks": [{
+                "at": { "event": "Stop", "group": 0, "handler": 0 }, "matcher": null, "kind": "command", "timeout": null, "runs": runs,
+                "fields": [], "editable": true, "removable": true, "missing": null, "review": null }] }])
+        });
+    });
+    let accounts = f.accounts();
+    accounts.update_in(f.cx, |v, window, cx| assert!(v.hooks_nth(1, window, cx)));
+    drop(accounts);
+    f.cx.run_until_parked();
+    let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
+    let Some(Sel::Hook(key)) = lib.read_with(f.cx, |v, _| v.selected.clone()) else { panic!("a hook is picked") };
+    assert!(key.contains("home.py"), "{key}");
+    assert!(lib.read_with(f.cx, |v, cx| v.sentence(cx)).starts_with("Runs on claude/home"));
+}
+
 #[gpui::test]
 fn a_codex_hook_goes_to_the_file_that_has_them_and_is_removed_on_a_yes(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |host| {
-        demo::account_hooks(host, "accounts-hooks-codex");
-        host.answer(
-            cmd::CHANGE_ACCOUNT_HOOK,
-            json!({ "status": "saved", "revision": "saved", "willOverwriteOnSync": false, "durabilityError": null }),
-        );
-    });
-    hooks_act(&mut f, "open", "2");
-    hooks_act(&mut f, "remove", "3");
+    let mut f = hooks_of(cx, "codex", "main");
+    f.host.answer(
+        cmd::CHANGE_ACCOUNT_HOOK,
+        json!({ "status": "saved", "revision": "saved", "willOverwriteOnSync": false, "durabilityError": null }),
+    );
+    hooks_act(&mut f, "find", "check");
+    hooks_act(&mut f, "remove", "0");
     assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty(), "a removal is asked about first");
-    assert_eq!(hooks_question(&mut f).unwrap(), "This takes the hook on PreToolUse out of hooks.json.\nIt has: policy/check");
+    let asked = hooks_question(&mut f).unwrap();
+    assert!(asked.contains("hooks.json"), "{asked}");
     hooks_act(&mut f, "yes", "");
     let sent = f.calls(cmd::CHANGE_ACCOUNT_HOOK);
     assert_eq!(sent[0]["file"], "hooks.json");
@@ -1455,19 +1574,19 @@ fn a_codex_hook_goes_to_the_file_that_has_them_and_is_removed_on_a_yes(cx: &mut 
 }
 
 fn hooks_question(f: &mut Fixture<'_>) -> Option<String> {
-    let panel = f.accounts();
-    panel.read_with(f.cx, |v, cx| v.hooks_question(cx))
+    let panel = f.library();
+    panel.read_with(f.cx, |v, cx| v.hook_question_text(cx))
 }
 
 #[gpui::test]
 fn what_codex_does_to_the_other_hooks_is_asked_about_by_name(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks-remove"));
-    hooks_act(&mut f, "open", "2");
+    let mut f = hooks_of(cx, "codex-remove", "main");
+    hooks_act(&mut f, "find", "notify-send");
     hooks_act(&mut f, "remove", "0");
     let asked = hooks_question(&mut f).unwrap();
     assert!(asked.contains("• date >> ~/codex.log – is no longer turned off and needs your review"), "{asked}");
     assert!(asked.contains("• python3 ~/hooks/check_secrets.py – will be turned off"), "{asked}");
-    let panel = f.accounts();
+    let panel = f.library();
     assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
     assert!(hooks_question(&mut f).is_none() && f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
     // A move asks in the same way, and the core hears what the person was told.
@@ -1506,15 +1625,14 @@ fn what_codex_does_to_the_other_hooks_is_asked_about_by_name(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn escape_leaves_the_hook_form_then_the_list(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |host| demo::account_hooks(host, "accounts-hooks"));
-    hooks_act(&mut f, "open", "0");
+fn escape_leaves_the_events_then_the_hook_form_then_library(cx: &mut TestAppContext) {
+    let mut f = hooks_of(cx, "claude", "work");
     hooks_act(&mut f, "add", "");
-    hooks_act(&mut f, "events", "");
-    let panel = f.accounts();
-    for (left, what) in [(true, "the events"), (true, "the form"), (false, "the list")] {
+    let panel = f.library();
+    panel.update(f.cx, |v, cx| v.toggle_menu("lib-hook-events", cx));
+    for (left, what) in [(true, "the events"), (false, "the form")] {
         assert!(!panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
-        assert_eq!(panel.read_with(f.cx, |v, cx| v.hooks_state(cx)).is_some(), left, "{what}");
+        assert_eq!(panel.read_with(f.cx, |v, cx| v.hook_form_open(cx)), left, "{what}");
     }
     assert!(panel.update_in(f.cx, |v, window, cx| v.may_close(window, cx)));
     assert!(f.calls(cmd::CHANGE_ACCOUNT_HOOK).is_empty());
@@ -1932,7 +2050,7 @@ mod title_bar {
         click(&mut f, "title-settings");
         click(&mut f, "title-menu");
         let layer = f.view.read_with(f.cx, |v, _| v.panels.clone());
-        f.cx.update(|window, cx| layer.update(cx, |l, cx| l.focus_for_test(window, cx)));
+        f.cx.update(|window, cx| layer.update(cx, |l, cx| l.take_keyboard(window, cx)));
         esc(&mut f);
         assert!(f.cx.debug_bounds("title-library").is_none(), "Esc closed the list");
         assert_eq!(shown(&mut f), Some(Panel::Settings), "and only the list");
@@ -2570,6 +2688,11 @@ fn open_review_opens_library_on_review(cx: &mut TestAppContext) {
     let Some(Open::Library(lib)) = f.open() else { panic!("Library is up") };
     assert!(lib.read_with(f.cx, |v, _| v.review_is_open()));
     assert!(f.cx.update(|_, cx| super::review_open(cx)));
+}
+
+#[cfg(debug_assertions)]
+fn roomy(f: &mut Fixture<'_>) {
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(900.)));
 }
 
 #[cfg(debug_assertions)]
