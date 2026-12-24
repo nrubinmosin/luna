@@ -1,4 +1,4 @@
-//! Explicit Start outside Settings. Only the native coordinator can start
+//! Explicit Start outside the panel. Only the native coordinator can start
 //! a container and its core. The guest link will attach independently.
 use super::Environments;
 use crate::{
@@ -62,7 +62,7 @@ pub(crate) fn start_environment(guest: Models, cx: &mut App, wanted: impl FnOnce
                 .find(|r| r.id == id.as_str())
                 .and_then(|row| row.lifecycle(rows.revision, cmd::ENVIRONMENT_START))
                 .filter(|_| guest.host.attachment_current() && rows.available)
-                .ok_or("The environment changed. Check Settings.")?;
+                .ok_or("It has changed meanwhile. Look at it in Environments.")?;
             if !cx.update(|cx| wanted(cx) && crate::target_models(&target, cx).is_some_and(|m| m.workspace == guest.workspace)) {
                 return Ok(false);
             }

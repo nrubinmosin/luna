@@ -45,10 +45,6 @@ environment lifecycle, approvals, where a library entry runs) is a `none:`.
 The rows below whose **In the window** cell says `gap`. MCP gaps are too many to
 list: they are the rows with `gap` under **MCP tool**.
 
-- `cli_status`: Settings → Updates shows This PC's CLIs alone.
-- `cli_versions`: an environment's CLI versions are not listed.
-- `cli_update_now`: no **Check** for an environment's CLIs.
-- `cli_roll_back`: no **Roll back** for an environment's CLIs.
 - `claude_trust_folder`: the trust a Claude Code account gives a folder cannot
   be listed or taken back.
 - `read_text_file`: no file links in an environment chat.
@@ -159,10 +155,10 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `set_trust_codex_hooks` | Sets it | **Trust hooks in trusted Codex folders** | gap: review first, it lets project hooks run | both |
 | `copy_on_select` | Reads the copy-on-select choice | Settings → Chats → **Copy on select** | gap | both, from This PC |
 | `set_copy_on_select` | Sets it | Settings → Chats → Copy on select: **Off**, **On**, **As the account has it** | gap | both, from This PC |
-| `cli_status` | Reads each CLI's update state | Settings → **Updates**; the **status bar**; gap: Updates shows This PC's CLIs alone | gap | both |
-| `cli_versions` | Reads each CLI's installed versions | Settings → **Updates**; gap: none for an environment's CLIs | gap | both |
-| `cli_update_now` | Looks for a CLI update now | Settings → Updates → **Check**; a failed update's status bar item and a chat pane's **Retry** after a failed first download; gap: no **Check** for an environment | gap | both |
-| `cli_roll_back` | Goes back to the earlier CLI version | Settings → Updates → **Roll back**; gap: none for an environment | gap | both |
+| `cli_status` | Reads each CLI's update state | Settings → **Updates**, for This PC and each environment; the **status bar** | gap | both |
+| `cli_versions` | Reads each CLI's installed versions | Settings → **Updates**, for This PC and each environment; an environment's page in **Environments** | gap | both |
+| `cli_update_now` | Looks for a CLI update now | Settings → Updates → **Check**; a failed update's status bar item and a chat pane's **Retry** after a failed first download | gap | both |
+| `cli_roll_back` | Goes back to the earlier CLI version | Settings → Updates → **Roll back** | gap | both |
 | `create_account` | Makes an account folder | Accounts → **Add account** | gap | both |
 | `account_identity` | Reads which folder an account is, so that it is the one changed | none: automatic with **Rename...** and **Delete...** (window crate `accounts/view.rs`) | none: a check of the window's own action (window crate `accounts/view.rs`) | both |
 | `edit_account_identity` | The same before an account's files are edited | none: automatic with **Edit settings**, **Paste from...** and a hook's change (window crate `accounts/`, `library/hooks.rs`) | none: a check of the window's own action (window crate `accounts/`) | both |
@@ -242,20 +238,20 @@ The commands the window's host answers itself (`native.rs` and `native/`).
 | `library_pending` | Counts what waits for review | the count on **Review** (automatic) | `luna_library_incoming_list` | both |
 | `library_batch` | Accepts many at once | the review's **Accept N simple edits…** | `luna_library_incoming_decide` (one a call; only the operator's click decides, ADR-0040) | both |
 | `environment_held_answer` | Answers a held Docker request | the held request's **Deny**, **Allow once**, **Allow and save network access**, **Remember for this environment** | none: only the operator answers and remembers (threat model B8) | environments |
-| `environment_open_terminal` | Opens a terminal in an environment | Settings → an environment → **Open in Terminal** | none: it has no MCP entry (threat model B2) | environments |
-| `environment_work` | Reads environment work under way | progress in **Settings**; a notice when a job ends | none: the work snapshot has no MCP entry (threat model B2) | environments |
-| `environment_cancel_create` | Cancels a create's download | **Cancel download** | none: it has no MCP entry (threat model B2) | environments |
-| `environment_list` | Lists the environments | **Settings** and the sidebar (automatic) | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_create` | Makes an environment | Settings → **Create** | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_host_read` | Reads or changes the host folders it may read | **Host-read folders** → **Add folder...**, **Remove** | none: only the window and the operator's answer write grants (threat model B8) | environments |
-| `environment_revoke_network` | Takes back an approved network join | **Approved network joins** → **Revoke** | none: only the window and the operator's answer write grants (threat model B8) | environments |
-| `environment_attach` | Attaches the window to an environment | **Attach** | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_start` | Starts one | **Start**, in Settings or the sidebar | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_stop` | Stops one | **Stop** | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_remove` | Removes one | **Remove**, **Resume removal** | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_forget` | Drops one Luna can no longer remove | **Forget** | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_update` | Updates or refreshes one | **Update**, **Refresh** | none: no MCP tool exposes environment operations (threat model B8) | environments |
-| `environment_recover` | Recovers one, or checks them again | **Recover**, **Check again** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_open_terminal` | Opens a terminal in an environment | **Environments** → **Open terminal** | none: it has no MCP entry (threat model B2) | environments |
+| `environment_work` | Reads environment work under way | progress in **Environments**; a notice when a job ends | none: the work snapshot has no MCP entry (threat model B2) | environments |
+| `environment_cancel_create` | Cancels a create's download | **Cancel the download** | none: it has no MCP entry (threat model B2) | environments |
+| `environment_list` | Lists the environments | **Environments**, Settings and the sidebar (automatic) | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_create` | Makes an environment | **Environments** → **New environment…** → **Create**; **Try again** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_host_read` | Reads or changes the host folders it may read | **Environments** → **Folders of This PC it may read** → **Add a folder…**, **Remove** | none: only the window and the operator's answer write grants (threat model B8) | environments |
+| `environment_revoke_network` | Takes back an approved network join | **Environments** → **Docker networks it may join** → **Take back** | none: only the window and the operator's answer write grants (threat model B8) | environments |
+| `environment_attach` | Attaches the window to an environment | **Environments** → **Connect again** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_start` | Starts one | **Start**, in Environments, the sidebar, New chat, Accounts, Library and Settings | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_stop` | Stops one | **Environments** → **Stop…** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_remove` | Removes one | **Environments** → **More** → **Remove…**; **Finish removing…** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_forget` | Drops one Luna can no longer remove | **Environments** → **More** → **Forget…** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_update` | Updates one, its image or its core alone | **Environments** → **Update…** | none: no MCP tool exposes environment operations (threat model B8) | environments |
+| `environment_recover` | Finishes an update that broke off | **Environments** → **Finish the update** | none: no MCP tool exposes environment operations (threat model B8) | environments |
 
 ## Settings fields
 

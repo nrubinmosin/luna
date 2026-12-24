@@ -5,8 +5,9 @@ Open **Menu → Accounts**. Luna starts on the focused chat's target, or
 to manage another set of accounts. The choice lasts until you close
 Accounts. It leaves your board, Settings and Library alone.
 
-Dimmed targets show their connection state. Start a stopped environment
-in the sidebar or New chat. Each environment keeps its own sign-ins,
+Dimmed targets show their connection state. The page of a stopped environment
+has **Start**, and that of one in trouble has **Open**, which leads to its page
+in [Environments](environments.md). Each environment keeps its own sign-ins,
 usage limits and account files, even for an identical account name.
 Switching targets or losing the connection closes a pending sign-in.
 The environment also ends the sign-in process when the link drops.

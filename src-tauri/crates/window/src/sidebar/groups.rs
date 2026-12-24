@@ -53,7 +53,7 @@ impl Group {
 
 impl Sidebar {
     pub(crate) fn start_click(guest: Models) -> crate::kit::OnClick {
-        Rc::new(move |_, cx| crate::settings::start_environment(guest.clone(), cx, |_| true))
+        Rc::new(move |_, cx| crate::environments::start_environment(guest.clone(), cx, |_| true))
     }
 
     pub(super) fn group_header(&self, p: &Palette, group: &Group, cx: &mut Context<Self>) -> AnyElement {
@@ -137,6 +137,17 @@ impl Sidebar {
                     ))
                 },
             );
+        // In trouble, or its start failed: its page has what helps.
+        let start_failed = matches!(start, crate::workspace::EnvironmentStart::Failed(_));
+        let trouble = start_failed || !matches!(link.state, LinkState::Up | LinkState::Starting | LinkState::Stopped);
+        let open = (matches!(target, Target::Docker(_)) && core.expected_shutdown.is_none() && !pending && trouble).then(|| {
+            let name = group.name.clone();
+            let open: crate::kit::OnClick = Rc::new(move |window, cx| {
+                let name = name.clone();
+                window.defer(cx, move |window, cx| crate::panels::open_environment(Some(name), window, cx));
+            });
+            crate::kit::link(key(target, "group-open".into()), p, "Open in Environments", true, open)
+        });
         div()
             .flex()
             .flex_col()
@@ -147,6 +158,7 @@ impl Sidebar {
             .pt(u(4.))
             .child(head)
             .children(reason.map(|text| div().px(u(5.)).py(u(2.)).text_size(u(12.)).text_color(p.text_dim).child(text)))
+            .children(open.map(|link| div().flex().px(u(8.)).pb(u(2.)).text_size(u(12.)).child(link)))
             .into_any_element()
     }
 }

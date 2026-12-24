@@ -319,14 +319,16 @@ impl Scene {
         crate::panels::demo::answer_all(&host);
         if matches!(
             self.name,
-            "settings-environments"
-                | "settings-environments-empty-grants"
-                | "settings-environments-downloading"
-                | "settings-environments-replacing"
-                | "settings-environments-remove"
-                | "settings-environments-stop"
-                | "settings-environments-update"
-                | "settings-environments-stopping"
+            "environments"
+                | "environments-no-folders"
+                | "environments-name"
+                | "environments-more"
+                | "environments-making"
+                | "environments-updating"
+                | "environments-remove"
+                | "environments-stop"
+                | "environments-update"
+                | "environments-stopping"
         ) {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
@@ -334,11 +336,11 @@ impl Scene {
                     "revision": 0, "available": true, "canCreate": true,
                     "environments": [{
                         "id":"0123456789abcdef0123456789abcdef","name":"work","containerId":"a".repeat(64),"volume":"work-luna","fingerprint":"shown","status":"Running","removable":true,
-                        "settingsDelivery": (self.name == "settings-environments").then_some("Settings pending · Library applied"),
-                        "networkJoins": (self.name == "settings-environments").then_some([json!({"id":"d".repeat(64),"name":"dev-dependencies"})]),
+                        "settingsDelivery": (self.name == "environments").then_some("Settings pending · Library applied"),
+                        "networkJoins": (self.name == "environments").then_some([json!({"id":"d".repeat(64),"name":"dev-dependencies"})]),
                         "hostRead": match self.name {
-                            "settings-environments" => Some(vec![r"E:\Projects\Work"]),
-                            "settings-environments-empty-grants" => Some(Vec::new()),
+                            "environments" => Some(vec![r"E:\Projects\Work"]),
+                            "environments-no-folders" => Some(Vec::new()),
                             _ => None,
                         },
                         "digest":format!("sha256:{}", "a".repeat(64)), "offeredDigest":format!("sha256:{}", "b".repeat(64))
@@ -346,19 +348,19 @@ impl Scene {
                 }),
             );
         }
-        if self.name == "settings-environments-downloading" {
+        if self.name == "environments-making" {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_WORK,
                 json!([{"serial":1,"id":null,"name":"research","phase":"pullingImage","result":null}]),
             );
         }
-        if self.name == "settings-environments-replacing" {
+        if self.name == "environments-updating" {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_WORK,
                 json!([{"serial":1,"id":"0123456789abcdef0123456789abcdef","name":"work","phase":"replacing","result":null}]),
             );
         }
-        if matches!(self.name, "settings-agents" | "settings-agents-browser") {
+        if matches!(self.name, "settings-agents" | "settings-agents-browser" | "settings-updates-environments") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
@@ -369,10 +371,10 @@ impl Scene {
                 }),
             );
         }
-        if self.name == "settings-environments-stopping" {
+        if self.name == "environments-stopping" {
             host.defer(crate::panels::cmd::ENVIRONMENT_STOP);
         }
-        if matches!(self.name, "settings-environments-legacy" | "settings-environments-remove-legacy") {
+        if matches!(self.name, "environments-older" | "environments-remove-older") {
             host.answer(crate::panels::cmd::ENVIRONMENT_LIST,json!({
                 "revision":0,"available":true,"canCreate":true,"environments":[
                     {"id":"a".repeat(32),"name":"work","status":"Older environment layout","provisioning":"legacyLayout","recreate":true,"volume":"work-luna","fingerprint":"shown","removable":true},
@@ -380,7 +382,14 @@ impl Scene {
                 ]
             }));
         }
-        if matches!(self.name, "settings-environments-trouble" | "settings-environments-forget" | "settings-environments-other-engine") {
+        if matches!(
+            self.name,
+            "environments-trouble"
+                | "environments-half-made"
+                | "environments-broke-off"
+                | "environments-forget"
+                | "environments-other-engine"
+        ) {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
@@ -389,6 +398,10 @@ impl Scene {
                     "environments":[
                         {"id":"ready","name":"work","volume":"work-luna","fingerprint":"shown","status":"Stopped","removable":true},
                         {"id":"retry","name":"sandbox","status":"Needs recovery","fingerprint":"partial","volume":"sandbox-luna","removable":true,"provisioning":"retryCreation"},
+                        {
+                            "id":"half","name":"parser","containerId":"half","status":"Stopped","fingerprint":"half","volume":"parser-luna",
+                            "recovery":{"nonce":"n","candidateDigest":format!("sha256:{}", "c".repeat(64))},
+                        },
                         {"id":"gone","name":"detached","containerId":"gone","status":"Needs recovery","fingerprint":"gone","volume":"detached-luna","removable":true},
                         {"id":"wrong","name":"replaced","status":"Needs recovery","fingerprint":"wrong","volume":"replaced-luna","provisioning":"replacedVolume"},
                         {
@@ -402,6 +415,18 @@ impl Scene {
                             "forgetResources":["container archive-luna","volume archive-luna","volume archive-projects"],
                         },
                     ],
+                }),
+            );
+        }
+        if matches!(self.name, "environments-none" | "environments-docker") {
+            let down = self.name == "environments-docker";
+            let row = |id: &str, name: &str| json!({"id":id.repeat(32),"name":name,"status":"Engine unavailable","containerId":id.repeat(64),"volume":format!("{name}-luna"),"fingerprint":"shown"});
+            host.answer(
+                crate::panels::cmd::ENVIRONMENT_LIST,
+                json!({
+                    "revision":0,"available":!down,"canCreate":!down,
+                    "statusError":down.then_some("Docker Desktop is unavailable. Start it and retry. The named pipe is not there."),
+                    "environments":if down { vec![row("a", "research"), row("b", "staging")] } else { Vec::new() },
                 }),
             );
         }
@@ -508,13 +533,17 @@ impl Scene {
                     | "dialog-new-chat-environment-no-folders"
                     | "chats-targets-notices"
                     | "chats-targets-empty"
-                    | "settings-environments"
-                    | "settings-environments-remove"
-                    | "settings-environments-stop"
-                    | "settings-environments-update"
-                    | "settings-environments-stopping"
+                    | "environments"
+                    | "environments-no-folders"
+                    | "environments-name"
+                    | "environments-more"
+                    | "environments-remove"
+                    | "environments-stop"
+                    | "environments-update"
+                    | "environments-stopping"
                     | "settings-agents"
                     | "settings-agents-browser"
+                    | "settings-updates-environments"
             )
         {
             let guest = FakeHost::new();
@@ -615,6 +644,18 @@ impl Scene {
                 guest.answer(crate::panels::cmd::CODEX_LIMITS, json!({"signedIn":false}));
             } else {
                 guest.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
+            }
+            if self.name == "settings-updates-environments" {
+                let stopped = FakeHost::new();
+                stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
+                *stopped.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
+                stopped.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
+                stopped.answer(cmd::WINDOW_STATE, kept(&Default::default()));
+                mailbox.attachment(2, "staging".into(), stopped);
+            }
+            if self.name.starts_with("environments") || self.name == "settings-updates-environments" {
+                crate::panels::demo::clis(&guest);
+                guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
             }
             if matches!(self.name, "settings-agents" | "settings-agents-browser") {
                 guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));

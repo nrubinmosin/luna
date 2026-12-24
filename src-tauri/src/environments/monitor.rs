@@ -17,7 +17,7 @@ const UNKNOWN: &str = "A Docker environment is busy or its state cannot be confi
 const FAILED: &str = "The control observer stopped. Luna will retry.";
 const RETRY: Duration = Duration::from_secs(2);
 const FIRST_CONTACT_GRACE: Duration = Duration::from_secs(15);
-const UNVERIFIED: &str = "Unable to verify guest control. Check Docker Desktop and the environment in Settings.";
+const UNVERIFIED: &str = "Unable to verify guest control. Check Docker Desktop, then look at it in Environments.";
 const DESKTOP_UNAVAILABLE: &str = "Docker Desktop is unavailable.";
 
 #[derive(Default)]
@@ -810,7 +810,7 @@ fn reason_for(error: &str) -> &'static str {
     match error {
         LOST => LOST,
         super::driver::QUIT_PENDING => super::driver::QUIT_PENDING,
-        "Guest control needs Update or Refresh." => "Guest control needs Update or Refresh.",
+        "Guest control needs an update." => "Guest control needs an update.",
         DESKTOP_UNAVAILABLE => DESKTOP_UNAVAILABLE,
         _ => UNVERIFIED,
     }
@@ -1197,8 +1197,8 @@ mod tests {
 
     #[test]
     fn hard_refusals_survive_disconnect_and_back_off_until_an_edit() {
-        assert_eq!(Failure::reported("Guest control needs Update or Refresh."), None);
-        assert_eq!(reason_for("Guest control needs Update or Refresh."), "Guest control needs Update or Refresh.");
+        assert_eq!(Failure::reported("Guest control needs an update."), None);
+        assert_eq!(reason_for("Guest control needs an update."), "Guest control needs an update.");
         let mut settings = crate::settings::Settings::default();
         let mut seq = None;
         let doc = Snapshot::from_settings(settings.clone(), &mut seq).unwrap();

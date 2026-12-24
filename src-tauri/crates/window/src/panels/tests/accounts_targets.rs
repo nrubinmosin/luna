@@ -105,6 +105,87 @@ fn accounts_target_is_local_to_the_panel_and_offline_choices_are_disabled(cx: &m
     assert!(f.host.calls_of(cmd::ENVIRONMENT_START).is_empty());
 }
 
+/// Beside a stopped environment stands Start, and beside one in trouble the
+/// way to its page.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accounts_start_a_stopped_environment_and_lead_to_one_in_trouble(cx: &mut TestAppContext) {
+    let id = "b".repeat(32);
+    let mut f = open_as(cx, |host| {
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":7,"available":true,"canCreate":true,"environments":[
+                {"id":id,"name":"work","fingerprint":"fp","status":"Stopped","containerId":"container","volume":"work-luna"}
+            ]}),
+        );
+        host.defer(cmd::ENVIRONMENT_START);
+    });
+    let (_, guest) = add(&mut f, "work", 'b', "stopped");
+    f.accounts();
+    // It opens on the environment in focus, whose own page says it.
+    choose(&mut f, "This PC");
+    press(&mut f, "accounts-target-1-start");
+    assert_eq!(f.calls(cmd::ENVIRONMENT_START).len(), 1);
+    assert!(f.cx.debug_bounds("accounts-target-1-start").is_none(), "it is starting");
+    assert!(f.host.resolve(cmd::ENVIRONMENT_START, Err("no engine".into())));
+    f.mailbox.local(guest.binding().target, crate::event::CORE_STATE, json!({"state":"down","revision":2}));
+    f.cx.run_until_parked();
+    press(&mut f, "accounts-target-1-open");
+    let Some(Open::Environments(panel)) = f.open() else { panic!("its page is not up") };
+    assert!(panel.read_with(f.cx, |v, cx| v.said("work", cx)).is_some_and(|(say, _)| say == "work did not start."));
+}
+
+/// Turns the wheel, down and then up, to where `selector` shows, and presses it.
+#[cfg(debug_assertions)]
+fn reach(f: &mut Fixture<'_>, selector: &'static str) {
+    for step in [-80.; 60].into_iter().chain([80.; 60]) {
+        let at = f.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
+        let shown = crate::selector::clips::of(selector).expect("a probe in it");
+        if shown.contains(&at) {
+            return press(f, selector);
+        }
+        f.cx.simulate_event(gpui::ScrollEvent {
+            position: shown.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(step))),
+            ..Default::default()
+        });
+        f.cx.run_until_parked();
+    }
+    panic!("{selector} never came into view");
+}
+
+/// Each environment's CLIs stand beside this PC's in Settings, and what is
+/// pressed there is asked of that environment.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn settings_check_the_clis_of_the_environment_they_are_listed_for(cx: &mut TestAppContext) {
+    let (up, off) = ("b".repeat(32), "c".repeat(32));
+    let mut f = open_as(cx, |host| {
+        host.answer(
+            cmd::ENVIRONMENT_LIST,
+            json!({"revision":7,"available":true,"canCreate":true,"environments":[
+                {"id":up,"name":"work","fingerprint":"fp","status":"Running","containerId":"container"},
+                {"id":off,"name":"staging","fingerprint":"fp","status":"Stopped","containerId":"other"}
+            ]}),
+        );
+    });
+    let (_, guest) = add(&mut f, "work", 'b', "up");
+    let (_, stopped) = add(&mut f, "staging", 'c', "stopped");
+    f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(2400.)));
+    f.settings();
+    f.cx.update(|window, cx| assert!(super::super::drive("page", "updates", window, cx)));
+    f.cx.run_until_parked();
+    let id = |id: String| -> &'static str { Box::leak(id.into_boxed_str()) };
+    reach(&mut f, id(format!("settings-cli-check-codex-{up}")));
+    assert_eq!(guest.calls_of(cmd::CLI_UPDATE_NOW), [json!({"provider":"codex"})]);
+    assert!(f.calls(cmd::CLI_UPDATE_NOW).is_empty());
+    assert!(stopped.calls_of(cmd::CLI_VERSIONS).is_empty());
+    reach(&mut f, id(format!("settings-cli-codex-{off}-start")));
+    assert_eq!(f.calls(cmd::ENVIRONMENT_START).len(), 1);
+    reach(&mut f, "settings-open-environments");
+    assert!(matches!(f.open(), Some(Open::Environments(_))));
+}
+
 #[gpui::test]
 fn guest_focus_selects_accounts_but_settings_and_library_always_edit_this_pc(cx: &mut TestAppContext) {
     let mut f = open(cx);

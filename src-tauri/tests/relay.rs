@@ -817,7 +817,7 @@ fn guest_library_ignores_a_persisted_outside_source_at_every_entry_point() {
 
     // Refuse the launch through this very exec, before a helper, account
     // synchronization or even a discoverable endpoint could run.
-    for (field, reason) in [("version", "needs Update or Refresh"), ("payload", "incomplete or invalid")] {
+    for (field, reason) in [("version", "needs an update"), ("payload", "incomplete or invalid")] {
         let mut invalid = seed();
         invalid["snapshot"][field] = if field == "version" { json!(99) } else { json!("sensitive") };
         let mut cmd = guest.command(&guest.dir.join("luna"));

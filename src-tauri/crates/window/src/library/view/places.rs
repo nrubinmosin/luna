@@ -138,7 +138,7 @@ impl LibraryPanel {
         match models.core.read(cx).link().state {
             LinkState::Up => match library {
                 Some(l) if l.folder_load_error.as_deref() == Some("the core has no command library_folder_overview") => {
-                    Some("needs a refresh")
+                    Some("needs an update")
                 }
                 Some(l) if l.folder_load_error.is_some() => Some(SILENT),
                 Some(l) if l.overview.is_some() => None,
@@ -146,7 +146,7 @@ impl LibraryPanel {
             },
             LinkState::Starting => Some("is connecting"),
             LinkState::Stopped => Some(STOPPED),
-            LinkState::Mismatch => Some("needs a refresh"),
+            LinkState::Mismatch => Some("needs an update"),
             LinkState::Down | LinkState::Elevated => Some("is not connected"),
         }
     }

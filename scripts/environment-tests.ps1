@@ -295,10 +295,10 @@ function Invoke-Switch {
             Until 'native fake' { @(Native-Fakes).Count -eq 1 }
             $nativePid = @(Native-Fakes)[0]
         }
-        Drive @('panel settings')
+        Drive @('panel environments')
         Expect-Drive 'environment state' 'environment Some.*available: true, can_create: true.*\) Up error None'
         if ($Case -cne 'Update') { Drive @("environment create $name") }
-        Until 'Settings-created environment' {
+        Until 'environment made in the panel' {
             if (-not (Test-Path -LiteralPath $registry)) { return $false }
             (Checkpoint).ready
         } 180
@@ -342,7 +342,7 @@ function Invoke-Switch {
             Assert-GuestSettingsIsolated
             Assert-AcceptanceAccounts
             Assert-AcceptancePasteSettings
-            Drive @('panel settings')
+            Drive @('panel environments')
             Start-ChatOnStoppedEnvironment
             Start-ChatInNewFolder
         } else {
@@ -362,7 +362,7 @@ function Invoke-Switch {
         if ($Case -ceq 'EndToEnd') { $acceptanceChats = @(Invoke-AcceptanceChats) }
 
         if ($Case -in 'Update', 'EndToEnd') {
-            Drive @('panel settings')
+            Drive @('panel environments')
             Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
             Drive @("environment update $name", 'environment-confirm yes')
             Expect-Drive 'environment state' 'still has work running' 120
@@ -382,7 +382,7 @@ function Invoke-Switch {
             }
             Drive @('board-target this-pc')
             Expect-Drive 'links' 'This PC Up.*board ThisPc'
-            Drive @('panel close', 'panel settings')
+            Drive @('panel close', 'panel environments')
             Expect-Drive 'environment state' 'offered_digest: Some.*\) Up error'
             $interrupt = Join-Path $assetDir 'update-fault.txt'
             $failurePoints = if ($Sidecar) {
@@ -401,7 +401,7 @@ function Invoke-Switch {
                 Wait-IdleUpdateFixture
                 # The row takes an Update only once its status and offer
                 # have been read again after the last operation.
-                Drive @('panel close', 'panel settings')
+                Drive @('panel close', 'panel environments')
                 Expect-Drive 'environment state' 'offered_digest: Some.*status: "Running".*\) Up error' 90
                 Drive @("environment update $name", 'environment-confirm yes')
             }
@@ -534,7 +534,7 @@ function Invoke-Switch {
                 Record-Acceptance 'cleanReplacementAttachment'
                 Drive @('board-target this-pc')
                 Expect-Drive 'links' 'This PC Up.*board ThisPc'
-                Drive @('panel close', 'panel settings')
+                Drive @('panel close', 'panel environments')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
                 Invoke-AcceptanceLifecycle @('stop', 'start')
                 # A fresh guest core resumes the visible pane even with This PC focused.
@@ -544,7 +544,7 @@ function Invoke-Switch {
                 Drive @('focus 1', 'text exit', 'keys enter')
                 Until 'resumed chat to exit' { (Driver @('status', $entry.record.id)).welcome.sessions -eq 0 }
                 Record-Acceptance 'visiblePaneResumedAfterStart'
-                Drive @('board-target this-pc', 'panel settings')
+                Drive @('board-target this-pc', 'panel environments')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error None'
                 # A last edit need not have reached a guest save point.
                 Assert-Engine
@@ -590,7 +590,7 @@ function Invoke-Switch {
                     Drive @('focus 1', 'text exit', 'keys enter')
                     Until 'restored native fake to exit' { @(Native-Fakes).Count -eq 0 }
                 }
-                Drive @('panel settings')
+                Drive @('panel environments')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error'
                 $null = Assert-Container $after $entry.record.id 'container' $updateImageId
                 Docker-Checked @('exec', '-d', '-u', 'agent', '-e', 'LUNA_TERMINAL=1', '-w', "$root/projects",
@@ -599,18 +599,18 @@ function Invoke-Switch {
                     $check = 'pid=$(cat "$HOME/.luna/acceptance-terminal.pid") && tr "\000" "\n" < "/proc/$pid/environ" | grep -Fx LUNA_TERMINAL=1'
                     (Docker-Checked @('exec', '-u', 'agent', $after, '/bin/sh', '-ec', $check) -AllowFailure).Code -eq 0
                 }
-                Invoke-AcceptanceLifecycle @('stop') -CloseSettings
+                Invoke-AcceptanceLifecycle @('stop') -ClosePanel
                 Record-Acceptance 'markedTerminalDidNotBlockStopWithSettingsClosed'
                 $workspace = Join-Path $stage "window/environment-$($entry.record.id)"
                 if (!(Test-Path -LiteralPath $workspace)) { throw 'No saved guest workspace to remove' }
                 Drive @("environment remove $name")
-                Expect-Drive 'dialogs' 'environment-remove up'
+                Expect-Drive 'dialogs' 'environment-ask up'
                 Drive @('environment-confirm yes', 'panel close')
                 Expect-Drive 'panels' 'no panel up'
-                Until 'removal while Settings is closed' {
+                Until 'removal while the panel is closed' {
                     (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -eq 0
                 } 120
-                Drive @('panel settings')
+                Drive @('panel environments')
                 Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
                 Assert-Engine
                 if ((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries.Count -ne 0 -or
@@ -637,10 +637,10 @@ function Invoke-Switch {
                 }
                 Record-Acceptance 'libraryPendingAfterRemove'
             } else {
-                Drive @('panel settings')
+                Drive @('panel environments')
                 Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
                 Drive @("environment remove $name")
-                Expect-Drive 'dialogs' 'environment-remove up'
+                Expect-Drive 'dialogs' 'environment-ask up'
                 Drive @('environment-confirm yes')
                 Expect-Drive 'environment state' 'environments: \[\].*\) Up error None' 120
                 Assert-Engine
@@ -664,7 +664,7 @@ function Invoke-Switch {
         Expect-Drive 'dump' 'chats 1 folders 1'
         if ((@(Native-Fakes) -join ',') -cne "$nativePid") { throw 'Native session was replaced during the switch' }
         if ((@(Guest-Fakes $id) -join ',') -cne $guestPids) { throw 'Guest fakes were replaced when detached' }
-        Drive @('panel settings')
+        Drive @('panel environments')
         Expect-Drive 'environment state' 'status: "Running"'
         [IO.File]::WriteAllText($fault, 'cancel')
         Drive @("environment attach $name")
@@ -692,14 +692,14 @@ function Invoke-Switch {
             ((@(Guest-Fakes $id) -join ',') -cne $guestPids)) { throw 'Guest identity changed across detach or failure' }
 
         # A failed registry read must not disable This PC, even on a freshly
-        # opened Settings panel with no cached rows.
+        # opened Environments panel with no cached rows.
         $registryBytes = [IO.File]::ReadAllBytes($registry)
         try {
             [IO.File]::WriteAllText($registry, 'unreadable registry fixture')
-            Drive @('panel close', 'panel settings')
-            Expect-Drive 'environment state' 'registry_error: Some.*\) Up error'
-            Drive @('panel close','board-target this-pc','panel settings')
-            Expect-Drive 'environment state' 'registry_error: Some.*\) Up error'
+            Drive @('panel close', 'panel environments')
+            Expect-Drive 'environment state' '\bUp error None unread Some'
+            Drive @('panel close','board-target this-pc','panel environments')
+            Expect-Drive 'environment state' '\bUp error None unread Some'
         } finally {
             [IO.File]::WriteAllBytes($registry, $registryBytes)
         }

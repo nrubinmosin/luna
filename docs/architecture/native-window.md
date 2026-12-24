@@ -1812,9 +1812,30 @@ their code.
 
 ## Panels
 
-Settings submits environment operations through the native host. The
+The Environments panel (`environments/`) lists the environments and has a page
+for each. `state.rs` maps what is known of one (`Seen`: the registry's row with
+its last check, the state of Docker, the window's link, work under way and what
+failed last) to what its page and its line in the list say (`Standing`: a
+sentence, a hint, the reasons, one main button and the others). It draws and
+asks nothing, and its table of states is tested by itself: a state the core
+gains needs its sentence there. A state it does not know says that Luna could
+not check the environment, never that all is well. The page has one **Update**:
+`Environment::intent` picks the core's update or its recovery, and the core
+picks the image or the core alone; the button sends the intent it was drawn
+with, and the core refuses one that no longer fits. The state's own words from
+the core go into the reasons wherever the sentence does not say the same. A
+making that failed has no row, so it is listed as "not made" by its name: only
+from a list that was read, and never once an environment had that name
+(`Store::left_nothing`); Remove and Forget end it on both sides. `store.rs`
+reads the list, the checks and the offers; Settings holds a second `Store`,
+without the offers, for the trusted folders and CLI versions of each place.
+`start.rs` starts one from any other screen, and `way_in` says what such a
+screen offers for one that is not up: **Start** for a stopped one, **Open** for
+one in trouble.
+
+The panel submits environment operations through the native host. The
 window's This PC core model keeps each operation's result and tracks work
-from the coordinator while the Settings view is closed. Work on one
+from the coordinator while the panel is closed (`work.rs`). Work on one
 environment does not hold another environment's workspace. The current
 create occupies one slot until provisioning finishes. A new window reads
 the coordinator's active phases and latest outcomes before enabling Create.
@@ -1831,7 +1852,8 @@ has focus. Accounts opens on the focused target. Paste from captures
 the source and destination links independently. The trusted-folders
 groups in Settings read and write through each target's own link.
 
-The library, settings and accounts panels open one at a time on a layer
+The library, settings, accounts and environments panels open one at a time on a
+layer
 over the whole window (root.rs
 `panels`, `panels/mod.rs` `PanelLayer`) that takes every click and hover
 while one is up (`occlude`), framed like a window of the period with a title
@@ -1844,7 +1866,7 @@ Go back to Luna's version..., the library's
 folder changed or set back to Luna's own (its first item is picked then),
 restoring a draft, and Esc. Another view of the panel leaves the text. The editor takes no
 input until its file is read. The title bar's Menu opens Accounts, Library,
-and Settings through `panels::open`. The demo scenes and the test driver use
+Environments (where the host offers them) and Settings through `panels::open`. The demo scenes and the test driver use
 the same entry point. The layer starts below the title bar, keeping the
 Menu and the window controls reachable while a panel is open.
 
@@ -2197,9 +2219,12 @@ it closes, the keyboard goes back to the terminal it belongs in.
   keeps the folder supplied by its **+** button or selected in its list or browser.
   Choosing a stopped environment asks nothing of it (`choose_target`); the
   page's Start does (`start_place`). One that failed or is down offers Open,
-  which closes the dialog and opens Settings (`panels::open_for`), as Sign in
-  and Add account open Accounts on the same target.
-  Settings, the sidebar and New chat observe one `EnvironmentStart` in
+  which opens its page (`panels::open_environment`), as Sign in and Add account
+  open Accounts on the same target. Both keep the dialog's entity, with all
+  that was chosen in it (`DialogLayer::park`), and show it again as that panel
+  closes (`panel_gone`); another New chat opened meanwhile, or its place gone,
+  lets go of it.
+  The Environments panel, the sidebar and New chat observe one `EnvironmentStart` in
   the target workspace. A stale click rechecks registration, link state
   and write access without calling back into the initiating view.
   Choosing a target already starting follows that operation. Once Start

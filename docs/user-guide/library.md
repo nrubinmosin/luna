@@ -55,7 +55,7 @@ A helper can work in a skill's folder there. An edit or
 environment, even offline.
 Luna checks for edits when turns and sessions end, on connection, before
 layout and about once a minute. Changes on This PC reach clean items in
-connected environments automatically. Refresh older guest builds first.
+connected environments automatically. Update an older environment first.
 
 Open **Library → Review** on This PC to see incoming edits. The button shows
 how many wait. Review lists the pending items on the left; pick one to read
@@ -169,19 +169,19 @@ in its data folder. It never cleans out these archives automatically.
 If an item on This PC is excluded, Review explains why Accept is
 unavailable. You can still review the other edits.
 
-Check the environment row in **Settings** for Library progress and
-skipped items. Further exclusions appear in luna.log. Luna ignores Git metadata and temporary files. An
+The environment's page in [Environments](environments.md) shows the Library's
+progress and skipped items. Further exclusions appear in luna.log. Luna ignores Git metadata and temporary files. An
 unfinished skill without SKILL.md, a link, a name that cannot travel
 or an oversized file excludes the affected item from exchange. Other
 items still travel. Limits are 1 MiB per file, 2 MiB per item and 4 MiB,
 512 items and 4,096 files per snapshot. If a previously used inventory
 folder disappears, delivery pauses until you restore it.
 
-**Remove** saves pending edits from the stopped volume for review on
-This PC. If Luna cannot read or save them, it keeps the volume. Repair
-the problem and retry. Choosing **Discard unsaved Library edits** skips
-this protection and deletes the volume. Deleting a volume in Docker
-Desktop also bypasses this protection.
+**Remove** saves pending edits from the stopped volume for review on This PC.
+If Luna cannot read or save them, it keeps the volume. Repair the problem and
+try again. Ticking **Remove it without saving its Library edits** skips this
+protection and deletes the volume. Deleting a volume in Docker Desktop also
+bypasses this protection.
 
 ## Proposals from sessions
 
@@ -325,7 +325,7 @@ again. Until then its sessions use the copy they have and can edit it, and
 you can still accept such an edit if your version hasn't changed.
 
 An environment with an older build does not receive files for This PC only
-either, but until you **Refresh** it, its sessions can still get one it already
+either, but until you **Update** it, its sessions can still get one it already
 has: while removing its last copies waits for you to confirm, or while it has
 an edit of that file that you have not decided on and a folder there gives the
 file. If you go back to an older Luna, it runs everything in both places and
@@ -476,7 +476,8 @@ existing folder under `~/projects`. Its choices are ignored if the folder later
 resolves outside `~/projects`. A skill that only an environment's folder gives
 says so in its sentence: "Only in the shop folder in dev-box". An environment
 that is stopped, still connecting or on an older build is named with that
-reason. An older build needs **Refresh** before you can edit its folders.
+reason. One on an older build needs an **Update** before you can edit its
+folders.
 
 The accounts, sessions and places of a skill, and its files, are edited on
 This PC and delivered to environments.
@@ -761,7 +762,8 @@ which you may override, each with one file for every session it is served to:
   (including quick chats), leads, and helpers on either provider. To replace the
   built-in text, save plain Markdown up to 8 KB in
   `system/environment/TEXT.md`. Luna adds the environment name and the
-  **Host-read folders** list from **Settings → Environments** separately.
+  **Folders of This PC it may read** from
+  [its page](environments.md#what-an-environment-holds) separately.
   An empty override leaves those facts in place. Luna keeps the last list
   it received while This PC is disconnected or cannot read the grants.
   If there is no known list,

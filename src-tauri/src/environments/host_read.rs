@@ -208,7 +208,7 @@ pub(super) fn edit(id: &EnvironmentId, path: String, add: bool) -> Result<(), St
     let root = crate::paths::data_dir();
     if add {
         let folder = Policy::current()?.grant_folder(&path)?;
-        Store::edit_grants(&root, id, |_| true, |grants| add_folders(grants, [folder]))
+        Store::edit_grants(&root, id, |entry| entry.removal.is_none(), |grants| add_folders(grants, [folder]))
     } else {
         Store::edit_grants(
             &root,

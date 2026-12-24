@@ -76,7 +76,8 @@ impl Render for NewChat {
             self.scroll_to_folder(cx);
         }
         let mut body = div().flex().flex_col().min_h_0().gap(u(8.)).pt(u(10.)).pb(u(6.)).pl(u(12.));
-        let full = ready && !none_yet;
+        let unread = self.settings_unread.as_ref().filter(|_| ready);
+        let full = ready && !none_yet && unread.is_none();
         if full {
             body = body
                 .flex_1()
@@ -87,7 +88,13 @@ impl Render for NewChat {
                 .child(self.settings_card(&p, tips, compact, cx));
         } else {
             body = body.children(self.places(&p, tips, cx));
-            body = if none_yet { body.child(self.no_accounts(&p, cx)) } else { body.children(self.waiting(&p, cx)) };
+            body = if let Some(said) = unread {
+                body.child(self.alert(&p, Tone::Trouble, "newchat-settings-unread", said.clone(), vec![]))
+            } else if none_yet {
+                body.child(self.no_accounts(&p, cx))
+            } else {
+                body.children(self.waiting(&p, cx))
+            };
         }
         let scroll = ui::scroll("newchat-scroll", &p, body).tracked(&self.body_scroll);
         let close = self.act(cx, |v, window, cx| {
@@ -1031,7 +1038,7 @@ impl NewChat {
         };
         let open = || {
             self.way(p, cx, "newchat-open-place", format!("Open {short_name}"), |v, window, cx| {
-                v.leave_for(Panel::Settings, window, cx);
+                v.leave_for(Panel::Environments, window, cx);
             })
         };
         match &self.models.workspace.read(cx).environment_start {
@@ -1078,16 +1085,29 @@ impl NewChat {
         self.blank(p, "newchat-no-accounts", line, None, Some(add)).into_any_element()
     }
 
-    /// Goes to where something is handled: Accounts of this place, or
-    /// Settings, whose General page has the environments. What was picked
-    /// here is let go of.
+    /// Goes to where something is handled: Accounts of this place, or its
+    /// page in Environments. The dialog comes back, with all that was picked,
+    /// as that panel goes.
     fn leave_for(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
         if self.creating {
             return;
         }
-        let models = self.models.clone();
-        self.close(window, cx);
-        window.defer(cx, move |window, cx| panels::open_for(panel, models, window, cx));
+        self.menu = None;
+        let (models, layer, me) = (self.models.clone(), self.layer.clone(), cx.entity());
+        window.defer(cx, move |window, cx| {
+            let _ = layer.update(cx, |l, cx| l.park(me, window, cx));
+            match panel {
+                Panel::Environments => {
+                    let name = crate::target_name(&models.host.binding().target, cx).map(str::to_owned);
+                    panels::open_environment(name, window, cx);
+                }
+                _ => panels::open_for(panel, models, window, cx),
+            }
+            // One in the way that would not go.
+            if !panels::up(panel, cx) {
+                let _ = layer.update(cx, |l, cx| l.unpark(window, cx));
+            }
+        });
     }
 
     // ------------------------------------------------------------- the foot

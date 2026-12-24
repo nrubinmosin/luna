@@ -102,11 +102,12 @@ confirm any trust choices for that place.
 Choosing a stopped environment starts nothing: its page says that it is
 stopped, and **Start** there starts it. Wait for the connection, choose a
 folder and account, then click **Start chat**. If you already chose
-**Start** in Settings or the sidebar, the page follows that start. The
+**Start** elsewhere, the page follows that start. The
 sidebar shows **Starting…** whichever control you used. If the start fails,
-the page says why and offers **Try again** and **Open**, which leads to
-Settings, where environments are looked after. An environment in trouble
-offers **Open** too. Canceling leaves no chat, even if the environment
+the page says why and offers **Try again** and **Open**, which leads to its
+page in [Environments](environments.md). An environment in trouble offers
+**Open** too. New chat waits as you left it and is back when you close that
+panel, or Accounts where you opened it from here. Canceling leaves no chat, even if the environment
 finishes starting.
 
 **By the keyboard:** Tab and Shift+Tab go round the page's controls, with a

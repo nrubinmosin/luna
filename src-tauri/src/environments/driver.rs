@@ -556,7 +556,7 @@ impl Driver {
     ) -> Result<T, String> {
         let relay = self.relay_command(id, container);
         let changed = |why| match why {
-            RelayError::Changed => "The container changed. Check Settings again.".into(),
+            RelayError::Changed => "The container changed. Look at it again in Environments.".into(),
             RelayError::Unavailable(why) => why,
         };
         let entry = relay.current().map_err(changed)?;
@@ -582,7 +582,7 @@ impl Driver {
         }
         let engine = Engine::new(&self.docker)?;
         if engine.existing(entry)? != State::Running {
-            return Err("The Docker environment is stopped. Choose Start in Settings first.".into());
+            return Err("The Docker environment is stopped. Start it in Environments first.".into());
         }
         sidecar::preflight(entry.sidecar.is_some())?;
         update::verify_core_file(&engine, entry)?;
@@ -630,7 +630,7 @@ impl Driver {
         *active = true;
         let legacy = !entry.layout3();
         if !running.control && !legacy {
-            return Err(ObserveError::Control("Guest control needs Update or Refresh.".into()));
+            return Err(ObserveError::Control("Guest control needs an update.".into()));
         }
         if engine.existing(&running)? != State::Running {
             return Ok(None);
@@ -664,7 +664,7 @@ impl Driver {
             // inspector still participates in shutdown and maintenance.
             if seed_supported(&running).is_err() {
                 return if state == GuestState::Lost {
-                    Err(ObserveError::Control("Guest control needs Update or Refresh.".into()))
+                    Err(ObserveError::Control("Guest control needs an update.".into()))
                 } else {
                     Ok(None)
                 };
@@ -945,7 +945,7 @@ impl<'a> Engine<'a> {
         for receipt in std::iter::once(entry).chain(candidate.as_ref()) {
             let Some(id) = receipt.record.container_id.as_deref() else { continue };
             if self.recorded_running(id)? && running.replace(receipt.clone()).is_some() {
-                return Err("Multiple containers are running. Recover the environment.".into());
+                return Err("Multiple containers are running. Finish the update in Environments.".into());
             }
         }
         Ok(running)
@@ -1248,8 +1248,8 @@ pub(super) enum GuestState {
     Lost,
 }
 
-pub(super) const QUIT_PENDING: &str = "Quit left unconfirmed guest work. Attach to inspect it.";
-pub(super) const LOST: &str = "Unexplained loss of the guest core. Choose Attach to reconnect, let any work finish, then try again.";
+pub(super) const QUIT_PENDING: &str = "Quit left unconfirmed guest work. Connect again in Environments to inspect it.";
+pub(super) const LOST: &str = "Unexplained loss of the guest core. Connect again in Environments, let any work finish, then try again.";
 
 fn recorded_running(id: &str, out: &[u8]) -> Result<bool, String> {
     let text = std::str::from_utf8(out).map_err(|_| "Invalid container state.")?.trim();
@@ -1909,7 +1909,7 @@ mod tests {
         assert!(driver.observe_entry(&e, true).is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 4);
         save(&legacy);
-        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs Update or Refresh")));
+        assert!(matches!(driver.observe_entry(&legacy, true), Err(ObserveError::Control(e)) if e.contains("needs an update")));
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 

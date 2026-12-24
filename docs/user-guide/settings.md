@@ -14,10 +14,6 @@ and helper settings. The title bar, sound and editor preference stay with
 the desktop. App installation and power actions are available only on
 **This PC**.
 
-On Windows x64, Docker environments require Docker Desktop installed for
-all users in Program Files, with Linux containers on Docker VMM or WSL 2.
-Luna does not use a per-user Docker Desktop installation.
-
 ## When the settings cannot be read
 
 Luna keeps these settings in `settings.json` in its data folder. If that file
@@ -33,6 +29,8 @@ with it:
 - **Open the file** opens it in the editor set under **Editor** (Windows Notepad if
   that is blank).
 - **Try again** reads it again. Luna also looks by itself every second.
+
+**New chat** says the same in place of its page until the file reads.
 
 Once the file reads, the chats on the board start, helpers with work waiting
 go on, and the line goes. Luna does not need a restart. Nothing that waited is
@@ -52,192 +50,22 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
 
 ## Sections
 
-### Environments
-
-On supported builds for Windows x64, **Settings → General → Environments**
-shows the state of each environment alongside **This PC**. Enter a name
-and choose **Create** to add one. Luna connects to running environments
-automatically. A stopped one stays stopped until you choose **Start** in
-Settings, the sidebar or [New chat](chats.md#creating-a-chat).
-Each environment keeps its own sign-ins and account settings in its home
-volume and its projects in a separate volume. The shared Library has
-an editable copy in every environment. Changes from an environment
-reach This PC after you accept them in [Library Review](library.md#edits-from-docker-environments).
-Edit an environment's local skill rules in Library, under **Folders** on the
-skill's page, by choosing a folder in its `~/projects` directory. When you rename a This PC account, Luna names the environments whose own
-folder rules may need review.
-Release builds do not offer environments until Luna ships a
-verified baseline for the production image channel.
-
-**Running** and **Stopped** describe the container. **Connected**,
-**Connecting** and **Unavailable** describe the window's connection to
-the core inside it. If that link drops, Luna retries automatically. You
-can keep working elsewhere. Choose **Attach** to try again or to start a
-missing core in a running container. For a version mismatch, finish the
-guest's work and choose **Update** or **Refresh**, whichever the row
-offers. Attach never upgrades a core. Settings can list saved environments even with Docker Desktop down.
-Control errors and recovery steps appear under the affected environment.
-
-You can close Settings, use another environment, or change other settings
-while Luna works. The affected row shows progress and the result. Luna
-sends a notice when the operation finishes while Settings is closed.
-Reopening the window reconnects to the core and shows the latest Create,
-Update, Refresh, or Recover it accepted. Stop and Remove failures also
-stay in the registry. A verified stopped container clears a Stop failure.
-A new Remove attempt or successful removal clears a Remove failure.
-
-The first image download is large and may take several minutes. During
-Create, the row shows when Luna is downloading the image, creating the
-environment, or starting the guest. Choose **Cancel download** while the
-image is downloading. Create becomes available again when cancellation
-finishes. A Create pull has up to an hour. Update, Refresh, and Recover
-pulls have a five-minute limit.
-
-Rows receive their status independently. While Docker Desktop starts or
-Luna checks or connects to an environment, the row shows progress. A
-Docker check that still finds an unavailable engine or restarting
-container after the 30-second startup grace shows the problem and how to
-retry. A verified stopped environment shows **Stopped** and offers **Start** when
-its configuration supports it. An interrupted create can still ask you to
-retry with the same name after Luna checks its receipts.
-
-On Windows x64, **Open in Terminal** opens a login shell as `agent` in
-`~/projects` in the running environment. Luna verifies the recorded
-container again when you click. It uses Windows Terminal when available
-and opens a console window otherwise. **Stop**, **Remove**, **Update**,
-and **Refresh** close open environment terminals and the work launched
-from them. Terminate any unrelated process named in a refusal before
-trying the action again. Outside processes can block these maintenance
-actions. Luna's idle status, power checks, and **Quit** follow Luna's
-sessions, helpers, removals, and pending starts.
-
-When Luna starts, it checks running containers and starts missing guest
-cores so helpers can resume. A guest that exits normally stays down until
-needed or until the next time the native Luna core starts. After tray
-**Quit**, even a fresh Luna waits until you choose **Attach** or **Start**
-for a guest that confirmed its exit. After an
-unexpected loss Luna tries one recovery start. Choose **Attach** to try
-again. Luna connects to a replacement container automatically.
-
-Before resuming work, each guest checks the settings it receives from
-**This PC**. Changes to helper limits, delegate compaction, blocked agent
-accounts, copy-on-select and shared library choices also reach running
-guests. Account locations, trust, folder paths and power settings stay
-local. Edit an environment's folder skill settings in **Library**, under
-**Folders** on the skill's page.
-
-**This PC** owns what it sends. In an environment's `settings.json`
-(`/home/agent/.luna/settings.json`), these are overwritten by every delivery,
-so change them on **This PC**:
-
-- `agentBlockedAccounts`, `maxHelpers`, `delegateAutoCompactTokens` and
-  `copyOnSelect`
-- in `library`: `skills` (which accounts get each skill), `instructions`,
-  `noInstructions`, `audience` and `runsOn`
-- `keepAwake`, which is always off in an environment
-
-The rest stays as the environment has it, its folder rules
-(`library.folders`), `accountsRoot` and `codexTrustedRoots` among them.
-Nothing written by hand is combined with what **This PC** sends: a skill
-placed in the environment's own `library.skills` is removed, or takes This
-PC's accounts. When a delivery drops or changes a value set in the
-environment, its log (`/home/agent/.luna/luna.log`) gets one line naming the
-settings and entries, such as `library.skills "deploy"`, without their
-values. A change made on **This PC** writes no such line. `keepAwake` is not
-reported.
-
-If **Attach** reports that the guest needs **Update** or
-**Refresh**, choose the one the environment's row offers. Luna can check an
-older crashed guest without starting helpers. Signs of unfinished sessions or unexpected
-processes still prevent maintenance.
-
-**Settings → Environments** shows delivery of shared Luna settings and
-the Library. Use [Paste from in Accounts](accounts.md#paste-settings-from-another-account)
-for a one-time copy of Claude Code or Codex settings.
-
-- **Start** starts the container and checks the guest core without switching
-  windows. It requires an environment that supports idle shutdown.
-  **Stop** works only when the guest confirms it is idle. Finish chats,
-  sign-ins, helpers and pending removals first. If the guest core exited
-  normally, Luna can check the container and stop it without reopening
-  your chats. If the check fails, Luna leaves the container running.
-  If Luna reports an unexplained loss of the guest core, choose **Attach**
-  to reconnect. Let any remaining work finish and try **Stop** again.
-  The same check applies to **Refresh** and **Remove**.
-- **Older environment layout** means the environment was made by an older
-  Luna version. Back up anything you want to keep, remove the old
-  environment in Settings, and create it again. The old entry stays
-  visible with its volume name. You can stop a verified running older
-  environment. Start and Attach require a current environment.
-- **Remove** asks you to confirm the exact Docker volume. It permanently
-  deletes the environment's containers, volumes, accounts, projects, Luna
-  data and the chat list for this environment on this PC. The shared image
-  stays. Luna stages pending Library edits on This PC for review first.
-  If the export fails, repair it and retry or choose
-  **Discard unsaved Library edits**.
-  If interrupted, check the volume again and choose **Resume removal**.
-  If the container was deleted in Docker Desktop, **Remove** is still
-  available when Luna verifies the remaining volume and confirms the
-  container is gone.
-- **Forget** deletes the registration and local chat list. The dialog
-  names the Docker containers and volumes that stay in Docker Desktop.
-  Luna offers Forget when a lasting receipt or resource mismatch blocks
-  cleanup and the original engine confirms the guest and any replacement
-  are stopped or absent. A running or paused guest keeps its registration.
-  If Settings reports **Different Docker engine**, Forget clears the
-  local registration while the listed resources may remain on the previous
-  engine. Luna cannot check whether anything is running there. If Docker
-  is unavailable, Forget is available only for a missing ownership receipt
-  before the first volume checkpoint.
-
-If a replaced volume blocks **Resume removal**, Forget can clear the
-registration after Docker confirms the guest is stopped or absent.
-The replaced volume stays in Docker Desktop.
-
-When Luna verifies a newer image, that row shows **Image update
-available**. Choose **Update** to replace the environment's container.
-**Refresh** replaces the guest core on the same image. Both actions keep
-the home and projects volumes, including account sign-ins, trusted folders,
-and transferred attachments. Let its chats, sign-ins,
-helpers, and pending removals finish first. An update does not close them
-for you. If an interruption leaves **Update needs recovery** on the row,
-choose **Recover** before attaching again.
-
-After rolling back Luna on **This PC**, **Refresh** in **Settings →
-Environments** can install the matching guest core while keeping the
-environment's volumes. Use it if the row reports a core mismatch or if
-an environment created with the development startup seed version 5 asks
-for Update or Refresh when started. Choose **Update** if the row offers
-it for a newer image.
-
-If an image check reports another operation in progress while Luna is
-creating or updating a different environment, wait for that operation to
-finish and check again. Luna can save a new image offer once the other
-operation has finished using the previous one. **Update**, **Refresh**,
-and **Recover** wait up to 30 seconds for an environment that another
-operation is still using, then report it as busy.
-
-Replacing the container ends the guest's connection on purpose. While
-**Update**, **Refresh**, or **Recover** runs, the row shows its progress
-and the sidebar says **Updating…**, **Refreshing…**, or **Recovering…**
-instead of an error. Afterwards the environment shows **Connecting…** for
-up to a minute while its core starts, as it does after **Start**. If it is
-still not connected then, its real state and error appear without further
-action. A failed operation
-shows its own error at once, and a core of another build found afterwards
-is still reported as a mismatch. When a guest turns out to run another core
-after Settings has listed its rows, Settings asks for the matching
-**Update** or **Refresh** offer by itself.
+[Docker environments](environments.md) have a panel of their own. Settings
+keeps two things of each, beside those of This PC: the folders Codex trusts
+there, under **Agents**, and its Claude Code and Codex versions, under
+**Updates**. One that is not up is listed with the reason, and with **Start**
+or **Open**, which leads to its page. **Open Environments** under **Updates**
+opens the panel.
 
 Use **This PC** to install an app update or use the PC's power
-controls. The guest's own Claude Code and Codex updates remain separate.
+controls.
 
 | Section | Settings |
 | --- | --- |
 | General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), notification sound, and G-SYNC status (Windows with an NVIDIA driver). See [The window and panes](window.md). |
 | Chats | Git worktree (offered by the new-chat dialog only in a folder in git) and Luna tools, as the new-chat dialog starts them; copy on select, for Claude Code and Codex chats (Off, On, As the account has it) |
 | Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders for This PC and each environment. |
-| Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback. See [Updates](updates.md). |
+| Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback, on This PC and in each environment. See [Updates](updates.md). |
 
 Window scale and the Git worktree and Luna tools defaults apply to This PC
 and all environments. Zoom shortcuts change the whole window from any board.
@@ -245,9 +73,9 @@ and all environments. Zoom shortcuts change the whole window from any board.
 - **Trusted folders** in **Agents** has a list for each target. Choose
   **Add folder...** in that target's group. The environment picker shows
   guest paths and can make a new folder under `~/projects`. An unavailable
-  environment's group shows why and becomes editable when its core connects. A new
+  environment's group shows why and becomes editable when Luna is connected to it. A new
   environment starts with `~/projects` trusted for Codex. Removing it
-  keeps it removed through updates and refreshes. Codex loads the
+  keeps it removed through updates. Codex loads the
   project settings and automatically approves eligible project hooks
   under these roots when automatic hook trust is on. Each target has its
   own **Trust hooks in trusted Codex folders** switch. Claude Code uses
@@ -453,8 +281,8 @@ instructions to retry while the question is open. Changing the command
 can trigger another question. Denying, closing the dialog, losing the Luna
 connection or letting the question expire grants nothing.
 
-Under **Settings → Environments**, each environment starts with an empty
-**Host-read folders** list. Containers started from that environment can
+On its page in [Environments](environments.md), each environment starts with an
+empty list under **Folders of This PC it may read**. Containers started from that environment can
 mount a listed folder or its contents read-only without asking you to
 approve the mount. The grant creates no mount in the environment itself,
 so a chat there cannot open the Windows path. If your Docker Desktop
@@ -545,12 +373,12 @@ enforced these checks if Luna refuses their start. Luna also refuses a
 start or restart request if a recorded network ID changed or disappeared.
 Docker-managed restarts bypass that check.
 
-**Approved network joins** in **Settings → Environments** lists the
-grants. A grant belongs to one environment and one Docker network ID.
+**Docker networks it may join**, on the environment's page in
+[Environments](environments.md), lists the grants. A grant belongs to one environment and one Docker network ID.
 If This PC removes and recreates the network under the same name, the
 next join requires approval. Granted networks appear in Docker list and
 inspect with their configuration and only the environment's own endpoints.
-**Revoke** blocks future create and connect requests for it and hides it
+**Take back** blocks future create and connect requests for it and hides it
 once the discovery snapshot refreshes or expires within a few seconds.
 Containers already configured to use the network keep
 that configuration, including stopped containers. Use `docker network

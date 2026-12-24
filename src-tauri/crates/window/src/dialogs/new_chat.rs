@@ -111,6 +111,10 @@ pub struct NewChat {
     pub claude: Draft<ClaudeSettings, ClaudeDefaults>,
     pub codex: Draft<CodexSettings, CodexDefaults>,
     codex_sandbox_unavailable: bool,
+    /// What the board's banner says while the core cannot read Luna's
+    /// settings. It tells no accounts then and starts nothing, so there is
+    /// nothing here to choose or to wait for.
+    pub(super) settings_unread: Option<String>,
     claude_models: Option<Vec<ClaudeModel>>,
     codex_models: Option<Vec<CodexModel>>,
     models_for: String,
@@ -163,7 +167,16 @@ impl NewChat {
             cx.observe(&models.workspace, |this, _, cx| this.accounts_came(cx)),
             // Which accounts are signed out, as the status bar learns it.
             cx.observe(&models.status, |_, _, cx| cx.notify()),
-            cx.observe(&models.core, |v, _, cx| {
+            cx.observe(&models.core, |v, core, cx| {
+                let unread = crate::banner::settings_said(core.read(cx));
+                if v.settings_unread != unread {
+                    v.settings_unread = unread;
+                    v.menu = None;
+                    // What was asked meanwhile was refused.
+                    v.models_for.clear();
+                    v.refresh(cx);
+                    cx.notify();
+                }
                 let unavailable = create::codex_sandbox_unavailable(&v.models, cx);
                 if v.codex_sandbox_unavailable != unavailable {
                     v.codex_sandbox_unavailable = unavailable;
@@ -183,6 +196,7 @@ impl NewChat {
         let (worktree, tools) = models.workspace.read(cx).start_in(&start);
         let account = models.workspace.read(cx).new_chat_account(last.as_ref());
         let codex_sandbox_unavailable = create::codex_sandbox_unavailable(&models, cx);
+        let settings_unread = crate::banner::settings_said(models.core.read(cx));
         let mut dialog = NewChat {
             stage: Stage::of(&models, cx),
             origin: Attachment::capture(&models.host),
@@ -197,6 +211,7 @@ impl NewChat {
             claude: Draft::default(),
             codex: Draft::default(),
             codex_sandbox_unavailable,
+            settings_unread,
             claude_models: None,
             codex_models: None,
             models_for: String::new(),
@@ -308,7 +323,7 @@ impl NewChat {
 
     /// Asks again for everything that depends on the account and the folder.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.stage != Stage::Ready {
+        if self.stage != Stage::Ready || self.settings_unread.is_some() {
             return;
         }
         let (folder, Some(account)) = (self.folder.clone(), self.account.clone()) else {
@@ -763,6 +778,7 @@ impl NewChat {
 
     pub fn can_create(&self) -> bool {
         self.stage == Stage::Ready
+            && self.settings_unread.is_none()
             && self.origin.ensure_current().is_ok()
             && !self.folder.is_empty()
             && self.account.is_some()

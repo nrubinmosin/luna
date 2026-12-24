@@ -37,9 +37,9 @@ pub struct CoreLink {
     unread_heard: u64,
     /// Try again was pressed, and they still do not read.
     unread_tried: bool,
-    pub(crate) environment_work: std::collections::HashMap<String, crate::settings::EnvironmentWork>,
-    pub(crate) coordinator_work: Option<Vec<crate::settings::CoordinatorWork>>,
-    pub(crate) environment_outcomes: crate::settings::EnvironmentOutcomes,
+    pub(crate) environment_work: std::collections::HashMap<String, crate::environments::EnvironmentWork>,
+    pub(crate) coordinator_work: Option<Vec<crate::environments::CoordinatorWork>>,
+    pub(crate) environment_outcomes: crate::environments::EnvironmentOutcomes,
     pub(crate) environment_watch: Option<gpui::Task<()>>,
     pub(crate) expected_shutdown: Option<&'static str>,
 }
@@ -277,7 +277,7 @@ impl Models {
         let models = Models { host, core, shell, workspace, status, viewer, home, panes };
         // The work is This PC's core's: an environment's link refuses the question.
         if models.host.offers_environments() && !models.host.session_paths().is_guest() {
-            crate::settings::watch_environment_work(&models, cx);
+            crate::environments::watch_environment_work(&models, cx);
         }
         // An environment's core does not come up without its settings.
         if !models.host.session_paths().is_guest() {

@@ -71,6 +71,11 @@ impl Work {
         }
     }
 
+    fn forget(&mut self, id: &EnvironmentId, name: Option<&EnvironmentName>) {
+        let of_it = |entry: &Status| entry.id.as_ref().map_or(name == Some(&entry.name), |target| target == id);
+        self.entries.retain(|entry| entry.result.is_none() || !of_it(entry));
+    }
+
     fn report(&mut self, serial: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.serial == serial && entry.result.is_some()) {
             entry.reported = true;
@@ -151,8 +156,10 @@ impl Operation {
     }
 }
 
-pub(super) fn forget(id: &EnvironmentId) {
-    lock().entries.retain(|entry| entry.id.as_ref() != Some(id) || entry.result.is_none());
+/// The environment is gone: so is what is known of its work, and of the
+/// making that failed under its name, which had no ID yet.
+pub(super) fn forget(id: &EnvironmentId, name: Option<&EnvironmentName>) {
+    lock().forget(id, name);
 }
 
 #[test]
@@ -179,4 +186,23 @@ fn create_cancellation_is_bound_to_the_active_download() {
     let newer = work.begin(None, name(), Progress::PullingImage).unwrap();
     assert!(!work.cancel(first.serial));
     assert!(!newer.canceled.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_failed_making_is_forgotten_with_its_environment() {
+    let mut work = Work::default();
+    let name = |name: &str| EnvironmentName::try_from(name.to_owned()).unwrap();
+    let id = EnvironmentId::try_from("b".repeat(32)).unwrap();
+    let serials = |work: &Work| work.entries.iter().map(|entry| entry.serial).collect::<Vec<_>>();
+    let making = work.begin(None, name("work"), Progress::Creating).unwrap();
+    work.forget(&id, Some(&name("work")));
+    assert_eq!(serials(&work), [making.serial], "it is still being made");
+    work.entry(making.serial).result = Some(Err("No room.".into()));
+    work.forget(&id, Some(&name("docs")));
+    work.forget(&id, None);
+    assert_eq!(serials(&work), [making.serial], "another environment went");
+    let update = work.begin(Some(id.clone()), name("work"), Progress::Replacing).unwrap();
+    work.entry(update.serial).result = Some(Ok(()));
+    work.forget(&id, Some(&name("work")));
+    assert!(work.entries.is_empty());
 }

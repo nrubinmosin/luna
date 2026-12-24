@@ -20,7 +20,7 @@ mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
 mod docker_guard;
-pub(crate) mod environment_remove;
+pub(crate) mod environment;
 pub mod held;
 pub(crate) mod helpers;
 mod new_chat;
@@ -137,7 +137,8 @@ pub(crate) enum Dialog {
     Delete(Entity<DeleteChat>),
     Helpers(Entity<HelpersView>),
     Crash(Entity<CrashView>),
-    EnvironmentRemove(Entity<environment_remove::View>),
+    Environment(Entity<environment::View>),
+    NewEnvironment(Entity<environment::New>),
     Held(Entity<held::View>),
     DockerGuard(Entity<docker_guard::View>),
     HelperApproval(Entity<approval::View>),
@@ -150,7 +151,8 @@ impl Dialog {
             Dialog::Delete(v) => v.clone().into(),
             Dialog::Helpers(v) => v.clone().into(),
             Dialog::Crash(v) => v.clone().into(),
-            Dialog::EnvironmentRemove(v) => v.clone().into(),
+            Dialog::Environment(v) => v.clone().into(),
+            Dialog::NewEnvironment(v) => v.clone().into(),
             Dialog::Held(v) => v.clone().into(),
             Dialog::DockerGuard(v) => v.clone().into(),
             Dialog::HelperApproval(v) => v.clone().into(),
@@ -163,7 +165,8 @@ impl Dialog {
             Dialog::Delete(_) => "delete",
             Dialog::Helpers(_) => "helpers",
             Dialog::Crash(_) => "crash",
-            Dialog::EnvironmentRemove(_) => "environment-remove",
+            Dialog::Environment(_) => "environment-ask",
+            Dialog::NewEnvironment(_) => "environment-new",
             Dialog::Held(_) => "docker-held",
             Dialog::DockerGuard(_) => "docker-guard",
             Dialog::HelperApproval(_) => "helper-approval",
@@ -202,6 +205,8 @@ pub struct DialogLayer {
     deleting: Deleting,
     /// The dialog a helper's request was put over, up again after it.
     under: Option<(Dialog, Deleting)>,
+    /// New chat while the panel it led to is up; back as that goes.
+    parked: Option<Entity<NewChat>>,
     window: gpui::AnyWindowHandle,
     held: std::collections::VecDeque<held::Pending>,
     approvals: std::collections::VecDeque<approval::Pending>,
@@ -212,6 +217,20 @@ pub struct DialogLayer {
 struct Layer(gpui::WeakEntity<DialogLayer>);
 
 impl gpui::Global for Layer {}
+
+/// No panel is up any more: New chat, where it led to the last, comes back.
+pub(crate) fn panel_gone(cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()).filter(|l| l.read(cx).parked.is_some()) else { return };
+    let window = layer.read(cx).window;
+    // After what took the panel down, which may bring up another.
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| {
+            if !crate::panels::any_up(cx) {
+                layer.update(cx, |l, cx| l.unpark(window, cx));
+            }
+        });
+    });
+}
 
 impl DialogLayer {
     /// Plugs the dialogs into the window's seams, and asks the host whether
@@ -243,6 +262,7 @@ impl DialogLayer {
             before: None,
             deleting: None,
             under: None,
+            parked: None,
             window: window.window_handle(),
             held: Default::default(),
             approvals: Default::default(),
@@ -315,6 +335,9 @@ impl DialogLayer {
             Some(_) => {}
         }
         self.under = None;
+        if matches!(dialog, Dialog::NewChat(_)) {
+            self.parked = None;
+        }
         let gives_way = dialog.gives_way();
         self.put_up(dialog, deleting, window, cx);
         // One that waited behind the dialog before comes up over this one,
@@ -484,10 +507,31 @@ impl DialogLayer {
         }
     }
 
+    /// Takes New chat down for a panel it leads to, with what is picked in it.
+    fn park(&mut self, chat: Entity<NewChat>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open.as_ref().is_some_and(|open| open.is(chat.entity_id())) {
+            self.close(window, cx);
+            self.parked = Some(chat);
+        }
+    }
+
+    /// Puts the New chat that led to a panel up again.
+    fn unpark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.parked.take() else { return };
+        let dialog = Dialog::NewChat(chat);
+        if self.open.is_none() {
+            self.show(dialog, window, cx);
+        } else if self.under.is_none() {
+            // It comes up after what is asked now.
+            self.under = Some((dialog, None));
+        }
+    }
+
     /// Whether the dialog `id` is up, or comes up again after the request over
-    /// it.
+    /// it or the panel it led to.
     fn keeps(&self, id: gpui::EntityId) -> bool {
-        self.open.iter().chain(self.under.iter().map(|(d, _)| d)).any(|d| d.is(id))
+        self.parked.as_ref().is_some_and(|parked| parked.entity_id() == id)
+            || self.open.iter().chain(self.under.iter().map(|(d, _)| d)).any(|d| d.is(id))
     }
 
     /// Puts `next` where the dialog `id` is kept, if it still is.
@@ -496,6 +540,12 @@ impl DialogLayer {
             return;
         }
         let next = next(cx);
+        if let Some(parked) = self.parked.as_mut().filter(|parked| parked.entity_id() == id) {
+            if let Dialog::NewChat(next) = next {
+                *parked = next;
+            }
+            return;
+        }
         if let Some(kept) = self.open.iter_mut().chain(self.under.iter_mut().map(|(d, _)| d)).find(|d| d.is(id)) {
             *kept = next;
             cx.notify();
@@ -513,7 +563,8 @@ impl DialogLayer {
                 | Dialog::DockerGuard(_)
                 | Dialog::Held(_)
                 | Dialog::HelperApproval(_)
-                | Dialog::EnvironmentRemove(_),
+                | Dialog::Environment(_)
+                | Dialog::NewEnvironment(_),
             ) => true,
             None => false,
         };
@@ -890,7 +941,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             layer.update(cx, |l, cx| l.decide_held(rest == "yes", window, cx));
             true
         }
-        ("environment-confirm", Some(Dialog::EnvironmentRemove(v))) if rest == "yes" => {
+        ("environment-confirm", Some(Dialog::Environment(v))) if rest == "yes" => {
             v.update(cx, |v, cx| v.submit(window, cx));
             true
         }

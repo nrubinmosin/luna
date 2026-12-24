@@ -1,5 +1,5 @@
-//! The in-app windows over the main one: the library, settings and the
-//! accounts (library/, settings/, accounts/). One is up at a time, over a
+//! The in-app windows over the main one: the library, settings, the accounts
+//! and the environments (library/, settings/, accounts/, environments/). One is up at a time, over a
 //! scrim that keeps the window below from being clicked, the way the page's
 //! dialogs sit over it; Esc or its close button closes it. Each asks the host
 //! for what the page's dialog asks for, by the same commands (`cmd`), and
@@ -17,6 +17,7 @@ mod properties;
 mod tests;
 
 use crate::accounts::AccountsPanel;
+use crate::environments::EnvironmentsPanel;
 use crate::library::LibraryPanel;
 use crate::models::Models;
 use crate::scale::u;
@@ -290,16 +291,17 @@ pub(crate) fn on_event(models: &Models, name: &str, payload: &Value, cx: &mut Ap
         }
         return;
     }
-    if models.host.session_paths().is_guest() {
-        return;
-    }
-    let Some(Open::Settings(s)) = layer.read(cx).open.clone() else { return };
+    let s = match layer.read(cx).open.clone() {
+        Some(Open::Settings(s)) => s,
+        Some(Open::Environments(v)) => return v.update(cx, |v, cx| v.versions_moved(models, cx)),
+        _ => return,
+    };
     match name {
-        event::CLI_STATUS => s.update(cx, |s, cx| s.cli_status(payload.clone(), cx)),
-        // No pass tells of these: Settings → CLIs reads the CLI again, its
+        event::CLI_STATUS => s.update(cx, |s, cx| s.cli_status(models, payload.clone(), cx)),
+        // No pass tells of these: Settings → Updates reads the CLI again, its
         // current version and the versions kept.
         event::CLI_CANARY => match serde_json::from_value::<Provider>(payload["provider"].clone()) {
-            Ok(p) => s.update(cx, |s, cx| s.refresh_cli(p, cx)),
+            Ok(p) => s.update(cx, |s, cx| s.refresh_cli(models, p, cx)),
             Err(e) => log::warn!("{name}: {e}"),
         },
         _ => {}
@@ -423,6 +425,7 @@ pub enum Panel {
     Library,
     Settings,
     Accounts,
+    Environments,
     Properties,
 }
 
@@ -432,12 +435,13 @@ impl Panel {
             Panel::Library => "library",
             Panel::Settings => "settings",
             Panel::Accounts => "accounts",
+            Panel::Environments => "environments",
             Panel::Properties => "properties",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Panel> {
-        [Panel::Library, Panel::Settings, Panel::Accounts, Panel::Properties].into_iter().find(|p| p.name() == name)
+        [Panel::Library, Panel::Settings, Panel::Accounts, Panel::Environments, Panel::Properties].into_iter().find(|p| p.name() == name)
     }
 }
 
@@ -447,6 +451,7 @@ pub(crate) enum Open {
     Library(Entity<LibraryPanel>),
     Settings(Entity<SettingsPanel>),
     Accounts(Entity<AccountsPanel>),
+    Environments(Entity<EnvironmentsPanel>),
     Properties(Entity<properties::PropertiesPanel>),
 }
 
@@ -456,6 +461,7 @@ impl Open {
             Open::Library(v) => v.clone().into(),
             Open::Settings(v) => v.clone().into(),
             Open::Accounts(v) => v.clone().into(),
+            Open::Environments(v) => v.clone().into(),
             Open::Properties(v) => v.clone().into(),
         }
     }
@@ -465,6 +471,7 @@ impl Open {
             Open::Library(_) => Panel::Library,
             Open::Settings(_) => Panel::Settings,
             Open::Accounts(_) => Panel::Accounts,
+            Open::Environments(_) => Panel::Environments,
             Open::Properties(_) => Panel::Properties,
         }
     }
@@ -523,8 +530,11 @@ impl PanelLayer {
         let models = if panel == Panel::Accounts {
             let Some(models) = crate::focused_models(cx) else { return };
             models
-        } else if matches!(panel, Panel::Settings | Panel::Library) {
+        } else if matches!(panel, Panel::Settings | Panel::Library | Panel::Environments) {
             let Some(native) = crate::target_models(&crate::identity::Target::ThisPc, cx) else { return };
+            if panel == Panel::Environments && !native.host.offers_environments() {
+                return;
+            }
             native
         } else {
             self.models.clone()
@@ -534,6 +544,7 @@ impl PanelLayer {
             Panel::Library => Open::Library(cx.new(|cx| LibraryPanel::new(models, layer, window, cx))),
             Panel::Settings => Open::Settings(cx.new(|cx| SettingsPanel::new(models, layer, window, cx))),
             Panel::Accounts => Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))),
+            Panel::Environments => Open::Environments(cx.new(|cx| EnvironmentsPanel::new(models, layer, window, cx))),
             Panel::Properties => {
                 if let Some(id) = models
                     .workspace
@@ -550,6 +561,7 @@ impl PanelLayer {
         });
         let focus = match &self.open {
             Some(Open::Settings(v)) => v.read(cx).focus.clone(),
+            Some(Open::Environments(v)) => v.read(cx).focus.clone(),
             _ => self.focus.clone(),
         };
         focus.focus(window, cx);
@@ -585,6 +597,7 @@ impl PanelLayer {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open.take().is_some() {
             cx.notify();
+            crate::dialogs::panel_gone(cx);
         }
     }
 
@@ -598,15 +611,20 @@ impl PanelLayer {
             cx.propagate();
             return;
         }
-        let go = match &self.open {
+        if self.may_go(window, cx) {
+            self.close(cx);
+        }
+    }
+
+    /// Whether what is up may go: it asks first where something would be
+    /// lost with it.
+    fn may_go(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match &self.open {
             Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
-            Some(Open::Properties(_)) => true,
-            None => false,
-        };
-        if go {
-            self.close(cx);
+            Some(Open::Environments(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+            Some(Open::Properties(_)) | None => true,
         }
     }
 }
@@ -625,10 +643,51 @@ pub(crate) fn keyboard(before: Option<&FocusHandle>, window: &Window, cx: &App) 
     cx.try_global::<Layer>()?.0.upgrade()?.read(cx).keyboard(before, window)
 }
 
-pub(crate) fn settings_open(cx: &App) -> bool {
-    cx.try_global::<Layer>()
-        .and_then(|layer| layer.0.upgrade())
-        .is_some_and(|layer| matches!(&layer.read(cx).open, Some(Open::Settings(_))))
+/// Whether Environments is up: what it shows of work that went well needs no
+/// notice.
+pub(crate) fn environments_open(cx: &App) -> bool {
+    up(Panel::Environments, cx)
+}
+
+pub(crate) fn up(panel: Panel, cx: &App) -> bool {
+    shown(cx) == Some(panel)
+}
+
+pub(crate) fn any_up(cx: &App) -> bool {
+    shown(cx).is_some()
+}
+
+fn shown(cx: &App) -> Option<Panel> {
+    cx.try_global::<Layer>()?.0.upgrade()?.read(cx).shown()
+}
+
+/// Environments, on the page of the one of that name where there is one. A
+/// panel in the way goes only as Esc would take it.
+pub(crate) fn open_environment(name: Option<String>, window: &mut Window, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    layer.update(cx, |l, cx| {
+        if l.shown() != Some(Panel::Environments) && !l.may_go(window, cx) {
+            return;
+        }
+        l.open(Panel::Environments, window, cx);
+        if let (Some(Open::Environments(v)), Some(name)) = (&l.open, name) {
+            v.update(cx, |v, cx| v.show(&name, cx));
+        }
+    });
+}
+
+/// Settings, on one of its sections, as `open_environment` brings its panel.
+pub(crate) fn open_settings(page: crate::settings::Page, window: &mut Window, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    layer.update(cx, |l, cx| {
+        if l.shown() != Some(Panel::Settings) && !l.may_go(window, cx) {
+            return;
+        }
+        l.open(Panel::Settings, window, cx);
+        if let Some(Open::Settings(v)) = &l.open {
+            v.update(cx, |v, cx| v.jump_to(page, false, cx));
+        }
+    });
 }
 
 pub(crate) fn properties_from_pane(models: Models, id: &str, window: &mut Window, cx: &mut App) {
@@ -661,12 +720,7 @@ pub(super) fn select_library_entry(sel: crate::library::Sel, window: &mut Window
 pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| {
-            let go = match &l.open {
-                None | Some(Open::Library(_) | Open::Properties(_)) => true,
-                Some(Open::Settings(v)) => v.update(cx, |v, cx| v.may_close(cx)),
-                Some(Open::Accounts(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
-            };
-            if !go {
+            if l.shown() != Some(Panel::Library) && !l.may_go(window, cx) {
                 return;
             }
             l.open(Panel::Library, window, cx);
@@ -677,24 +731,16 @@ pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// `panel` from the new-chat dialog: Accounts of the place `models` is, or
-/// Settings. A panel in the way goes only as Esc would take it.
+/// `panel` from another screen: Accounts of the place `models` is, or one
+/// that is This PC's. A panel in the way goes only as Esc would take it.
 pub(crate) fn open_for(panel: Panel, models: Models, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| {
-            let go = match &l.open {
-                None | Some(Open::Properties(_)) => true,
-                Some(Open::Settings(v)) => panel == Panel::Settings || v.update(cx, |v, cx| v.may_close(cx)),
-                Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
-                Some(Open::Accounts(v)) => {
-                    let there = panel == Panel::Accounts && v.read(cx).belongs_to(&models);
-                    there || v.update(cx, |v, cx| v.may_close(window, cx))
-                }
-            };
-            if !go {
+            let there = matches!(&l.open, Some(Open::Accounts(v)) if v.read(cx).belongs_to(&models));
+            let stays = if panel == Panel::Accounts { there } else { l.shown() == Some(panel) };
+            if !stays && !l.may_go(window, cx) {
                 return;
             }
-            let there = matches!(&l.open, Some(Open::Accounts(v)) if v.read(cx).belongs_to(&models));
             if panel == Panel::Accounts && !there {
                 let layer = cx.weak_entity();
                 l.open = Some(Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))));
@@ -781,7 +827,7 @@ impl Render for PanelLayer {
             .selector(|| "panels".into())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .when(matches!(open, Open::Library(_)), |d| {
+            .when(matches!(open, Open::Library(_) | Open::Environments(_)), |d| {
                 d.tab_group().on_key_down(|e: &gpui::KeyDownEvent, window, cx| {
                     let key = &e.keystroke;
                     let m = &key.modifiers;
@@ -832,7 +878,8 @@ pub(crate) fn describe(cx: &App) -> String {
 }
 
 /// The driver's lines for the panels (drive.rs, and the shots' scenes):
-/// `panel library|settings|accounts|none`, `select instructions|skill|
+/// `panel library|settings|accounts|environments|none`, `environment <verb>
+/// <name>` (environments/view.rs), `trust-folder <environment>` (Settings), `select instructions|skill|
 /// system <name>` (the editor focused on it), `new instructions|skill
 /// <name>`, `rename skill|instructions <from> <to>`, `save`, `reload`,
 /// `overwrite`, `restore` (the draft on offer), `source <folder>|default`
@@ -868,7 +915,8 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
     }
     let open = layer.read(cx).open.clone();
     match (verb, &open) {
-        ("environment", Some(Open::Settings(v))) => v.update(cx, |v, cx| v.drive_environment(rest, window, cx)),
+        ("environment", Some(Open::Environments(v))) => v.update(cx, |v, cx| v.drive(rest, window, cx)),
+        ("trust-folder", Some(Open::Settings(v))) => v.update(cx, |v, cx| v.drive_trust_folder(rest, window, cx)),
         ("property-section", Some(Open::Properties(v))) => v.update(cx, |v, cx| v.jump(rest, cx)),
         ("property-expand-command", Some(Open::Properties(v))) => {
             v.update(cx, |v, cx| v.expand_command(cx));

@@ -21,6 +21,7 @@ use super::{
     shown_system,
 };
 use crate::desktop::{Pick, PickKind};
+use crate::environments::{WayIn, start_environment, way_in};
 use crate::host::Attachment;
 use crate::kit::text::visible;
 use crate::kit::{self as ui, Line, MenuItem, OnClick, Tipped, Tone};
@@ -1621,6 +1622,14 @@ impl LibraryPanel {
             let again = self.act(cx, move |v, _, cx| v.read_guest(&target, cx));
             return Some(self.link(id, p, "Try again", true, again).into_any_element());
         }
+        if way_in(&models, cx) == Some(WayIn::Open) {
+            let name = env.name.clone();
+            let open = self.act(cx, move |_, window, cx| {
+                let name = name.clone();
+                window.defer(cx, move |window, cx| crate::panels::open_environment(Some(name), window, cx));
+            });
+            return Some(self.link(id, p, format!("Open {}", visible(&env.name)), true, open).into_any_element());
+        }
         if !env.stopped() {
             return None;
         }
@@ -1628,7 +1637,7 @@ impl LibraryPanel {
             start if start.pending() => ("Starting…".to_owned(), false),
             _ => (format!("Start {}", visible(&env.name)), true),
         };
-        let start: OnClick = Rc::new(move |_, cx| crate::settings::start_environment(models.clone(), cx, |_| true));
+        let start: OnClick = Rc::new(move |_, cx| start_environment(models.clone(), cx, |_| true));
         Some(self.link(id, p, text, enabled, start).into_any_element())
     }
 

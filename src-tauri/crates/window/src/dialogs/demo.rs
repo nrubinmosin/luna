@@ -97,6 +97,11 @@ pub fn new_chat(host: &FakeHost, scene: &str) {
         "dialog-new-chat-refused" => {
             host.answer(cmd::CHAT_FOLDER_CHECK, json!({ "refusal": r"C:\work\parser is not there any more.", "inGit": false }))
         }
+        // The core reads Luna's settings for none of what the page asks.
+        "dialog-new-chat-settings-unread" => {
+            host.answer(crate::host::cmd::SETTINGS_UNREAD, crate::demo::settings_unread());
+            host.fail(crate::host::cmd::LIST_ACCOUNTS, Some("Luna cannot read its settings"));
+        }
         "dialog-new-chat-no-accounts" => host.answer(crate::host::cmd::LIST_ACCOUNTS, json!([])),
         "dialog-new-chat-accounts" | "dialog-new-chat-signed-out" => {
             host.respond(crate::status::cmd::ACCOUNT_LIMITS, |args| {
@@ -265,6 +270,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat account 1"]),
         ("dialog-new-chat-signed-out", vec!["dialog new-chat", "newchat account 2"]),
         ("dialog-new-chat-no-accounts", vec!["dialog new-chat"]),
+        ("dialog-new-chat-settings-unread", vec!["dialog new-chat"]),
         ("dialog-new-chat-no-folder", vec!["dialog new-chat"]),
         ("dialog-new-chat-refused", vec!["dialog new-chat"]),
         ("dialog-new-chat-perms", vec!["dialog new-chat", "newchat menu perm"]),

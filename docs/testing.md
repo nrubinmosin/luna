@@ -214,7 +214,7 @@ to propose a Library edit. The driver checks the original item in a second
 environment, accepts the edit in Review, verifies delivery to the second
 environment and removes it.
 
-The checks cover Settings creation and mounts, distinct guest PIDs and
+The checks cover creation in the Environments panel and mounts, distinct guest PIDs and
 conversation IDs from Luna's readers, recognized composers, unique input,
 observed PTY sizes, and authenticated hook and MCP receipts. Helpers run
 before the first scripted prompt so prior turn completion cannot interrupt
@@ -235,7 +235,7 @@ before restoration and a live revision change through guest control.
 It checks automatic startup of the replacement, asks the idle guest
 to wind down and verifies that retries leave it down. It then inspects
 and stops the coreless replacement before starting it and attaching again.
-With This PC focused, Settings stops and starts the guest. The test checks
+With This PC focused, the Environments panel stops and starts the guest. The test checks
 that the visible Codex pane resumes, exits it, stops the guest again and
 starts it once more. With fake
 sessions on both targets, tray Quit must leave the container running
@@ -243,7 +243,7 @@ and both sessions gone. A fresh coordinator must honor the guest's
 orderly Quit. The same-image Refresh checks both named volumes, the project
 commit, both fake account sentinels, trusted folders, and the hashes of both
 attachments. The final Stop checks a running login shell process marked as
-an environment terminal. The test closes Settings after confirming Stop
+an environment terminal. The test closes the panel after confirming Stop
 and Remove and checks Docker state, including removal of the registry
 entry, host chat list, management container and volumes.
 

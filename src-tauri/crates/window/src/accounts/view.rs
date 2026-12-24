@@ -883,8 +883,8 @@ impl Render for AccountsPanel {
             rows.push(self.paste_offer_row(account, &p, cx));
         }
         rows.extend(self.target_row(&p, tips, cx));
-        if let Some(why) = self.offline(cx) {
-            rows.push(ui::note(&p, why));
+        if let Some(row) = self.offline_row(&p, cx) {
+            rows.push(row);
         } else {
             rows.extend([heading(&p, "Add account"), self.add_row(&p, cx)]);
             if let Some(e) = &self.error {
@@ -937,7 +937,16 @@ impl Render for AccountsPanel {
                 rows.push(heading(&p, "Accounts folder"));
                 rows.push(self.folder(&p, tips, cx));
             } else {
-                rows.push(ui::note(&p, "Sign-in and account files stay in this environment. Manage agent access on This PC."));
+                let name = crate::target_name(&self.models.host.binding().target, cx);
+                rows.push(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(u(10.))
+                        .child(ui::note(&p, "Sign-in and account files stay in this environment. Manage agent access on This PC."))
+                        .children(name.map(|name| self.open_page("accounts-environment", name, &p, cx))),
+                );
             }
         }
         // The menu is deferred past the scroll mask. Dismiss it when the

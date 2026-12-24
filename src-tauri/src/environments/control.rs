@@ -22,7 +22,7 @@ const ENVIRONMENT_FACTS: u16 = 5;
 const VERSION: u16 = ENVIRONMENT_FACTS;
 const MIN: u16 = 1;
 const CHUNK: usize = 2400;
-const REFRESH: &str = "The guest control protocol is incompatible. This environment needs Update or Refresh.";
+const REFRESH: &str = "The guest control protocol is incompatible. This environment needs an update.";
 pub(super) const INVALID: &str = "Invalid guest control response.";
 pub(super) const CLOSED: &str = "The guest control relay closed.";
 const REFUSED: &str = "luna relay: maintenance refused: ";
@@ -544,7 +544,7 @@ impl Link {
     }
 
     pub fn library(&mut self, target: &str, name: &str) -> Result<String, String> {
-        let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs Refresh".into()) };
+        let Some(mut cursor) = self.library.take() else { return Ok("Library failed · Needs an update".into()) };
         let _time = crate::diagnostics::time("library-exchange", "offer");
         let Ok(body) = library::outbound(target, &mut cursor, accepts_facts(self.version)) else {
             self.library = Some(library::Cursor::connected());

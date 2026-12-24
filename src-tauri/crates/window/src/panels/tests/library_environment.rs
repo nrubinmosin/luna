@@ -61,7 +61,7 @@ fn library_environment_tells_stopped_connecting_and_older_apart_and_leaves_them_
     let lib = review(&mut f);
     assert_eq!(
         lib.read_with(f.cx, |v, cx| v.unread_envs(cx)),
-        [("old".to_owned(), "needs a refresh"), ("starting".into(), "is connecting"), ("stopped".into(), "is stopped")]
+        [("old".to_owned(), "needs an update"), ("starting".into(), "is connecting"), ("stopped".into(), "is stopped")]
     );
     for selector in ["lib-rules-start-old", "lib-rules-start-starting"] {
         assert!(f.cx.debug_bounds(selector).is_none(), "{selector}");

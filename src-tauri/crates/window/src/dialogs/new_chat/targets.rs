@@ -46,7 +46,8 @@ impl NewChat {
             .is_some_and(|m| m.workspace == self.models.workspace && Stage::of(&m, cx) == Stage::Ready)
     }
 
-    // Only the open dialog, or the one a helper's request is over, can hand
+    // Only the open dialog, one a helper's request is over or a panel is up
+    // in the place of, can hand
     // over to a fresh draft. This also keeps
     // delayed callbacks from reopening a closed dialog or replacing a newer one.
     fn replace(&mut self, models: Models, cx: &mut Context<Self>) -> Option<Entity<Self>> {
@@ -120,7 +121,7 @@ impl NewChat {
         }
         let (owner, me) = (self.layer.clone(), cx.weak_entity());
         let wanted = move |cx: &App| owner.upgrade().zip(me.upgrade()).is_some_and(|(l, me)| l.read(cx).keeps(me.entity_id()));
-        crate::settings::start_environment(self.models.clone(), cx, wanted);
+        crate::environments::start_environment(self.models.clone(), cx, wanted);
         cx.notify();
     }
 

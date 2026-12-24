@@ -520,8 +520,8 @@ fn old_crashed_stop_and_remove_use_a_disposable_inspector() {
 #[test]
 fn old_crashed_core_refuses_attach_but_allows_verified_coreless_refresh() {
     let f = Fixture::new(Fault::LostCore);
-    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs Update or Refresh")));
-    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs Update or Refresh")));
+    assert!(matches!(f.driver.prepare(&f.request.id, OLD, || Ok(())), Err(e) if e.contains("needs an update")));
+    assert!(matches!(f.driver.observe_entry(&f.saved(), true), Err(ObserveError::Control(e)) if e.contains("needs an update")));
     assert!(f.actions().is_empty());
     f.driver
         .update_with(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, &f.image, || Ok(b"next core".to_vec()), |_| {})
@@ -686,20 +686,20 @@ fn stale_update_and_stale_recover_cannot_finish_another_offer() {
         .driver
         .update(Target::open(&f.driver.root, &f.request.id).unwrap(), &f.request, |_| {})
         .unwrap_err()
-        .contains("already pending"));
-    assert!(f.run().unwrap_err().contains("already pending"));
+        .contains("broke off before"));
+    assert!(f.run().unwrap_err().contains("broke off before"));
     assert!(f
         .driver
         .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &stale, |_| {})
         .unwrap_err()
-        .contains("recovery changed"));
+        .contains("update changed meanwhile"));
     let mut wrong_digest = f.recovery();
     wrong_digest.candidate_digest = stale.candidate_digest;
     assert!(f
         .driver
         .recover_update(Target::open(&f.driver.root, &f.request.id).unwrap(), &wrong_digest, |_| {})
         .unwrap_err()
-        .contains("recovery changed"));
+        .contains("update changed meanwhile"));
     assert_eq!(f.actions(), actions);
     assert!(!actions.contains(&"rm old".into()));
 }
@@ -1361,7 +1361,7 @@ fn remove_keeps_the_original_library_when_a_replacement_receipt_was_lost() {
     assert!(store.entry.lost_candidate() && store.entry.ready);
     drop(store);
     f.runtime.lock().unwrap().fault = Fault::ExportFailed;
-    assert!(f.act(Action::Remove).unwrap_err().contains("Discard"));
+    assert!(f.act(Action::Remove).unwrap_err().contains("without saving its Library edits"));
     assert!(f.runtime.lock().unwrap().volume);
     assert_eq!(f.actions(), ["stop old", "create new"]);
 }

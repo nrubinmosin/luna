@@ -21,7 +21,7 @@ function Assert-AcceptanceAccounts {
     Expect-Drive 'panels' ($renamed + ' rename-ready true')
     Drive @('rename-to claude-fake')
     Expect-Drive 'panels' $guestList
-    Drive @('panel settings')
+    Drive @('panel environments')
     Record-Acceptance 'guestAccountRename'
 }
 
@@ -139,7 +139,7 @@ function Assert-LibraryPropagation {
     $edit = Join-Path $fixtureSkill 'edited.txt'
     $laidOut = Join-Path $stage "accounts/anthropic/native-fake/$item/edited.txt"
     $guestEdit = "$root/library/$item/edited.txt"
-    Drive @('panel settings')
+    Drive @('panel environments')
     Expect-Drive 'environment state' 'available: true, can_create: true'
     try {
         # Checking the primary environment has already accepted the higher
@@ -179,10 +179,10 @@ function Assert-LibraryPropagation {
         $pending = (Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries |
             Where-Object { $_.record.name -ceq $mirrorName }
         if ($pending) {
-            Drive @('panel close', 'panel settings')
+            Drive @('panel close', 'panel environments')
             Expect-Drive 'environment state' "name: `"$mirrorName`"[^}]*status: `"(Running|Stopped)`"[^}]*removable: true" 90
             Drive @("environment remove $mirrorName")
-            Expect-Drive 'dialogs' 'environment-remove up'
+            Expect-Drive 'dialogs' 'environment-ask up'
             Drive @('environment-confirm yes', 'panel close')
             Until 'second environment removal' {
                 !((Get-Content -LiteralPath $registry -Raw | ConvertFrom-Json).entries | Where-Object { $_.record.name -ceq $mirrorName })
@@ -671,8 +671,8 @@ function Assert-CorelessReplacement($Updated) {
     if ((Docker-Checked $inspectArgs) -cne 'idle') { throw 'A retry restarted the idle guest' }
     Record-Acceptance 'orderlyExitStaysDown'
     if ($Sidecar) {
-        # Retiring the proxy checkpoints a new fingerprint. A Settings
-        # row from before WindDown can no longer authorize maintenance.
+        # Retiring the proxy checkpoints a new fingerprint. A
+        # list read before WindDown can no longer authorize maintenance.
         Until 'proxy retirement after idle exit' {
             $current = Checkpoint
             $current.record.containerId -ceq $after -and !$current.sidecar.process
@@ -683,12 +683,12 @@ function Assert-CorelessReplacement($Updated) {
             throw 'Idle wind-down retained the sidecar'
         }
         Record-Acceptance 'idleProxyRetired'
-        Drive @('panel close', 'panel settings')
+        Drive @('panel close', 'panel environments')
         Expect-Drive 'environment state' 'status: "Running".*\) Up error None' 60
     }
 }
 
-function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) {
+function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$ClosePanel) {
     foreach ($action in $Actions) {
         $success = "drive: environment_$action succeeded"
         $busy = "environment_${action}: another Docker environment operation is in progress"
@@ -701,7 +701,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
         if ($action -ceq 'stop') { $steps += 'environment-confirm yes' }
         Drive $steps
         $sent = [Diagnostics.Stopwatch]::StartNew()
-        if ($CloseSettings) {
+        if ($ClosePanel) {
             Drive @('panel close')
             Expect-Drive 'panels' 'no panel up'
         }
@@ -710,19 +710,19 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
             $failed = @(Select-String -LiteralPath $log -Pattern $failure)
             if ($failed.Count -gt $failures) { throw "The environment did not ${action}: $($failed[-1].Line)" }
             $now = @(Select-String -LiteralPath $log -SimpleMatch $busy).Count
-            if ($now -gt $observed.busy -and !$CloseSettings) {
+            if ($now -gt $observed.busy -and !$ClosePanel) {
                 # The guest monitor can briefly own the operation lock after
                 # replacement. Let the test window read the latest row again.
                 $observed.busy = $now
-                Drive @('panel close', 'panel settings')
+                Drive @('panel close', 'panel environments')
                 Expect-Drive 'environment state' 'status: "(Running|Stopped)"' 30
                 Drive $steps
                 $sent.Restart()
-            } elseif (!$CloseSettings -and $sent.Elapsed.TotalSeconds -gt 15) {
+            } elseif (!$ClosePanel -and $sent.Elapsed.TotalSeconds -gt 15) {
                 # The row drops an action sent while it is being read again
                 # and logs nothing. It also drops one sent again while the
                 # first still runs. A Start whose workspace could not be saved
-                # shows its error in Settings alone.
+                # shows its error in Environments alone.
                 Expect-Drive 'environment state' '\) Up error None'
                 Drive $steps
                 $sent.Restart()
@@ -730,7 +730,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
             $false
         } 120
         $expected = if ($action -ceq 'start') { 'Running' } else { 'Stopped' }
-        if ($CloseSettings) { Drive @('panel settings') }
+        if ($ClosePanel) { Drive @('panel environments') }
         Expect-Drive 'environment state' ('status: "' + $expected + '".*\) Up error None') 120
         $link = if ($action -ceq 'start') { 'Up' } else { 'Stopped' }
         Expect-Drive 'links' "This PC Up, $name $link board ThisPc" 60
@@ -741,7 +741,7 @@ function Invoke-AcceptanceLifecycle([string[]]$Actions, [switch]$CloseSettings) 
             } elseif ($checkpoint.sidecar.process) { throw 'Stop left the sidecar active' }
         }
         $observed = Assert-Container $after $entry.record.id 'container' $updateImageId
-        if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match Settings" }
+        if ($observed.State.Running -ne ($action -ceq 'start')) { throw "Container state after $action did not match the panel" }
     }
 }
 
@@ -922,7 +922,7 @@ function Invoke-AcceptanceChats {
         }
     }
 
-    Drive @('panel settings')
+    Drive @('panel environments')
     [IO.File]::WriteAllText($fault, 'drop')
     Until 'only the guest relay to close' {
         (Test-Path -LiteralPath $log) -and (Select-String -Quiet -LiteralPath $log -SimpleMatch 'closed selected relay fixture')

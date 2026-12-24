@@ -180,7 +180,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         || request.fingerprint != fingerprint(e)
         || request.confirmed_volume.as_ref() != destructive.then_some(&e.record.volume)
     {
-        return Err("The environment or confirmation changed. Check Settings again.".into());
+        return Err("The environment or confirmation changed. Look at it again in Environments.".into());
     }
     if e.archive() && Store::snapshot(&store.root)?.iter().any(|other| other.source().is_some_and(|(id, _)| id == &e.record.id)) {
         return Err("Remove the incomplete replacement before removing its source volume.".into());
@@ -228,7 +228,7 @@ pub(super) fn apply<D: std::borrow::Borrow<Docker>>(
         retained.extend(resource_names(e));
     } else {
         if e.update.is_some() {
-            return Err("Use Recover to finish the pending update first.".into());
+            return Err("Finish the update that broke off first.".into());
         }
         if e.recovery {
             return Err(RECOVERY.into());
@@ -682,7 +682,7 @@ fn prepare_removal(engine: &Engine<'_>, e: &Entry, discard: bool) -> Result<(), 
     if !discard {
         preserve_library(engine, e, || artifact::linux_core(env!("CARGO_PKG_VERSION"), artifact::TARGET)?.bytes_for_copy()).map_err(
             |_| {
-                "Cannot preserve all pending Library edits. The volume was kept. Repair the Library and retry or choose Discard in Remove."
+                "Cannot preserve all pending Library edits. The volume was kept. Repair the Library and try again, or tick \"Remove it without saving its Library edits\"."
                     .to_owned()
             },
         )?;

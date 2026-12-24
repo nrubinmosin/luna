@@ -77,23 +77,23 @@ verify that exact core, it does not substitute a different release or use
 an unsigned download.
 
 A window-only update can leave the previous native core running with
-your sessions. If Settings says Docker environments need the new core,
+your sessions. If Environments says that they need the new core,
 finish your sessions, choose **Quit** on **This PC**, then reopen Luna.
 If you open a different build during an environment operation, Luna
 leaves the busy core running. The version mismatch stays on screen after
 the operation finishes. Close and reopen the window to check again.
 
-Image maintenance is separate from the app installer. In **Settings →
-General → Environments**, **Update** uses the exact digest in the verified
-image offer. **Refresh** can replace a mismatched Linux core without moving
-the image to a different digest. Neither action runs on attach. A build
+An environment is updated apart from the app installer, with **Update** on its
+page in [Environments](environments.md#updating). It uses the exact digest in
+the verified image offer; where only the Linux core differs, it replaces that
+and leaves the image at its digest. Connecting never updates anything. A build
 without an environment image signing key does not offer an image update.
 
-Both operations require an idle guest. If a running guest cannot answer the
+An update requires an idle guest. If a running guest cannot answer the
 maintenance check, Luna will not assume it is idle. After a failed
 replacement, Luna restores the original container when it can verify it.
 If the engine is unavailable or the replacement cannot be identified, the
-row offers **Recover**. Update and Refresh keep the projects and data
+page offers **Finish the update**. An update keeps the projects and data
 volumes, including the guest accounts, sign-ins, and Luna settings.
 
 ## Uninstalling Luna on Windows

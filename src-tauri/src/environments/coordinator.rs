@@ -492,6 +492,7 @@ impl Connection {
                 result
             }
             Operation::Lifecycle { action, request } => {
+                let name = registered(&request.id).ok().map(|record| record.name);
                 let notice = maintain(&crate::paths::data_dir(), &request.id, Kind::of(action), |target| {
                     // A queued request cannot begin after its window has
                     // disconnected. Once begun, List sees the busy target.
@@ -506,7 +507,7 @@ impl Connection {
                 })?;
                 if matches!(action, Action::Remove | Action::Forget) {
                     TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
-                    work::forget(&request.id);
+                    work::forget(&request.id, name.as_ref());
                     STARTUP.lock().unwrap_or_else(|e| e.into_inner()).restarting.remove(&request.id);
                 }
                 Ok(json!({"cleanupNotice":notice}))
@@ -1186,7 +1187,7 @@ mod tests {
         let reopened = Connection::default().run(Operation::Work).unwrap();
         let outcome = reopened.as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap();
         assert_eq!(outcome["reported"], true);
-        work::forget(&id);
+        work::forget(&id, None);
     }
 
     #[test]

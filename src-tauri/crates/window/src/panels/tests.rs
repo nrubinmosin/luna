@@ -13,6 +13,7 @@ use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
 use crate::demo::FakeHost;
 use crate::dto::{CoreState, LinkState, ThemePref};
+use crate::environments::EnvironmentsPanel;
 use crate::host::{Mailbox, mailbox};
 use crate::library::{Audience, Entry, LibraryPanel, Sel};
 use crate::panels::Provider;
@@ -123,6 +124,13 @@ impl Fixture<'_> {
     fn settings(&mut self) -> Entity<SettingsPanel> {
         match self.show(Panel::Settings) {
             Open::Settings(v) => v,
+            _ => unreachable!(),
+        }
+    }
+
+    fn environments(&mut self) -> Entity<EnvironmentsPanel> {
+        match self.show(Panel::Environments) {
+            Open::Environments(v) => v,
             _ => unreachable!(),
         }
     }
@@ -913,14 +921,16 @@ fn the_library_editor_is_still_while_left_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn settings_delivery_changes_while_open_without_polling_docker(cx: &mut TestAppContext) {
-    let mut f = open_as(cx, |_| {});
-    let settings = f.settings();
+fn the_delivery_changes_while_open_without_polling_docker(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::ENVIRONMENT_LIST, json!({"revision":1,"available":true,"canCreate":true,"environments":[]}));
+    });
+    let panel = f.environments();
     let calls = f.calls(cmd::ENVIRONMENT_LIST);
     for status in ["Settings pending", "Settings applied"] {
         assert!(f.mailbox.event(crate::event::ENVIRONMENT_DELIVERY, serde_json::json!({"id":"work","summary":status})));
         f.cx.run_until_parked();
-        settings.read_with(f.cx, |v, _| assert_eq!(v.delivered("work"), Some(status)));
+        panel.read_with(f.cx, |v, cx| assert_eq!(v.store.read(cx).delivered("work"), Some(status)));
     }
     assert_eq!(f.calls(cmd::ENVIRONMENT_LIST), calls);
 }

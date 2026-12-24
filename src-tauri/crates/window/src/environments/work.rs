@@ -1,5 +1,5 @@
-//! The host workspace observes accepted work even when Settings is closed.
-use super::{CREATE, CoordinatorWork, EnvironmentSettled, EnvironmentWork};
+//! The host workspace observes accepted work even when no panel is up.
+use super::{CREATE, CoordinatorWork, Doing, EnvironmentSettled, EnvironmentWork};
 use crate::{
     host::Attachment,
     models::{CoreLink, Models, NewEpoch},
@@ -15,21 +15,41 @@ use std::time::Duration;
 pub(crate) struct EnvironmentOutcomes {
     incarnation: Option<String>,
     seen: HashMap<String, (u64, Option<u64>)>,
+    /// The making that failed and was taken off the list.
+    pub(super) dropped: Option<u64>,
+    /// The name last asked for, once an environment has had it: whatever
+    /// became of the making, there was something of it.
+    pub(super) had_row: Option<String>,
 }
 
 impl CoreLink {
-    pub(crate) fn environment_pending(&self, id: &str, name: Option<&str>) -> Option<&'static str> {
+    /// Lets go of a making that failed, where it was of `name`: its
+    /// environment is gone, or nothing of it was ever there.
+    pub(super) fn let_go_of_making(&mut self, name: &str) {
+        let failed = matches!(self.environment_work.get(CREATE), Some(EnvironmentWork::Failed { name: failed, .. }) if failed == name);
+        if failed {
+            self.environment_work.remove(CREATE);
+        }
+        // The core's record of a failure this window was told of may still
+        // be on its way.
+        let recorded = self.coordinator_work.iter().flatten().find(|entry| entry.key() == CREATE && entry.name == name);
+        if let Some(entry) = recorded.filter(|entry| failed || matches!(entry.result, Some(Err(_)))) {
+            self.environment_outcomes.dropped = Some(entry.serial);
+        }
+    }
+
+    pub(crate) fn environment_pending(&self, id: &str, name: Option<&str>) -> Option<Doing> {
         let progress = self.coordinator_work.as_deref().unwrap_or_default();
         if let Some(entry) = progress
             .iter()
             .find(|entry| entry.result.is_none() && (entry.key() == id || (entry.key() == CREATE && name == Some(entry.name.as_str()))))
         {
-            return Some(entry.phase.label());
+            return Some(entry.doing());
         }
         if let Some(EnvironmentWork::Creating(active)) = self.environment_work.get(CREATE)
             && name == Some(active.as_str())
         {
-            return Some("Preparing creation…");
+            return Some(Doing::Making);
         }
         self.environment_work.get(id).and_then(EnvironmentWork::pending)
     }
@@ -43,7 +63,7 @@ pub(super) fn report_environment_work(
     cx: &mut App,
 ) -> bool {
     let Some(result) = &entry.result else { return false };
-    let EnvironmentOutcomes { incarnation, seen } = &mut core.environment_outcomes;
+    let EnvironmentOutcomes { incarnation, seen, .. } = &mut core.environment_outcomes;
     if *incarnation != scope.binding().incarnation {
         incarnation.clone_from(&scope.binding().incarnation);
         seen.clear();
@@ -59,7 +79,7 @@ pub(super) fn report_environment_work(
     };
     seen.insert(entry.key().to_owned(), (entry.serial, revision));
     if !entry.reported {
-        if !already_seen && !entry.canceled_download && (!panels::settings_open(cx) || result.is_err()) {
+        if !already_seen && !entry.canceled_download && (!panels::environments_open(cx) || result.is_err()) {
             let body = result.as_ref().err().cloned().unwrap_or_else(|| entry.finished_label().into());
             let _ = workspace.update(cx, |w, cx| w.on_notice(entry.name.clone(), body, None, cx));
         }

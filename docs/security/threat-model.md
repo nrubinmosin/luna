@@ -1157,7 +1157,7 @@ as it did previously. The warning does not block downloads.
 
 The [Docker driver](../architecture/docker-environments.md) owns the
 management container, data and projects volumes, bridge, sidecar and its
-three volumes. Settings lists owned environments and can
+three volumes. The Environments panel lists owned environments and can
 create, attach to, update, recover, start, stop, remove or forget one in an
 enabled Windows x64 build. These are B2 host-only commands. No MCP tool exposes
 these operations. The B2 relay is long-lived, keeps the guest's OS peer
@@ -1329,8 +1329,8 @@ The native folder picker alone explains the protected folder category.
 | --- | --- | --- |
 | S, E | Guest code supplies an approval or misrepresents an exception | The proxy checks the control peer UID on a private tmpfs socket outside the shared directory and supplies its own field descriptions, image, target, command and environment ID. Classic builds, uploads and imports need no approval. Foreign destinations block admission. Loads require manifest.json and forbid repositories. The native core opens a separate exec pipe to the verified sidecar by ID. It checks the environment on every listing and supplies the registered name to the window. Guest links cannot send these events or answers. |
 | T, R | An answer authorizes different bytes or a later retry | The proxy binds the answer to the listing link, random ID and deadline, revalidates the prepared request and consumes approval once. The native core rechecks the receipt, request ID, deadline and originating native window before sending one answer over the same pipe. A same-user client with native window authority remains trusted. After a client leaves, a late approval permits one matching request in the next ten minutes. Bind SHA-256 of the canonical input, path, query and prepared request including resolved IDs to the environment and peer UID and GID. Sort object keys and query pairs for the hash. At 128 approvals the oldest is evicted. Processes sharing that Unix identity could race to consume the identical retry. Neither provider receives a Docker hook in layout 3. Provider permissions remain separate. |
-| S, E | A guest or session adds to an environment's host-read grants | **Implemented.** Grants are stored by environment ID in the host's environment registry. Only the window's Settings command and an operator's Remember answer on a read-only question write them; the folders saved are the ones the host resolved for that request, not the sidecar's list. The control link only reads them. Removing the environment removes its grants. Pre-existing hard links inside a granted folder expose their content; a file bind with more than one link is refused. |
-| S, E | A guest or session adds to an environment's network grants | **Implemented.** The native core inspects the full network ID on the verified engine and caches the eligible targets for the matching held request. Only an approval from the window that received that request saves those IDs under the environment and engine. Settings can revoke grants, and removing the environment removes them. The core publishes a short-lived discovery snapshot over the private control link and rechecks the registry for each join. |
+| S, E | A guest or session adds to an environment's host-read grants | **Implemented.** Grants are stored by environment ID in the host's environment registry. Only the window's Environments command and an operator's Remember answer on a read-only question write them; the folders saved are the ones the host resolved for that request, not the sidecar's list. The control link only reads them. Removing the environment removes its grants. Pre-existing hard links inside a granted folder expose their content; a file bind with more than one link is refused. |
+| S, E | A guest or session adds to an environment's network grants | **Implemented.** The native core inspects the full network ID on the verified engine and caches the eligible targets for the matching held request. Only an approval from the window that received that request saves those IDs under the environment and engine. The environment's page in Environments takes grants back, also from one whose removal broke off, and removing the environment removes them. The core publishes a short-lived discovery snapshot over the private control link and rechecks the registry for each join. |
 | D | Questions accumulate or survive a disconnect | The proxy admits one hold per environment with a five-second interval, a ten-minute deadline and per-peer-UID denial backoff up to five minutes. Client disconnect releases the request bytes and leaves the question open with its age and waiting state. Known short-timeout SDKs receive retry instructions after 45 seconds. User-Agent changes wait duration only. Denial, expiry, proxy exit or loss of the claiming link grants nothing. The native core caps claims at 16 overall and one per environment. Losing the window, changing a receipt or stalling the control pipe closes the claim. A new worker cannot reuse an old answer. |
 
 B11 does not prompt for the default build network. Access from
@@ -1454,7 +1454,7 @@ Archives of replaced, rejected and superseded versions on either side
 never expire automatically, nor do the per-batch folders Accept all writes
 on This PC. Repeated edits, even from a single guest,
 can consume disk space over time. A failed final export keeps the
-volume unless the operator chooses Discard.
+volume unless the operator ticks "Remove it without saving its Library edits".
 
 
 Each finding was verified in code. "Fixed" names the mechanism and the commits

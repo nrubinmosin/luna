@@ -131,7 +131,7 @@ impl Driver {
         let old = &store.entry;
         old.require_current()?;
         if old.update.as_ref().is_none_or(|j| j.nonce != request.nonce || j.digest != request.candidate_digest) {
-            return Err("The recovery changed. Check Settings again.".into());
+            return Err("The update changed meanwhile. Look at it again in Environments.".into());
         }
         if old.maintenance != logic::MAINTENANCE_VERSION {
             return Err(logic::RECREATE.into());
@@ -200,7 +200,7 @@ impl Driver {
         match replace(&engine, &mut store, image, bytes, &progress) {
             Ok(record) => Ok(record),
             Err(error) if store.entry.update.as_ref().is_some_and(|j| j.phase.verified()) => {
-                Err(format!("{error}. Use Recover in Settings to finish the verified update."))
+                Err(format!("{error}. Choose Finish the update in Environments."))
             }
             Err(error) => {
                 progress(Progress::Restoring);
@@ -215,10 +215,10 @@ impl Driver {
 
 fn check_new_update(old: &Entry) -> Result<(), String> {
     if old.removal.is_some() {
-        return Err("Resume removal in Settings first.".into());
+        return Err("Finish removing it in Environments first.".into());
     }
     if old.update.is_some() {
-        return Err("An update is already pending. Use Recover in Settings.".into());
+        return Err("An update broke off before. Choose Finish the update in Environments.".into());
     }
     if old.maintenance != logic::MAINTENANCE_VERSION {
         return Err(logic::RECREATE.into());
@@ -398,7 +398,7 @@ fn reconcile(engine: &Engine<'_>, store: &mut Target) -> Result<EnvironmentRecor
             store.entry.recovery_reason = Some(RecoveryReason::NameConflict);
             store.save()?;
             return Err(format!(
-                "Update candidate name conflict. {} remains. Resolve it in Docker Desktop and choose Recover, or forget the environment.",
+                "Update candidate name conflict. {} remains. Resolve it in Docker Desktop and choose Finish the update, or forget the environment.",
                 retained.join(", ")
             ));
         }

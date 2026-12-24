@@ -217,25 +217,32 @@ const OPENS: &[Opens] = &[
     popup("library-empty", "lib-empty-ins", "library"),
     popup("library-from-accounts", "lib-hook-shared", "library"),
     popup("settings", "settings-close", "settings"),
-    popup("settings-environments", "environment-host-read-remove-0-0", "settings"),
-    popup("settings-environments-empty-grants", "environment-host-read-add-0", "settings"),
-    popup("settings-environments-downloading", "environment-cancel-create", "settings"),
-    popup("settings-environments-replacing", "environment-attach-0", "settings"),
-    popup("settings-environments-legacy", "environment_remove-0", "settings"),
-    popup("settings-environments-remove-legacy", "environment-confirm", "environment-remove"),
-    popup("settings-environments-remove", "environment-confirm", "environment-remove"),
-    popup("settings-environments-stop", "environment-confirm", "environment-remove"),
-    popup("settings-environments-update", "environment-confirm", "environment-remove"),
-    popup("settings-environments-stopping", "environment-attach-0", "settings"),
-    popup("settings-environments-forget", "environment-confirm", "environment-remove"),
-    popup("settings-environments-other-engine", "environment-confirm", "environment-remove"),
-    popup("settings-environments-trouble", "environment-update-error", "settings"),
+    popup("environments", "environment-folder-remove-0", "environments"),
+    popup("environments-no-folders", "environment-folder-add", "environments"),
+    popup("environments-none", "environment-create", "environments"),
+    popup("environments-name", "environment-new-name", "environment-new"),
+    popup("environments-more", "environment-remove", "environment-more-list"),
+    popup("environments-making", "environment-cancel-create", "environments"),
+    popup("environments-updating", "environment-say", "environments"),
+    popup("environments-older", "environment-remove", "environments"),
+    popup("environments-remove-older", "environment-confirm", "environment-ask"),
+    popup("environments-remove", "environment-confirm", "environment-ask"),
+    popup("environments-stop", "environment-confirm", "environment-ask"),
+    popup("environments-update", "environment-confirm", "environment-ask"),
+    popup("environments-forget", "environment-confirm", "environment-ask"),
+    popup("environments-other-engine", "environment-confirm", "environment-ask"),
+    popup("environments-stopping", "environment-say", "environments"),
+    popup("environments-trouble", "environment-update-error", "environments"),
+    popup("environments-half-made", "environment-make", "environments"),
+    popup("environments-broke-off", "environment-finish-update", "environments"),
+    popup("environments-docker", "environment-status-retry", "environments"),
     popup("settings-editor", "settings-gsync-turn-off", "settings"),
     popup("settings-editor-default", "settings-editor-input", "settings"),
     popup("settings-chats", "settings-close", "settings"),
     popup("settings-agents", "settings-close", "settings"),
     popup("settings-agents-browser", "guest-folder-go", "settings-trusted-browser"),
     popup("settings-updates", "settings-close", "settings"),
+    popup("settings-updates-environments", "settings-close", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-create", "accounts"),
     popup("accounts-targets", "accounts-unblock-0", "accounts"),
@@ -287,6 +294,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-new-chat-accounts", "newchat-spent", "newchat"),
     popup("dialog-new-chat-signed-out", "newchat-signin", "newchat"),
     popup("dialog-new-chat-no-accounts", "newchat-add-account", "newchat"),
+    popup("dialog-new-chat-settings-unread", "newchat-settings-unread", "newchat"),
     popup("dialog-new-chat-no-folder", "newchat-choose-folder", "newchat"),
     popup("dialog-new-chat-refused", "newchat-refusal", "newchat"),
     popup("dialog-new-chat-perms", "newchat-perm-plan", "newchat-perm-list"),
@@ -1099,19 +1107,28 @@ fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
     assert!(findings.is_empty(), "{}", findings.iter().map(|f| f.why.as_str()).collect::<Vec<_>>().join("\n"));
 }
 
-/// The Accounts, Settings, and Library scenes check the whole panel. Each child popup
+/// The Accounts, Environments, Settings, and Library scenes check the whole panel. Each child popup
 /// checks the controls it brings forward. Scrolling the panel under a modal
 /// is intentionally blocked, and scrolling away from a menu dismisses it.
 fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
     match frame {
-        Some("environment-remove" | "settings-trusted-browser") => {
-            selector != "settings-trusted-browser-close"
-                && (selector.starts_with("settings-")
-                    || selector.starts_with("environment_")
-                    || selector.starts_with("environment-attach-")
-                    || selector.starts_with("environment-terminal-")
-                    || selector.starts_with("environment-update-")
-                    || matches!(selector, "environment-name" | "environment-create"))
+        Some("settings-trusted-browser") => selector != "settings-trusted-browser-close" && selector.starts_with("settings-"),
+        // The questions about an environment, and its page's own menu.
+        Some("environment-ask" | "environment-new") => {
+            selector.starts_with("environments")
+                || (selector.starts_with("environment-")
+                    && !matches!(
+                        selector,
+                        "environment-cancel"
+                            | "environment-confirm"
+                            | "environment-discard"
+                            | "environment-new-name"
+                            | "environment-create"
+                    ))
+        }
+        Some("environment-more-list") => {
+            selector.starts_with("environments")
+                || (selector.starts_with("environment-") && !matches!(selector, "environment-remove" | "environment-forget"))
         }
         // New chat covers the sidebar, whose environments may need scrolling.
         // Its folder browser covers the page, and a turn of the wheel closes

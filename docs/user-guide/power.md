@@ -12,7 +12,7 @@ Guests cannot arm or disarm a PC power rule.
 If Luna loses contact, cannot check Docker or detects a different guest
 build, it shows the reason and waits. If a newer Luna manages your
 environments, reopen Luna with that version or later. Restore the connection or use
-**Update** or **Refresh** when the environment is idle. A stopped container or an
+**Update** when the environment is idle. A stopped container or an
 orderly guest exit clears the hold once Luna verifies it.
 
 At the end of the countdown Luna checks all targets again and briefly

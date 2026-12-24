@@ -966,7 +966,7 @@ fn failed_guest_attach_leaves_the_native_workspace_editable(cx: &mut TestAppCont
         host.fail(panels_cmd::ENVIRONMENT_ATTACH, Some("Test attachment refused"));
     });
     let before = w.state();
-    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
     w.cx.run_until_parked();
     w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "attach work", window, cx)));
     w.cx.run_until_parked();
@@ -1279,11 +1279,11 @@ fn a_toast_callback_cannot_open_an_identically_named_chat_after_a_round_trip(cx:
 }
 
 #[gpui::test]
-fn settings_open_during_startup_loads_environments_on_each_coordinator(cx: &mut TestAppContext) {
+fn the_environments_opened_during_startup_load_on_each_coordinator(cx: &mut TestAppContext) {
     let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), json!({"state":"starting"}), json!([]), |host| {
         host.answer(panels_cmd::ENVIRONMENT_LIST, json!({"revision":1,"available":true,"canCreate":true,"environments":[]}));
     });
-    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
     w.cx.run_until_parked();
     assert!(w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).is_empty());
     for revision in 1..=2 {
@@ -1306,7 +1306,7 @@ fn a_legacy_active_id_never_switches_away_from_this_pc(cx: &mut TestAppContext) 
             }),
         );
     });
-    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+    w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
     w.cx.run_until_parked();
     assert!(w.host.calls_of(panels_cmd::ENVIRONMENT_ATTACH).is_empty());
     assert_eq!(w.models.host.binding().target, crate::identity::Target::ThisPc);
@@ -2730,14 +2730,14 @@ mod clicks {
     }
 
     #[gpui::test]
-    fn settings_asks_again_for_the_offer_when_a_guest_link_turns_into_a_mismatch(cx: &mut TestAppContext) {
+    fn the_panel_asks_again_for_the_offer_when_a_guest_link_turns_into_a_mismatch(cx: &mut TestAppContext) {
         let rows = guest_rows(json!({}));
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
             host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
         });
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
         let target = guest.host.binding().target;
-        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
         w.cx.run_until_parked();
         let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
         assert_eq!(asked(&w), 1, "the offers are asked once, with the rows");
@@ -2756,14 +2756,14 @@ mod clicks {
     }
 
     #[gpui::test]
-    fn settings_asks_for_the_offer_of_a_mismatch_that_arrives_while_the_offers_are_still_out(cx: &mut TestAppContext) {
+    fn the_panel_asks_for_the_offer_of_a_mismatch_that_arrives_while_the_offers_are_still_out(cx: &mut TestAppContext) {
         let rows = guest_rows(json!({}));
         let mut w = open_as(cx, demo::kept(&demo::chats_state(1, true)), up(), json!([]), |host| {
             host.answer(panels_cmd::ENVIRONMENT_LIST, rows.clone());
         });
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
         w.host.defer(panels_cmd::ENVIRONMENT_LIST);
-        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
         w.cx.run_until_parked();
         let asked = |w: &W<'_>| w.host.calls_of(panels_cmd::ENVIRONMENT_LIST).iter().filter(|args| args["checkUpdates"] == true).count();
         while asked(&w) == 0 {
@@ -2791,21 +2791,21 @@ mod clicks {
         });
         let (guest, _) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
         let label = |w: &W<'_>| guest.core.read_with(w.cx, |core, _| core.expected_shutdown);
-        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "settings", window, cx)));
+        w.cx.update(|window, cx| assert!(crate::panels::drive("panel", "environments", window, cx)));
         w.cx.run_until_parked();
         for reply in [Ok(rows.clone()), Err("Recovery failed.".to_owned())] {
             assert_eq!(label(&w), None);
-            assert!(w.cx.debug_bounds("environment-alert").is_some());
+            assert!(w.cx.debug_bounds("environment-why-0").is_some());
             w.cx.update(|window, cx| assert!(crate::panels::drive("environment", "recover guest", window, cx)));
             w.cx.run_until_parked();
-            assert_eq!(label(&w), Some("Recovering…"));
-            assert!(w.cx.debug_bounds("environment-alert").is_none(), "no red beside the operation's label");
+            assert_eq!(label(&w), Some("Finishing the update…"));
+            assert!(w.cx.debug_bounds("environment-why-0").is_none(), "no red beside the operation's label");
             assert_eq!(w.host.calls_of(panels_cmd::ENVIRONMENT_RECOVER).len(), 1 + usize::from(reply.is_err()));
             assert!(w.host.resolve(panels_cmd::ENVIRONMENT_RECOVER, reply.clone()));
             w.cx.run_until_parked();
             // A failure leaves nothing hidden: the link and the operation's error show.
             assert_eq!(label(&w), None);
-            assert!(w.cx.debug_bounds("environment-alert").is_some());
+            assert!(w.cx.debug_bounds("environment-why-0").is_some());
             w.host.defer(panels_cmd::ENVIRONMENT_RECOVER);
         }
     }

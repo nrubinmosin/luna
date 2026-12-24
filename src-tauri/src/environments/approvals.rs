@@ -106,7 +106,7 @@ pub(super) fn answer(owner: u64, a: Answer) -> Result<(), String> {
                 }
                 if let Some(p) = pending.get_mut(&env).filter(|p| p.owner == owner && p.id == id) {
                     if p.dispatched {
-                        return Err("Approval delivery already began. Check Settings to see whether it was saved.".into());
+                        return Err("Approval delivery already began. Check in Environments whether it was saved.".into());
                     }
                     p.response = Some(Decision::Deny);
                     p.saved = None;
@@ -170,7 +170,7 @@ impl Claim {
             Store::edit_grants(
                 &crate::paths::data_dir(),
                 &entry.record.id,
-                |current| fingerprint(current) == receipt,
+                |current| current.removal.is_none() && fingerprint(current) == receipt,
                 |grants| {
                     super::net_join::add_networks(grants, networks)?;
                     #[cfg(windows)]

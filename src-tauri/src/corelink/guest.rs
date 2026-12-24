@@ -255,7 +255,7 @@ impl GuestLink {
                         let state = match error {
                             AttachError::Changed => LinkState {
                                 state: "down",
-                                error: Some("The environment was replaced. Choose Attach in Settings again.".into()),
+                                error: Some("The environment was replaced. Choose Connect again in Environments.".into()),
                                 ..Default::default()
                             },
                             AttachError::Mismatch(core) => LinkState {

@@ -44,7 +44,7 @@ impl Failure {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::Refresh => "This guest needs Update or Refresh before it can receive Luna settings.",
+            Self::Refresh => "This guest needs an update before it can receive Luna settings.",
             Self::Invalid => "The guest settings envelope is incomplete or invalid.",
             Self::Unreadable => "This PC could not read Luna settings.",
             Self::Busy => "Guest settings are busy. Try again.",

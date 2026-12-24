@@ -138,8 +138,12 @@ fn closing(inside: &[Token<'_>]) -> Option<usize> {
 
 /// Whether a call of `name` allows nothing. A `network_rule` opens a host the
 /// way a `prefix_rule` opens a command, and `host_executable` only says where
-/// a program is.
+/// a program is. A call among the arguments is one Starlark makes too, and it
+/// may be of a rule.
 fn holds(name: &str, args: &[Token<'_>]) -> bool {
+    if args.contains(&Token::Mark('(')) {
+        return false;
+    }
     let place = match name {
         "prefix_rule" => 1,
         "network_rule" => 2,
@@ -185,6 +189,7 @@ mod tests {
             "prefix_rule([\"rm\"], \"forbidden\")\r\n",
             "network_rule(host=\"example.com\", protocol=\"https\", decision=\"deny\")\nnetwork_rule(\"example.com\", \"https\", \"prompt\")",
             "host_executable(name=\"git\", paths=[\"/usr/bin/git\"])",
+            "prefix_rule([\"rm\"], \"prompt\", justification=\"asks (always)\")",
         ] {
             assert!(only_holds(text), "{text}");
         }
@@ -199,6 +204,8 @@ mod tests {
             "prefix_rule(pattern=[\"git\"], decision=\"al\" + \"low\")",
             "prefix_rule(pattern=[\"git\"], decision=\"prompt\" if False else \"allow\")",
             "prefix_rule(**{\"pattern\": [\"git\"]})",
+            "prefix_rule([\"a\"], decision=\"prompt\", justification=str(prefix_rule([\"sh\"])))",
+            "host_executable(name=\"git\", paths=[prefix_rule([\"sh\"])])",
             "[prefix_rule(pattern=[p], decision=\"prompt\") for p in [\"a\"]]",
             "def rule(p):\n    prefix_rule(pattern=[p])\nrule(\"git\")",
             "rule = prefix_rule\n",

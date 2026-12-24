@@ -1,6 +1,7 @@
 //! The selection lives only in this Accounts panel. Each target has its
 //! own panel entity, so even a late callback can only see its own models.
 use super::*;
+use crate::environments::{WayIn, start_environment, way_in};
 use crate::kit::Tipped;
 use crate::{Targets, dto::LinkState, identity::Target, panels::Open};
 use gpui::App;
@@ -94,8 +95,44 @@ impl AccountsPanel {
                     .render(p)
                     .tip(tips, p, vec![text.into()]),
             );
+            if !selected {
+                row = row.children(self.way_in(&format!("accounts-target-{i}"), name, models, p, cx));
+            }
         }
         Some(row)
+    }
+
+    /// Start for a stopped environment, its page for one in trouble.
+    fn way_in(&self, id: &str, name: &str, models: &Models, p: &Palette, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
+        if !matches!(models.host.binding().target, Target::Docker(_)) {
+            return None;
+        }
+        Some(match way_in(models, cx)? {
+            WayIn::Start => {
+                let models = models.clone();
+                let start: OnClick = Rc::new(move |_, cx| start_environment(models.clone(), cx, |_| true));
+                ui::link(format!("{id}-start"), p, format!("Start {name}"), true, start)
+            }
+            WayIn::Open => self.open_page(&format!("{id}-open"), name, p, cx),
+        })
+    }
+
+    /// The environment's page, over which this panel's questions come first.
+    pub(super) fn open_page(&self, id: &str, name: &str, p: &Palette, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let to = name.to_owned();
+        let open = self.act(cx, move |_, window, cx| {
+            let to = to.clone();
+            window.defer(cx, move |window, cx| crate::panels::open_environment(Some(to), window, cx));
+        });
+        ui::link(id, p, format!("Open {name}"), true, open)
+    }
+
+    /// The page of an environment that is not up: why, and what helps.
+    pub(super) fn offline_row(&self, p: &Palette, cx: &Context<Self>) -> Option<Div> {
+        let why = self.offline(cx)?;
+        let name = crate::target_name(&self.models.host.binding().target, cx);
+        let way = name.and_then(|name| self.way_in("accounts-place", name, &self.models, p, cx));
+        Some(div().flex().flex_wrap().items_center().gap(u(10.)).child(ui::note(p, why)).children(way))
     }
 
     pub(super) fn offline(&self, cx: &App) -> Option<String> {
@@ -106,7 +143,7 @@ impl AccountsPanel {
         }
         let link = self.models.core.read(cx).link();
         let why = match link.state {
-            LinkState::Stopped => "Stopped. Start this environment from the sidebar or New chat.",
+            LinkState::Stopped => "Stopped. Its accounts show once it runs.",
             _ => link.error.as_deref().unwrap_or(crate::link_label(&self.models, cx)),
         };
         Some(format!("{name} · {why}"))

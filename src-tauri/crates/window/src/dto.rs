@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::settings::Environments;
+pub use crate::environments::Environments;
 
 mod properties;
 pub use properties::*;

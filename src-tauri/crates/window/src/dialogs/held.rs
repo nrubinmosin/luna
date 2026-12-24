@@ -2,11 +2,11 @@
 //! when the user changes boards while the request is queued.
 use super::{Dialog, DialogLayer, Layer, cmd};
 use crate::{
+    environments::EnvironmentGrantsChanged,
     host::Attachment,
     identity::{EnvironmentId, MAX_ENVIRONMENT_NAME, Target},
     kit::{self as ui, OnClick, Tipped},
     scale::u,
-    settings::EnvironmentGrantsChanged,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{App, AppContext, Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, WeakEntity, Window, div};
@@ -347,7 +347,7 @@ impl Render for View {
             body = body
                 .child("The joined container and every container on these networks can reach each other's services, including unpublished services.")
                 .child("Allow and save network access approves any other held risks in this request once.")
-                .child("You can revoke the network grant in Settings.");
+                .child("You can take the network back in Environments.");
             for network in &q.networks {
                 body = body
                     .child(div().font_weight(gpui::FontWeight::BOLD).child(show(&network.name)))

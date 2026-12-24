@@ -249,7 +249,7 @@ fn lifecycle_ignores_a_status_read_from_before_start(cx: &mut TestAppContext) {
         host.answer(cmd::ENVIRONMENT_START, rows("Checking"));
         host.answer(cmd::ENVIRONMENT_STOP, rows("Checking"));
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows("Stopped"))));
     d.settle();
@@ -279,7 +279,7 @@ fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
         host.answer(cmd::ENVIRONMENT_LIST, Value::Null);
         host.defer(cmd::ENVIRONMENT_LIST);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     let rows = |status| {
         json!({"revision":3,"available":true,"canCreate":true,"environments":[
@@ -322,15 +322,15 @@ fn lifecycle_retries_an_unanswered_status_check(cx: &mut TestAppContext) {
 
 #[gpui::test]
 #[cfg(debug_assertions)]
-fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &mut TestAppContext) {
+fn lifecycle_removal_keeps_its_progress_and_failure_after_the_panel_reopens(cx: &mut TestAppContext) {
     use crate::panels::{self, cmd};
     let mut d = removable_environment(cx);
     d.host.defer(cmd::ENVIRONMENT_REMOVE);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
     d.settle();
     d.click("environment-confirm");
-    d.click("settings-close");
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.click("environments-close");
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
     d.settle();
@@ -338,14 +338,17 @@ fn lifecycle_removal_keeps_its_progress_and_failure_after_settings_reopens(cx: &
     assert_eq!(d.calls(cmd::ENVIRONMENT_REMOVE).len(), 1);
     d.cx.update(|_, cx| {
         let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
-        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Pending("Removing..."))));
+        assert!(matches!(
+            models.core.read(cx).environment_work.get("env"),
+            Some(crate::environments::EnvironmentWork::Pending(crate::environments::Doing::Removing))
+        ));
     });
     assert!(d.host.resolve(cmd::ENVIRONMENT_REMOVE, Err("Docker refused removal.".into())));
     d.settle();
     assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Docker refused removal."));
     d.cx.update(|_, cx| {
         let models = crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap();
-        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::settings::EnvironmentWork::Failed { reason, lifecycle: Some(true) }) if reason == "Docker refused removal."));
+        assert!(matches!(models.core.read(cx).environment_work.get("env"), Some(crate::environments::EnvironmentWork::Failed { reason, command: cmd::ENVIRONMENT_REMOVE, .. }) if reason == "Docker refused removal."));
     });
 }
 
@@ -358,9 +361,9 @@ fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut Test
     d.host.defer(cmd::ENVIRONMENT_START);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
     d.settle();
-    d.click("settings-close");
-    d.cx.update(|_, cx| assert!(!panels::settings_open(cx)));
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.click("environments-close");
+    d.cx.update(|_, cx| assert!(!panels::environments_open(cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     for action in ["create second", "start work", "start work"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
@@ -368,15 +371,45 @@ fn create_keeps_working_after_close_and_blocks_only_another_create(cx: &mut Test
     }
     assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"fresh"})]);
     assert_eq!(d.calls(cmd::ENVIRONMENT_START).len(), 1);
-    d.click("settings-close");
+    d.click("environments-close");
     assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("Image download failed.".into())));
     d.settle();
     assert!(d.host.desktop.notices.lock().unwrap().iter().any(|notice| notice.body == "Image download failed."));
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d.cx.update(|_, cx| {
-        assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::settings::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
+        assert!(matches!(d.models.core.read(cx).environment_work.get(""), Some(crate::environments::EnvironmentWork::Failed { reason, .. }) if reason == "Image download failed."));
     });
+}
+
+/// A name the core would refuse is refused before it is asked.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_new_environment_needs_a_name_docker_takes(cx: &mut TestAppContext) {
+    use crate::panels::cmd;
+    let mut d = removable_environment(cx);
+    d.host.defer(cmd::ENVIRONMENT_CREATE);
+    d.click("environments-new");
+    assert_eq!(d.name(), Some("environment-new"));
+    // Nothing, then a name with a capital, then one that is taken.
+    for typed in ["", "Work", "work"] {
+        for _ in 0..4 {
+            d.press("backspace");
+        }
+        d.cx.simulate_input(typed);
+        d.settle();
+        d.click("environment-create");
+        assert!(d.drawn("environment-new-problem"), "{typed:?}");
+    }
+    assert!(d.calls(cmd::ENVIRONMENT_CREATE).is_empty());
+    d.cx.simulate_input("-2");
+    d.settle();
+    assert!(!d.drawn("environment-new-problem"), "typing on clears what was said");
+    d.press("enter");
+    d.settle();
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"work-2"})]);
+    assert!(d.drawn("environment-steps"), "its page shows how far it is");
 }
 
 #[gpui::test]
@@ -394,7 +427,7 @@ fn a_reopened_window_reads_create_and_update_work_from_the_core(cx: &mut TestApp
         );
         host.answer(cmd::ENVIRONMENT_WORK, json!([create, update]));
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     for action in ["create second", "start work"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
@@ -422,7 +455,7 @@ fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_CREATE);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
     d.settle();
@@ -432,7 +465,7 @@ fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &
     d.settle();
     d.click("environment-cancel-create");
     assert_eq!(d.calls(cmd::ENVIRONMENT_CANCEL_CREATE), [json!({"serial":19,"expectedRevision":73})]);
-    d.click("settings-close");
+    d.click("environments-close");
     let mut canceled = rows;
     canceled["canceledDownload"] = true.into();
     pull["result"] = json!({"Err":"The environment image download was canceled."});
@@ -442,9 +475,9 @@ fn cancel_download_uses_the_attachment_serial_and_settles_without_an_error(cx: &
     d.cx.executor().advance_clock(std::time::Duration::from_secs(2));
     d.settle();
     assert!(d.host.desktop.notices.lock().unwrap().is_empty());
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
-    assert!(!d.drawn("environment-create-result"));
+    assert!(!d.drawn("environment-say"), "nothing of it is left");
     assert!(d.drawn("environment-create"));
 }
 
@@ -460,7 +493,7 @@ fn a_late_cancel_hides_the_button_and_a_create_settlement_clears_cancel_errors(c
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_CANCEL_CREATE);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     let mut pull = json!({"serial":19,"id":null,"name":"fresh","phase":"pullingImage","result":null});
     d.host.answer(cmd::ENVIRONMENT_WORK, json!([pull]));
@@ -505,12 +538,12 @@ fn a_completed_snapshot_and_the_original_create_reply_share_one_notice(cx: &mut 
         let work = json!({"serial":serial,"id":null,"name":"fresh","phase":"starting","result":{"Ok":null}});
         let mut reply = rows.clone();
         reply["work"] = work.clone();
-        d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+        d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
         d.settle();
         d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
         d.settle();
         assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE).len(), serial - 6);
-        d.click("settings-close");
+        d.click("environments-close");
         if !snapshot_first {
             assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Ok(reply.clone())));
             d.settle();
@@ -582,7 +615,7 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_LIST);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Ok(rows.clone())));
     d.settle();
@@ -590,10 +623,10 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
     d.cx.executor().advance_clock(std::time::Duration::from_secs(46));
     d.settle();
     assert!(!d.drawn("environment-status-retry"));
-    assert!(!d.drawn("environment-alert"));
+    assert!(!d.drawn("environment-why-0"));
     assert!(d.host.resolve(cmd::ENVIRONMENT_LIST, Err("fixture registry read failed".into())));
     d.settle();
-    assert!(d.drawn("environment-status-read-error"));
+    assert!(d.drawn("environment-why-0"));
     d.cx.executor().advance_clock(std::time::Duration::from_secs(3));
     d.settle();
     rows["environments"][0]["status"] = "Stopped".into();
@@ -602,7 +635,7 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
     assert_eq!(d.calls(cmd::ENVIRONMENT_LIST).last().unwrap()["checkStatus"], true);
     assert!(d.host.resolve_newest(cmd::ENVIRONMENT_LIST, Ok(rows)));
     d.settle();
-    assert!(!d.drawn("environment-status-read-error"));
+    assert!(!d.drawn("environment-why-0"));
     d.host.defer(cmd::ENVIRONMENT_START);
     d.cx.update(|window, cx| assert!(panels::drive("environment", "start work", window, cx)));
     d.settle();
@@ -610,7 +643,7 @@ fn a_slow_environment_status_check_keeps_waiting_for_its_result(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn settings_submits_work_for_two_registered_environments_at_once(cx: &mut TestAppContext) {
+fn the_panel_submits_work_for_two_registered_environments_at_once(cx: &mut TestAppContext) {
     use crate::panels::{self, cmd};
     let rows = json!({"revision":3,"available":true,"canCreate":true,"environments":[
         {"id":"a","name":"work","volume":"work-luna","status":"Stopped","fingerprint":"work"},
@@ -621,7 +654,7 @@ fn settings_submits_work_for_two_registered_environments_at_once(cx: &mut TestAp
         host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
         host.defer(cmd::ENVIRONMENT_START);
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     for action in ["start work", "start staging", "start staging"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", action, window, cx)));
@@ -669,12 +702,12 @@ fn trusted_folder_browser_writes_only_to_the_chosen_guest(cx: &mut TestAppContex
     guest.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
     d.mailbox.attachment(1, "work".into(), guest.clone());
     d.settle();
-    for (verb, value) in [("panel", "settings"), ("page", "agents"), ("environment", "trust-folder offline")] {
+    for (verb, value) in [("panel", "settings"), ("page", "agents"), ("trust-folder", "offline")] {
         d.cx.update(|window, cx| assert!(panels::drive(verb, value, window, cx)));
         d.settle();
     }
     assert!(!d.drawn("guest-folder-go"));
-    d.cx.update(|window, cx| assert!(panels::drive("environment", "trust-folder work", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("trust-folder", "work", window, cx)));
     d.settle();
     assert!(d.drawn("guest-folder-new"));
     assert_eq!(guest.calls_of(cmd::TRUST_CODEX_HOOKS), [json!({})]);
@@ -697,7 +730,7 @@ fn removable_environment(cx: &mut TestAppContext) -> D<'_> {
         );
         host.answer(cmd::ENVIRONMENT_REMOVE, json!({"revision":3,"available":true,"canCreate":true,"environments":[]}));
     });
-    d.cx.update(|window, cx| assert!(panels::drive("panel", "settings", window, cx)));
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
     d.settle();
     d
 }
@@ -710,7 +743,7 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
     for cancel in ["escape", "cancel", "confirm"] {
         d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
         d.settle();
-        assert_eq!(d.name(), Some("environment-remove"));
+        assert_eq!(d.name(), Some("environment-ask"));
         d.cx.dispatch_action(super::Confirm);
         d.settle();
         assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
@@ -746,6 +779,172 @@ fn lifecycle_discard_requires_an_explicit_choice_in_remove(cx: &mut TestAppConte
         d.calls(cmd::ENVIRONMENT_REMOVE),
         vec![json!({"id":"env","expectedRevision":3,"confirmedVolume":"work-luna","fingerprint":"shown","discardLibrary":true})]
     );
+}
+
+/// Environments over `rows`, with what `first` tells the host besides.
+#[cfg(debug_assertions)]
+fn environments_over<'a>(cx: &'a mut TestAppContext, rows: &Value, first: impl FnOnce(&FakeHost)) -> D<'a> {
+    use crate::panels::{self, cmd};
+    let mut d = open_as(cx, |host| {
+        panels::demo::answer_all(host);
+        host.answer(cmd::ENVIRONMENT_LIST, rows.clone());
+        first(host);
+    });
+    d.cx.update(|window, cx| assert!(panels::drive("panel", "environments", window, cx)));
+    d.settle();
+    d
+}
+
+#[cfg(debug_assertions)]
+fn listing(environments: Value) -> Value {
+    json!({"revision":3,"available":true,"canCreate":true,"environments":environments})
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn the_buttons_of_an_environments_page_send_what_they_say(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    let rows = listing(json!([
+        {"id":"a","name":"behind","volume":"behind-luna","status":"Stopped","fingerprint":"fa","containerId":"c","digest":"old","offeredDigest":"new"},
+        {"id":"b","name":"elsewhere","volume":"elsewhere-luna","status":"Different Docker engine","fingerprint":"fb",
+         "forgetResources":["volume elsewhere-luna"]},
+        {"id":"c","name":"refusing","volume":"refusing-luna","status":"Stopped","fingerprint":"fc"},
+        {"id":"d","name":"halfway","volume":"halfway-luna","status":"Needs recovery","fingerprint":"fd",
+         "recovery":{"nonce":"n","candidateDigest":"new"}}
+    ]));
+    let mut d = environments_over(cx, &rows, |host| {
+        for command in [cmd::ENVIRONMENT_UPDATE, cmd::ENVIRONMENT_FORGET, cmd::ENVIRONMENT_START, cmd::ENVIRONMENT_RECOVER] {
+            host.defer(command);
+        }
+    });
+    let show = |d: &mut D<'_>, name: &str| {
+        d.cx.update(|window, cx| assert!(panels::drive("environment", &format!("show {name}"), window, cx)));
+        d.settle();
+    };
+
+    show(&mut d, "behind");
+    d.click("environment-update");
+    assert_eq!(d.name(), Some("environment-ask"));
+    assert!(d.calls(cmd::ENVIRONMENT_UPDATE).is_empty(), "it asks first");
+    d.click("environment-confirm");
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_UPDATE),
+        [json!({"id":"a","expectedContainerId":"c","expectedDigest":"old","offeredDigest":"new","expectedRevision":3})]
+    );
+
+    show(&mut d, "elsewhere");
+    d.click("environment-forget");
+    assert!(d.calls(cmd::ENVIRONMENT_FORGET).is_empty(), "it asks first");
+    d.click("environment-confirm");
+    assert_eq!(
+        d.calls(cmd::ENVIRONMENT_FORGET),
+        [json!({"id":"b","expectedRevision":3,"fingerprint":"fb","confirmedVolume":"elsewhere-luna"})]
+    );
+
+    show(&mut d, "refusing");
+    d.click("environment-start");
+    assert!(d.host.resolve(cmd::ENVIRONMENT_START, Err("No room.".into())));
+    d.settle();
+    assert!(d.drawn("environment-why-0"));
+    d.click("environment-start");
+    let start = json!({"id":"c","expectedRevision":3,"fingerprint":"fc"});
+    assert_eq!(d.calls(cmd::ENVIRONMENT_START), [start.clone(), start]);
+
+    show(&mut d, "halfway");
+    d.click("environment-finish-update");
+    assert_eq!(d.name(), None);
+    assert_eq!(d.calls(cmd::ENVIRONMENT_RECOVER), [json!({"id":"d","nonce":"n","candidateDigest":"new","expectedRevision":3})]);
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn a_failed_environment_is_said_to_have_left_nothing_only_once_the_list_says_so(cx: &mut TestAppContext) {
+    use crate::panels::{self, cmd};
+    use std::time::Duration;
+    let mut d = environments_over(cx, &listing(json!([])), |host| host.defer(cmd::ENVIRONMENT_CREATE));
+    d.cx.update(|window, cx| assert!(panels::drive("environment", "create fresh", window, cx)));
+    d.settle();
+    d.host.fail(cmd::ENVIRONMENT_LIST, Some("The list is busy."));
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("No room.".into())));
+    d.settle();
+    assert!(d.drawn("environment-why-0"), "why it was not made shows at once");
+    assert!(!d.drawn("environment-make") && !d.drawn("environment-drop"), "nobody knows yet what is left of it");
+    d.host.fail(cmd::ENVIRONMENT_LIST, None);
+    d.cx.executor().advance_clock(Duration::from_secs(3));
+    d.settle();
+    d.click("environment-make");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_CREATE), [json!({"name":"fresh"}), json!({"name":"fresh"})]);
+    assert!(d.host.resolve(cmd::ENVIRONMENT_CREATE, Err("Still no room.".into())));
+    d.settle();
+    let asked = d.host.calls().len();
+    d.click("environment-drop");
+    assert_eq!(d.host.calls().len(), asked, "nothing of it is anywhere but in this window");
+    assert!(!d.drawn("environment-say") && d.drawn("environment-create"));
+}
+
+/// One that was half made and then removed or forgotten was there: it is
+/// gone from the list, not "not made".
+#[cfg(debug_assertions)]
+fn a_failed_making_ends_with_its_environment(cx: &mut TestAppContext, button: &'static str, command: &str, more: Value) {
+    use crate::panels::cmd;
+    let mut row =
+        json!({"id":"a","name":"work","volume":"work-luna","status":"Needs recovery","fingerprint":"fa","provisioning":"retryCreation"});
+    row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    let failed = json!([{"serial":5,"id":null,"name":"work","phase":"creating","result":{"Err":"No room."},"reported":true}]);
+    let mut d = environments_over(cx, &listing(json!([row])), |host| {
+        host.answer(cmd::ENVIRONMENT_WORK, failed);
+        host.answer(command, listing(json!([])));
+    });
+    assert!(d.drawn("environment-why-0"), "the page has the reason");
+    if button == "environment-remove" {
+        d.click("environment-more");
+    }
+    d.click(button);
+    d.host.answer(cmd::ENVIRONMENT_LIST, listing(json!([])));
+    d.click("environment-confirm");
+    assert_eq!(d.calls(command).len(), 1);
+    assert!(!d.drawn("environment-say") && d.drawn("environment-create"), "there is none left");
+    d.cx.executor().advance_clock(std::time::Duration::from_secs(4));
+    d.settle();
+    assert!(!d.drawn("environment-say"), "nor does the core's record bring it back");
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn removing_a_half_made_environment_ends_its_failed_making(cx: &mut TestAppContext) {
+    let command = crate::panels::cmd::ENVIRONMENT_REMOVE;
+    a_failed_making_ends_with_its_environment(cx, "environment-remove", command, json!({"removable":true}));
+}
+
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn forgetting_a_half_made_environment_ends_its_failed_making(cx: &mut TestAppContext) {
+    let command = crate::panels::cmd::ENVIRONMENT_FORGET;
+    let more = json!({"status":"Cleanup blocked by a receipt or resource mismatch","forgetResources":["volume work-luna"]});
+    a_failed_making_ends_with_its_environment(cx, "environment-forget", command, more);
+}
+
+/// A right is taken back whatever became of the environment; none is given
+/// to one that is in no state to use it.
+#[gpui::test]
+#[cfg(debug_assertions)]
+fn what_an_environment_may_use_is_taken_back_however_it_stands(cx: &mut TestAppContext) {
+    use crate::panels::cmd;
+    let network = "d".repeat(64);
+    let rows = listing(json!([{
+        "id":"a","name":"work","volume":"work-luna","fingerprint":"fa","removing":true,"statusRetry":true,
+        "status":"Docker guest state could not be verified as stopped. Retry.",
+        "hostRead":[r"D:\fixtures"],"networkJoins":[{"id":network,"name":"dev"}]
+    }]));
+    let mut d = environments_over(cx, &rows, |host| {
+        host.answer(cmd::ENVIRONMENT_HOST_READ, rows.clone());
+        host.answer(cmd::ENVIRONMENT_REVOKE_NETWORK, rows.clone());
+    });
+    assert!(!d.drawn("environment-folder-add"));
+    d.click("environment-folder-remove-0");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_HOST_READ), [json!({"id":"a","path":r"D:\fixtures","add":false})]);
+    d.click("environment-network-back-0");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_REVOKE_NETWORK), [json!({"id":"a","network":network})]);
 }
 
 #[gpui::test]
@@ -1510,6 +1709,45 @@ fn a_config_luna_cannot_read_is_said_and_nothing_passed_for_it(cx: &mut TestAppC
     d.click("newchat-create");
     let chat = codex_chat(&mut d);
     assert_eq!((chat.approval, chat.sandbox), (None, None));
+}
+
+/// While the core cannot read Luna's own settings it tells no accounts and
+/// starts nothing: the page says what the banner does, reads nothing, and is
+/// there as the file reads, also where the accounts had come before.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn luna_settings_that_do_not_read_are_said_in_place_of_the_page(cx: &mut TestAppContext) {
+    use crate::host::{cmd as host_cmd, event};
+    let refused = Some("Luna cannot read its settings");
+    let mut d = open_as(cx, |host| demo::new_chat(host, "dialog-new-chat-settings-unread"));
+    let v = d.new_chat();
+    let gone = |d: &mut D<'_>| {
+        assert!(d.drawn("newchat-settings-unread"));
+        for id in ["newchat-say", "newchat-folder-0", "newchat-model", "newchat-wants"] {
+            assert!(!d.drawn(id), "{id}");
+        }
+        let banner = d.view.read_with(d.cx, |w, cx| w.banner.read(cx).unread_text(cx));
+        assert_eq!(v.read_with(d.cx, |v, _| (v.settings_unread.clone(), v.can_create())), (banner, false));
+    };
+    gone(&mut d);
+    assert!(d.host.calls_of(cmd::CLAUDE_MODELS).is_empty(), "nothing is asked for");
+
+    let reads = |d: &mut D<'_>| {
+        d.host.fail(host_cmd::LIST_ACCOUNTS, None);
+        d.host.answer(host_cmd::SETTINGS_UNREAD, json!(null));
+        assert!(d.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+        d.settle();
+        assert!(!d.drawn("newchat-settings-unread") && d.drawn("newchat-say"));
+        assert!(v.read_with(d.cx, |v, _| v.can_create()));
+    };
+    reads(&mut d);
+    let asked = d.host.calls_of(cmd::CLAUDE_MODELS).len();
+    d.host.fail(host_cmd::LIST_ACCOUNTS, refused);
+    assert!(d.mailbox.event(event::SETTINGS_UNREAD, crate::demo::settings_gone()));
+    d.settle();
+    gone(&mut d);
+    reads(&mut d);
+    assert_eq!(d.host.calls_of(cmd::CLAUDE_MODELS).len(), asked + 1, "the models, refused meanwhile, are asked for again");
 }
 
 /// What the page says the chat will be.
@@ -2753,7 +2991,7 @@ fn new_chat_shares_the_sidebar_start_and_recovers_after_a_failed_reply(cx: &mut 
 
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn sidebar_shows_start_from_settings_even_when_the_panel_closes(cx: &mut TestAppContext) {
+fn sidebar_shows_start_from_environments_even_when_the_panel_closes(cx: &mut TestAppContext) {
     use crate::{
         Host,
         panels::{cmd::ENVIRONMENT_START, drive},
@@ -2764,7 +3002,7 @@ fn sidebar_shows_start_from_settings_even_when_the_panel_closes(cx: &mut TestApp
     d.cx.update(|window, cx| crate::focus_target(models, Some("c-parser"), window, cx));
     d.settle();
     let pending = "env-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-group-starting";
-    for (verb, rest) in [("panel", "settings"), ("environment", "start work"), ("panel", "close")] {
+    for (verb, rest) in [("panel", "environments"), ("environment", "start work"), ("panel", "close")] {
         d.cx.update(|window, cx| assert!(drive(verb, rest, window, cx)));
         d.settle();
     }
@@ -2887,7 +3125,7 @@ fn the_keyboard_stays_on_the_place_it_chose(cx: &mut TestAppContext) {
 }
 
 /// An environment that did not start says why, tries again, and leads to
-/// Settings, where environments are looked after today.
+/// its page in Environments; New chat is back, as it was left, as that goes.
 #[cfg(debug_assertions)]
 #[gpui::test]
 fn an_environment_in_trouble_leads_to_where_it_is_handled(cx: &mut TestAppContext) {
@@ -2910,7 +3148,11 @@ fn an_environment_in_trouble_leads_to_where_it_is_handled(cx: &mut TestAppContex
     assert!(!d.drawn("newchat-start"), "one that is down is not started from here");
     d.click("newchat-open-place");
     assert_eq!(d.name(), None);
-    assert!(d.cx.update(|_, cx| crate::panels::settings_open(cx)));
+    assert!(d.cx.update(|_, cx| crate::panels::environments_open(cx)));
+    assert!(d.drawn("environment-say"));
+    d.click("environments-close");
+    assert_eq!(d.name(), Some("new-chat"));
+    assert!(d.drawn("newchat-open-place"));
 }
 
 /// Tab goes round the dialog's controls, every one of them, and never out of
@@ -3120,16 +3362,29 @@ fn the_accounts_settings_show_before_a_folder_is_chosen(cx: &mut TestAppContext)
     assert!(d.calls(cmd::CHAT_FOLDER_CHECK).is_empty() && d.calls(cmd::CLAUDE_DEFAULT_MODEL).is_empty());
 }
 
-/// Add account closes the dialog and leads to Accounts.
+/// Add account leads to Accounts; the page is back as it was left, with what
+/// was picked in it, as Accounts closes, and not where another was opened.
 #[cfg(debug_assertions)]
 #[gpui::test]
-fn add_account_leads_to_accounts(cx: &mut TestAppContext) {
+fn add_account_leads_to_accounts_and_back(cx: &mut TestAppContext) {
     let mut d = open(cx);
-    d.new_chat();
+    let v = d.new_chat();
+    d.drive("newchat", "model claude-haiku-4-5");
     let accounts = d.calls(crate::cmd::LIST_ACCOUNTS).len();
     d.click("newchat-add-account");
     assert_eq!(d.name(), None);
     assert!(d.calls(crate::cmd::LIST_ACCOUNTS).len() > accounts, "Accounts is up and reads its list");
+    d.click("accounts-close");
+    let Some(Dialog::NewChat(back)) = d.dialog() else { panic!() };
+    assert!(back == v && v.read_with(d.cx, |v, _| v.claude.picked.model.is_some()));
+
+    d.click("newchat-add-account");
+    d.cx.update(|window, cx| super::new_chat_for(d.models.clone(), Some("C:\\work\\site".into()), window, cx));
+    d.settle();
+    let Some(Dialog::NewChat(other)) = d.dialog() else { panic!() };
+    assert_ne!(other, v);
+    d.escape();
+    assert_eq!(d.name(), None, "the one left before does not come up behind it");
 }
 
 /// The lines about a worktree that needs trust settle it either way.

@@ -343,8 +343,12 @@ impl TitleBar {
         let mut lines = vec![
             line("title-accounts", "Accounts", Rc::new(|window, cx| panels::open(Panel::Accounts, window, cx))),
             line("title-library", "Library", Rc::new(|window, cx| panels::open(Panel::Library, window, cx))),
-            line("title-settings", "Settings", Rc::new(|window, cx| panels::open(Panel::Settings, window, cx))),
         ];
+        let pc = crate::target_models(&crate::identity::Target::ThisPc, cx);
+        if pc.is_some_and(|pc| pc.host.offers_environments()) {
+            lines.push(line("title-environments", "Environments", Rc::new(|window, cx| panels::open(Panel::Environments, window, cx))));
+        }
+        lines.push(line("title-settings", "Settings", Rc::new(|window, cx| panels::open(Panel::Settings, window, cx))));
         if let Some(on) = auto_tile {
             lines.push(Line::Rule);
             let ws = self.models.workspace.clone();

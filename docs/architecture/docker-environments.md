@@ -6,7 +6,8 @@ the installer contract. Older layouts remain listed for removal.
 
 [A Docker environment](../adr/0039-docker-environments.md) puts Luna's
 Linux core and its sessions in a container on the local Docker Desktop Linux
-engine. Settings exposes the host-owned provisioner. MCP has no such command.
+engine. The window's Environments panel exposes the host-owned provisioner.
+MCP has no such command.
 
 ## Native coordinator
 
@@ -33,7 +34,7 @@ to one, and asks for the environment to be refreshed
 (`corelink/guest.rs`). For the record, by its code a core of 0.30.3 takes an
 empty mode as it took one from its own window: the config's, else Luna's Auto.
 
-Explicit Attach reserves a generation and the recorded container ID for
+Explicit Attach (**Connect again** in the panel) reserves a generation and the recorded container ID for
 one target and one native connection. Prepare and Cancel carry the native
 core's incarnation so a reused generation after restart cannot authorize
 or revoke a new start. Prepare consumes the reservation before trying the
@@ -54,16 +55,17 @@ Preparation failure or build mismatch requires user action.
 An account read that finds no guest connection waits for the link's next
 Up event. An Up event that arrives during a read queues another read.
 
-Settings publishes a registry-only list while the coordinator inspects
+The window's `Store` (`environments/store.rs`; the panel and Settings each hold
+one while open) publishes a registry-only list while the coordinator inspects
 Docker. A status read has a 45-second response deadline and retries
-transient failures while Settings is open, starting at three seconds and
+transient failures while its panel is open, starting at three seconds and
 backing off to thirty. Retries ask only about unresolved rows. The core
 holds the per-registration inspection lock across Docker calls, including
 after a window deadline. Image offers are merged into
 matching rows separately, so a slow offer cannot replace inspected status.
 The status read verifies a pinned container with its full ID. When the
 name lookup already returns that ID, the next call inspects it directly.
-The Agents page uses the same registry to show every target. It reads and
+Settings' Agents and Updates sections use the same registry to show every target. It reads and
 writes Codex roots and the automatic hook grant switch through the selected
 core's attachment and uses that target's folder picker. Root additions and
 removals each apply under the core's settings lock. A disconnected guest's previous attachment
@@ -142,7 +144,8 @@ V2 peers advertising Library support exchange bounded offers and
 receipts. The in-band Seed verb remains reserved. A launch envelope travels
 on the starting exec before a control connection exists.
 
-A guest still needs Refresh when its UI build differs. A receipt from
+A guest still needs a Refresh (an update on the same image; the window has one
+**Update** for both) when its UI build differs. A receipt from
 before control support can use only its recorded maintenance contract's
 fixed stop verb during migration. A failed control handshake never
 selects that path. Unknown state holds the native core open
@@ -208,7 +211,7 @@ The coordinator rechecks the receipt, running state and recorded executable
 under the target lock. Start and shutdown admission cover the launch. The
 window relay, control relay and shutdown inspections never start cores.
 An old receipt without the supported seed version requires Refresh.
-Settings can offer a same-image refresh for that receipt even while
+The panel can offer a same-image refresh for that receipt even while
 the container is stopped, before any UI handshake. With development
 receipts that predate seeding, an older running guest can remain
 unreachable from the window until it goes idle and the operator runs
@@ -344,7 +347,7 @@ volumes Luna streams a verified current exporter into a private
 memory filesystem and checks its hash there. The exporter checks the
 legacy source too. Without a base, differences from This PC are staged
 as first-seed returns. The export starts no guest core. Luna stages dirty items on This PC before
-removing containers or the volume. An unreadable inventory stops Remove unless the operator explicitly chooses Discard.
+removing containers or the volume. An unreadable inventory stops Remove unless the operator ticks **Remove it without saving its Library edits**.
 The driver supplies `LUNA_DOCKER_ENVIRONMENT` as the environment ID and
 `LUNA_ENVIRONMENT_VOLUME` as the guest root. Luna data is
 the `.luna` directory directly inside that root. The core checks that the
@@ -386,7 +389,7 @@ first. See [sidecar lifecycle and recovery](docker-proxy.md#sidecar-contract).
 
 ### Older environment layouts
 
-Older environments stay listed in Settings for explicit removal. Luna
+Older environments stay listed for explicit removal. Luna
 refuses to start, attach, update or refresh them. Luna can inspect and
 stop a verified running older guest. Coreless maintenance keeps the guest
 start and singleton locks and checks the process namespace before stopping.
@@ -395,8 +398,8 @@ pinned in the registry until the referenced incomplete replacement is
 removed. Luna never copies these environments or automatically deletes a
 volume, including one left behind without its creation receipt.
 In legacy recovery, Forget can retire the registration while leaving its
-Docker resources in place. Settings shows the recorded volume beside each
-legacy entry so a source and its replacement can be distinguished.
+Docker resources in place. The questions of Remove and Forget name the
+recorded volume, so a source and its replacement can be distinguished.
 
 ### Image selection
 
@@ -466,7 +469,8 @@ in the affected pane and leaves the relay connected. Other targets continue.
 The host resolves the signed offer again at the time of the request. The
 window's expected environment, container ID, digest, and target generation
 do not grant permission to use a different offer or a different attachment.
-Update refuses any pending journal. Recover is a separate action bound to
+Update refuses any pending journal. Recover (**Finish the update** in the
+panel) is a separate action bound to
 the displayed journal nonce and candidate digest.
 The host holds the target lock through the download and swap. Ordinary attach refuses a pending update rather than starting either
 side. The journal's original record includes its container receipt, image
@@ -520,13 +524,13 @@ regardless of directory size. Only success, not filenames, leaves the guest.
 
 Installer contract 1 is declared by the image label
 `io.github.nrubinmosin.luna.installer-contract=1`. Its signed descriptor
-advertises `installer_contract: 1` so Settings can check the offer before
+advertises `installer_contract: 1` so the panel can check the offer before
 pulling. Luna checks the label on the verified image ID after pulling.
 Contract 1 provides `install-core.sh <sha256> --named` to stage a hash-named
 executable without overwriting the old one. Provisioning records support
 only when the verified core's Welcome advertises maintenance version 1
 and its image has the installer label. Older pre-release environments
-must be removed and created again to use Update or Refresh.
+must be removed and created again before they can be updated.
 
 A failed probe checks the unpublished candidate's receipt before stopping
 or removing it, then revalidates and journals the original's restart. If
@@ -543,18 +547,18 @@ Update and Refresh reuse both existing volumes with their original creation stam
 
 ## Start, Stop and permanent removal
 
-Settings reads an atomic registry snapshot first. Its asynchronous local
+The panel reads an atomic registry snapshot first. Its asynchronous local
 status check shares a daemon probe across rows and inspects them serially
-outside the registry lock. It stops on daemon loss. Settings publishes
+outside the registry lock. It stops on daemon loss. The panel publishes
 local actions before requesting the image offer, then merges offers only
 for the same target revision, environment ID and entry fingerprint.
-A failed Refresh check is shown on its row. A missing container receipt
+A failed Refresh check is shown on its page. A missing container receipt
 retires the reader and shows the target as stopped or unavailable.
 A mutation invalidates pending checks and triggers another read even on
 failure. Container state is independent of the relay connection.
 
-Start in the sidebar and in New chat, where choosing the environment
-alone starts nothing, shares `settings/start.rs`. It flushes
+Start in the sidebar, Accounts, Library, Settings and New chat, where choosing
+the environment alone starts nothing, shares `environments/start.rs`. It flushes
 the selected workspace and asks This PC for fresh status and an entry
 fingerprint. Closing New chat or switching targets before submission
 cancels the request. After submission, only the native coordinator
@@ -580,7 +584,7 @@ accepts a verified stopped container or requires the same idle maintenance
 as Update, including sealed inspection when the guest core has exited.
 
 After confirmation, the window model tracks an operation by target. Create
-has its own slot until the registry contains a target. Closing Settings
+has its own slot until the registry contains a target. Closing the panel
 releases its view while the command and workspace save continue. The core
 keeps the active phase and latest outcome for Create and for each target's
 Update, Refresh or Recover in memory. A new window reads this snapshot over
@@ -589,7 +593,7 @@ leaves the registry and its receipts to describe any interrupted work.
 The native window suppresses guest disconnection during
 an expected shutdown and publishes Stopped after a successful Stop. A
 failure publishes the current link state, sends a notice, and stays on
-the Settings row. The native command records Stop and Remove failures
+the environment's page. The native command records Stop and Remove failures
 independently in the registry metadata, including a refusal before guest
 maintenance. Stop success or a verified stopped receipt clears a Stop
 failure. A new Remove attempt or deletion clears a Remove failure.
@@ -612,7 +616,7 @@ command in the check has its own deadline. An unreachable engine or a
 restarting container shows progress for a 30-second startup grace. The
 next completed failing check reports the Docker error or restart guidance.
 A failure to read the registry or grants leaves the last relay state
-intact and reports the read error in Settings.
+intact and reports the read error in the panel.
 A live registry entry under provision shows the operation's phase. A fresh
 stopped receipt displays Stopped.
 When Docker returns with a running container, the relay gets the same
@@ -641,18 +645,18 @@ because an update changes the receipt and so replaces the observation, and
 publishes `environment://delivery` itself when the period ends, so a long
 observer backoff cannot delay it. Logs, power holds and other targets are unchanged.
 The window shows the operation's label through the guest's
-`expected_shutdown`, and the Settings row skips its alerts while its update
-runs. Settings watches each guest link while it holds the rows and asks for
+`expected_shutdown`, and the environment's page shows no alerts while its
+update runs. The panel's `Store` watches each guest link while it holds the rows and asks for
 offers again, once per link revision, for a row that is a mismatch without
 an offer.
 Per-target native busy entries and the coordinator's
 target lock exclude competing maintenance. Quit still uses the coordinator's
 existing shutdown admission and recovery journals.
 
-Settings loads the registry first and requests each Docker status
+The panel loads the registry first and requests each Docker status
 independently. The native core shares an overlapping request for the same
 ID until its read finishes. Reading status does not take the guest's
-inspection lock. Settings applies its timeout and retry backoff per row.
+inspection lock. The `Store` applies its timeout and retry backoff per row.
 Attach gets its name and position from the registry and verifies its
 own container during preparation.
 

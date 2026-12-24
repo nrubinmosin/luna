@@ -104,6 +104,13 @@ pub fn said_unread(unread: &SettingsUnread, tried: bool) -> String {
     )
 }
 
+/// The same of what `core` told last; None while it read them, or is not up
+/// itself.
+pub fn settings_said(core: &CoreLink) -> Option<String> {
+    let unread = core.settings_unread().filter(|_| core.link().state == LinkState::Up)?;
+    Some(said_unread(unread, core.settings_tried()))
+}
+
 pub struct Banner {
     models: Models,
     /// The settings file did not open: why, with the unread file it was for.
@@ -135,9 +142,8 @@ impl Banner {
     /// What the banner says now, its color and buttons aside. For the driver.
     pub(crate) fn unread_text(&self, cx: &App) -> Option<String> {
         let core = self.models.core.read(cx);
-        let unread = core.settings_unread().filter(|_| core.link().state == LinkState::Up)?;
-        let mut text = said_unread(unread, core.settings_tried());
-        if let Some((_, why)) = self.open_failed.as_ref().filter(|(of, _)| of == unread) {
+        let mut text = settings_said(core)?;
+        if let Some((_, why)) = self.open_failed.as_ref().filter(|(of, _)| core.settings_unread() == Some(of)) {
             text.push_str(&format!(" The file did not open: {why}"));
         }
         Some(text)
@@ -202,9 +208,9 @@ impl Render for Banner {
                 (_, LinkState::Stopped) => (Tone::Waiting, "This environment is stopped. Use Start in the sidebar."),
                 (_, LinkState::Mismatch) => (
                     Tone::Decide,
-                    "This environment runs another Luna core. Finish its sessions, then choose Update or Refresh in Settings.",
+                    "This environment runs another version of Luna. Let the work in it finish, then update it in Environments.",
                 ),
-                _ => (Tone::Trouble, "The environment is unavailable. Check its connection in Settings."),
+                _ => (Tone::Trouble, "Luna has no contact with this environment. See how it is in Environments."),
             };
             let text = if tone == Tone::Trouble { core.link().error.as_deref().unwrap_or(text) } else { text };
             Said { tone, text: text.into(), restart: false }

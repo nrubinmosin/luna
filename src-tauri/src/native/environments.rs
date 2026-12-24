@@ -280,7 +280,8 @@ fn a_guest_coming_back_says_connecting_over_whatever_the_window_showed() {
         let attachment = corelink::Attachment { generation: 0, incarnation: "a".repeat(32), container: String::new() };
         GuestLink::for_attachment(id.clone(), attachment, 9, false)
     };
-    let needs_recovery = LinkState { state: "down", error: Some("Needs recovery in Settings.".into()), revision: 4, ..Default::default() };
+    let needs_recovery =
+        LinkState { state: "down", error: Some("It needs attention. See Environments.".into()), revision: 4, ..Default::default() };
     let stopped = || LinkState { state: "stopped", error: Some("Start the environment.".into()), revision: 4, ..Default::default() };
     for (effect, link, offline, expected) in [
         (Effect::Replaced, true, LinkState::default(), ("starting", 10)),
@@ -714,7 +715,7 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
             next += usize::from(all.workspaces.contains_key(&id));
             continue;
         }
-        // Legacy receipts remain visible in Settings for removal.
+        // Legacy receipts remain visible in Environments for removal.
         if row["provisioning"] == "legacyLayout" {
             if let Some(w) = all.workspaces.remove(&id) {
                 closing.extend(w.link);
@@ -743,13 +744,13 @@ fn reconcile(inbox: &Mailbox, authority: &Binding, changes: u64, snapshot: &Valu
         let receipt = row["containerId"].as_str().zip(row["generation"].as_u64());
         let Some((container, generation)) = receipt.filter(|_| running) else {
             let (state, reason) = match status {
-                "Stopped" if usable => ("stopped", "Start the environment in the sidebar or Settings."),
-                "Different Docker engine" => ("down", "Different Docker engine. Check Settings."),
-                "Needs recovery" => ("down", "Needs recovery in Settings."),
+                "Stopped" if usable => ("stopped", "Start the environment in the sidebar or Environments."),
+                "Different Docker engine" => ("down", "It is in another Docker engine. See Environments."),
+                "Needs recovery" => ("down", "It needs attention. See Environments."),
                 "Engine unavailable" | "Restarting" => {
                     ("down", row["statusDetail"].as_str().unwrap_or("Docker status could not be verified. Check Docker Desktop and retry."))
                 }
-                _ if !usable => ("down", "Check the environment in Settings before connecting."),
+                _ if !usable => ("down", "Luna cannot connect to it as it is. See Environments."),
                 _ if receipt.is_none() => ("down", "The environment has no current container receipt."),
                 _ => ("down", "The environment is unavailable."),
             };
@@ -1134,8 +1135,8 @@ fn docker_startup_stays_neutral_until_the_check_reports_a_result() {
         ("Restarting", false, "down", "completed Docker check"),
         ("Stopped", false, "stopped", "Start"),
         ("Needs recovery", true, "starting", ""),
-        ("Needs recovery", false, "down", "Needs recovery"),
-        ("Different Docker engine", false, "down", "Different Docker engine"),
+        ("Needs recovery", false, "down", "needs attention"),
+        ("Different Docker engine", false, "down", "another Docker engine"),
         ("Engine unavailable", false, "down", "completed Docker check"),
     ] {
         let changes = links().changes;
@@ -1321,7 +1322,7 @@ fn open_terminal(generation: u64, args: Value) -> Result<Value, String> {
     let admit = || -> Result<(), String> {
         let all = links();
         if generation != request.expected_revision || native().revision != Some(generation) {
-            return Err("The coordinator changed. Check Settings again.".into());
+            return Err("Luna's core changed meanwhile. Try again in Environments.".into());
         }
         if all.busy.contains_key(&request.id) {
             return Err("The environment is under maintenance.".into());
@@ -1349,7 +1350,7 @@ fn terminal_request_refuses_program_overrides_and_stale_coordinators() {
     let mut override_args = args.clone();
     override_args["program"] = "cmd.exe".into();
     assert!(open_terminal(3, override_args).unwrap_err().contains("unknown field"));
-    assert!(open_terminal(4, args).unwrap_err().contains("coordinator changed"));
+    assert!(open_terminal(4, args).unwrap_err().contains("core changed"));
     assert!(crate::corecmd::lane("environment_open_terminal").is_none());
 }
 
@@ -1422,7 +1423,7 @@ fn maintain(
     let before = {
         let mut all = links();
         if expected_revision != generation || native().revision != Some(generation) {
-            return Err("The coordinator changed. Check Settings again.".into());
+            return Err("Luna's core changed meanwhile. Try again in Environments.".into());
         }
         if all.busy.contains_key(&id) {
             return Err("The environment is under maintenance.".into());
@@ -1470,7 +1471,7 @@ fn maintain(
                 // An explicit Attach already installed the new reader.
                 if expected_shutdown || before.as_ref().is_some_and(|old| w.link.as_ref().is_some_and(|link| Arc::ptr_eq(link, old))) {
                     if expected_shutdown {
-                        w.disconnect("stopped", "Start the environment in the sidebar or Settings.");
+                        w.disconnect("stopped", "Start the environment in the sidebar or Environments.");
                     } else {
                         w.disconnect("down", "Checking the environment after maintenance.");
                     }
@@ -1516,7 +1517,7 @@ fn cancel_create_for(generation: u64, args: Value) -> Result<Value, String> {
     }
     let args: Args = serde_json::from_value(args).map_err(|_| "Invalid environment download cancellation.")?;
     if args.expected_revision != generation || native().revision != Some(generation) {
-        return Err("The coordinator changed.".into());
+        return Err("Luna's core changed meanwhile. Try again in Environments.".into());
     }
     coordinate(Operation::CancelCreate { serial: args.serial })
 }
@@ -1524,7 +1525,7 @@ fn cancel_create_for(generation: u64, args: Value) -> Result<Value, String> {
 #[test]
 fn create_cancellation_refuses_stale_revisions_and_process_arguments() {
     let args = json!({"expectedRevision":1,"serial":1});
-    assert!(cancel_create_for(2, args.clone()).unwrap_err().contains("coordinator changed"));
+    assert!(cancel_create_for(2, args.clone()).unwrap_err().contains("core changed"));
     let mut invalid = args;
     invalid["pid"] = 42.into();
     assert!(cancel_create_for(1, invalid).unwrap_err().contains("Invalid"));

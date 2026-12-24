@@ -319,8 +319,10 @@ contain pre-existing hard links whose contents are visible inside the
 mount. Luna does not check the link count of every file in a directory
 tree. Unverifiable paths fail closed.
 
-The host registry keeps each environment's host-read folders. Settings
-can edit the list. When the sidecar accepts **Remember for this
+The host registry keeps each environment's host-read folders. Its page in the
+Environments panel can edit the list. A folder or network is taken back
+whatever state the environment is in, a journaled removal included; none is
+given to one that is being removed. When the sidecar accepts **Remember for this
 environment**, the core saves the eligible folders from its own Windows
 check for that request ID. The host matches grants by directory identity
 (volume serial and file ID).

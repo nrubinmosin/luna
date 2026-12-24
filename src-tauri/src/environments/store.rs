@@ -445,6 +445,9 @@ impl Store {
         }
     }
 
+    /// Changes what an environment may use, where `check` allows it: a right
+    /// is given only to one that is not being removed, and taken back from
+    /// any.
     pub fn edit_grants(
         root: &Path,
         id: &super::EnvironmentId,
@@ -452,8 +455,8 @@ impl Store {
         edit: impl FnOnce(&mut Grants) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut store = Self::open(root)?;
-        if !store.entries.iter().find(|e| e.record.id == *id && e.removal.is_none()).is_some_and(check) {
-            return Err("The Docker environment changed. Check Settings again.".into());
+        if !store.entries.iter().find(|e| e.record.id == *id).is_some_and(check) {
+            return Err("The Docker environment changed. Look at it again in Environments.".into());
         }
         let mut all = grants(&store.extra);
         let grant = all.entry(id.as_str().into()).or_default();
@@ -708,7 +711,7 @@ impl Target {
             .iter()
             .any(|e| e.record.name == entry.record.name || e.record.volume == entry.record.volume || e.record.id == entry.record.id)
         {
-            return Err("The environment was already registered. Check Settings again.".into());
+            return Err("The environment was already registered. See it in Environments.".into());
         }
         let target = Self::lock(root, entry)?;
         store.entries.push(target.entry.clone());
@@ -832,6 +835,29 @@ mod tests {
         current.remove().unwrap();
         assert!(Store::grants(root).unwrap().is_empty());
         assert!(Store::edit_grants(root, &a, |_| true, |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn a_right_is_taken_back_from_an_environment_whose_removal_broke_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut entry = super::super::driver::test_creation_entry("work");
+        entry.volume_created = Some("then".into());
+        entry.removal = Some(Removal { nonce: "a".repeat(32), phase: RemovalPhase::RemovingVolume, extra: Extra::new() });
+        let id = entry.record.id.clone();
+        drop(Target::insert(root, entry).unwrap());
+        let mut store = Store::open(root).unwrap();
+        store.extra.insert(GRANTS.into(), serde_json::json!({(id.as_str()):{"hostRead":[r"D:\fixtures"]}}));
+        store.save().unwrap();
+        drop(store);
+        let given = |entry: &Entry| entry.removal.is_none();
+        assert!(Store::edit_grants(root, &id, given, |_| Ok(())).is_err(), "none is given to it");
+        let taken = |grants: &mut Grants| {
+            grants.host_read.clear();
+            Ok(())
+        };
+        Store::edit_grants(root, &id, |_| true, taken).unwrap();
+        assert!(Store::grants(root).unwrap()[id.as_str()].host_read.is_empty());
     }
 
     #[test]
