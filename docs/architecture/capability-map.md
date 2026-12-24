@@ -67,7 +67,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | Command | What it does | In the window | MCP tool | Where |
 | --- | --- | --- | --- | --- |
 | `environment_acceptance` | Reads what an environment's core sees, for a Linux test build | none: in test builds only (`corecmd.rs` `COMMANDS`) | none: in test builds only (`corecmd.rs` `COMMANDS`) | environments |
-| `ensure_claude_session` | Starts a Claude Code chat or sign-in, or attaches to it | **New chat** → **Create**; opening or resuming a chat; **New chat in this folder**; Accounts → **Sign in** | `luna_session_spawn` (starts helpers only: a chat is the person's, threat model §3) | both |
+| `ensure_claude_session` | Starts a Claude Code chat or sign-in, or attaches to it | **New chat** → **Start chat**; opening or resuming a chat; **New chat in this folder**; Accounts → **Sign in** | `luna_session_spawn` (starts helpers only: a chat is the person's, threat model §3) | both |
 | `ensure_codex_session` | Starts a Codex chat or sign-in, or attaches to it | **New chat** and the other controls of `ensure_claude_session` | `luna_session_spawn` (starts helpers only: a chat is the person's, threat model §3) | both |
 | `write_session` | Sends input to a session's terminal | typing and pasting in a chat's **terminal** | `luna_session_send`, `luna_session_answer` | both |
 | `resize_session` | Resizes a session's terminal | none: automatic with the pane's size (window crate `term/`) | none: it sizes the window's own pane (window crate `term/`) | both |
@@ -165,16 +165,16 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `claude_models` | Reads Claude Code's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
 | `codex_defaults` | Reads what a Codex start would use | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` (a helper's defaults) | both |
 | `codex_models` | Reads Codex's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
-| `chat_folder_check` | Says why a folder would not do before **Create** | none: automatic in New chat (window crate `dialogs/new_chat.rs`) | none: the dialog's own check (`pty/folder.rs`) | both |
+| `chat_folder_check` | Says why a folder would not do before **Start chat** | none: automatic in New chat (window crate `dialogs/new_chat.rs`) | none: the dialog's own check (`pty/folder.rs`) | both |
 | `claude_folder_trusted` | Reads whether an account trusts a folder | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
 | `list_accounts` | Lists the accounts | **Accounts** and every account picker (automatic) | `luna_account_list` (only accounts agents may use) | both |
-| `folder_children` | Lists an environment's folders | New chat → **Browse...** in an environment; Trusted folders → **Add folder...** for an environment | none: the folder browser's own read (window crate `dialogs/`) | environments |
+| `folder_children` | Lists an environment's folders | New chat → **Browse…** in an environment; Trusted folders → **Add folder...** for an environment | none: the folder browser's own read (window crate `dialogs/`) | environments |
 | `project_folder_create` | Makes a project folder in an environment | the folder browser's **New folder** → **Create folder** | none: it has no MCP entry (threat model B2) | environments |
 | `saved_title` | Reads the title of a chat that is not running | none: automatic (window crate `workspace.rs`) | none: it titles the window's own rows; `luna_session_list` gives names | both |
 | `sync_settings_now` | Copies shared settings now | **Sync now** | gap | both |
 | `save_account_config` | Saves an account's settings file | Edit settings → **Save** or **Overwrite** | gap: review first, a save can add a command the CLI runs (threat model B2) | both |
 | `codex_folder_trusted` | Reads whether Codex trusts a project | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
-| `claude_trust_folder` | Marks a folder trusted for a Claude Code account | New chat → **Trust this folder for this account**; gap: nothing lists or takes back what an account trusts | gap: review first, a trusted folder's project hooks run | both |
+| `claude_trust_folder` | Marks a folder trusted for a Claude Code account | New chat → **Trust it on** the account; gap: nothing lists or takes back what an account trusts | gap: review first, a trusted folder's project hooks run | both |
 
 ## Window-only commands
 
@@ -280,8 +280,8 @@ a start.
 
 | What | CLI | Where it is | In the window | MCP tool |
 | --- | --- | --- | --- | --- |
-| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust this folder for this account**; gap: nothing lists or takes back what an account trusts | gap |
-| Trusted folders | Codex | `codexTrustedRoots` and the chat's own grant, passed at each start; the account's `config.toml` is read, never written ([accounts](accounts.md#trust)) | Settings → Agents → **Trusted folders**; New chat → **Trust this project for this chat** | gap |
+| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust it on** the account; gap: nothing lists or takes back what an account trusts | gap |
+| Trusted folders | Codex | `codexTrustedRoots` and the chat's own grant, passed at each start; the account's `config.toml` is read, never written ([accounts](accounts.md#trust)) | Settings → Agents → **Trusted folders**; New chat → **Trust it for this chat** | gap |
 | Project hook trust | Claude Code | the CLI's own: it loads a trusted project's hooks ([compatibility notes](../cli-compatibility.md), 2.1.346) | none: there is no setting apart from the folder's trust | none: there is nothing to set apart from the folder's trust |
 | Project hook trust | Codex | `trustCodexHooks`, passed at each start | **Trust hooks in trusted Codex folders** | gap |
 | Account hooks | Claude Code | `settings.json` | Library → **Hooks** | gap |

@@ -112,11 +112,22 @@ actions!(luna_dialog, [Close, Confirm]);
 
 /// The key context every dialog's frame sets.
 pub(crate) const CONTEXT: &str = "LunaDialog";
+/// The layer's while New chat is up: that one and its own.
+const NEW_CHAT_KEYS: &str = "LunaDialog LunaNewChat";
+const NEW_CHAT_CONTEXT: &str = "LunaNewChat";
 
 /// Esc closes the dialog up; Enter does what its main button does. With a
-/// drop-down list open in it, either closes the list alone.
+/// drop-down list open in it, either closes the list alone. In the new-chat
+/// dialog Enter is the control's that the keyboard is on (new_chat/keys.rs).
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new("escape", Close, Some(CONTEXT)), KeyBinding::new("enter", Confirm, Some(CONTEXT))]);
+    cx.bind_keys([
+        KeyBinding::new("escape", Close, Some(CONTEXT)),
+        KeyBinding::new("enter", Confirm, Some(CONTEXT)),
+        // The component root's own Tab would walk out into the window below;
+        // New chat goes round its own controls (new_chat/keys.rs).
+        KeyBinding::new("tab", gpui::NoAction, Some(NEW_CHAT_CONTEXT)),
+        KeyBinding::new("shift-tab", gpui::NoAction, Some(NEW_CHAT_CONTEXT)),
+    ]);
 }
 
 /// The dialog up, its view.
@@ -207,6 +218,14 @@ impl DialogLayer {
     /// the run before crashed.
     pub fn new(models: Models, window: &mut Window, cx: &mut Context<Self>) -> DialogLayer {
         cx.observe(&models.shell, |_, _, cx| cx.notify()).detach();
+        // A link that goes as it is clicked takes the keyboard with it, and
+        // Esc would no longer reach the dialog.
+        cx.on_focus_lost(window, |l, window, cx| {
+            if l.open.is_some() {
+                l.focus.focus(window, cx);
+            }
+        })
+        .detach();
         let layer = Layer(cx.weak_entity());
         cx.set_global(layer);
         Self::bind(&models, cx);
@@ -486,7 +505,7 @@ impl DialogLayer {
     /// Esc: the dialog says whether it may go (a list open, a chat being made).
     fn ask_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let go = match &self.open {
-            Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(cx)),
+            Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
             Some(Dialog::Helpers(v)) => v.update(cx, |v, cx| v.may_close(cx)),
             Some(
                 Dialog::Delete(_)
@@ -506,7 +525,10 @@ impl DialogLayer {
     /// Enter.
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.open.clone() {
-            Some(Dialog::NewChat(v)) => v.update(cx, |v, cx| v.confirm(window, cx)),
+            Some(Dialog::NewChat(v)) => {
+                let home = self.focus.clone();
+                v.update(cx, |v, cx| v.confirm(&home, window, cx));
+            }
             Some(Dialog::Delete(v)) if v.update(cx, |v, cx| v.confirm(cx)) => self.close(window, cx),
             _ => {}
         }
@@ -693,7 +715,7 @@ impl Render for DialogLayer {
         let layer = div()
             .id("dialogs")
             .selector(|| "dialogs".into())
-            .key_context(CONTEXT)
+            .key_context(if matches!(open, Dialog::NewChat(_)) { NEW_CHAT_KEYS } else { CONTEXT })
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Close, window, cx| this.ask_close(window, cx)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| this.confirm(window, cx)))
@@ -706,6 +728,16 @@ impl Render for DialogLayer {
             .p(u(16.))
             // Nothing under it takes a click or a hover while a dialog is up.
             .occlude();
+        let layer = match open {
+            Dialog::NewChat(v) => {
+                let (keys, mouse, home) = (v.clone(), v.clone(), self.focus.clone());
+                layer
+                    .tab_group()
+                    .capture_key_down(move |e, window, cx| keys.update(cx, |v, cx| v.key_down(&home, e, window, cx)))
+                    .capture_any_mouse_down(move |_, _, cx| mouse.update(cx, |v, _| v.mouse_used()))
+            }
+            _ => layer,
+        };
         // The popover hangs from what opened it (helpers.rs `place`) over a
         // scrim that hardly shows, in the bottom right corner where no such
         // control is known; a dialog is in the middle. Crash notices, held
@@ -737,7 +769,7 @@ pub(crate) fn describe(cx: &App) -> String {
         Some(Dialog::NewChat(v)) => {
             let v = v.read(cx);
             format!(
-                "new-chat up, folder {:?}, account {:?}, worktree {}, tools {}, can create {}, creating {}, error {:?}, target {}",
+                "new-chat up, folder {:?}, account {:?}, worktree {}, tools {}, can create {}, creating {}, error {:?}, target {}, says {:?}",
                 v.folder,
                 v.account.as_ref().map(|a| &a.name),
                 v.worktree,
@@ -745,7 +777,8 @@ pub(crate) fn describe(cx: &App) -> String {
                 v.can_create(),
                 v.creating,
                 v.error,
-                v.target_description(cx)
+                v.target_description(cx),
+                v.said(cx).map(|(text, _)| text).unwrap_or_default()
             )
         }
         Some(Dialog::DockerGuard(v)) if v.read(cx).settled() => "docker-guard up, answered".into(),
@@ -756,8 +789,8 @@ pub(crate) fn describe(cx: &App) -> String {
 /// The driver's lines for the dialogs (drive.rs, and the shots' scenes):
 /// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>|<chat>|all
 /// [<opener>]]|crash|none` (the nth chat of the list, as `row` counts; the
-/// popover hung from the control noted as `opener`), `newchat target <name>|folder <path>|account
-/// <n>|worktree|tools|trust|model <label>|effort <level>|menu account|menu model|create`,
+/// popover hung from the control noted as `opener`), `newchat target <name>|start|folder <path>|account
+/// <n>|worktree|tools|trust|model <label>|effort <level>|menu <setting>|create`,
 /// `deletechat helpers|stop|yes`, `helpers tab
 /// working|idle`, `helpers watch|stop|delete|open|yes|task <id>`: each doing
 /// what its click does. True when the line was one of these.
@@ -829,6 +862,14 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
             }
             true
         }
+        // As the driver's own `keys` (drive.rs), for a scene.
+        #[cfg(any(test, feature = "shots"))]
+        ("keys", Some(_)) => {
+            for key in rest.split_whitespace().filter_map(|k| gpui::Keystroke::parse_with_os(k, gpui::OperatingSystem::Linux).ok()) {
+                window.dispatch_keystroke(key, cx);
+            }
+            true
+        }
         #[cfg(any(test, luna_test))]
         ("guard-deny", Some(Dialog::DockerGuard(v))) => {
             v.update(cx, |v, cx| v.deny_probe(rest, cx));
@@ -862,6 +903,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         v.choose_target(models, window, cx);
                     }
                 }
+                "start" => v.start_place(cx),
                 "folder" => v.picked(arg, cx),
                 "browse" => v.pick_folder(window, cx),
                 "new-folder" => {
@@ -900,7 +942,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                 "model" | "effort" | "perm" | "approval" | "reviewer" | "sandbox" => v.pick(what, (!arg.is_empty()).then_some(arg), cx),
                 "network" => v.pick_network(arg != "off", cx),
                 "menu" => {
-                    v.menu = ["account", "model"].into_iter().find(|m| *m == arg);
+                    v.menu = ["target", "model", "perm", "sandbox", "approval", "reviewer"].into_iter().find(|m| *m == arg);
+                    if let Some(menu) = v.menu {
+                        v.scroll_to_part(new_chat::spot_of(menu));
+                    }
                     cx.notify();
                 }
                 "create" => v.create(window, cx),

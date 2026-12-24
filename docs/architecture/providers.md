@@ -407,8 +407,12 @@ The files, in order:
   layer's folder, the project root or the repository, a run's own `-c` trust
   counted, `codex/trust.rs` `Decisions`), as do the approval, the reviewer
   and the sandbox a chat's dialog shows, a `default_permissions` going over
-  `sandbox_mode` in its layer. For New chat a ticked **Trust this project for
-  this chat** counts as that trust (`for_chat`). A configured effort goes for
+  `sandbox_mode` in its layer. For New chat a ticked **Trust it for this
+  chat** counts as that trust (`for_chat`). For the same page
+  `rules_and_trust` tells whether a command rule beside those layers may let
+  something go unasked (`allow_rules`; `codex/rules.rs` takes every file it
+  cannot read or follow for one that may) and whether Codex has yet to ask
+  about the folder (`trust_open`). A configured effort goes for
   any model, one a spawn names included. No effort there: the
   `default_reasoning_level` the catalog has for that model, else none. For a
   helper, any layer that sets `approval_policy`, `sandbox_mode`,

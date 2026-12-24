@@ -200,7 +200,8 @@ local loopback registry and disposable fake accounts on both targets. The
 signed-image builds share a run-owned four-CPU Buildx builder. The driver
 renames and restores a guest account, then applies **Paste from** each way
 using different settings and checks the files on both targets.
-The test starts the stopped environment from New chat, picks
+The test chooses the stopped environment in New chat, checks that it
+stays stopped until **Start**, picks
 `/home/agent/projects` and opens Claude Code there. It sets `sandbox_mode =
 "danger-full-access"` in the fake Codex account, since Docker blocks Codex's
 sandboxes, makes a subfolder with **Browse → New folder** and opens Codex

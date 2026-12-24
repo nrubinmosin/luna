@@ -2169,14 +2169,24 @@ New chat, quick chat, delete chat, the helpers popover and the crash screen
 are in-app too (`dialogs/`, `dialogs/mod.rs` `DialogLayer`, root.rs
 `dialogs`, over the panels' layer): one at a time, over a scrim that takes
 every click (`occlude`), in the `LunaDialog` key context, where Esc closes
-the dialog (a list open, a helper being watched, a chat being made goes
-first) and Enter does what its main button does. A dialog plugs into the
+the dialog (a list open, a folder browser, a helper being watched, a chat
+being made goes first) and Enter does what its main button does, but for a
+control of New chat the keyboard is on. A dialog plugs into the
 window through `Workspace::seams` (workspace.rs): the New chat button and
 Ctrl+N, Ctrl+Shift+N and a chat's Delete, set when the layer is made. When
 it closes, the keyboard goes back to the terminal it belongs in.
 
-- **New chat** (`new_chat.rs`, `new_chat/targets.rs`). With multiple targets,
-  the first row offers them in sidebar order. An explicit folder carries
+- **New chat** (`new_chat.rs` knows and does, `new_chat/view.rs` draws,
+  `new_chat/say.rs` puts it in words, `new_chat/keys.rs` is its keyboard,
+  `new_chat/targets.rs` its places; the design is in
+  `docs/design/screens-clarity`). One page: the sentence that says what the
+  chat will be (`say::sentence`, from `Facts` alone, so its wording is tested
+  without a window; `Modes` and `Sandbox` take what may let the chat go
+  further, and `NewChat::in_force` gives them nothing from the files where one
+  did not read), the alerts under it, the places, the folders beside the
+  accounts, and a card with a line for each setting.
+  With multiple targets, the places stand in sidebar order, as segments up to
+  four and as a drop-down past that. An explicit folder carries
   its target. This PC's `newChat.lastEnvironment` records only the last
   successful human creation, including quick chat. Native creation and
   confirmed removal clear that ID. Folder and account history stay in
@@ -2185,6 +2195,10 @@ it closes, the keyboard goes back to the terminal it belongs in.
   pickers, drafts, trust answers and consent cannot populate the new one,
   even on a round trip to the same target. A rebuild on the same target
   keeps the folder supplied by its **+** button or selected in its list or browser.
+  Choosing a stopped environment asks nothing of it (`choose_target`); the
+  page's Start does (`start_place`). One that failed or is down offers Open,
+  which closes the dialog and opens Settings (`panels::open_for`), as Sign in
+  and Add account open Accounts on the same target.
   Settings, the sidebar and New chat observe one `EnvironmentStart` in
   the target workspace. A stale click rechecks registration, link state
   and write access without calling back into the initiating view.
@@ -2193,35 +2207,37 @@ it closes, the keyboard goes back to the terminal it belongs in.
   lost its reply. A failed or timed-out start shows its reason until
   a retry or connection. Closing or switching before submission cancels
   the dialog's request. A submitted Start finishes independently and
-  cannot create a chat. Create still requires the current attachment.
-  The remaining controls cover the folder (the ones a person launched in, a
+  cannot create a chat. Start chat still requires the current attachment.
+  The lists cover the folders (the ones a person launched in, a
   picker for others, remembered once browsed to, Forget for one holding no
-  chats), account (which says the CLI), Luna's tools, a worktree box, trust,
-  then the CLI's own settings: model, effort and `permissions.defaultMode` for
-  Claude Code, model, reasoning effort, `approval_policy`,
-  `approvals_reviewer` and `sandbox_mode` for Codex. The opening
-  folder, the last creation folder for this target, or the sole listed folder
-  is selected. The rows stand in the order of what they read
+  chats) and the accounts (which say the CLI, with how full their limits are:
+  `say::used`, `say::spent`, from what the status bar has). The card has
+  model, effort and `permissions.defaultMode` for
+  Claude Code, model, reasoning effort, `sandbox_mode`, `approval_policy` and
+  `approvals_reviewer` for Codex, then the worktree box and Luna's tools. The
+  opening folder, the last creation folder for this target, or the sole listed
+  folder is selected. The rows stand by folder name, then by where they are
   (`NewChat::folder_rows`), so a click moves none, and one chosen elsewhere is
   scrolled into view. The same choice runs when the catalog arrives
-  late. With no selection, Create is disabled and folder checks wait. In an
-  environment Browse starts at the selected folder or at `~/projects` when
-  the selection is empty. The browser can select that root.
+  late. With no selection, Start chat is disabled and trust and folder checks
+  wait, while the settings are asked for with no folder, so the account's own
+  show. In an environment Browse starts at the selected folder or at
+  `~/projects` when the selection is empty. The browser can select that root.
   The account of the last chat made is preferred (an account renamed since is
   followed there too, `WindowState::rename_account`), with the boxes as the
   folder's own start says, else as Settings' new-chat defaults
-  (`Workspace::start_in`); flipped, they offer "back to …" and "keep for this
-  folder" (`Workspace::keep_start`, which drops a start that is Settings'
-  anyway). An account the status bar knows to be signed out is marked so in
-  the picker (`Vitals::signed_out`). What is picked for a chat and what the
+  (`Workspace::start_in`); a flipped one offers Back and Keep for the folder
+  (`Workspace::keep_start`, which drops a start that is Settings'
+  anyway), each box by itself. What is picked for a chat and what the
   CLI's own files say for the account in that folder are kept apart
   (`Draft::picked`, `Draft::said`). The controls show the pick, else the
   files' value, asked of the core (`claude_defaults`, `codex_defaults`,
-  `claude_models`, `codex_models`), else none; the line under each names the
-  file or says that the CLI picks ("not known" where a file did not read), or offers
-  "back to" what it was once something is picked. A value with no control, such as Codex's `granular`, is said in
-  that line as the file spells it. A pick stays through another account or
-  folder. Only the picks go into the chat, and so to the CLI
+  `claude_models`, `codex_models`), else none; the end of each line says whose
+  settings give it, with the file and key in its tooltip, or that the CLI
+  picks ("not known" where a file did not read), or offers "Back to" what it
+  was once something is picked. A value with no control, such as Codex's
+  `granular`, is said there as the file spells it. A pick stays through another
+  account or folder. Only the picks go into the chat, and so to the CLI
   ([ADR-0048](../adr/0048-chats-run-on-the-clis-own-settings.md)). The effort
   shown follows the model: a full id's as the core gives it, none for an alias.
   Where no file names a model, the CLI's own is shown and its effort with it
@@ -2230,25 +2246,44 @@ it closes, the keyboard goes back to the terminal it belongs in.
   both may take the one ask of the CLI. The files are read once more where they
   gave no level for that model, read before the CLI had listed it. It is never
   passed.
+  A model in the files that the CLI's list does not have is said to be
+  missing from it (`choice::unlisted_claude`, `unlisted_codex`): a CLI maps a
+  retired model to another by a table of its own, which Luna cannot read. One
+  the Codex catalog still has with an `upgrade` shows that model's name, since
+  Codex asks at start whether to move. Nothing is said before the list is in,
+  or where it is empty.
   A file the core could not read, or no answer at all, is named in the dialog
-  and does not keep Create shut. The worktree box shows only where a worktree can be
-  made: the dialog asks `chat_folder_check` as the start would ask it, whose
-  answer is the folder's refusal and whether it is in git (`inGit`); outside
-  git there is no box. It is a flag the CLI is given; Luna makes no worktree.
+  and does not keep Start chat shut. The worktree box shows only where a
+  worktree can be made: the dialog asks `chat_folder_check` as the start would
+  ask it, whose answer is the folder's refusal and whether it is in git
+  (`inGit`); outside git the line says so instead. It is a flag the CLI is
+  given; Luna makes no worktree.
   A folder the account has not trusted shows the trust box, unticked. A
   ticked Claude Code box writes the account's mark (`claude_trust_folder`)
   before the chat exists. A new Claude Code worktree requires account trust.
   The Codex trust lookup returns the project key and its directory identity
   where available. The dialog names the project folder when it differs from
   the selected folder. A tick saves that grant as `codexTrust` on the chat,
-  sent as `trustFolder` on each `ensure_codex_session` start. Create waits for every
-  answer (settings, trust, the folder's check) and goes through create.rs, the
-  one path of the dialog, the quick chat and a helper opened as a chat: the
-  folder is checked once more as the start would, Claude Code's trust is written, the chat
+  sent as `trustFolder` on each `ensure_codex_session` start. Start chat waits
+  for every answer (settings, trust, the folder's check) and goes through
+  create.rs, the one path of the dialog, the quick chat and a helper opened as
+  a chat: the folder is checked once more as the start would, Claude Code's
+  trust is written, the chat
   named `chat N`, listed and seated (`Workspace::add_chat`), and the folder
   and account remembered. A refusal or a failed write is said in the dialog
   and nothing is made. Cut from the page's dialog: the wait guard, Codex's
   hooks box and the auto-handoff (ADR-0030); the start asks for none of them.
+  **Its keyboard** (`Keys`): every control has a focus handle by its id, drawn
+  with the kit's ring. Tab is taken on its way down (`capture_key_down` on the
+  dialog's layer) and steps until the focus is inside the dialog again, so it
+  never reaches the window below; an open list and the folder browser hold it
+  the same way. gpui-component's root binds Tab for the whole window, and a
+  binding goes before any key listener, so the layer has a context of its own
+  while New chat is up (`NEW_CHAT_CONTEXT`) where Tab is bound to nothing. A list is one stop, with Up and Down inside it. Enter is the
+  focused control's only while the keyboard was used last (`Keys::by_key`): a
+  click focuses what it lands on too, and Enter after it starts the chat. When
+  the focused control goes from the page (a "Back to" once used), focus goes
+  to the first control of its part, or to the dialog, so Esc keeps working.
 - **Quick chat** (create.rs `quick_chat`, Ctrl+Shift+N): takes the folder and
   account of the chat on screen together. With no chat on screen or when
   the core reports that its folder is unavailable, it uses New chat's
@@ -2402,7 +2437,7 @@ The defaults, models, trust read and folder check go to the board's core
 alongside the sessions' and helpers' commands. The recovery dialog's
 `crash_report` and `restart_window` stay in `native/dialogs.rs`. The test
 build's driver takes lines for them
-(`dialog new-chat`, `newchat target <name>`, `newchat folder <path>`, `newchat account <n>`, `newchat
+(`dialog new-chat`, `newchat target <name>`, `newchat start`, `newchat folder <path>`, `newchat account <n>`, `newchat
 create`, `dialog quick`, `dialog delete <n or id>`, `deletechat yes`, `dialog
 helpers <n or id>`, `helpers watch|stop|delete|open <id>`, `dialog crash`,
 `dialogs`; `dialogs::drive`), so a smoke run drives the background window
@@ -2589,12 +2624,15 @@ carries it. A new surface adds its scenes to `demo.rs` (or its own module's, as
 the events told once the window is up, an `act` on the status bar's
 model, and a `window_act` on the window's own views: `title-menu` opens the
 title bar's Menu, `sidebar-rename` puts a row's name in edit). The dialogs'
-scenes include New chat with three targets and a stopped environment
-(`dialog-new-chat-targets`), with its worktree box ticked
-(`dialog-new-chat-worktree`), without it for a folder not in git
-(`dialog-new-chat-no-git`), with its account or model list open
-(`dialog-new-chat-accounts`, `dialog-new-chat-models`, driver line `newchat
-menu account|model`), and a quick chat (`dialog-quick-chat`); the
+scenes include New chat with three targets
+(`dialog-new-chat-targets`), on a stopped, starting, failed or lost one
+(`-stopped`, `-starting`, `-start-failed`, `-place-down`), with its worktree
+box ticked (`dialog-new-chat-worktree`), without it for a folder not in git
+(`dialog-new-chat-no-git`), with accounts at their limits or signed out
+(`-accounts`, `-signed-out`), with a list open (`-models`, `-perms`,
+`-sandboxes`, driver line `newchat menu <field>`), on a model its CLI no
+longer lists (`-retired`, `-codex-retired`), under the keyboard (`-keys`,
+driver line `keys`), and a quick chat (`dialog-quick-chat`); the
 accounts' their add form (`accounts-add`, driver line `adding`), a name in
 edit (`accounts-rename`, `rename <n>`) and the parent's list open
 (`accounts-parent`, `menu <id>`); the board's the peek's menu (`peek-menu`) and

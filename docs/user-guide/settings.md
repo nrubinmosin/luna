@@ -408,7 +408,8 @@ Known full access and settings Luna cannot resolve are left to Codex.
 This applies to Quick Chat, worktree chats, resumes, and helper turns.
 [Docker's default seccomp profile](https://docs.docker.com/engine/security/seccomp/#significant-syscalls-blocked-by-the-default-profile)
 
-New chat disables sandbox modes the target has confirmed it cannot run.
+New chat disables sandbox modes the target has confirmed it cannot run, and
+says so with a way to pick `danger-full-access` where the chat would need one.
 With none picked, it says whether Codex's own settings come to full access, a
 sandbox, or something Luna cannot tell. Quick Chat opens that dialog if they
 need a sandbox the target lacks.

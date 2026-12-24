@@ -269,23 +269,38 @@ const OPENS: &[Opens] = &[
     popup("viewer-missing", "viewer-close", "viewer"),
     popup("dialog-new-chat", "newchat-create", "newchat"),
     popup("dialog-new-chat-targets", "newchat-target-2", "newchat"),
+    popup("dialog-new-chat-places", "newchat-target-0", "newchat-target-list"),
+    popup("dialog-new-chat-stopped", "newchat-start", "newchat"),
     popup("dialog-new-chat-starting", "newchat-cancel", "newchat"),
+    popup("dialog-new-chat-start-failed", "newchat-open-place", "newchat"),
+    popup("dialog-new-chat-place-down", "newchat-open-place", "newchat"),
     popup("dialog-new-chat-connecting", "newchat-cancel", "newchat"),
     popup("dialog-new-chat-environment-one-folder", "newchat-folder-0", "newchat"),
     popup("dialog-new-chat-environment-no-folders", "newchat-browse", "newchat"),
-    popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat"),
-    popup("dialog-new-chat-guest-folder-create", "guest-folder-create", "newchat"),
+    popup("dialog-new-chat-guest-folder", "guest-folder-use", "newchat-browser"),
+    popup("dialog-new-chat-guest-folder-create", "guest-folder-create", "newchat-browser"),
     popup("dialog-new-chat-codex", "newchat-create", "newchat"),
     popup("dialog-new-chat-picked", "newchat-create", "newchat"),
     popup("dialog-new-chat-codex-picked", "newchat-create", "newchat"),
     popup("dialog-new-chat-unread", "newchat-unread", "newchat"),
-    popup("dialog-new-chat-codex-environment", "newchat-sandbox-danger-full-access", "newchat"),
-    popup("dialog-new-chat-accounts", "newchat-account-0", "newchat-account-list"),
+    popup("dialog-new-chat-codex-environment", "newchat-no-sandbox", "newchat"),
+    popup("dialog-new-chat-accounts", "newchat-spent", "newchat"),
+    popup("dialog-new-chat-signed-out", "newchat-signin", "newchat"),
+    popup("dialog-new-chat-no-accounts", "newchat-add-account", "newchat"),
+    popup("dialog-new-chat-no-folder", "newchat-choose-folder", "newchat"),
+    popup("dialog-new-chat-refused", "newchat-refusal", "newchat"),
+    popup("dialog-new-chat-perms", "newchat-perm-plan", "newchat-perm-list"),
+    popup("dialog-new-chat-sandboxes", "newchat-sandbox-read-only", "newchat-sandbox-list"),
+    popup("dialog-new-chat-retired", "newchat-model-unlisted", "newchat"),
+    popup("dialog-new-chat-codex-retired", "newchat-model-unlisted", "newchat"),
+    popup("dialog-new-chat-codex-moves", "newchat-model-note", "newchat"),
+    popup("dialog-new-chat-keys", "newchat-back-perm", "newchat"),
     popup("dialog-new-chat-models", "newchat-model-0", "newchat-model-list"),
     popup("dialog-new-chat-codex-models", "newchat-model-0", "newchat-model-list"),
     popup("dialog-new-chat-untrusted", "newchat-trust", "newchat"),
     popup("dialog-new-chat-codex-untrusted", "newchat-trust", "newchat"),
     popup("dialog-new-chat-worktree", "newchat-worktree", "newchat"),
+    popup("dialog-new-chat-worktree-untrusted", "newchat-trust-it", "newchat"),
     popup("dialog-new-chat-no-git", "newchat-create", "newchat"),
     popup("dialog-delete", "delete-yes", "delete"),
     popup("dialog-docker-held", "held-remember", "docker-held"),
@@ -348,7 +363,7 @@ impl Reach {
 /// face, an item of its list)`: wheeled until the face is cut off by its
 /// view, the list must be gone rather than hang over what is not there.
 const SCROLL_AWAY: &[(&str, &str, &str)] = &[
-    ("dialog-new-chat-accounts", "newchat-account", "newchat-account-0"),
+    ("dialog-new-chat-perms", "newchat-perm", "newchat-perm-plan"),
     ("dialog-new-chat-models", "newchat-model", "newchat-model-0"),
     ("accounts-parent", "accounts-parent-claude", "accounts-parent-claude-0"),
 ];
@@ -378,10 +393,10 @@ enum Kind {
 }
 
 /// The scenes a `Known` entry is for.
+#[allow(dead_code, reason = "nothing is out of reach today")]
 enum Scenes {
     /// Every light scene, for what the title bar or the status bar leaves
     /// out of reach at a size.
-    #[allow(dead_code, reason = "no entry is out of reach in every scene today")]
     Every,
     Only(&'static [&'static str]),
 }
@@ -390,6 +405,7 @@ enum Scenes {
 /// scene of `scenes`, at `size`, out of reach as `kind`. The test fails on
 /// anything else out of reach, and on any of these that is in reach, so the
 /// list only shrinks as the window's own slices fix them.
+#[allow(dead_code, reason = "nothing is out of reach today")]
 struct Known {
     scenes: Scenes,
     size: &'static str,
@@ -398,34 +414,7 @@ struct Known {
     why: &'static str,
 }
 
-const KNOWN: &[Known] = &[
-    // A drop-down's list hangs where its face was laid out, drawn over the
-    // rest (deferred), and closes only on a click outside it: wheeled out of
-    // view, the face leaves its list behind.
-    Known {
-        scenes: Scenes::Only(&["dialog-new-chat-accounts"]),
-        size: "683x400@1.5",
-        selectors: &["newchat-account-0"],
-        kind: Kind::StaysOpen,
-        why: "the account list stays with its face scrolled away",
-    },
-    // The line under the boxes (where they stand against the folder's
-    // start) makes the dialog scroll at this size too.
-    Known {
-        scenes: Scenes::Only(&["dialog-new-chat-accounts"]),
-        size: "853x480@1.5",
-        selectors: &["newchat-account-0"],
-        kind: Kind::StaysOpen,
-        why: "the account list stays with its face scrolled away",
-    },
-    Known {
-        scenes: Scenes::Only(&["dialog-new-chat-models"]),
-        size: "683x400@1.5",
-        selectors: &["newchat-model-0"],
-        kind: Kind::StaysOpen,
-        why: "the model list stays with its face scrolled away",
-    },
-];
+const KNOWN: &[Known] = &[];
 
 /// Whether the required `selector` is a row of the title bar's Menu in
 /// the scene `scene` at `width`, drawn only where the Menu is open: on a
@@ -1123,6 +1112,19 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                     || selector.starts_with("environment-terminal-")
                     || selector.starts_with("environment-update-")
                     || matches!(selector, "environment-name" | "environment-create"))
+        }
+        // New chat covers the sidebar, whose environments may need scrolling.
+        // Its folder browser covers the page, and a turn of the wheel closes
+        // its open list: the scenes without either check the page.
+        Some(frame) if frame.starts_with("newchat") => {
+            let over = match frame {
+                "newchat" => "newchat",
+                "newchat-browser" => frame,
+                list => list.strip_suffix("list").unwrap_or(list),
+            };
+            selector.starts_with("env-")
+                || (selector.starts_with("newchat") && !selector.starts_with(over))
+                || (frame == "newchat-model-list" && selector == "newchat-model-note")
         }
         Some("accounts-ask") => selector == "accounts" || (selector.starts_with("accounts-") && !selector.starts_with("accounts-ask-")),
         Some("selectors" | "login" | "account-paste" | "account-editor" | "config-question" | "config-kept") => {

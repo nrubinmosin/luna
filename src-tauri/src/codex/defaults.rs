@@ -62,10 +62,31 @@ pub struct CodexDefaults {
     pub approval: Option<Setting>,
     pub reviewer: Option<Setting>,
     pub sandbox: Option<Setting>,
+    /// What the layers add to the `workspace-write` sandbox, whichever of
+    /// them or whoever picks it.
+    pub workspace_write: WorkspaceWrite,
     /// A layer Luna could not read, so what it sets is not here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread: Option<String>,
     pub own_sandbox: Sandbox,
+    /// A command rule of a layer Codex goes by lets something go unasked and
+    /// outside the sandbox, or may (codex/rules.rs).
+    pub allow_rules: bool,
+    /// Codex has no decision on the folder. It asks in the chat, and a yes
+    /// there brings in the project's config and rules, which are not here.
+    pub trust_open: bool,
+}
+
+/// `[sandbox_workspace_write]`, as far as it lets a chat's commands go
+/// further. Codex holds to it under `--sandbox workspace-write` too, and not
+/// under its `:workspace` profile (docs/cli-compatibility.md).
+#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceWrite {
+    /// How many folders `writable_roots` names.
+    pub folders: usize,
+    /// `network_access`.
+    pub network: bool,
 }
 
 /// Inside Luna, an approval or a sandbox left to Codex: no flag goes for it.
@@ -348,6 +369,7 @@ struct Said {
     reviewer: Option<Setting>,
     /// `sandbox_mode`, or the `default_permissions` that goes over it.
     sandbox_word: Option<Setting>,
+    workspace_write: WorkspaceWrite,
     unread: Option<String>,
     closed: bool,
     mode_set: bool,
@@ -378,6 +400,14 @@ impl Said {
         self.reviewer = word("approvals_reviewer").or(self.reviewer.take());
         let named = word("default_permissions").map(|s| Setting { key: Some("default_permissions"), ..s });
         self.sandbox_word = named.or_else(|| word("sandbox_mode")).or(self.sandbox_word.take());
+        // Codex lays the layers' tables over each other key by key.
+        let adds = |key: &str| doc.get("sandbox_workspace_write")?.as_table_like()?.get(key);
+        if let Some(roots) = adds("writable_roots").and_then(|roots| roots.as_array()) {
+            self.workspace_write.folders = roots.len();
+        }
+        if let Some(network) = adds("network_access").and_then(|on| on.as_bool()) {
+            self.workspace_write.network = network;
+        }
     }
 }
 
@@ -428,7 +458,29 @@ fn for_chat(account_path: &str, folder: &str, grant: Option<&luna_window::dto::P
     if super::environment::needs_preflight() && !account_path.is_empty() {
         defaults.own_sandbox = configured_sandbox(account_path, folder, key.as_deref());
     }
+    (defaults.allow_rules, defaults.trust_open) = rules_and_trust(account_path, folder, key.as_deref());
     defaults
+}
+
+/// `allow_rules` and `trust_open`. Codex reads the rules beside the config of
+/// its system layer and the account's, and of the project layers it trusts,
+/// whether or not a config is there (0.180.0, core/src/exec_policy.rs
+/// `policy_files`).
+fn rules_and_trust(account_path: &str, folder: &str, trust_key: Option<&str>) -> (bool, bool) {
+    let Ok(account_file) = config::account_file(account_path) else { return (true, false) };
+    let mut files = vec![config::system_layer(), account_file];
+    let (mut unknown, mut open) = (false, false);
+    if !folder.is_empty() {
+        let trust = super::trust::Decisions::of(account_path, folder, trust_key);
+        let project = config::project_root_and_layers(account_path, folder);
+        unknown = project.is_err();
+        let (root, layers) = project.unwrap_or_else(|_| (folder.into(), Vec::new()));
+        let root = root.to_string_lossy();
+        open = trust.layer_decision(folder, &root, folder).is_none();
+        files.extend(layers.into_iter().filter(|file| trust.layer_trusted(&config::layer_dir(file), &root, folder)));
+    }
+    let allows = |file: &std::path::PathBuf| super::rules::may_allow(&file.with_file_name("rules"));
+    (unknown || files.iter().any(allows), open)
 }
 
 fn settle(said: Said, models: &[CodexModel]) -> CodexDefaults {
@@ -445,8 +497,11 @@ fn settle(said: Said, models: &[CodexModel]) -> CodexDefaults {
         approval: said.approval,
         reviewer: said.reviewer,
         sandbox: said.sandbox_word,
+        workspace_write: said.workspace_write,
         unread: said.unread,
         own_sandbox: Sandbox::Unknown,
+        allow_rules: true,
+        trust_open: false,
     }
 }
 
@@ -866,6 +921,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// What widens the `workspace-write` sandbox is told whatever mode is set,
+    /// each key as the highest layer Codex trusts has it.
+    #[test]
+    fn what_the_layers_add_to_workspace_write_is_told() {
+        config::use_empty_machine_layers_for_test();
+        let root = root("workspace-write");
+        let (account, project) = (root.join("account"), root.join("project"));
+        let (acc, folder) = (account.to_string_lossy().into_owned(), project.to_string_lossy().into_owned());
+        let adds = |trust: Option<&str>| settle(read(&acc, &folder, trust), &[]).workspace_write;
+        write(&account.join("config.toml"), "model = \"gpt-a\"\n");
+        assert_eq!(adds(None), WorkspaceWrite::default());
+        write(
+            &account.join("config.toml"),
+            "[sandbox_workspace_write]\nwritable_roots = [\"/work/cache\", \"/work/out\"]\nnetwork_access = true\n",
+        );
+        write(&project.join(".codex").join("config.toml"), "sandbox_workspace_write = { writable_roots = [\"/work/one\"] }\n");
+        let trust = super::super::trust::override_key(&folder);
+        assert_eq!(adds(None), WorkspaceWrite { folders: 2, network: true }, "Codex does not trust the project");
+        assert_eq!(adds(Some(&trust)), WorkspaceWrite { folders: 1, network: true });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The account's rules hold for every chat, a project's only where Codex
+    /// trusts it, with or without a config beside them. That Codex has yet to
+    /// ask about the folder is told.
+    #[test]
+    fn rules_that_allow_and_a_folder_not_decided_on_are_told() {
+        config::use_empty_machine_layers_for_test();
+        let root = root("command-rules");
+        let (account, project) = (root.join("account"), root.join("project"));
+        let (acc, folder) = (account.to_string_lossy().into_owned(), project.to_string_lossy().into_owned());
+        let config = |text: &str| write(&account.join("config.toml"), text);
+        let told = |folder: &str, grant: Option<&luna_window::dto::ProjectTrust>| {
+            let d = for_chat(&acc, folder, grant, &[]);
+            (d.allow_rules, d.trust_open)
+        };
+        config("model = \"gpt-a\"\n");
+        assert_eq!(told("", None), (false, false), "no folder chosen");
+        std::fs::create_dir_all(&project).unwrap();
+        assert_eq!(told(&folder, None), (false, true));
+        write(&project.join(".codex").join("rules").join("shop.rules"), "prefix_rule(pattern=[\"make\"])\n");
+        assert_eq!(told(&folder, None), (false, true), "not in force yet");
+        let grant = super::super::trust::project_trust(&folder).unwrap();
+        assert_eq!(told(&folder, Some(&grant)), (true, false));
+        let saved = |level: &str| config(&format!("[projects.'{folder}']\ntrust_level = \"{level}\"\n"));
+        saved("untrusted");
+        assert_eq!(told(&folder, None), (false, false), "decided: Codex leaves the project out");
+        saved("trusted");
+        assert_eq!(told(&folder, None), (true, false));
+        let rules = account.join("rules").join("default.rules");
+        write(&rules, "prefix_rule(pattern=[\"rm\"], decision=\"forbidden\")\n");
+        assert_eq!(told("", None), (false, false));
+        write(&rules, "prefix_rule(pattern=[\"git\", \"push\"], decision=\"allow\")\n");
+        assert_eq!(told("", None), (true, false));
+        // The markers do not read, so neither do the project's layers.
+        std::fs::remove_file(&rules).unwrap();
+        config("project_root_markers = 1\n");
+        assert_eq!(told(&folder, None), (true, true));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A tick in New chat brings the project's layer into force, Docker or
     /// not, and what it sets is said to be the project's.
     #[test]
@@ -1202,6 +1318,7 @@ mod tests {
             default_effort: Some(level.into()),
             efforts: vec![],
             effort_hints: Default::default(),
+            upgrade: None,
         }
     }
 

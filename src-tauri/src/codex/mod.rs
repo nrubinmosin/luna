@@ -12,6 +12,7 @@ pub mod launch;
 pub mod limits;
 pub mod models;
 pub(crate) mod project_hooks;
+mod rules;
 pub mod session;
 pub(crate) mod snapshot;
 pub mod trust;

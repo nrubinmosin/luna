@@ -453,36 +453,12 @@ impl Scene {
                 })
             });
         }
-        if self.name == "dialog-new-chat" {
-            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, crate::dialogs::demo::nothing_set(Provider::Claude));
-        }
-        if self.name == "dialog-new-chat-unread" {
-            let mut defaults = crate::dialogs::demo::nothing_set(Provider::Claude);
-            defaults["unread"] = json!(r"C:\accounts\anthropic\work\settings.json");
-            host.answer(crate::dialogs::cmd::CLAUDE_DEFAULTS, defaults);
-        }
-        if self.name == "dialog-new-chat-codex-picked" {
-            host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, crate::dialogs::demo::nothing_set(Provider::Codex));
-        }
-        if self.name == "dialog-new-chat-untrusted" {
-            host.answer(crate::dialogs::cmd::CLAUDE_FOLDER_TRUSTED, json!(false));
-        }
-        if self.name == "dialog-new-chat-codex-untrusted" {
-            host.answer(
-                crate::dialogs::cmd::CODEX_FOLDER_TRUSTED,
-                json!({ "trusted": false, "project": { "key": r"C:\work", "canonicalPath": r"C:\work", "fileId": null } }),
-            );
-        }
         if self.name == "dialog-helpers-many" {
             host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, crate::dialogs::demo::many_helpers());
         }
         if self.name.starts_with("dialog-helpers-badge") {
             let parent = if self.name == "dialog-helpers-badge-bottom" { "c-old" } else { "c-parser" };
             host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, crate::dialogs::demo::badge_helpers(parent));
-        }
-        // A folder not in git: no worktree box.
-        if self.name == "dialog-new-chat-no-git" {
-            host.answer(crate::dialogs::cmd::CHAT_FOLDER_CHECK, json!({ "refusal": null, "inGit": false }));
         }
         host.answer(cmd::CORE_STATE, serde_json::to_value(&self.core).unwrap());
         host.answer(cmd::ENSURE_CLAUDE_SESSION, attached("", 1));
@@ -496,6 +472,7 @@ impl Scene {
         if self.name.starts_with("dialog-new-chat-guest-folder") || self.name == "dialog-new-chat-codex-environment" {
             host.answer(cmd::LIST_ACCOUNTS, guest_chat_accounts());
         }
+        crate::dialogs::demo::new_chat(&host, self.name);
         if matches!(self.name, "accounts" | "accounts-shared-single") {
             crate::panels::demo::account_cards(&host);
         }
@@ -522,12 +499,11 @@ impl Scene {
         let library_demo = self.name.starts_with("library");
         if accounts_demo
             || library_demo
+            || new_chat_places(self.name)
             || matches!(
                 self.name,
                 "chats-targets"
                     | "chats-targets-three"
-                    | "dialog-new-chat-targets"
-                    | "dialog-new-chat-starting"
                     | "dialog-new-chat-environment-one-folder"
                     | "dialog-new-chat-environment-no-folders"
                     | "chats-targets-notices"
@@ -570,7 +546,8 @@ impl Scene {
             }
             if accounts_demo
                 || crate::library::demo::has_stopped(self.name)
-                || matches!(self.name, "chats-targets-three" | "dialog-new-chat-targets" | "dialog-new-chat-starting")
+                || new_chat_places(self.name)
+                || self.name == "chats-targets-three"
             {
                 crate::dialogs::demo::answer_all(&guest);
                 catalog.new_chat.last_folder = Some("/home/agent/projects/parser".into());
@@ -578,13 +555,28 @@ impl Scene {
                 let stopped = FakeHost::new();
                 stopped.session_paths_as(crate::SessionPaths::GuestLinux(2));
                 *stopped.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from("b".repeat(32)).unwrap());
-                stopped.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
-                if self.name == "dialog-new-chat-starting" {
+                let state = if self.name == "dialog-new-chat-place-down" { "down" } else { "stopped" };
+                stopped.answer(cmd::CORE_STATE, json!({"state":state,"revision":1}));
+                if matches!(self.name, "dialog-new-chat-starting" | "dialog-new-chat-start-failed") {
                     host.answer(crate::panels::cmd::ENVIRONMENT_LIST, json!({
                         "revision":7,"available":true,"canCreate":true,
                         "environments":[{"id":"b".repeat(32),"name":"staging","fingerprint":"fp","status":"Stopped","containerId":"container"}]
                     }));
-                    host.defer(crate::panels::cmd::ENVIRONMENT_START);
+                    if self.name == "dialog-new-chat-start-failed" {
+                        host.fail(crate::panels::cmd::ENVIRONMENT_START, Some("The Docker engine is not running."));
+                    } else {
+                        host.defer(crate::panels::cmd::ENVIRONMENT_START);
+                    }
+                }
+                if self.name == "dialog-new-chat-places" {
+                    for ((id, name), at) in [("c", "docs"), ("d", "research"), ("e", "sandbox")].into_iter().zip(3_u64..) {
+                        let more = FakeHost::new();
+                        more.session_paths_as(crate::SessionPaths::GuestLinux(at));
+                        *more.target.lock().unwrap() = Target::Docker(EnvironmentId::try_from(id.repeat(32)).unwrap());
+                        more.answer(cmd::CORE_STATE, json!({"state":"stopped","revision":1}));
+                        more.answer(cmd::WINDOW_STATE, kept(&Default::default()));
+                        mailbox.attachment(at as usize, name.into(), more);
+                    }
                 }
                 let mut saved = catalog.clone();
                 saved.clear_board(0);
@@ -699,6 +691,19 @@ fn guest_chat_accounts() -> Value {
         { "provider": "claude", "name": "work", "path": "/home/agent/.luna/accounts/anthropic/work" },
         { "provider": "codex", "name": "personal", "path": "/home/agent/.luna/accounts/openai/personal" },
     ])
+}
+
+/// The scenes of New chat with a second environment beside the first.
+fn new_chat_places(scene: &str) -> bool {
+    matches!(
+        scene,
+        "dialog-new-chat-targets"
+            | "dialog-new-chat-places"
+            | "dialog-new-chat-stopped"
+            | "dialog-new-chat-starting"
+            | "dialog-new-chat-start-failed"
+            | "dialog-new-chat-place-down"
+    )
 }
 
 fn guest_catalog(layout: usize) -> crate::state::WindowState {
@@ -1139,7 +1144,12 @@ pub fn scenes() -> Vec<Scene> {
                 "accounts-delete" => scene.kept = kept(&chats_state(2, true)),
                 // Four panes: a bottom one's badge.
                 "dialog-helpers-badge-bottom" => scene.kept = kept(&chats_state(4, true)),
-                "dialog-new-chat-targets" | "dialog-new-chat-starting" => scene.kept = kept(&compact_native()),
+                "dialog-new-chat-no-folder" => {
+                    let mut state = chats_state(2, true);
+                    state.new_chat.last_folder = None;
+                    scene.kept = kept(&state);
+                }
+                n if new_chat_places(n) => scene.kept = kept(&compact_native()),
                 n if n.starts_with("dialog-new-chat-environment-") => scene.kept = kept(&compact_native()),
                 "dialog-new-chat-connecting" => scene.core = CoreState { revision: 1, ..link(LinkState::Starting, None, None) },
                 "dialog-new-chat-codex-environment" => {

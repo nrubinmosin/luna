@@ -29,7 +29,7 @@ pub use badge::{
     COUNT_DOT, PILL_PAD, badge, capsule, capsule_gel, capsule_raised, capsule_soft, count_dot, dot, dot_on_gel, helper_pills, hollow_dot,
     quoted, row_dot, status_chip, status_dot, status_fill, tag,
 };
-pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, link, primary, segmented, segmented_tipped, toggle};
+pub use button::{Button, OnClick, Segment, Segmented, button, close_box, face, link, primary, segmented, toggle};
 #[cfg_attr(not(feature = "shots"), allow(unused_imports))]
 pub use choice::{Tick, check, check_part, radio, stepper, switch};
 pub use frame::{

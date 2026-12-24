@@ -553,7 +553,8 @@ retires the reader and shows the target as stopped or unavailable.
 A mutation invalidates pending checks and triggers another read even on
 failure. Container state is independent of the relay connection.
 
-Start in the sidebar and New chat shares `settings/start.rs`. It flushes
+Start in the sidebar and in New chat, where choosing the environment
+alone starts nothing, shares `settings/start.rs`. It flushes
 the selected workspace and asks This PC for fresh status and an entry
 fingerprint. Closing New chat or switching targets before submission
 cancels the request. After submission, only the native coordinator

@@ -28,7 +28,7 @@ mod orphan;
 mod pills;
 mod power;
 mod updates;
-mod usage;
+pub(crate) mod usage;
 pub(crate) mod vitals;
 
 #[cfg(test)]

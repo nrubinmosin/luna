@@ -1,42 +1,44 @@
-//! The new-chat dialog: target, folder,
+//! The new-chat dialog: the place, folder,
 //! account (which says the CLI), model, effort, the CLI's modes, Luna's tools,
 //! trust, and a worktree where the folder is in git. The settings show what
 //! the CLI's own files say for the account in that folder, as the core reads
 //! them (`claude_defaults`, `codex_defaults`), in the CLI's keys and words,
 //! or, where no file names a model, the CLI's own default; the chat is started
-//! with what is picked here alone, and the CLI reads the rest itself. Create
-//! goes through create.rs, the path the quick chat takes too.
+//! with what is picked here alone, and the CLI reads the rest itself. Start
+//! chat goes through create.rs, the path the quick chat takes too.
+//!
+//! Here is what the dialog knows and does; view.rs draws it, say.rs says it
+//! in words, keys.rs is its keyboard and targets.rs its places.
 
+mod keys;
+mod say;
 mod targets;
+mod view;
 
+use keys::Keys;
 use targets::Stage;
 pub(super) use targets::initial_target;
+pub(super) use view::spot_of;
 
 use super::choice::{
-    self, CLAUDE_MODES, CODEX_APPROVALS, CODEX_EFFORTS, CODEX_REVIEWERS, CODEX_SANDBOXES, ClaudeDefaults, ClaudeModel, ClaudeSettings,
-    CodexDefaults, CodexModel, CodexSettings, DEFAULT, ModelEntry, NOT_KNOWN, Setting, Settings, Values,
+    self, ClaudeDefaults, ClaudeModel, ClaudeSettings, CodexDefaults, CodexModel, CodexSettings, DEFAULT, ModelEntry, NOT_KNOWN, Setting,
+    Settings,
 };
 use super::create::{self, FolderCheck, Make, key};
 use super::{DialogLayer, cmd};
 use crate::SessionPaths;
 use crate::desktop::{Pick, PickKind};
-use crate::dto::{CodexFolderTrust, CodexOwnSandbox, ProjectTrust};
+use crate::dto::{CodexFolderTrust, ProjectTrust};
 use crate::host::Attachment;
-use crate::kit::{self as ui, DropItem, Dropdown, OnClick, Tipped, Tone};
+use crate::kit::OnClick;
 use crate::models::Models;
 use crate::panels::ask;
-use crate::scale::u;
-use crate::selector::Selector;
 use crate::state::FolderStart;
 use crate::term::paste::Provider;
-use crate::theme::Palette;
 use crate::workspace::{Account, provider_label};
-use gpui::prelude::FluentBuilder;
-use gpui::{
-    AnyElement, AppContext, Context, Div, Entity, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div,
-};
+use gpui::{AppContext, Context, Entity, Pixels, ScrollHandle, Subscription, WeakEntity, Window, px};
 use serde_json::json;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -58,13 +60,25 @@ enum Said {
     Codex(CodexDefaults),
 }
 
-/// A folder's last two parts, "parent / leaf".
-fn tail2(paths: SessionPaths, path: &str) -> (String, String) {
-    let parts: Vec<&str> = path.trim_end_matches(|c| paths.separator(c)).split(|c| paths.separator(c)).filter(|p| !p.is_empty()).collect();
-    match parts.as_slice() {
-        [] => (String::new(), path.to_owned()),
-        [leaf] => (String::new(), (*leaf).to_owned()),
-        [.., parent, leaf] => ((*parent).to_owned(), (*leaf).to_owned()),
+/// A folder the dialog offers, as its row reads: its name, and where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FolderRow {
+    pub name: String,
+    pub place: String,
+    pub path: String,
+    /// The chats made in it. One with none can be taken off the list.
+    pub chats: usize,
+}
+
+/// A path's last part, and the rest of it.
+fn split(paths: SessionPaths, path: &str) -> (String, String) {
+    let trimmed = path.trim_end_matches(|c| paths.separator(c));
+    match trimmed.rfind(|c| paths.separator(c)) {
+        _ if trimmed.is_empty() => (path.to_owned(), String::new()),
+        // A drive's or the disk's own folder keeps its separator.
+        Some(at) if at == 0 || trimmed[..at].ends_with(':') => (trimmed[at + 1..].to_owned(), trimmed[..=at].to_owned()),
+        Some(at) => (trimmed[at + 1..].to_owned(), trimmed[..at].to_owned()),
+        None => (trimmed.to_owned(), String::new()),
     }
 }
 
@@ -108,16 +122,29 @@ pub struct NewChat {
     /// How many frames still scroll the chosen folder's row into view
     /// (`SHOW_FOLDER`), where it was chosen elsewhere than on the row itself.
     show_folder: u8,
+    /// The height the folder list last had: what is said round it as answers
+    /// come takes from it, and would leave the chosen row under its edge.
+    list_height: Pixels,
+    /// The height of the sentence as last drawn.
+    said_height: Rc<Cell<Option<Pixels>>>,
+    /// The height of the two lists as last drawn with everything read.
+    lists_height: Rc<Cell<Option<Pixels>>>,
+    account_scroll: ScrollHandle,
+    body_scroll: ScrollHandle,
+    keys: Keys,
     /// The trust lookup belongs to one folder and account. A tick also
     /// names the Codex project the dialog showed at that moment.
     trust: Option<(String, CodexFolderTrust)>,
+    /// The lookup failed: `trust` lets the chat start, and is not known.
+    trust_unread: bool,
     ticked: Option<(String, Option<ProjectTrust>, Attachment)>,
     check: Option<(String, Check)>,
     pub creating: bool,
     pub error: Option<String>,
     /// An account was picked here: the list coming late no longer moves it.
     account_picked: bool,
-    /// The drop-down list open: "account" or "model".
+    /// The drop-down list open: "model", one of the modes (`picked_for`), or
+    /// "target".
     pub menu: Option<&'static str>,
     /// Why no chat can be made yet: the chat list has not come
     /// (`Workspace::list_wait`).
@@ -176,7 +203,14 @@ impl NewChat {
             claude_default: None,
             folder_scroll: ScrollHandle::new(),
             show_folder: SHOW_FOLDER,
+            list_height: Pixels::ZERO,
+            said_height: Rc::default(),
+            lists_height: Rc::default(),
+            account_scroll: ScrollHandle::new(),
+            body_scroll: ScrollHandle::new(),
+            keys: Keys::new(cx),
             trust: None,
+            trust_unread: false,
             ticked: None,
             check: None,
             creating: false,
@@ -206,6 +240,8 @@ impl NewChat {
     /// them would.
     fn accounts_came(&mut self, cx: &mut Context<Self>) {
         if self.stage != Stage::Ready {
+            // How the place's start goes is told by its workspace too.
+            cx.notify();
             return;
         }
         let wait = self.models.workspace.read(cx).creation_wait(cx);
@@ -281,10 +317,6 @@ impl NewChat {
             cx.notify();
             return;
         };
-        if folder.is_empty() {
-            cx.notify();
-            return;
-        }
         let host = self.origin.clone();
         let key = self.key();
         let models_asked = self.models_for != account.path;
@@ -314,13 +346,14 @@ impl NewChat {
         if !folder.is_empty() {
             let (host, account, folder, key) = (host.clone(), account.clone(), folder.clone(), key.clone());
             cx.spawn(async move |this, cx| {
-                let trusted = create::folder_trust(&host, account.provider, &account.path, &folder)
-                    .await
-                    .unwrap_or(CodexFolderTrust { trusted: true, project: None });
+                let trusted = create::folder_trust(&host, account.provider, &account.path, &folder).await;
+                let unread = trusted.is_err();
+                let trusted = trusted.unwrap_or(CodexFolderTrust { trusted: true, project: None });
                 let _ = this.update(cx, |v, cx| {
                     if host.ensure_current().is_ok() && v.key() == key {
                         let before = v.preview_trust().cloned();
                         v.trust = Some((key, trusted));
+                        v.trust_unread = unread;
                         // Back at a folder ticked before, or its project is
                         // another now: the files are not the ones asked of.
                         if v.preview_trust() != before.as_ref() {
@@ -392,7 +425,9 @@ impl NewChat {
     /// one ask of the CLI, and the list is the one needed first.
     fn ask_claude_default(&mut self, cx: &mut Context<Self>) {
         let draft = self.draft_key();
+        // The CLI is asked in the folder, so there is one to ask in first.
         let wanted = self.provider() == Provider::Claude
+            && !self.folder.is_empty()
             && self.claude_models.is_some()
             && self.settings_ready()
             && self.claude.said.model.is_none()
@@ -482,15 +517,26 @@ impl NewChat {
             .or_else(|| self.own_model().filter(|_| field == "model").map(str::to_owned))
     }
 
+    /// What the chat will run with for `field`, under whichever key: a pick,
+    /// else what the files set. None for that where one of them did not read,
+    /// which may set another.
+    fn in_force(&self, field: &str) -> Option<Setting> {
+        let own = |value: &str| Setting { value: value.to_owned(), source: String::new(), key: None };
+        let said = || self.said_for(field).filter(|_| self.unread_file().is_none());
+        self.picked_for(field).map(own).or_else(said).or_else(|| self.own_model().filter(|_| field == "model").map(own))
+    }
+
     // ------------------------------------------------------------- choices
 
     /// Another folder: the boxes start the way its own start does, so a flip
-    /// made for the first was not made for this one.
+    /// made for the first was not made for this one. One made before there
+    /// was a folder was made for the chat, and stays.
     pub fn choose_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let flipped = self.folder.is_empty() && self.flipped("tools", cx);
         self.folder = self.models.host.session_paths().expand(path).into_owned();
         let (worktree, tools) = self.models.workspace.read(cx).start_in(&self.folder);
         self.worktree = worktree;
-        self.tools = tools;
+        self.tools = if flipped { self.tools } else { tools };
         self.error = None;
         self.show_folder = SHOW_FOLDER;
         self.refresh(cx);
@@ -548,26 +594,36 @@ impl NewChat {
         self.models.workspace.read(cx).state.folder_at(&self.folder).is_some_and(|f| f.start.is_some())
     }
 
-    /// The boxes differ from how they start in this folder. A worktree box
-    /// not shown (the folder is not in git) is no flip.
-    fn flipped(&self, cx: &gpui::App) -> bool {
+    /// Whether the box `which` ("worktree" or "tools") is not as it starts in
+    /// this folder. A worktree box not shown (the folder is not in git) is no
+    /// flip.
+    fn flipped(&self, which: &str, cx: &gpui::App) -> bool {
         let (worktree, tools) = self.folder_start(cx);
-        self.tools != tools || (self.worktree_shown() && self.worktree != worktree)
+        if which == "tools" { self.tools != tools } else { self.worktree_shown() && self.worktree != worktree }
     }
 
-    /// "back to …" beside the boxes: as the folder starts.
-    pub fn boxes_back(&mut self, cx: &mut Context<Self>) {
-        (self.worktree, self.tools) = self.folder_start(cx);
+    /// "Back": the box as the folder starts it.
+    pub fn box_back(&mut self, which: &str, cx: &mut Context<Self>) {
+        let (worktree, tools) = self.folder_start(cx);
+        if which == "tools" {
+            self.tools = tools;
+        } else {
+            self.worktree = worktree;
+        }
         cx.notify();
     }
 
-    /// "keep for this folder": the boxes as they are become the folder's
-    /// start. A worktree box not shown keeps what the folder's start says of
-    /// it (`Workspace::keep_start` drops a start that is Settings' anyway).
-    pub fn keep_for_folder(&mut self, cx: &mut Context<Self>) {
-        let worktree = if self.worktree_shown() { self.worktree } else { self.folder_start(cx).0 };
-        let (folder, tools) = (self.folder.clone(), self.tools);
-        self.models.workspace.update(cx, |w, cx| w.keep_start(&folder, FolderStart { worktree, tools }, cx));
+    /// "Keep for <folder>": the box as it is becomes how it starts in this
+    /// folder. The other box's start stays what it was
+    /// (`Workspace::keep_start` drops a start that is Settings' anyway).
+    pub fn keep_box(&mut self, which: &str, cx: &mut Context<Self>) {
+        let (worktree, tools) = self.folder_start(cx);
+        let start = match which {
+            "tools" => FolderStart { worktree, tools: self.tools },
+            _ => FolderStart { worktree: self.worktree, tools },
+        };
+        let folder = self.folder.clone();
+        self.models.workspace.update(cx, |w, cx| w.keep_start(&folder, start, cx));
         cx.notify();
     }
 
@@ -699,6 +755,12 @@ impl NewChat {
         }
     }
 
+    /// What the files set for this draft, or how its folder is, is still
+    /// being read.
+    fn reads(&self) -> bool {
+        !self.settings_ready() || (!self.folder.is_empty() && self.check().is_none())
+    }
+
     pub fn can_create(&self) -> bool {
         self.stage == Stage::Ready
             && self.origin.ensure_current().is_ok()
@@ -722,23 +784,42 @@ impl NewChat {
         }
     }
 
-    /// Esc: the open list goes first; nothing closes while a chat is made.
-    pub fn may_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.menu.take().is_some() {
-            cx.notify();
-            return false;
+    /// Esc: the open list goes first, then the folder browser; nothing closes
+    /// while a chat is made.
+    pub fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(menu) = self.menu.take() {
+            self.back_to(spot_of(menu), window, cx);
+        } else if self.browser.is_some() {
+            self.close_browser(window, cx);
+        } else {
+            return !self.creating;
         }
-        !self.creating
+        cx.notify();
+        false
     }
 
-    /// Enter: with a list open, it closes the list, as Esc does, and makes
-    /// nothing: what the list shows is not chosen yet.
-    pub fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_some() {
+    /// Enter: the control's the keyboard is on, else what the dialog's main
+    /// button does. In the folder browser it goes to the path typed. With a
+    /// list open, it closes the list, as Esc does, and makes nothing: what
+    /// the list shows is not chosen yet.
+    pub fn confirm(&mut self, home: &gpui::FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((browser, _)) = &self.browser {
+            if !browser.update(cx, |b, cx| b.enter(window, cx)) {
+                cx.propagate();
+            }
+        } else if self.on_control(home, window, cx) {
+            cx.propagate();
+        } else if self.menu.take().is_some() {
             cx.notify();
-            return;
+        } else {
+            self.create(window, cx);
         }
-        self.create(window, cx);
+    }
+
+    fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser = None;
+        self.back_to(view::FOLDER, window, cx);
+        cx.notify();
     }
 
     pub fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -825,86 +906,23 @@ async fn fetch_models(host: &Attachment, account: &Account) -> (Option<Vec<Claud
     }
 }
 
-impl Render for NewChat {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.models.shell.read(cx).palette();
-        let tips = crate::kit::tips_on(window);
-        let close = self.act(cx, |v, window, cx| {
-            if v.may_close(cx) {
-                v.close(window, cx);
-            }
-        });
-        let provider = self.provider();
-        let mut body = div().flex().flex_col().gap(u(8.)).p(u(8.)).children(self.targets(&p, tips, cx));
-        let ready = self.stage == Stage::Ready && self.connected(cx);
-        if ready {
-            self.scroll_to_folder(cx);
-            if self.browser.is_none() {
-                body = body.child(ui::note(
-                    &p,
-                    match provider {
-                        Provider::Codex if self.codex_sandbox_unavailable => {
-                            "Docker blocks Codex sandboxes here. Only danger-full-access can run."
-                        }
-                        Provider::Claude => {
-                            "Shows what Claude Code's settings say here. Luna passes only what you pick, for this chat alone"
-                        }
-                        Provider::Codex => "Shows what Codex's config.toml says here. Luna passes only what you pick, for this chat alone",
-                    },
-                ));
-            }
-            body = body.child(self.folders(&p, ui::tips_on(window), cx)).child(self.account_row(&p, cx));
-            if !self.folder.is_empty() {
-                body = match provider {
-                    Provider::Claude => body.child(self.claude_fields(&p, tips, cx)),
-                    Provider::Codex => body.child(self.codex_fields(&p, tips, cx)),
-                };
-            }
-        } else {
-            body = body.child(self.progress(&p, cx));
-        }
-        let can = ready && self.can_create();
-        let foot = div()
-            .flex()
-            .flex_none()
-            .justify_end()
-            .items_center()
-            .gap(u(6.))
-            .p(u(8.))
-            .when(ready && self.folder.is_empty(), |d| {
-                d.child(div().flex_1().child(ui::note(&p, "Choose a folder")).selector(|| "newchat-choose-folder".into()))
-            })
-            .child(ui::button("newchat-cancel", &p, "Cancel", !self.creating, close.clone()))
-            .child(ui::primary(
-                "newchat-create",
-                &p,
-                if self.creating { "Creating..." } else { "Create" },
-                can,
-                self.act(cx, |v, window, cx| v.create(window, cx)),
-            ));
-        let scroll = ui::scroll("newchat-scroll", &p, div().flex_1().min_h_0().child(body));
-        ui::frame(
-            &p,
-            "newchat",
-            "New chat",
-            u(520.),
-            close,
-            div().flex().flex_col().flex_1().min_h_0().child(scroll).child(ui::fade(&p)).child(foot),
-        )
-    }
-}
-
 impl NewChat {
-    /// Scrolls the chosen folder's row into view, as long as `show_folder` says.
+    /// Scrolls the chosen folder's row into view, as long as `show_folder`
+    /// says, and where it was in view before the list got shorter.
     fn scroll_to_folder(&mut self, cx: &mut Context<Self>) {
-        if self.show_folder == 0 {
+        let list = self.folder_scroll.bounds();
+        let was = std::mem::replace(&mut self.list_height, list.size.height);
+        if self.show_folder == 0 && was == list.size.height {
             return;
         }
-        self.show_folder -= 1;
         let paths = self.models.host.session_paths();
-        if let Some(row) = self.folder_rows(cx).iter().position(|(_, path)| paths.same(path, &self.folder)) {
-            self.folder_scroll.scroll_to_item(row);
+        let Some(row) = self.folder_rows(cx).iter().position(|row| paths.same(&row.path, &self.folder)) else { return };
+        let end = self.folder_scroll.bounds_for_item(row).map(|row| row.bottom() + self.folder_scroll.offset().y);
+        if self.show_folder == 0 && end.is_none_or(|end| end > list.top() + was + px(1.)) {
+            return;
         }
+        self.show_folder = self.show_folder.saturating_sub(1);
+        self.folder_scroll.scroll_to_item(row);
         if self.show_folder > 0 {
             // Said while this frame is drawn, it would not be heard.
             let this = cx.weak_entity();
@@ -914,289 +932,34 @@ impl NewChat {
         }
     }
 
-    /// The folders offered, each with what its row reads, in the order of
-    /// that: whichever is chosen, the rows stay where they are. So the last
-    /// chat's folder, chosen as the dialog opened, keeps its row too where the
-    /// list does not have it.
-    pub(super) fn folder_rows(&self, cx: &gpui::App) -> Vec<(String, String)> {
+    /// The folders offered, by name and then by where they are: whichever is
+    /// chosen, the rows stay where they are. So the last chat's folder, chosen
+    /// as the dialog opened, keeps its row too where the list does not have it.
+    pub(super) fn folder_rows(&self, cx: &gpui::App) -> Vec<FolderRow> {
         let selected = (!self.folder.is_empty()).then_some(self.folder.as_str());
         let paths = self.models.host.session_paths();
         let workspace = self.models.workspace.read(cx);
         let last = workspace.state.new_chat.last_folder.as_deref().filter(|path| !path.is_empty()).map(|path| paths.expand(path));
-        let label = |path: &str| {
-            let (parent, leaf) = tail2(paths, path);
-            if paths.is_guest() {
-                paths.display(path).into_owned()
-            } else if parent.is_empty() {
-                leaf
-            } else {
-                format!("{parent} / {leaf}")
-            }
-        };
         let offered = workspace.offered_folders(selected, self.also.as_deref().or(last.as_deref()));
-        let mut rows: Vec<_> = offered.map(|path| (label(path), path.to_owned())).collect();
-        // Rows that read the same go by the path, spelled as the chosen one is.
-        rows.sort_by_cached_key(|(label, path)| (label.to_lowercase(), paths.expand(path).to_lowercase()));
-        rows
-    }
-
-    fn folders(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let offered = self.folder_rows(cx);
-        let paths = self.models.host.session_paths();
-        let mut list = div().flex().flex_col().max_h(u(132.)).bg(p.well).py(u(2.)).rounded(u(ui::R_WELL)).shadow(ui::sunk(p));
-        if offered.is_empty() {
-            list = list.child(div().px(u(6.)).py(u(4.)).text_color(p.text_dim).child("Nothing here yet: browse for a folder."));
-        }
-        for (i, (label, path)) in offered.into_iter().enumerate() {
-            let on = paths.same(&path, &self.folder);
-            let (pick, forget) = (path.clone(), path.clone());
-            let id = format!("newchat-folder-{i}");
-            let sel = id.clone();
-            let x_id = format!("{id}-x");
-            let x_sel = x_id.clone();
-            let this = cx.weak_entity();
-            let this_x = cx.weak_entity();
-            list = list.child(
-                ui::list::row(p, on)
-                    .id(SharedString::from(id))
-                    .selector(move || sel.clone())
-                    .tip(tips, p, vec![paths.full_display(&path).into_owned().into()])
-                    .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |v, cx| {
-                            v.folder_picked = true;
-                            v.choose_folder(&pick, cx);
-                            v.show_folder = 0;
-                        });
-                    })
-                    .child(div().flex_1().min_w_0().truncate().when(paths.is_guest(), |d| d.text_ellipsis_start()).child(label))
-                    .child(
-                        div()
-                            .id(SharedString::from(x_id))
-                            .selector(move || x_sel.clone())
-                            .flex_none()
-                            .px(u(4.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                let _ = this_x.update(cx, |v, cx| v.forget(&forget, cx));
-                            })
-                            .child("×"),
-                    ),
-            );
-        }
-        let browse = div().flex().items_center().child(ui::button(
-            "newchat-browse",
-            p,
-            if self.browser.is_some() { "Close browser" } else { "Browse..." },
-            true,
-            self.act(cx, Self::pick_folder),
-        ));
-        let mut section = div()
-            .flex()
-            .flex_col()
-            .gap(u(4.))
-            .child(div().font_weight(gpui::FontWeight::BOLD).child("Folder"))
-            .child(ui::scroll("newchat-folders", p, list).tracked(&self.folder_scroll))
-            .child(browse)
-            .children(self.browser.as_ref().map(|(browser, _)| browser.clone()));
-        if let (Some(account), false, Some(false)) = (&self.account, self.folder.is_empty(), self.trusted())
-            && (account.provider == Provider::Claude || self.trust_project().is_some())
-        {
-            let ticked = self.trust_it();
-            let (label, note) = match account.provider {
-                Provider::Claude => (
-                    format!("Trust this folder for this account (\"{}\")", account.name),
-                    "Claude Code remembers this choice for the account. Leave it unchecked to decide in the chat.",
-                ),
-                Provider::Codex => (
-                    "Trust this project for this chat".into(),
-                    "Luna remembers this choice until the chat is deleted. Leave it unchecked to decide in Codex.",
-                ),
-            };
-            let mut trust = div()
-                .flex()
-                .flex_col()
-                .gap(u(3.))
-                .p(u(6.))
-                .rounded(u(ui::R_WELL))
-                .border_1()
-                .border_color(p.attention)
-                .child(ui::check("newchat-trust", p, label, ticked, true, self.act(cx, |v, _, cx| v.tick_trust(cx))))
-                .child(ui::note(p, note));
-            if let Some(project) = self.trust_project().filter(|project| !paths.same(&project.key, &self.folder)) {
-                trust =
-                    trust.child(ui::note(p, format!("Project folder: {}", paths.display(&project.key))).id("newchat-trust-project").tip(
-                        tips && paths.is_guest(),
-                        p,
-                        vec![paths.full_display(&project.key).into_owned().into()],
-                    ));
-            }
-            if self.trust_needed() {
-                trust = trust
-                    .child(div().child("Claude Code cannot ask about trust in a worktree it makes: tick this, or turn Git worktree off."));
-            }
-            section = section.child(trust);
-        }
-        if let Some(why) = self.check().and_then(|c| c.refusal.as_ref()) {
-            section = section.child(
-                ui::alert(p, Tone::Trouble, paths.display_message(why).into_owned())
-                    .id("newchat-refusal")
-                    .selector(|| "newchat-refusal".into())
-                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(why).into_owned().into()]),
-            );
-        }
-        if let Some(why) = &self.list_wait {
-            section = section.child(ui::alert(p, Tone::Working, why.clone()).id("newchat-loading").selector(|| "newchat-loading".into()));
-        }
-        if let Some(e) = &self.error {
-            section = section.child(
-                ui::alert(p, Tone::Trouble, format!("Could not create the chat: {}", paths.display_message(e)))
-                    .id("newchat-error")
-                    .selector(|| "newchat-error".into())
-                    .tip(tips && paths.is_guest(), p, vec![paths.full_display(e).into_owned().into()]),
-            );
-        }
-        section
-    }
-
-    /// An account as the picker names it, marked where it is signed out
-    /// (a chat on it opens on the CLI's own sign-in), as the status bar
-    /// knows it.
-    pub(crate) fn account_label(&self, a: &Account, cx: &gpui::App) -> String {
-        let out = if self.models.status.read(cx).signed_out(a.provider, &a.name) { " · signed out" } else { "" };
-        format!("{} · {}{out}", provider_label(a.provider), a.name)
-    }
-
-    fn account_row(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let accounts: Vec<Account> = self.models.workspace.read(cx).accounts().map(<[Account]>::to_vec).unwrap_or_default();
-        let face = match &self.account {
-            Some(a) => self.account_label(a, cx),
-            None if accounts.is_empty() => "no accounts".to_owned(),
-            None => "choose an account".to_owned(),
-        };
-        let items = accounts
-            .iter()
-            .map(|a| {
-                let chosen = self.account.as_ref() == Some(a);
-                let a = a.clone();
-                DropItem {
-                    label: self.account_label(&a, cx).into(),
-                    chosen,
-                    enabled: true,
-                    group: None,
-                    pick: self.act(cx, move |v, _, cx| v.choose_account(a.clone(), cx)),
+        let mut rows: Vec<_> = offered
+            .map(|path| {
+                let (name, place) = split(paths, path);
+                FolderRow {
+                    name: paths.full_display(&name).into_owned(),
+                    place: paths.display(&place).into_owned(),
+                    path: path.to_owned(),
+                    chats: workspace.state.folder_at(path).map_or(0, |f| f.chats.len()),
                 }
             })
             .collect();
-        let account = self.dropdown(p, cx, "account", face, items, u(220.), true);
-        let row = div()
-            .flex()
-            .gap(u(16.))
-            .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Account")).child(account));
-        if self.folder.is_empty() {
-            return row;
-        }
-        let mut isolation = div().flex().flex_col().gap(u(2.));
-        if self.worktree_shown() {
-            isolation = isolation.child(ui::check(
-                "newchat-worktree",
-                p,
-                "Git worktree",
-                self.worktree,
-                true,
-                self.act(cx, |v, _, cx| {
-                    v.worktree = !v.worktree;
-                    cx.notify();
-                }),
-            ));
-        }
-        isolation = isolation.child(ui::check(
-            "newchat-tools",
-            p,
-            "Luna tools",
-            self.tools,
-            true,
-            self.act(cx, |v, _, cx| {
-                v.tools = !v.tools;
-                cx.notify();
-            }),
-        ));
-        let row = row
-            .child(div().flex().flex_col().gap(u(4.)).child(div().font_weight(gpui::FontWeight::BOLD).child("Isolation")).child(isolation));
-        // Where the boxes stand against the folder's start, and the ways
-        // back and forward.
-        let kept = self.kept_here(cx);
-        let said = if !self.flipped(cx) {
-            div().child(if kept { "as kept for this folder" } else { "as set in Settings" })
-        } else {
-            div()
-                .flex()
-                .gap(u(4.))
-                .child("just for this chat:")
-                .child(ui::link(
-                    "newchat-boxes-back",
-                    p,
-                    if kept { "back to this folder's start" } else { "back to the default" },
-                    true,
-                    self.act(cx, |v, _, cx| v.boxes_back(cx)),
-                ))
-                .child("·")
-                .child(ui::link("newchat-boxes-keep", p, "keep for this folder", true, self.act(cx, |v, _, cx| v.keep_for_folder(cx))))
-        };
-        div().flex().flex_col().gap(u(2.)).child(row).child(div().flex().justify_end().text_color(p.text_dim).text_size(u(11.)).child(said))
+        // Rows that read the same go by the path, spelled as the chosen one is.
+        rows.sort_by_cached_key(|row| (row.name.to_lowercase(), row.place.to_lowercase(), paths.expand(&row.path).to_lowercase()));
+        rows
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn dropdown(
-        &self,
-        p: &Palette,
-        cx: &Context<Self>,
-        id: &'static str,
-        face: String,
-        items: Vec<DropItem>,
-        width: gpui::Pixels,
-        enabled: bool,
-    ) -> gpui::Stateful<Div> {
-        Dropdown {
-            id: format!("newchat-{id}"),
-            face: face.into(),
-            open: self.menu == Some(id),
-            enabled,
-            width,
-            items,
-            on_toggle: self.act(cx, move |v, _, cx| {
-                v.menu = if v.menu == Some(id) { None } else { Some(id) };
-                cx.notify();
-            }),
-            on_close: self.act(cx, move |v, _, cx| {
-                if v.menu == Some(id) {
-                    v.menu = None;
-                    cx.notify();
-                }
-            }),
-        }
-        .render(p)
-    }
-
-    /// The line under a control: that its value is this chat's alone, with the
-    /// way back, or where it comes from. `offered`: whether the control shows
-    /// the files' value itself.
-    fn origin(&self, p: &Palette, cx: &Context<Self>, field: &'static str, offered: bool) -> Div {
-        let said = self.said_for(field);
-        if self.picked_for(field).is_some() {
-            let back = format!("back to {}", said.map_or_else(|| self.unset(field), |s| s.value));
-            let id = format!("newchat-back-{field}");
-            // A long value wraps under the control it is about.
-            let link = ui::link(id, p, back, true, self.act(cx, move |v, _, cx| v.pick(field, None, cx)));
-            let link = link.flex_shrink(1.).min_w_0().whitespace_normal();
-            return div().flex().gap(u(4.)).text_size(u(11.)).text_color(p.text_dim).child("just for this chat:").child(link);
-        }
-        let provider = self.provider();
-        let line = match said {
-            Some(s) => choice::said_line(provider, &s, offered),
-            None => self.unsaid_line(field),
-        };
-        ui::note(p, line).text_size(u(11.))
+    /// How an account is called in the dialog's lines.
+    fn full_name(a: &Account) -> String {
+        format!("{}/{}", key(a.provider), a.name)
     }
 
     /// That line where the files give no value. A model or an effort may be
@@ -1237,91 +1000,6 @@ impl NewChat {
         .unwrap_or_default()
     }
 
-    /// The model drop-down, and under it why it has no models to pick.
-    fn model_field(&self, p: &Palette, cx: &Context<Self>) -> Div {
-        let entries = self.model_entries();
-        let picked = self.picked_for("model");
-        let face = entries.iter().find(|e| e.value.as_deref() == picked).map(|e| e.label.clone()).unwrap_or_default();
-        let items = entries
-            .iter()
-            .map(|e| {
-                let value = e.value.clone();
-                DropItem {
-                    label: e.label.clone().into(),
-                    chosen: e.value.as_deref() == picked,
-                    enabled: true,
-                    group: e.group.map(SharedString::from),
-                    pick: self.act(cx, move |v, _, cx| v.pick("model", value.as_deref(), cx)),
-                }
-            })
-            .collect();
-        let (cli, listed) = match self.provider() {
-            Provider::Claude => ("Claude Code", self.claude_models.as_ref().map(Vec::is_empty)),
-            Provider::Codex => ("Codex", self.codex_models.as_ref().map(Vec::is_empty)),
-        };
-        let missing = match listed {
-            None => Some(format!("Asking {cli} for its models...")),
-            Some(true) => Some(format!("{cli} gave no model list.")),
-            Some(false) => None,
-        };
-        let control = div()
-            .flex()
-            .flex_col()
-            .gap(u(3.))
-            .child(self.dropdown(p, cx, "model", face, items, u(260.), true))
-            .children(missing.map(|why| ui::note(p, why)));
-        self.field("Model", control.into_any_element(), Some(self.origin(p, cx, "model", true)))
-    }
-
-    fn effort_field(&self, p: &Palette, tips: bool, cx: &Context<Self>, label: &'static str, mut levels: Vec<String>) -> Div {
-        let shown = self.shown_for("effort").unwrap_or_default();
-        // One picked on another model stays, on one that takes none too: it is
-        // what goes, and what can be put back.
-        if !shown.is_empty() && !levels.contains(&shown) {
-            levels.push(shown.clone());
-        }
-        if levels.is_empty() {
-            let model = self.shown_for("model").unwrap_or_default();
-            let name = self.claude_models.iter().flatten().find(|m| m.is(&model)).map_or(model.clone(), |m| m.display_name.clone());
-            return self.field(label, ui::note(p, format!("{name} takes no effort level.")).into_any_element(), None);
-        }
-        self.field(label, self.efforts(p, tips, cx, &levels, &shown), Some(self.origin(p, cx, "effort", true)))
-    }
-
-    /// A mode, under the CLI's own key: its values one to a line, each with
-    /// what it means. `enabled` leaves out what cannot run here.
-    fn mode_field(
-        &self,
-        p: &Palette,
-        cx: &Context<Self>,
-        field: &'static str,
-        key: &'static str,
-        values: Values,
-        enabled: impl Fn(&str) -> bool,
-    ) -> Div {
-        let shown = self.shown_for(field);
-        let mut rows = div().flex().flex_col().gap(u(3.));
-        for &(value, hint) in values {
-            rows = rows.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(8.))
-                    .child(ui::radio(
-                        &format!("newchat-{field}-{value}"),
-                        p,
-                        value,
-                        shown.as_deref() == Some(value),
-                        enabled(value),
-                        self.act(cx, move |v, _, cx| v.pick(field, Some(value), cx)),
-                    ))
-                    .child(ui::note(p, hint)),
-            );
-        }
-        let offered = shown.is_some_and(|shown| values.iter().any(|(v, _)| *v == shown));
-        self.field(key, rows.into_any_element(), Some(self.origin(p, cx, field, offered)))
-    }
-
     /// A settings file of the account's CLI that did not read.
     fn unread_file(&self) -> Option<&String> {
         match self.provider() {
@@ -1347,98 +1025,6 @@ impl NewChat {
         };
         format!("{DEFAULT} · {}", name.unwrap_or(id))
     }
-
-    /// That a file did not read, so that what it sets is not on the page.
-    fn unread(&self, p: &Palette) -> Option<gpui::Stateful<Div>> {
-        let cli = provider_label(self.provider());
-        let file = self.unread_file()?;
-        let file = self.models.host.session_paths().display_message(file).into_owned();
-        let why = format!("Luna cannot read {file}, so what it sets is not shown. {cli} goes by it for all you do not pick here.");
-        Some(ui::alert(p, Tone::Trouble, why).id("newchat-unread").selector(|| "newchat-unread".into()))
-    }
-
-    fn claude_fields(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let efforts = choice::efforts_for(self.shown_for("model").as_deref(), self.claude_models.as_deref().unwrap_or_default());
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(8.))
-            .children(self.unread(p))
-            .child(self.model_field(p, cx))
-            .child(self.effort_field(p, tips, cx, "Effort", efforts))
-            .child(self.mode_field(p, cx, "perm", "permissions.defaultMode", CLAUDE_MODES, |_| true))
-    }
-
-    fn codex_fields(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let model = self.shown_for("model");
-        let listed = self.codex_models.iter().flatten().find(|m| Some(&m.slug) == model.as_ref());
-        let efforts: Vec<String> = match listed {
-            Some(m) if !m.efforts.is_empty() => m.efforts.clone(),
-            _ => CODEX_EFFORTS.iter().map(|e| (*e).to_owned()).collect(),
-        };
-        let unavailable = self.codex_sandbox_unavailable;
-        let picked = &self.codex.picked;
-        let network = (picked.sandbox.as_deref() == Some(choice::READ_ONLY)).then(|| {
-            let on = picked.network;
-            let flip = self.act(cx, move |v, _, cx| v.pick_network(!on, cx));
-            div()
-                .flex()
-                .items_center()
-                .gap(u(8.))
-                .child(ui::check("newchat-network", p, "network.enabled", on, true, flip))
-                .child(ui::note(p, "commands reach the network"))
-        });
-        // What Codex's own files come to in an environment that cannot run
-        // its sandbox: it decides whether the chat can be made at all.
-        let own = (unavailable && picked.sandbox.is_none() && self.settings_ready()).then(|| {
-            ui::note(
-                p,
-                match self.codex.said.own_sandbox {
-                    CodexOwnSandbox::FullAccess => "Codex's config.toml gives full access here.",
-                    CodexOwnSandbox::Sandboxed => "Codex would run in its sandbox here, which Docker blocks.",
-                    CodexOwnSandbox::Unknown => "Luna cannot tell whether Codex would run in its sandbox here.",
-                },
-            )
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(8.))
-            .children(self.unread(p))
-            .child(self.model_field(p, cx))
-            .child(self.effort_field(p, tips, cx, "Reasoning effort", efforts))
-            .child(self.mode_field(p, cx, "approval", "approval_policy", CODEX_APPROVALS, |_| true))
-            .child(self.mode_field(p, cx, "reviewer", "approvals_reviewer", CODEX_REVIEWERS, |_| true))
-            .child(
-                self.mode_field(p, cx, "sandbox", "sandbox_mode", CODEX_SANDBOXES, |v| !unavailable || v == choice::FULL_ACCESS)
-                    .children(network)
-                    .children(own),
-            )
-    }
-
-    /// The levels side by side, each with its hint as a tooltip.
-    fn efforts(&self, p: &Palette, tips: bool, cx: &Context<Self>, levels: &[String], current: &str) -> AnyElement {
-        let mut hints = self.effort_hints();
-        ui::segmented_tipped(
-            "newchat-effort",
-            p,
-            levels
-                .iter()
-                .map(|e| {
-                    let level = e.clone();
-                    let hint = hints.remove(e).map(SharedString::from);
-                    (SharedString::from(e.clone()), e == current, self.act(cx, move |v, _, cx| v.pick("effort", Some(&level), cx)), hint)
-                })
-                .collect(),
-            true,
-            tips,
-        )
-        .into_any_element()
-    }
-
-    fn field(&self, label: &'static str, control: AnyElement, origin: Option<Div>) -> Div {
-        div().flex().flex_col().gap(u(3.)).child(div().font_weight(gpui::FontWeight::BOLD).child(label)).child(control).children(origin)
-    }
 }
 
 #[cfg(test)]
@@ -1446,11 +1032,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_folder_is_named_by_its_last_two_parts() {
-        use crate::SessionPaths;
-        assert_eq!(tail2(SessionPaths::ThisPc, "E:\\Projects\\luna\\"), ("Projects".into(), "luna".into()));
-        assert_eq!(tail2(SessionPaths::ThisPc, "/home/me/repo"), ("me".into(), "repo".into()));
-        assert_eq!(tail2(SessionPaths::ThisPc, "repo"), (String::new(), "repo".into()));
-        assert_eq!(tail2(SessionPaths::GuestLinux(1), r"/work/Foo\Bar"), ("work".into(), r"Foo\Bar".into()));
+    fn a_folder_is_named_by_its_last_part_and_where_it_is() {
+        let of = |paths, path| split(paths, path);
+        assert_eq!(of(SessionPaths::ThisPc, "E:\\Projects\\luna\\"), ("luna".into(), "E:\\Projects".into()));
+        assert_eq!(of(SessionPaths::ThisPc, "/home/me/repo"), ("repo".into(), "/home/me".into()));
+        assert_eq!(of(SessionPaths::ThisPc, "E:/luna"), ("luna".into(), "E:/".into()));
+        assert_eq!(of(SessionPaths::ThisPc, "/srv"), ("srv".into(), "/".into()));
+        assert_eq!(of(SessionPaths::ThisPc, "/"), ("/".into(), String::new()));
+        assert_eq!(of(SessionPaths::ThisPc, "repo"), ("repo".into(), String::new()));
+        assert_eq!(of(SessionPaths::GuestLinux(1), r"/work/Foo\Bar"), (r"Foo\Bar".into(), "/work".into()));
     }
 }

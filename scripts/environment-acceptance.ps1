@@ -35,6 +35,9 @@ function Start-ChatOnStoppedEnvironment {
     Drive @('panel close', 'dialog new-chat')
     Expect-Drive 'dialogs' 'new-chat up.*target This PC Ready'
     Drive @("newchat target $name")
+    Expect-Drive 'dialogs' "new-chat up.*target $name Offline"
+    Expect-Drive 'links' "This PC Up, $name Stopped board ThisPc"
+    Drive @('newchat start')
     Expect-Drive 'dialogs' "new-chat up.*account Some.*target $name Ready" 120
     Expect-Drive 'links' "This PC Up, $name Up board ThisPc"
     Drive @("newchat folder $root/projects", 'newchat account 1', 'newchat worktree off', 'newchat tools on')

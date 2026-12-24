@@ -33,6 +33,7 @@ pub fn check_part(id: &str, p: &Palette, label: impl Into<SharedString>, tick: T
 }
 
 /// A radio: round, a dot in the gel when chosen.
+#[cfg_attr(not(feature = "shots"), allow(dead_code))]
 pub fn radio(id: &str, p: &Palette, label: impl Into<SharedString>, on: bool, enabled: bool, on_click: OnClick) -> Stateful<Div> {
     mark(id, p, label.into(), if on { Tick::On } else { Tick::Off }, enabled, true, on_click)
 }

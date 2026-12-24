@@ -1,6 +1,6 @@
 //! The dialogs' fixtures: what the fake host answers each of their commands
 //! with in the tests and the shots, two main Claude Code models and two older
-//! ones under "More…" (one that takes no effort), two Codex ones, levels with
+//! ones under "Older" (one that takes no effort), two Codex ones, levels with
 //! hints, a few helpers under a chat and a conversation to watch.
 
 use super::cmd;
@@ -23,6 +23,7 @@ pub fn claude_defaults() -> Value {
         "model": { "value": "opus", "source": "account" },
         "effort": { "value": "", "source": "cli" },
         "permissionMode": { "value": "acceptEdits", "source": "account" },
+        "allowRules": false,
         "effortByModel": {
             "claude-opus-5-6": { "value": "", "source": "cli" },
             "claude-sonnet-5-6": { "value": "", "source": "cli" },
@@ -46,6 +47,8 @@ pub fn codex_defaults() -> Value {
         "approval": { "value": "on-request", "source": "account" },
         "reviewer": null,
         "sandbox": null,
+        "workspaceWrite": { "folders": 0, "network": false },
+        "allowRules": false,
     })
 }
 
@@ -54,13 +57,76 @@ pub fn nothing_set(provider: Provider) -> Value {
     match provider {
         Provider::Claude => {
             json!({
-                "model": null, "effort": { "value": "", "source": "cli" }, "permissionMode": null,
+                "model": null, "effort": { "value": "", "source": "cli" }, "permissionMode": null, "allowRules": false,
                 "effortByModel": { "claude-opus-5-6": { "value": "medium", "source": "model" } },
             })
         }
         Provider::Codex => {
-            json!({ "model": null, "effort": { "value": "", "source": "codex" }, "approval": null, "reviewer": null, "sandbox": null })
+            json!({
+                "model": null, "effort": { "value": "", "source": "codex" }, "approval": null, "reviewer": null, "sandbox": null,
+                "workspaceWrite": { "folders": 0, "network": false }, "allowRules": false,
+            })
         }
+    }
+}
+
+/// The answers of the new-chat dialog's own scenes, over `answer_all`'s.
+pub fn new_chat(host: &FakeHost, scene: &str) {
+    let account = |json: Value| json!({ "value": json, "source": "account" });
+    match scene {
+        "dialog-new-chat" | "dialog-new-chat-keys" => host.answer(cmd::CLAUDE_DEFAULTS, nothing_set(Provider::Claude)),
+        "dialog-new-chat-unread" => {
+            let mut defaults = nothing_set(Provider::Claude);
+            defaults["unread"] = json!(r"C:\accounts\anthropic\work\settings.json");
+            host.answer(cmd::CLAUDE_DEFAULTS, defaults);
+        }
+        "dialog-new-chat-codex-picked" => host.answer(cmd::CODEX_DEFAULTS, nothing_set(Provider::Codex)),
+        "dialog-new-chat-untrusted" | "dialog-new-chat-worktree-untrusted" => host.answer(cmd::CLAUDE_FOLDER_TRUSTED, json!(false)),
+        "dialog-new-chat-codex-untrusted" => {
+            host.answer(
+                cmd::CODEX_FOLDER_TRUSTED,
+                json!({ "trusted": false, "project": { "key": r"C:\work", "canonicalPath": r"C:\work", "fileId": null } }),
+            );
+            let mut defaults = codex_defaults();
+            defaults["sandbox"] = account(json!("workspace-write"));
+            (defaults["allowRules"], defaults["trustOpen"]) = (json!(true), json!(true));
+            host.answer(cmd::CODEX_DEFAULTS, defaults);
+        }
+        // A folder not in git: no worktree box.
+        "dialog-new-chat-no-git" => host.answer(cmd::CHAT_FOLDER_CHECK, json!({ "refusal": null, "inGit": false })),
+        "dialog-new-chat-refused" => {
+            host.answer(cmd::CHAT_FOLDER_CHECK, json!({ "refusal": r"C:\work\parser is not there any more.", "inGit": false }))
+        }
+        "dialog-new-chat-no-accounts" => host.answer(crate::host::cmd::LIST_ACCOUNTS, json!([])),
+        "dialog-new-chat-accounts" | "dialog-new-chat-signed-out" => {
+            host.respond(crate::status::cmd::ACCOUNT_LIMITS, |args| {
+                if args["accountPath"].as_str().is_some_and(|path| path.ends_with("home")) {
+                    return json!({ "signedIn": false });
+                }
+                json!({ "signedIn": true, "haveUsage": true, "h5": 1.0, "week": 0.41,
+                        "resetH5": "2026-11-19T15:05:00Z", "resetWeek": "2026-11-24T12:00:00Z", "scoped": [] })
+            });
+            host.answer(
+                crate::status::cmd::CODEX_LIMITS,
+                json!({ "signedIn": true, "haveUsage": true,
+                        "windows": [{ "id": "primary", "label": "week", "used": 0.78, "resetsAt": "2026-11-22T09:00:00Z" }] }),
+            );
+        }
+        "dialog-new-chat-retired" => {
+            let mut defaults = claude_defaults();
+            defaults["model"] = account(json!("claude-opus-4-1"));
+            host.answer(cmd::CLAUDE_DEFAULTS, defaults);
+        }
+        "dialog-new-chat-codex-retired" | "dialog-new-chat-codex-moves" => {
+            let mut defaults = codex_defaults();
+            defaults["model"] = account(json!(if scene.ends_with("moves") { "gpt-5.5" } else { "gpt-5.4" }));
+            host.answer(cmd::CODEX_DEFAULTS, defaults);
+            let mut models = codex_models();
+            let older = json!({ "slug": "gpt-5.5", "displayName": "GPT-5.5", "defaultEffort": "medium", "efforts": ["low", "medium", "high"], "upgrade": "gpt-6" });
+            models.as_array_mut().unwrap().push(older);
+            host.answer(cmd::CODEX_MODELS, models);
+        }
+        _ => {}
     }
 }
 
@@ -171,7 +237,11 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
     vec![
         ("dialog-new-chat", vec!["dialog new-chat"]),
         ("dialog-new-chat-targets", vec!["dialog new-chat"]),
-        ("dialog-new-chat-starting", vec!["dialog new-chat", "newchat target staging"]),
+        ("dialog-new-chat-places", vec!["dialog new-chat", "newchat menu target"]),
+        ("dialog-new-chat-stopped", vec!["dialog new-chat", "newchat target staging"]),
+        ("dialog-new-chat-starting", vec!["dialog new-chat", "newchat target staging", "newchat start"]),
+        ("dialog-new-chat-start-failed", vec!["dialog new-chat", "newchat target staging", "newchat start"]),
+        ("dialog-new-chat-place-down", vec!["dialog new-chat", "newchat target staging"]),
         ("dialog-new-chat-connecting", vec!["dialog new-chat"]),
         ("dialog-new-chat-environment-one-folder", vec!["dialog new-chat", "newchat target work"]),
         ("dialog-new-chat-environment-no-folders", vec!["dialog new-chat", "newchat target work"]),
@@ -192,12 +262,26 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ),
         ("dialog-new-chat-unread", vec!["dialog new-chat"]),
         ("dialog-new-chat-codex-environment", vec!["dialog new-chat ~/projects", "newchat account 2"]),
-        ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat menu account"]),
+        ("dialog-new-chat-accounts", vec!["dialog new-chat", "newchat account 1"]),
+        ("dialog-new-chat-signed-out", vec!["dialog new-chat", "newchat account 2"]),
+        ("dialog-new-chat-no-accounts", vec!["dialog new-chat"]),
+        ("dialog-new-chat-no-folder", vec!["dialog new-chat"]),
+        ("dialog-new-chat-refused", vec!["dialog new-chat"]),
+        ("dialog-new-chat-perms", vec!["dialog new-chat", "newchat menu perm"]),
+        ("dialog-new-chat-sandboxes", vec!["dialog new-chat", "newchat account 3", "newchat menu sandbox"]),
+        ("dialog-new-chat-retired", vec!["dialog new-chat"]),
+        ("dialog-new-chat-codex-retired", vec!["dialog new-chat", "newchat account 3"]),
+        ("dialog-new-chat-codex-moves", vec!["dialog new-chat", "newchat account 3"]),
+        (
+            "dialog-new-chat-keys",
+            vec!["dialog new-chat", "newchat perm plan", "keys shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab"],
+        ),
         ("dialog-new-chat-models", vec!["dialog new-chat", "newchat menu model"]),
         ("dialog-new-chat-codex-models", vec!["dialog new-chat", "newchat account 3", "newchat menu model"]),
         ("dialog-new-chat-untrusted", vec!["dialog new-chat"]),
         ("dialog-new-chat-codex-untrusted", vec!["dialog new-chat", "newchat account 3"]),
         ("dialog-new-chat-worktree", vec!["dialog new-chat", "newchat worktree"]),
+        ("dialog-new-chat-worktree-untrusted", vec!["dialog new-chat", "newchat worktree on"]),
         ("dialog-new-chat-no-git", vec!["dialog new-chat"]),
         ("dialog-quick-chat", vec!["dialog quick"]),
         ("dialog-delete", vec!["dialog delete c-notes"]),

@@ -677,6 +677,36 @@ pub(crate) fn open_review(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// `panel` from the new-chat dialog: Accounts of the place `models` is, or
+/// Settings. A panel in the way goes only as Esc would take it.
+pub(crate) fn open_for(panel: Panel, models: Models, window: &mut Window, cx: &mut App) {
+    if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
+        layer.update(cx, |l, cx| {
+            let go = match &l.open {
+                None | Some(Open::Properties(_)) => true,
+                Some(Open::Settings(v)) => panel == Panel::Settings || v.update(cx, |v, cx| v.may_close(cx)),
+                Some(Open::Library(v)) => v.update(cx, |v, cx| v.may_close(window, cx)),
+                Some(Open::Accounts(v)) => {
+                    let there = panel == Panel::Accounts && v.read(cx).belongs_to(&models);
+                    there || v.update(cx, |v, cx| v.may_close(window, cx))
+                }
+            };
+            if !go {
+                return;
+            }
+            let there = matches!(&l.open, Some(Open::Accounts(v)) if v.read(cx).belongs_to(&models));
+            if panel == Panel::Accounts && !there {
+                let layer = cx.weak_entity();
+                l.open = Some(Open::Accounts(cx.new(|cx| AccountsPanel::new(models, layer, window, cx))));
+                l.focus.focus(window, cx);
+                cx.notify();
+            } else {
+                l.open(panel, window, cx);
+            }
+        });
+    }
+}
+
 /// Library, on the hooks of `account`: Accounts' Hooks. Accounts goes only as
 /// Esc would take it. Called from its own handler, so once that is over.
 pub(crate) fn open_account_hooks(target: crate::identity::Target, account: crate::library::AccountRef, window: &mut Window, cx: &mut App) {
