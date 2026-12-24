@@ -2175,6 +2175,161 @@ fn the_next_waiting_chat_is_the_one_shown_waiting(cx: &mut TestAppContext) {
     assert_eq!(w.state().active.as_deref(), Some("c-notes"));
 }
 
+fn asking(status: &str, count: u32, goes_on: bool, tell: &str) -> Value {
+    json!([{ "id": "c-parser", "meta": {
+        "status": status,
+        "question": { "count": count, "waits": !goes_on, "goesOn": goes_on, "key": format!("k{tell}"), "tell": tell },
+    } }])
+}
+
+/// The same chat with no session of its own running.
+fn asking_at_rest(tell: &str) -> Value {
+    let mut look = asking("idle", 1, false, tell);
+    let question = look[0]["meta"]["question"].take();
+    look[0]["meta"] = Value::Null;
+    look[0]["question"] = question;
+    look
+}
+
+/// Neither an exit nor a core started anew answers a question: a chat whose
+/// session does not run shows it, is counted and gone to, and is told of once.
+#[gpui::test]
+fn a_question_stands_while_the_chats_session_does_not_run(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let shown = |w: &mut W<'_>| {
+        w.models.workspace.read_with(w.cx, |ws, cx| (ws.shown_status(ws.state.find("c-parser").unwrap(), cx), ws.waiting_count(cx)))
+    };
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 1, false, "1"));
+    w.tick();
+    w.ws(|w, cx| w.on_exit("c-parser", cx));
+    assert_eq!(shown(&mut w), (Status::Waiting, 1), "at once, before the next look");
+    w.host.desktop.notices.lock().unwrap().clear();
+    w.host.answer(cmd::SESSIONS_META, asking_at_rest("1"));
+    w.tick();
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Waiting, 1));
+    assert_eq!(w.host.desktop.notices.lock().unwrap().len(), 0);
+    w.ws(|w, cx| w.show_chat("c-codex", cx));
+    w.ws(|w, cx| w.next_waiting(cx));
+    assert_eq!(w.state().active.as_deref(), Some("c-parser"));
+    // Its CLI ended before the report was looked at.
+    w.host.answer(cmd::SESSIONS_META, asking_at_rest("2"));
+    w.tick();
+    w.tick();
+    assert_eq!(w.host.desktop.notices.lock().unwrap().len(), 1);
+    w.host.answer(cmd::SESSIONS_META, json!([{ "id": "c-parser", "meta": null }]));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Resting, 0));
+}
+
+/// An environment's chat asks as one of This PC's does. Its notifications share
+/// a budget: one held back is told by a later look, not lost.
+#[gpui::test]
+fn an_environments_question_is_shown_and_told_within_its_budget(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    let (guest, host) = attach_catalog(&mut w, &demo::chats_state(1, true), up());
+    // This PC's window shows them, its own chats having nothing to say.
+    w.host.answer(cmd::SESSIONS_META, json!([]));
+    w.tick();
+    w.host.desktop.notices.lock().unwrap().clear();
+    let bodies = |w: &W<'_>| w.host.desktop.notices.lock().unwrap().iter().map(|n| n.body.clone()).collect::<Vec<_>>();
+    let told = |w: &W<'_>| guest.workspace.read_with(w.cx, |ws, _| ws.state.find("c-parser").unwrap().question_told.clone());
+    host.answer(cmd::SESSIONS_META, asking("busy", 1, true, "1"));
+    w.tick();
+    assert_eq!(guest.workspace.read_with(w.cx, |ws, _| ws.live("c-parser").question_tag(false)).as_deref(), Some("1 question"));
+    assert_eq!((bodies(&w).len(), told(&w).as_deref()), (1, Some("1")));
+    host.answer(cmd::SESSIONS_META, asking("idle", 2, false, "2"));
+    w.tick();
+    assert_eq!((bodies(&w).len(), told(&w).as_deref()), (1, Some("1")), "within 30 s of the last");
+    w.cx.executor().advance_clock(Duration::from_secs(31));
+    w.cx.run_until_parked();
+    w.tick();
+    let shown = bodies(&w);
+    assert!(shown.len() == 2 && shown[1].ends_with("waits for you, with 2 questions"), "{shown:?}");
+    assert_eq!(told(&w).as_deref(), Some("2"));
+}
+
+/// A chat at rest whose report asks something waits; one at work stays at
+/// work with the question a mark beside it. Ctrl+Shift+W goes to either.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_question_shows_beside_what_the_chat_does(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    let shown = |w: &mut W<'_>| {
+        w.models.workspace.read_with(w.cx, |ws, cx| {
+            let chat = ws.state.find("c-parser").unwrap();
+            (ws.shown_status(chat, cx), ws.waiting_count(cx), ws.questions(cx))
+        })
+    };
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 0, false, "1"));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Waiting, 1, 0));
+    w.host.answer(cmd::SESSIONS_META, asking("busy", 2, true, "2"));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Working, 0, 2));
+    assert!(w.cx.debug_bounds("sidebar-question-c-parser").is_some());
+    assert!(w.cx.debug_bounds("pane-1-question").is_some());
+    w.ws(|w, cx| w.show_chat("c-codex", cx));
+    w.ws(|w, cx| w.next_waiting(cx));
+    assert_eq!(w.state().active.as_deref(), Some("c-parser"));
+    w.host.answer(cmd::SESSIONS_META, json!([{ "id": "c-parser", "meta": { "status": "busy" } }]));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Working, 0, 0));
+    assert!(w.cx.debug_bounds("sidebar-question-c-parser").is_none());
+}
+
+/// The core says which report is news (`Question::tell`); each is told once,
+/// by this window or one started after it.
+#[gpui::test]
+fn a_question_is_told_once_and_says_whether_the_chat_goes_on(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 1);
+    w.host.desktop.notices.lock().unwrap().clear();
+    let told = |w: &mut W<'_>, looks: Value| {
+        w.host.answer(cmd::SESSIONS_META, looks);
+        w.tick();
+        w.tick();
+        let notices = std::mem::take(&mut *w.host.desktop.notices.lock().unwrap());
+        notices.into_iter().map(|n| (n.title, n.body)).collect::<Vec<_>>()
+    };
+    assert_eq!(told(&mut w, asking("idle", 1, false, "")), [], "asked before Luna looked");
+    let name = w.state().find("c-parser").unwrap().name.clone();
+    let says = |title: &str, body: &str| vec![(title.to_owned(), format!("\u{201c}{name}\u{201d} {body}"))];
+    assert_eq!(told(&mut w, asking("busy", 1, true, "1")), says("Claude Code has 1 question", "goes on, with 1 question for you"));
+    assert_eq!(told(&mut w, asking("idle", 1, true, "1")), [], "the same question in the next report");
+    assert_eq!(told(&mut w, asking("idle", 0, false, "2")), says("Claude Code is waiting", "waits for you"));
+    assert_eq!(told(&mut w, asking("idle", 2, false, "3")), says("Claude Code is waiting", "waits for you, with 2 questions"));
+    let mut neither = asking("idle", 1, true, "4");
+    neither[0]["meta"]["question"]["goesOn"] = false.into();
+    assert_eq!(told(&mut w, neither), says("Claude Code has 1 question", "has 1 question for you"), "it said neither");
+    assert_eq!(w.state().find("c-parser").unwrap().question_told.as_deref(), Some("4"), "kept for the next window");
+}
+
+/// Clear question, in the list's menu and the pane's: gone at once, and the
+/// core told which report it was.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_question_is_cleared_from_the_menus(cx: &mut TestAppContext) {
+    let mut w = chats(cx, 2);
+    let menu = |w: &mut W<'_>| {
+        let at = w.cx.debug_bounds("row-c-parser").unwrap().center();
+        w.cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        w.cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        w.cx.run_until_parked();
+    };
+    menu(&mut w);
+    assert!(w.cx.debug_bounds("sidebar-menu-clear-question").is_none(), "nothing to clear");
+    w.keys("escape");
+    w.host.answer(cmd::CLEAR_QUESTION, json!(null));
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 1, false, "1"));
+    w.tick();
+    menu(&mut w);
+    let item = w.cx.debug_bounds("sidebar-menu-clear-question").expect("the item").center();
+    w.cx.simulate_click(item, gpui::Modifiers::none());
+    w.cx.run_until_parked();
+    assert_eq!(w.host.calls_of(cmd::CLEAR_QUESTION), [json!({ "id": "c-parser", "key": "k1" })]);
+    assert!(w.models.workspace.read_with(w.cx, |ws, _| ws.live("c-parser").question.is_none()));
+}
+
 /// Esc in a peek: the frame has the keyboard as it opens, and Esc closes
 /// it at once, for a chat or a pane; once its terminal has the keyboard
 /// (a key typed, a click), Esc is the CLI's and Shift+Esc closes.

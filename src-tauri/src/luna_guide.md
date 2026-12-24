@@ -175,6 +175,7 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   `interrupt: true` (your own only) asks to stop the turn; the text starts the next, behind any
   queued (`queued` if that turn would not stop). Where the user is typing, left a draft Luna cannot put aside, or has a
   prompt the CLI starts with to answer, the result says `held: true`: Luna types it in once they are done. Do not send again.
+  `taken: true`: no turn seen yet, but it has the text. Do not send again.
 - `expectReply: false` wakes only for a status, ask, or failure.
 - `autoDelete` (on by default): Luna deletes the helper 30 minutes after its answer reached you,
   not while a job or helper of its runs, however long idle; a read, a report or a send starts

@@ -172,6 +172,39 @@ pub fn messages_from(path: &Path, from: u64, with_tools: bool) -> (Vec<crate::ag
     (said.messages, read)
 }
 
+/// What the person of a chat and its reports say from byte offset `from` on
+/// (agents/question.rs), with the offset to continue from: their own messages,
+/// a command or skill they gave the model among them (`given`), and every
+/// message of the session's. Not what another session or a teammate sent it
+/// (`of_a_peer`). `copied`: also the lines a fork copied from the conversation it
+/// left, which were said there.
+pub fn heard_from(path: &Path, from: u64, copied: bool) -> (Vec<crate::agents::Message>, u64) {
+    let from = if std::fs::metadata(path).is_ok_and(|m| from > m.len()) { 0 } else { from };
+    let mut heard = Vec::new();
+    let read = crate::pty::complete_lines(path, from, |line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        if !copied && !v["forkedFrom"].is_null() || of_a_peer(&v) {
+            return;
+        }
+        match said_in(&v, false) {
+            Some(Line::Said(message)) => heard.push(message),
+            Some(Line::Injected) => {}
+            None => heard.extend(given(&v)),
+        }
+    });
+    (heard, read)
+}
+
+/// The conversation this one was forked off (`/branch`), by the first of the
+/// lines copied from it.
+pub fn forked_from(path: &Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    // What stands before the first message is small: snapshots, settings.
+    let head = std::fs::File::open(path).ok()?.take(1024 * 1024);
+    let line = std::io::BufReader::new(head).lines().map_while(Result::ok).find(|l| l.contains("\"forkedFrom\""))?;
+    serde_json::from_str::<serde_json::Value>(&line).ok()?["forkedFrom"]["sessionId"].as_str().map(str::to_owned)
+}
+
 /// `messages_from` of a file's bytes, `from` an offset into them.
 pub fn messages_in(bytes: &[u8], from: usize, with_tools: bool) -> (Vec<crate::agents::Message>, usize) {
     let from = if from > bytes.len() { 0 } else { from };
@@ -389,7 +422,10 @@ enum Line {
 
 /// One transcript line as a turn of the conversation, if it is one.
 fn message_of(line: &str, with_tools: bool) -> Option<Line> {
-    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    said_in(&serde_json::from_str(line).ok()?, with_tools)
+}
+
+fn said_in(v: &serde_json::Value, with_tools: bool) -> Option<Line> {
     if v["isSidechain"].as_bool().unwrap_or(false)
         || v["isMeta"].as_bool().unwrap_or(false)
         || v["isApiErrorMessage"].as_bool().unwrap_or(false)
@@ -437,7 +473,7 @@ fn message_of(line: &str, with_tools: bool) -> Option<Line> {
     if text.is_empty() || role == "user" && command_record(&text) {
         return None;
     }
-    if role == "user" && injected(&v, &text) {
+    if role == "user" && injected(v, &text) {
         return Some(Line::Injected);
     }
     // The turn's last word, by the CLI's own account: a message that ended it
@@ -445,6 +481,40 @@ fn message_of(line: &str, with_tools: bool) -> Option<Line> {
     let final_answer = role == "assistant" && v["message"]["stop_reason"] == "end_turn";
     let joined = v["type"] == "attachment";
     Some(Line::Said(crate::agents::Message { role: role.to_string(), text, after_cli: false, joined, final_answer }))
+}
+
+/// A command file or skill the person gave the model by its name (`/review`),
+/// not one a schedule of the CLI's own gave it (`injected`).
+/// Its line opens on the message; one the CLI carries out itself (`/model`)
+/// opens on the name, and asks the model nothing.
+fn given(v: &serde_json::Value) -> Option<crate::agents::Message> {
+    let text = v["message"]["content"].as_str().filter(|_| v["type"] == "user")?;
+    let theirs = !v["isMeta"].as_bool().unwrap_or(false) && !v["isSidechain"].as_bool().unwrap_or(false) && !injected(v, text);
+    (theirs && text.starts_with("<command-message>")).then(|| crate::agents::Message {
+        role: "user".into(),
+        text: text.into(),
+        after_cli: false,
+        joined: false,
+        final_answer: false,
+    })
+}
+
+/// A line another session, a subagent or a teammate sent this one: by where the
+/// CLI says it came from (`origin`, on the line or in its attachment), else by
+/// the tag it wraps such a message in.
+fn of_a_peer(v: &serde_json::Value) -> bool {
+    let attached = &v["attachment"];
+    if let Some(kind) = v["origin"]["kind"].as_str().or_else(|| attached["origin"]["kind"].as_str()) {
+        return kind == "peer";
+    }
+    if let Some(origin) = v["turnOrigin"].as_str() {
+        return origin == "peer";
+    }
+    let text = if v["type"] == "attachment" { &attached["prompt"] } else { &v["message"]["content"] };
+    let text = text.as_str().or_else(|| text[0]["text"].as_str()).unwrap_or_default().trim_start();
+    ["<agent-message", "<teammate-message", "<cross-session-message"]
+        .iter()
+        .any(|tag| text.strip_prefix(tag).is_some_and(|rest| rest.starts_with(['>', ' ', '\t', '\n'])))
 }
 
 pub(crate) fn command_record(text: &str) -> bool {

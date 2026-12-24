@@ -156,7 +156,7 @@ impl Render for StatusBar {
         let name = crate::target_name(&self.models.host.binding().target, cx).unwrap_or("Unavailable");
         let grouped = cx.global::<crate::Targets>().0.len() > 1;
         let mut counts = v.counts();
-        counts.waiting = self.models.workspace.read(cx).waiting(cx).len();
+        counts.waiting = self.models.workspace.read(cx).waiting_count(cx);
         let now = v.now_ms();
         let seams = self.models.workspace.read(cx).seams.clone();
         let vitals = self.vitals.clone();
@@ -190,6 +190,19 @@ impl Render for StatusBar {
             })
             .tip(tips, &p, vec!["Waiting across all connected targets".into()])
             .child(count(counts.waiting, Status::Waiting, wait_label.clone()));
+        // What chats that go on ask meanwhile: they count as working.
+        let asked = self.models.workspace.read(cx).questions(cx);
+        let question_label = (asked > 0).then(|| crate::workspace::question_label(asked, narrow));
+        let questions = question_label.as_ref().map(|label| {
+            let ws = self.models.workspace.clone();
+            div()
+                .id("status-questions")
+                .selector(|| "status-questions".into())
+                .flex_none()
+                .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
+                .tip(tips, &p, vec!["Asked by chats that go on meanwhile".into()])
+                .child(kit::capsule_raised(&p, Some(p.attention), label.clone()))
+        });
         let idle = idle_label.as_ref().map(|label| count(counts.idle, Status::Resting, label.clone()).selector(|| "status-idle".into()));
         let background = background_label
             .as_ref()
@@ -250,12 +263,14 @@ impl Render for StatusBar {
             .sum::<f32>()
             + chip_w(&helper_work_label)
             + helper_wait_label.as_deref().map_or(0., chip_w)
+            + question_label.as_deref().map_or(0., chip_w)
             + review_label.as_deref().map_or(0., chip_w);
         let mut count_slots = 3
             + usize::from(grouped)
             + usize::from(idle.is_some())
             + usize::from(background.is_some())
             + usize::from(waiting_helpers.is_some())
+            + usize::from(questions.is_some())
             + usize::from(review.is_some());
 
         // The update, the CLIs' downloads, the power rule, in the order of
@@ -453,6 +468,7 @@ impl Render for StatusBar {
             })
             .child(working)
             .child(waiting)
+            .children(questions)
             .children(idle)
             .children(background)
             .child(working_helpers)
@@ -727,6 +743,7 @@ impl StatusBar {
                     .child(face(p, label)),
             );
         }
+        body = body.child(Self::fine(p, power::QUESTION_NOTE));
         crate::motion::come_in(
             "power-panel-in",
             true,

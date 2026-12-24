@@ -7,6 +7,7 @@ use crate::agents::held::{GoingIn, Held};
 use crate::agents::notifier::system::{read_saved, SystemNews};
 use crate::agents::notifier::usage::{legacy_quota_rows, quota_from, quota_rows, QuotaRow};
 use crate::agents::owed::{Owed, Requests, WakeState};
+use crate::agents::question::{saved_questions, take_up_questions, Reports};
 use crate::agents::read::transcripts;
 use crate::agents::registry::{
     account_name, is_dev, label, reg, register, without_retired, Known, Registry, CODEX_PROJECT_HOOKS, CODEX_TRUST,
@@ -266,6 +267,9 @@ pub(super) struct SavedChats {
     pub(super) quota_told: Option<Vec<QuotaRow>>,
     #[serde(default, deserialize_with = "read_saved", skip_serializing_if = "Vec::is_empty")]
     pub(super) system_news: Vec<SystemNews>,
+    /// What each chat's reports ask of its person (question.rs).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) questions: BTreeMap<String, Reports>,
     /// Written by a core with no handoff (0.20 on): nothing in it is 0.19's
     /// handoff's to sort out (`of_retired_handoff`).
     #[serde(default)]
@@ -759,7 +763,7 @@ pub(super) fn chats_now() -> SavedChats {
     }
     chats.sort_by(|a, b| a.id.cmp(&b.id));
     spawns.sort_by_key(|s| s.request);
-    SavedChats { chats, sends, spawns, news, quota_told: Some(quota_told), system_news, no_handoff: true }
+    SavedChats { chats, sends, spawns, news, quota_told: Some(quota_told), system_news, questions: saved_questions(), no_handoff: true }
 }
 
 /// Writes `chats_now` out if it changed since the last write (background/persist.rs
@@ -868,6 +872,7 @@ fn migrate_quota(path: &Path, saved: &mut SavedChats) {
 }
 
 pub(super) fn take_up_chats(saved: SavedChats) {
+    take_up_questions(saved.questions);
     let mut counts: Vec<(String, u32, Option<std::path::PathBuf>)> = Vec::new();
     let mut migrated: Vec<String> = Vec::new();
     let mut retired = 0usize;

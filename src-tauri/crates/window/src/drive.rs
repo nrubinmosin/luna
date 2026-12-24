@@ -17,7 +17,9 @@
 //! - `put 2 3`: the list's third chat into pane 2, as a pane's menu does;
 //!   `swap 1 2`, `unseat 1` likewise; `toboard`: the peek's To board.
 //! - `dump`: the board's state into Luna's log, for the script to read, with
-//!   what has the keyboard (the peek's frame, a terminal, the window).
+//!   what has the keyboard (the peek's frame, a terminal, the window), what each
+//!   row shows, and its question's words.
+//! - `clear-question 2`: Clear question, as in the second chat's menu.
 //! - `close`: the window closes, as its close button would.
 //! - `quit`: the app is asked to quit, as the host's `Request::Quit` asks
 //!   (workspace.rs `quit`), without the tray's stop of the core.
@@ -158,7 +160,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     pane.update(cx, |p, cx| p.focus(window, cx));
                 }
             }
-            "row" | "put" | "swap" | "unseat" | "toboard" | "dump" => {
+            "row" | "clear-question" | "put" | "swap" | "unseat" | "toboard" | "dump" => {
                 let ws = view.read(cx).models().workspace.clone();
                 let board = view.read(cx).board.read(cx);
                 let keyboard = if board.peek_focus.is_focused(window) {
@@ -177,11 +179,21 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                 let chats = catalog.state.chats().count();
                 let folders = catalog.state.folders.len();
                 let statuses = catalog.state.chats().map(|c| c.status.word()).collect::<Vec<_>>();
-                let editing = if verb == "row" { ws } else { owner };
+                let rows: Vec<_> = catalog
+                    .state
+                    .chats()
+                    .map(|c| (catalog.shown_status(c, cx).word(), catalog.live(&c.id).question_tip().unwrap_or_default()))
+                    .collect();
+                let editing = if verb == "row" || verb == "clear-question" { ws } else { owner };
                 editing.update(cx, |w, cx| match (verb, nums.as_slice()) {
                     ("row", [n]) => {
                         if let Some(id) = listed(*n) {
                             w.show_chat(&id, cx);
+                        }
+                    }
+                    ("clear-question", [n]) => {
+                        if let Some(id) = listed(*n) {
+                            w.clear_question(&id, cx);
                         }
                     }
                     ("put", [pane, n]) => {
@@ -200,7 +212,7 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                         let s = &w.state;
                         let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i).map(|p| p.id())).collect();
                         log::warn!(
-                            "drive: board {} layout {} seats {:?} peek {:?} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?}",
+                            "drive: board {} layout {} seats {:?} peek {:?} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?} rows {rows:?}",
                             s.board + 1,
                             s.layout(),
                             seats,

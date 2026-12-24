@@ -6,7 +6,7 @@ use super::{CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
 use crate::accounts::AccountsRoot;
 use crate::banner;
 use crate::desktop::{GsyncStatus, Pick, PickKind, cmd as desktop_cmd};
-use crate::dto::LinkState;
+use crate::dto::{LinkState, WaitingTexts};
 use crate::environments::{Environment, Store, WayIn, start_environment, way_in};
 use crate::host::Attachment;
 use crate::identity::{EnvironmentId, Target};
@@ -96,6 +96,10 @@ pub struct SettingsPanel {
     scroll: ScrollHandle,
     pub(super) editor: Entity<InputState>,
     pub(super) editor_loaded: bool,
+    /// The waiting texts as one line, between commas; not loaded until it
+    /// holds them.
+    pub(super) waiting_field: Entity<InputState>,
+    pub(super) waiting_loaded: bool,
     pub(super) gsync: GsyncStatus,
     pub(super) gsync_busy: bool,
     /// The environments, listed beside This PC where a setting is theirs too.
@@ -110,6 +114,7 @@ pub struct SettingsPanel {
     pub trust_codex_hooks: Option<bool>,
     /// Both CLIs' copy on select: `off`, `on` or `account`.
     pub copy_on_select: Option<String>,
+    pub waiting: Option<WaitingTexts>,
     /// The accounts helpers may not use, as `provider/name`.
     pub(super) closed: Option<Vec<String>>,
     pub(super) accounts_root: Option<AccountsRoot>,
@@ -136,6 +141,7 @@ impl SettingsPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> SettingsPanel {
         let editor =
             cx.new(|cx| InputState::new(window, cx).placeholder(if cfg!(windows) { "notepad" } else { "e.g. code --reuse-window" }));
+        let waiting_field = cx.new(|cx| InputState::new(window, cx).placeholder("e.g. QUESTIONS:"));
         let environments = cx.new(|cx| Store::new(models.clone(), false, cx));
         let subs = vec![
             cx.observe(&environments, |v, _, cx| {
@@ -164,6 +170,11 @@ impl SettingsPanel {
                 InputEvent::Change => cx.notify(),
                 _ => {}
             }),
+            cx.subscribe_in(&waiting_field, window, |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_waiting(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut panel = SettingsPanel {
             models,
@@ -175,6 +186,8 @@ impl SettingsPanel {
             scroll: ScrollHandle::new(),
             editor,
             editor_loaded: false,
+            waiting_field,
+            waiting_loaded: false,
             gsync: GsyncStatus::NoNvidia,
             gsync_busy: false,
             environments,
@@ -186,6 +199,7 @@ impl SettingsPanel {
             trust_browser: None,
             trust_codex_hooks: None,
             copy_on_select: None,
+            waiting: None,
             closed: None,
             accounts_root: None,
             library: None,
@@ -341,6 +355,7 @@ impl SettingsPanel {
         self.trusted = None;
         self.trust_codex_hooks = None;
         self.copy_on_select = None;
+        (self.waiting, self.waiting_loaded) = (None, false);
         self.closed = None;
         self.accounts_root = None;
         self.library = None;
@@ -350,6 +365,7 @@ impl SettingsPanel {
         self.read_on(&scope, &[Page::Trust], cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
         self.read_on(&scope, &[Page::Trust], cmd::TRUST_CODEX_HOOKS, json!({}), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
         self.read_on(&scope, &[Page::Chats], cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
+        self.read_on(&scope, &[Page::Chats], cmd::WAITING_TEXTS, json!({}), cx, |v, w: WaitingTexts, _| v.waiting = Some(w));
         for p in Provider::ALL {
             self.refresh_cli_on(&scope, None, p, cx);
         }
@@ -768,6 +784,41 @@ impl SettingsPanel {
 
     pub fn set_copy_on_select(&mut self, value: &str, cx: &mut Context<Self>) {
         self.call(Page::Chats, cmd::SET_COPY_ON_SELECT, json!({ "value": value }), cx, |v, c: String, _| v.copy_on_select = Some(c));
+    }
+
+    pub fn set_waiting(&mut self, value: WaitingTexts, cx: &mut Context<Self>) {
+        self.call(Page::Chats, cmd::SET_WAITING_TEXTS, json!({ "value": value }), cx, |v, w: WaitingTexts, _| {
+            // What is typed and not saved outlives the switch.
+            v.waiting = Some(w);
+        });
+    }
+
+    /// The field's texts, where they are not the ones kept.
+    pub(super) fn waiting_typed(&self, cx: &App) -> Option<WaitingTexts> {
+        let kept = self.known(&self.waiting, cx).filter(|_| self.waiting_loaded)?;
+        let texts: Vec<String> =
+            self.waiting_field.read(cx).value().split(',').map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
+        (texts != kept.texts).then_some(WaitingTexts { on: kept.on, texts })
+    }
+
+    #[cfg(test)]
+    pub fn type_waiting(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.waiting_loaded = true;
+        self.waiting_field.update(cx, |field, cx| field.set_value(text, window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn waiting_unsaved(&self, cx: &App) -> Option<Vec<String>> {
+        self.waiting_typed(cx).map(|typed| typed.texts)
+    }
+
+    pub fn save_waiting(&mut self, cx: &mut Context<Self>) {
+        if let Some(typed) = self.waiting_typed(cx) {
+            self.call(Page::Chats, cmd::SET_WAITING_TEXTS, json!({ "value": typed }), cx, |v, w: WaitingTexts, _| {
+                // The field shows them as they are kept.
+                (v.waiting, v.waiting_loaded) = (Some(w), false);
+            });
+        }
     }
 
     /// Check: the CLI's release is looked at and, if newer, installed.
@@ -1224,6 +1275,11 @@ impl Render for SettingsPanel {
             let value = prefs.editor.clone();
             self.editor_loaded = true;
             self.editor.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
+        if let Some(waiting) = self.waiting.as_ref().filter(|_| !self.waiting_loaded) {
+            let value = waiting.texts.join(", ");
+            self.waiting_loaded = true;
+            self.waiting_field.update(cx, |field, cx| field.set_value(value, window, cx));
         }
         let p = self.models.shell.read(cx).palette();
         let d = Draw { p: &p, tips: ui::tips_on(window), narrow: scale::width(window) < NARROW };

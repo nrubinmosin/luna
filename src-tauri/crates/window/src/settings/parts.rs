@@ -7,6 +7,7 @@ use super::{
     starts,
 };
 use crate::desktop::GsyncStatus;
+use crate::dto::WaitingTexts;
 use crate::environments::Environment;
 use crate::host::Attachment;
 use crate::identity::{EnvironmentId, Target};
@@ -78,6 +79,22 @@ fn copy_says(value: &str) -> String {
         }
         .into()
     })
+}
+
+fn waiting_says(on: bool) -> String {
+    let text = if on {
+        "On: a chat whose report ends on one of the texts below shows as waiting for you, and you are notified. Sleep and shutdown do not \
+         wait for it."
+    } else {
+        "Off: a chat that asks you something in its report shows as idle."
+    };
+    with_switch(text, on, WaitingTexts::default().on)
+}
+
+fn texts_say(texts: &[String]) -> String {
+    let text = "What the report's last line starts with, or a part of it after “·”. One that ends in a colon takes a number, and 0 is no \
+                question. Separate them with commas.";
+    with_start(text, texts, &WaitingTexts::default().texts, |start| start.join(", "))
 }
 
 fn most_says(n: u32) -> String {
@@ -267,7 +284,11 @@ impl SettingsPanel {
             sentence(p, d.narrow, &say).into_any_element(),
             ui::note(p, hint).into_any_element(),
             ui::card(p).child(first).child(second).into_any_element(),
-            card(p, "In every chat").child(self.copy_row(d, cx)).into_any_element(),
+            card(p, "In every chat")
+                .child(self.copy_row(d, cx))
+                .child(self.waiting_row(d, cx))
+                .child(self.waiting_texts_row(d, cx))
+                .into_any_element(),
         ]
     }
 
@@ -279,6 +300,36 @@ impl SettingsPanel {
             .map(|&(value, label)| (label.into(), copy == Some(value), self.act(cx, move |v, _, cx| v.set_copy_on_select(value, cx))));
         let control = self.choices("settings-copy-on-select", choices.collect(), copy.is_some(), d.p);
         ui::setting_row("settings-copy-on-select-row", d.p, d.tips, "Copy text as you select it", about, control)
+    }
+
+    fn waiting_row(&self, d: &Draw<'_>, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let on = self.known(&self.waiting, cx).map(|waiting| waiting.on);
+        let about = on.map_or_else(|| self.not_known(cx), waiting_says);
+        let flip = self.act(cx, |v, _, cx| {
+            if let Some(waiting) = v.waiting.clone() {
+                v.set_waiting(WaitingTexts { on: !waiting.on, ..waiting }, cx);
+            }
+        });
+        let control = self.toggle("settings-waiting", on, flip, d);
+        ui::next_setting_row("settings-waiting-row", d.p, d.tips, "Show chats that ask you something", about, control)
+    }
+
+    fn waiting_texts_row(&self, d: &Draw<'_>, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let waiting = self.known(&self.waiting, cx);
+        let about = waiting.map_or_else(|| self.not_known(cx), |waiting| texts_say(&waiting.texts));
+        let save = self.act(cx, |v, _, cx| v.save_waiting(cx));
+        let changed = self.waiting_typed(cx).is_some();
+        let control = div()
+            .flex()
+            .items_center()
+            .gap(u(6.))
+            .child(
+                ui::field(d.p, &self.waiting_field, waiting.is_some() && self.waiting_loaded)
+                    .w(u(if d.narrow { 170. } else { 244. }))
+                    .selector(|| "settings-waiting-input".into()),
+            )
+            .child(self.stop(ui::primary("settings-waiting-save", d.p, "Save", changed, save), changed));
+        ui::next_setting_row("settings-waiting-texts-row", d.p, d.tips, "Texts to look for", about, control)
     }
 
     /// A few choices in one row that takes the keyboard, each `{id}-{i}`.
@@ -643,6 +694,12 @@ mod tests {
             ),
             ("copy, on", [copy_says("off"), copy_says("on")], "Luna starts with it off."),
             ("copy, as set", [copy_says("off"), copy_says("account")], "Luna starts with it off."),
+            ("waiting", on_off(waiting_says), "Luna starts with it on."),
+            (
+                "waiting texts",
+                [texts_say(&WaitingTexts::default().texts), texts_say(&["NEEDS INPUT".into()])],
+                "Luna starts with AWAITING OPERATOR, QUESTIONS:.",
+            ),
             ("helpers", [most_says(32), most_says(12)], "Luna starts with 32."),
             ("long conversations", [compact_says(0), compact_says(400_000)], "Luna starts with the CLI deciding when."),
             ("hooks", on_off(hooks_say), "Luna starts with it on."),

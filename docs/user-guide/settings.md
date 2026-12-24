@@ -57,7 +57,7 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
 | Page | What is there |
 | --- | --- |
 | Window | The size of everything (80% to 250%), the sound of notifications, the editor, and NVIDIA G-SYNC on Windows with an NVIDIA driver. See [The window and panes](window.md). |
-| New chats | Whether a new chat starts in a git worktree and gets Luna tools; for every chat, whether selecting text copies it. |
+| New chats | Whether a new chat starts in a git worktree and gets Luna tools; for every chat, whether selecting text copies it, and which reports count as a question for you. |
 | Helpers | How many helpers one chat can have at work, when their long conversations are shortened, and the accounts they may not use. |
 | Trusted folders | The folders whose projects Codex trusts, on This PC and in each environment. |
 | This PC | Whether it stays awake while sessions work, and where Luna keeps the accounts and the library. |
@@ -100,6 +100,16 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
   Claude Code account's `.claude.json` before its next chat starts, where it
   differs. **As set** passes nothing to Codex and leaves Claude Code's file
   alone ([accounts](accounts.md#what-luna-passes-at-every-start)).
+- **Show chats that ask you something** (both CLIs) is on by default. A chat
+  whose finished report ends on one of the **Texts to look for** shows as
+  waiting for you ([the window](window.md#chats-that-ask-you-something)). The
+  list starts with `AWAITING OPERATOR` and `QUESTIONS:`; separate texts with
+  commas and press **Save**. A text ending in a colon takes a number, and 0 is
+  no question. One with `STATUS:` in front (`STATUS: BLOCKED`) is found only
+  after that word. One with `·` in it is refused: list its parts apart.
+  Changes count for reports that come after them. Environments follow This PC;
+  one made or last updated by an older Luna is not sent the list, and shows no
+  questions until you update it.
 
 ### Helpers
 
@@ -162,10 +172,10 @@ The editor command, the sound, the G-SYNC notice's preference and how a new chat
 starts are in `window.json` in Luna's data folder. The size is kept with the
 chat list (`window\chats.json`). The rest is in `settings.json`.
 
-Gone since 0.19: the cap on helpers' privilege and a helper's default mode, the
-waiting marker, Codex hooks without asking, the wait guard, the worktree fetch
-and delete defaults, auto-handoff for leads, the CLIs' channels, Use, marks,
-known-good list and Keep it. Auto-tile is on the title bar
+Gone since 0.19: the cap on helpers' privilege and a helper's default mode,
+Codex hooks without asking, the wait guard, the worktree fetch and delete
+defaults, auto-handoff for leads, the CLIs' channels, Use, marks, known-good
+list and Keep it. Auto-tile is on the title bar
 ([the window](window.md)).
 
 ## Repairing Windows data folder permissions

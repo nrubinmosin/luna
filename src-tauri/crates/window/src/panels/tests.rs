@@ -975,7 +975,7 @@ fn editor_settings_save_the_typed_command(cx: &mut TestAppContext) {
 fn settings_open_before_native_hello_loads_and_refreshes_in_place(cx: &mut TestAppContext) {
     let mut f = open_with_core(cx, |_| {}, LinkState::Starting);
     let settings = f.settings();
-    let reads = [cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::TRUST_CODEX_HOOKS, cmd::COPY_ON_SELECT];
+    let reads = [cmd::HELPER_SETTINGS, cmd::CODEX_TRUSTED_ROOTS, cmd::TRUST_CODEX_HOOKS, cmd::COPY_ON_SELECT, cmd::WAITING_TEXTS];
     for cmd in reads {
         assert!(f.calls(cmd).is_empty(), "{cmd} was bound before hello");
     }
@@ -1093,6 +1093,20 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
         assert_eq!(s.read_with(f.cx, |v, _| v.copy_on_select.clone()).as_deref(), Some(value));
     }
     assert_eq!(f.calls(cmd::SET_COPY_ON_SELECT), vec![json!({ "value": "account" }), json!({ "value": "on" }), json!({ "value": "off" })]);
+
+    // The waiting texts: the switch keeps the texts, the field the switch.
+    use crate::dto::WaitingTexts;
+    let kept = |f: &mut Fixture<'_>| s.read_with(f.cx, |v, _| v.waiting.clone()).unwrap();
+    assert_eq!(kept(&mut f), WaitingTexts::default());
+    f.cx.update(|window, cx| s.update(cx, |v, cx| v.type_waiting("HALF TYPED", window, cx)));
+    s.update(f.cx, |v, cx| v.set_waiting(WaitingTexts { on: false, ..WaitingTexts::default() }, cx));
+    f.cx.run_until_parked();
+    assert_eq!(kept(&mut f), WaitingTexts { on: false, ..WaitingTexts::default() });
+    assert_eq!(s.read_with(f.cx, |v, cx| v.waiting_unsaved(cx)), Some(vec!["HALF TYPED".into()]), "typed and not saved: still there");
+    f.cx.update(|window, cx| s.update(cx, |v, cx| v.type_waiting(" NEEDS INPUT,, QUESTIONS: ", window, cx)));
+    s.update(f.cx, |v, cx| v.save_waiting(cx));
+    f.cx.run_until_parked();
+    assert_eq!(kept(&mut f), WaitingTexts { on: false, texts: vec!["NEEDS INPUT".into(), "QUESTIONS:".into()] });
 
     // A failure is said on its page.
     f.host.fail(cmd::SET_MAX_HELPERS, Some("refused"));

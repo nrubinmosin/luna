@@ -182,7 +182,7 @@ impl Driver {
         let state = engine.existing(&old)?;
         let _floor = image::pin(&self.root, image)?;
         store.entry.update = Some(Journal {
-            extra: seed::environment_capability(&core_hash),
+            extra: seed::capabilities(&core_hash),
             phase: Phase::Planned,
             was_running: state == State::Running,
             nonce: crate::secret::random_hex(16),
@@ -237,10 +237,11 @@ pub(super) fn candidate(old: &Entry, journal: &Journal) -> Entry {
     next.slot = Some(journal.nonce.clone());
     next.control = journal.control;
     next.seed_version = journal.seed_version;
-    let capability = seed::ENVIRONMENT_CORE;
-    next.extra.remove(capability);
-    if let Some(value) = journal.extra.get(capability) {
-        next.extra.insert(capability.into(), value.clone());
+    for capability in seed::CAPABILITIES {
+        next.extra.remove(capability);
+        if let Some(value) = journal.extra.get(capability) {
+            next.extra.insert(capability.into(), value.clone());
+        }
     }
     if seed::environment_seed(&next) {
         seed::record_environment_seed(&mut next);

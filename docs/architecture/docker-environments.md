@@ -167,7 +167,9 @@ journals so a rolled-back reader can sync other items without knowing this key.
 The extended seed applies the Library override and the facts before helper
 restoration and discovery. The registry still records seed version 4, with
 the extension's capability tied to the installed core hash in an extra
-field. An older host sends the original v4 envelope and a guest keeps
+field. The waiting texts of Settings → New chats have a capability of their own
+beside it (`seed.rs` `CAPABILITIES`): both a launch envelope and a live update
+leave them out for a core that has none, which would refuse either whole. An older host sends the original v4 envelope and a guest keeps
 installed environment text and cached facts. The seeded launch supplies the environment
 name as a fallback. The guest checks the ID, size, and connection order
 of each snapshot. It retains a private

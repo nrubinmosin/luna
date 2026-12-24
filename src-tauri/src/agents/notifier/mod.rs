@@ -7,7 +7,7 @@ pub(super) mod system;
 pub(super) mod usage;
 
 use crate::agents::ask::live;
-use crate::agents::delivery::{puts_draft_aside, still_starting, turn_on, type_text, TypingInto};
+use crate::agents::delivery::{puts_draft_aside, still_starting, type_text, Typed, TypingInto};
 use crate::agents::lost::take_undelivered_ids;
 use crate::agents::notifier::lines::{
     count_notice, is_wake, last_notice, notice_turn, pair_stopped, render_notice, BACKGROUND_GRACE_MS, BREAKER_NOTICES, BREAKER_WINDOW_MS,
@@ -1157,7 +1157,8 @@ fn deliver_notice(pty: &crate::pty::PtyManager, caller: &str, notice: Notice) {
                 Err(e) => (Err(e), 0, false),
             }
         } else {
-            (type_text(pty, caller, text, jobs, turn_on(pty, caller, before), baseline), baseline + 1, false)
+            let typed = type_text(pty, caller, text, jobs, before, baseline);
+            (typed.map(|went| went.map(|t| matches!(t, Typed::Queued | Typed::Started))), baseline + 1, false)
         }
     });
 }

@@ -36,6 +36,7 @@ mod notifier;
 pub(crate) mod operator;
 mod owed;
 mod persist;
+mod question;
 mod read;
 mod registry;
 
@@ -84,6 +85,7 @@ pub use persist::{
 #[cfg(test)]
 pub(crate) use persist::{chats_frozen, stops_for_test};
 pub(crate) use persist::{of_retired_handoff, retired_opening, without_handed_off};
+pub use question::{clear_question, question_of};
 pub(crate) use read::{observe_claude_switch, observe_transcript};
 pub use read::{read, report_get, Message};
 #[cfg(test)]

@@ -41,6 +41,7 @@ unrestricted from every other.
 | `agents/operator.rs` | a request to the operator: shown in the windows, waited for up to `OPERATOR_WAIT`, answered once |
 | `agents/escalate.rs` | a helper's permission no session above it may allow, put to the operator as it is held |
 | `agents/teardown.rs` | kill, delete, the person's guarded delete (`delete_by_user`, `at_stake`), `reap` (autoDelete), `forget` |
+| `agents/question.rs` | what a person's chat's last report asks of them, by its last line ([below](#what-a-report-asks-its-person)) |
 | `agents/persist.rs` | ties across cores: a helper's in `helpers.json`, the person's chats' debts, held sends, spawns under way and untold lines in `chat-ties.json` |
 | `agents/spawn/` | `luna_session_spawn`: `account.rs` (account lists), `background.rs`, `folder.rs` (where the caller works, who else is there), `settle.rs` (spawns that never completed) |
 | `agents/notifier/` | the notifier loop; `lines.rs` what a notice says; `usage.rs` quota news |
@@ -958,10 +959,13 @@ turn, stopped on a prompt (once per stop) or exited.
 - Luna types one thing at a time per terminal (`TypingInto`): notices on their
   own threads, held sends on `luna-held`, `send` and `answer` in the call's
   thread (waiting up to 25 s for their turn; a send not let in is held, an
-  answer refused). A second Enter for one the CLI missed never goes over keys
-  typed since. A CLI at its composer that has said nothing yet is in no turn
-  (`turn_on`), though its record reads as working: its Enter is looked into
-  like an idle chat's. `type_text` holds a person's keys back (`hold_keys`) from its
+  answer refused). A second Enter for one the CLI missed goes only while the
+  composer still holds the text (`still_holds`), so never into a dialog or a
+  draft come up since, and never over keys typed since. A CLI at its composer
+  that has said nothing yet is in no turn (`turn_on`), whatever its record
+  reads: its Enter is looked into like an idle chat's. Where no turn is seen to
+  begin, a composer empty again says the CLI has the text (`Typed::Taken`,
+  `taken: true` to the caller). `type_text` holds a person's keys back (`hold_keys`) from its
   look at the draft to the Enter; they go on after, into an empty composer.
 - **Drafts.** `write_session` counts a likely draft from keystrokes
   (`pty::draft_after`), never from a write marked `reply` (the native
@@ -1078,3 +1082,57 @@ release has no code that reads these variables for it, and a session given
 the id `dev` there is an ordinary one, so no environment and no session can
 have a caller that stands in for the person.
 `scripts/test-build.ps1 -Run -DevCaller` sets them ([development](../development.md)).
+
+## What a report asks its person
+
+A chat's turn can be over with a question in its report, which the lifecycle
+record rightly calls ended. `agents/question.rs` reads the last line of each
+finished message (Claude Code's `end_turn`, Codex's `final_answer` or
+`task_complete.last_agent_message`) of the person's own chats and holds it
+against `waitingTexts` in `settings.json`. A part of the line between `·`
+counts as its start does, `STATUS:` or Markdown marks before it or not. A text
+listed with `STATUS:` matches only after one; marks round a listed text do not
+count; one holding `·`, or no words, is refused. A text ending in a colon takes
+a number: 0 is no question, and one past 999 counts as 999. A line quoted or
+in code, and a text elsewhere in the message, say nothing. `Question::waits` is
+a listed text without a number, `goes_on` a `STATUS: WORKING` beside the
+number. With another status, or a bare `QUESTIONS: 2`, neither is said.
+Settings this process never read list nothing.
+
+The fold over the transcript, one per chat (`Reports`):
+
+| Message | What it does |
+| --- | --- |
+| the person's own, a command or skill they gave the model among them (not one a schedule gave: Claude Code's `turnOrigin`) | ends the question |
+| text Luna typed (a notice, another session's send), or what the CLI brings from another session, a subagent or a teammate | nothing |
+| a command the CLI carries out itself (`/model`) | nothing |
+| a report whose last line asks | the question stands on that report (`Question::key`) |
+| a report whose last line is a status without a question | ends it |
+| any other report | nothing |
+
+`Question::tell` names the report last worth a notification: each one that says
+the chat waits, and one that says only how many questions there are when that
+number grew, or is the first since the person wrote. A chat that goes on
+reports the same question every few minutes. **Clear question** hides it until
+the next such report. What was asked before Luna first read a resumed
+conversation is shown and not told (`tell` empty). Another conversation in the
+chat (`/clear`, `/resume`) leaves the question behind; a fork (`/branch`,
+Codex's `/fork`) keeps it, told as it was. Both CLIs' readers have a
+`heard_from` of their own for this. A Codex message with no `phase`, read
+before its turn's end, comes again once `task_complete` names it.
+
+`sessions_meta` carries it beside the status, or alone (`ChatLook::question`)
+for a chat whose session does not run: a CLI's exit or a new core answers
+nothing, so the core reads on in the transcript it read last, and the window
+shows, counts and tells the question as it does a running chat's. Once that
+transcript is gone from its folder, so is the question. A resumed Claude Code
+chat moves to a conversation only when its registry entry is found by its pid
+or the session resumed, not by the folder (`surely_its`): another chat's
+there can look like its own until it has written one. The window shows a chat at rest
+with a question as waiting, and one at work as working with a mark. The
+lifecycle record, and with it `power/`, does not know of it (ADR-0030's
+amendment of 2026-12-24). The fold's state, with the cursor past the last
+message that changed it, is kept in `chat-ties.json` (`questions`), and the
+window keeps the `tell` it last told with the chat (`questionTold`): a restart
+of either tells nothing twice. A core killed before it saved reads the last
+report again, and may.

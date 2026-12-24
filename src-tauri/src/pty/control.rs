@@ -1642,6 +1642,13 @@ pub(super) mod tests {
             scrollback.written += output.len() as u64;
         }
 
+        /// As a chat gone on from `session` in `cwd`, on the account at `account`.
+        pub(crate) fn resumed(&self, session: &str, cwd: &str, account: &str) {
+            let mut sessions = manager().sessions.lock().unwrap();
+            let s = sessions.get_mut(self.id).unwrap();
+            (s.resume, s.cwd, s.account_path) = (Some(session.into()), cwd.into(), account.into());
+        }
+
         pub(crate) fn typed_at(&self, at: u64) {
             let sessions = manager().sessions.lock().unwrap();
             let s = &sessions[self.id];

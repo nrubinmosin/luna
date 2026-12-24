@@ -336,6 +336,7 @@ pub fn forget(id: &str) {
     r.receipts.retain(|(who, chat), _| who != id && chat != id);
     drop(r);
     forget_transcript(id);
+    super::question::forget_question(id);
     if spawned {
         crate::agentlog::ended(id, if auto.is_some_and(|a| a.deleting) { "auto-deleted" } else { "deleted" });
     }

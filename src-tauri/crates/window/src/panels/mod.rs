@@ -105,6 +105,10 @@ pub mod cmd {
     pub const COPY_ON_SELECT: &str = "copy_on_select";
     /// `{ value }`: answered with the value as it then stands.
     pub const SET_COPY_ON_SELECT: &str = "set_copy_on_select";
+    /// `{}`: `WaitingTexts`, what a report ends on when it waits for the person.
+    pub const WAITING_TEXTS: &str = "waiting_texts";
+    /// `{ value }`: answered with the texts as they are then kept.
+    pub const SET_WAITING_TEXTS: &str = "set_waiting_texts";
     pub const CLI_STATUS: &str = "cli_status";
     pub const CLI_VERSIONS: &str = "cli_versions";
     pub const CLI_UPDATE_NOW: &str = "cli_update_now";
@@ -223,6 +227,8 @@ pub mod cmd {
         SET_TRUST_CODEX_HOOKS,
         COPY_ON_SELECT,
         SET_COPY_ON_SELECT,
+        WAITING_TEXTS,
+        SET_WAITING_TEXTS,
         CLI_STATUS,
         CLI_VERSIONS,
         CLI_UPDATE_NOW,

@@ -146,6 +146,10 @@ window is waited out again from the wake.
   never refused.
 - Arming the rule while a session waits for your answer brings a notification
   naming it, and the chip reads `· N waiting for you` while that holds the rule.
+- A chat whose turn is over counts as done, also when its report
+  [asks you something](window.md#chats-that-ask-you-something): the panel says
+  so under **Arm**. Only a question the CLI itself waits on, with the turn
+  still open, holds it.
 - While the rule is armed and something holds it up, `luna.log` says which
   session and why, so a morning with the PC still on can be read back.
 - An agent asked to turn the PC off when done arms this same rule with

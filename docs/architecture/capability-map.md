@@ -88,6 +88,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `kill_orphan` | Stops an orphan | the orphan line's **Kill** and **Kill all** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
 | `orphan_live` | Asks whether an orphan still runs before taking it back | the orphan line's **Adopt** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
 | `sessions_meta` | Reads titles, models and states of the chats | none: automatic poll (window crate `workspace.rs`) | `luna_session_list`, `luna_session_get` | both |
+| `clear_question` | Puts away what a chat's last report asks its person | **Clear question** in a pane's or the sidebar's menu | none: it is the person's word that they have dealt with it (`agents/question.rs`) | both |
 | `session_modes` | Restores terminal modes after a pane reattaches | none: automatic on reattach (window crate `term/mod.rs`) | none: it sets up the window's own terminal (`pty/screen.rs` `Modes`) | both |
 | `session_properties` | Reads one session's details | **Properties…** in a pane's or the sidebar's menu | `luna_session_get` | both |
 | `background_helpers` | Lists the helpers | the status bar's helper counts → **Background helpers** (**Working**, **Waiting**, **Idle**) | `luna_session_list` | both |
@@ -154,6 +155,8 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `set_trust_codex_hooks` | Sets it | Trusted folders → **Run the hooks of these projects without review** | gap: review first, it lets project hooks run | both |
 | `copy_on_select` | Reads the copy-on-select choice | Settings → New chats → **Copy text as you select it** | gap | both, from This PC |
 | `set_copy_on_select` | Sets it | New chats → Copy text as you select it: **Off**, **On**, **As set** | gap | both, from This PC |
+| `waiting_texts` | Reads the texts a report ends on when it waits for the person | Settings → New chats → **Texts to look for** | gap | both, from This PC |
+| `set_waiting_texts` | Turns them off or on, and changes them | New chats → **Show chats that ask you something**, **Texts to look for** → **Save** | gap | both, from This PC |
 | `cli_status` | Reads each CLI's update state | Settings → **Updates**, for This PC and each environment; the **status bar** | gap | both |
 | `cli_versions` | Reads each CLI's installed versions | Settings → **Updates**, for This PC and each environment; an environment's page in **Environments** | gap | both |
 | `cli_update_now` | Looks for a CLI update now | Settings → Updates → **Check** and **Check all**; a failed update's status bar item and a chat pane's **Retry** after a failed first download | gap | both |
@@ -279,6 +282,8 @@ whatever it held (`environments/seed.rs` `Shared`).
 | `codexTrustedRoots` | Folders whose projects Codex starts trusted | Settings → **Trusted folders** → Codex on This PC or an environment → **Add a folder…**, **Remove** | gap | both, each its own |
 | `trustCodexHooks` | Trust those projects' hooks at each start | Trusted folders → **Run the hooks of these projects without review** | gap | both, each its own |
 | `copyOnSelect` | Whether a selection is copied as it is made | Settings → New chats → **Copy text as you select it** | gap | both, from This PC |
+| `waitingTexts.on` | Whether a report's last line can show its chat waiting | Settings → New chats → **Show chats that ask you something** | gap | both, from This PC |
+| `waitingTexts.texts` | The texts that line is held against | Settings → New chats → **Texts to look for** → **Save** | gap | both, from This PC |
 | `library.source` | The library's folder on This PC; environments are sent its items, not the path | Library → **Library folder** → **Choose another…** or **Use Luna's default**; Settings → This PC → **Library** → **Change…**, **Use Luna's own** | gap | This PC |
 | `library.instructions` | Which accounts each instructions file goes into | Library → an instructions file's page → **Accounts** | gap | both, from This PC |
 | `library.noInstructions` | Accounts that get no instructions | Library → an instructions file's page → **Accounts**, a box cleared | gap | both, from This PC |

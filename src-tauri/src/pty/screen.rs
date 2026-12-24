@@ -63,6 +63,9 @@ pub struct SessionMeta {
     /// The usage limit its last turn stopped on, in Luna's words
     /// (activity `limit_of`).
     pub limit: Option<String>,
+    /// What its last report asks of its person (agents/question.rs): beside
+    /// the status, which it does not change.
+    pub question: Option<luna_window::dto::Question>,
 }
 
 /// A session's title as its CLI has it, and whether the user typed it.
@@ -582,16 +585,7 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
     if cursor >= end {
         return None;
     }
-    let lines: Vec<String> = (top..end)
-        .map(|r| {
-            let row: String = (2..cols)
-                .filter_map(|c| screen.cell(r, c))
-                .filter(|c| !c.dim() && !c.is_wide_continuation())
-                .map(|c| if c.has_contents() { c.contents() } else { " " })
-                .collect();
-            row.trim_end().to_string()
-        })
-        .collect();
+    let lines = input_rows(screen, top, end, cols);
     // Claude Code's placeholder, its first letter under the caret, and drawn
     // gray rather than dim by some themes: nothing typed.
     let lines = if provider == Provider::Claude && claude_placeholder(screen, top, end, cols) && cursor == top {
@@ -623,6 +617,38 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
                 || row.contains("stashed · ")
         });
     Some(Composer { text: lines.join("\n").trim().to_string(), stashed })
+}
+
+/// The rows of a composer's input, past the prompt mark. What is drawn dim is not
+/// typed.
+fn input_rows(screen: &vt100::Screen, top: u16, end: u16, cols: u16) -> Vec<String> {
+    let row = |r: u16| -> String {
+        (2..cols)
+            .filter_map(|c| screen.cell(r, c))
+            .filter(|c| !c.dim() && !c.is_wide_continuation())
+            .map(|c| if c.has_contents() { c.contents() } else { " " })
+            .collect()
+    };
+    (top..end).map(|r| row(r).trim_end().to_string()).collect()
+}
+
+/// What stands in the composer of a chat nobody may be looking at: as
+/// `composer_on` reads it, or Claude Code's with the cursor hidden, found as
+/// `at_empty_prompt` finds it.
+fn composer_text_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, modes: &Modes) -> Option<String> {
+    if let Some(c) = composer_on(screen, rows, cols, provider, modes) {
+        return Some(c.text);
+    }
+    if provider != Provider::Claude || !screen.hide_cursor() || editor_open(screen, rows, cols, provider, modes) {
+        return None;
+    }
+    let first = |r: u16| screen.cell(r, 0).map_or("", |c| c.contents());
+    let top = (1..rows).rev().find(|&r| first(r) == "❯").filter(|&r| first(r - 1) == "─")?;
+    let end = (top + 1..rows).find(|&r| first(r) == "─").unwrap_or(rows);
+    if claude_placeholder(screen, top, end, cols) {
+        return Some(String::new());
+    }
+    Some(input_rows(screen, top, end, cols).join("\n").trim().to_string())
 }
 
 /// Whether the screen shows the CLI at its prompt with nothing in it, for a chat
@@ -1274,6 +1300,12 @@ impl PtyManager {
     /// does not show one (see `read_composer`).
     pub fn composer(&self, id: &str) -> Option<Composer> {
         self.with_screen(id, composer_on).flatten()
+    }
+
+    /// What stands in the composer, also where the CLI hides the cursor
+    /// (`composer_text_on`).
+    pub(crate) fn composer_text(&self, id: &str) -> Option<String> {
+        self.with_screen(id, composer_text_on).flatten()
     }
 
     /// `f` on the session's screen as it stands now, at the pty's size

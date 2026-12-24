@@ -8,6 +8,7 @@ use crate::{
     ipc,
     settings::{self, CopyOnSelect, LibrarySettings, Settings},
 };
+use luna_window::dto::WaitingTexts;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
@@ -17,6 +18,10 @@ pub(crate) const MAX: usize = 512 << 10;
 pub(super) const VERSION: u16 = 4;
 const PREVIOUS_ENVIRONMENT_VERSION: u16 = 5;
 pub(super) const ENVIRONMENT_CORE: &str = "environment_seed_core";
+const WAITING_TEXTS_CORE: &str = "waiting_texts_core";
+/// What a core can take beyond the first v4 envelope, each kept with the hash of
+/// the core that can.
+pub(super) const CAPABILITIES: [&str; 2] = [ENVIRONMENT_CORE, WAITING_TEXTS_CORE];
 const PART: u8 = 12;
 const SLICE: usize = 64 * 1024;
 use crate::library::exchange;
@@ -63,6 +68,11 @@ struct Shared {
     max_helpers: u32,
     delegate_auto_compact_tokens: u32,
     copy_on_select: CopyOnSelect,
+    /// Only for a core that takes it (`takes_waiting_texts`): an older one
+    /// refuses the whole document over a member it does not know, its start
+    /// included. So does any member added here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_texts: Option<WaitingTexts>,
     library: LibrarySettings,
 }
 
@@ -76,7 +86,7 @@ pub(super) struct Skipped {
 }
 
 impl Shared {
-    fn project(s: Settings) -> (Self, Skipped) {
+    fn project(s: Settings, waiting_texts: bool) -> (Self, Skipped) {
         // The guest already resolves its own accounts and Library under
         // its private volume. There is no host project mount to map.
         let library = s.library;
@@ -97,6 +107,7 @@ impl Shared {
                 max_helpers: s.max_helpers,
                 delegate_auto_compact_tokens: s.delegate_auto_compact_tokens,
                 copy_on_select: s.copy_on_select,
+                waiting_texts: waiting_texts.then_some(s.waiting_texts),
                 library: LibrarySettings {
                     instructions: shared.instructions,
                     no_instructions: shared.no_instructions,
@@ -116,6 +127,8 @@ impl Shared {
         local.max_helpers = self.max_helpers;
         local.delegate_auto_compact_tokens = self.delegate_auto_compact_tokens;
         local.copy_on_select = self.copy_on_select;
+        // Left out by a Luna rolled back to one without them: its own again.
+        local.waiting_texts = self.waiting_texts.unwrap_or_default();
         local.library.instructions = self.library.instructions;
         local.library.no_instructions = self.library.no_instructions;
         local.library.skills = self.library.skills;
@@ -159,6 +172,7 @@ fn delivered(s: &Settings) -> std::collections::BTreeMap<String, String> {
         ("maxHelpers".to_owned(), s.max_helpers.to_string()),
         ("delegateAutoCompactTokens".to_owned(), s.delegate_auto_compact_tokens.to_string()),
         ("copyOnSelect".to_owned(), format!("{:?}", s.copy_on_select)),
+        ("waitingTexts".to_owned(), format!("{:?}", s.waiting_texts)),
     ]);
     entries(&mut out, "agentBlockedAccounts", s.agent_blocked_accounts.iter().map(|a| (a, ())));
     entries(&mut out, "library.instructions", &library.instructions);
@@ -264,8 +278,13 @@ impl Snapshot {
         &self.desired.settings
     }
 
+    #[cfg(test)]
     pub(super) fn from_settings(settings: Settings, current: &mut Option<Revision>) -> Result<(Self, Skipped), Failure> {
-        let (shared, skipped) = Shared::project(settings);
+        Self::for_core(settings, true, current)
+    }
+
+    fn for_core(settings: Settings, waiting_texts: bool, current: &mut Option<Revision>) -> Result<(Self, Skipped), Failure> {
+        let (shared, skipped) = Shared::project(settings, waiting_texts);
         let payload = serde_json::to_string(&shared).map_err(|_| Failure::Invalid)?;
         let hash = hash(payload.as_bytes());
         let sequence = current.as_ref().map_or(1, |r| r.sequence + u64::from(hash != r.hash));
@@ -285,13 +304,16 @@ impl Snapshot {
         Ok((doc, skipped))
     }
 
-    pub fn current() -> Result<(Self, Skipped), Failure> {
+    /// The settings as they are now, for a core that takes the waiting texts
+    /// or one that does not.
+    pub fn current(waiting_texts: bool) -> Result<(Self, Skipped), Failure> {
         // Allocate revisions in read order, including edits by the
         // window or another local writer. A failed read is never a reset.
-        static CURRENT: Mutex<Option<Revision>> = Mutex::new(None);
+        // The two documents differ, so each has a sequence of its own.
+        static CURRENT: Mutex<[Option<Revision>; 2]> = Mutex::new([None, None]);
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         let s = settings::snapshot().map_err(|_| Failure::Unreadable)?;
-        Self::from_settings(s, &mut current)
+        Self::for_core(s, waiting_texts, &mut current[usize::from(waiting_texts)])
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Failure> {
@@ -336,7 +358,7 @@ impl Envelope {
             let folders = super::store::Store::host_read_folders(root, id);
             Facts::new(id.clone(), entry.record.name.clone(), folders)
         });
-        let (mut snapshot, _) = Snapshot::current()?;
+        let (mut snapshot, _) = Snapshot::current(takes_waiting_texts(entry))?;
         let epoch = crate::power::epoch();
         snapshot.drain_epoch = (epoch & 1 == 1).then_some(epoch);
         // A paused inventory carries no revision. Never publish an empty
@@ -368,21 +390,29 @@ pub(super) fn supported(version: u16) -> bool {
 }
 
 pub(super) fn environment_seed(entry: &Entry) -> bool {
-    entry.seed_version == PREVIOUS_ENVIRONMENT_VERSION
-        || entry.seed_version == VERSION
-            && entry.extra.get(ENVIRONMENT_CORE).and_then(serde_json::Value::as_str) == Some(entry.core_hash.as_str())
+    entry.seed_version == PREVIOUS_ENVIRONMENT_VERSION || entry.seed_version == VERSION && core_can(entry, ENVIRONMENT_CORE)
 }
 
-pub(super) fn environment_capability(core_hash: &str) -> Extra {
+pub(super) fn takes_waiting_texts(entry: &Entry) -> bool {
+    core_can(entry, WAITING_TEXTS_CORE)
+}
+
+fn core_can(entry: &Entry, capability: &str) -> bool {
+    entry.extra.get(capability).and_then(serde_json::Value::as_str) == Some(entry.core_hash.as_str())
+}
+
+/// What the core of this build can take, for the entry it is installed in.
+pub(super) fn capabilities(core_hash: &str) -> Extra {
     // Older hosts preserve extra registry fields. Tying the capability to
     // the executable prevents an older host's Refresh from carrying it to
     // a core that only accepts the original v4 envelope.
-    Extra::from([(ENVIRONMENT_CORE.into(), core_hash.into())])
+    CAPABILITIES.map(|capability| (capability.to_owned(), core_hash.into())).into()
 }
 
+/// Of a core another build may have installed: the seed alone.
 pub(super) fn record_environment_seed(entry: &mut Entry) {
     entry.seed_version = VERSION;
-    entry.extra.extend(environment_capability(&entry.core_hash));
+    entry.extra.insert(ENVIRONMENT_CORE.into(), entry.core_hash.as_str().into());
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -863,6 +893,45 @@ mod tests {
         host.library.skills.insert("review".into(), reach("all"));
         edit(&|local| _ = local.library.skills.insert("review".into(), reach("all")));
         assert!(deliver(&host).is_empty());
+    }
+
+    /// `Shared` as v0.31.0 has it: over a member it does not know it refuses the
+    /// whole document, and with it a start.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct SharedBefore {
+        agent_blocked_accounts: Vec<String>,
+        max_helpers: u32,
+        delegate_auto_compact_tokens: u32,
+        copy_on_select: CopyOnSelect,
+        library: LibrarySettings,
+    }
+
+    #[test]
+    fn the_waiting_texts_go_only_to_a_core_that_takes_them() {
+        let mut host = Settings { max_helpers: 7, ..Settings::default() };
+        host.waiting_texts = WaitingTexts { on: false, texts: vec!["NEEDS INPUT".into()] };
+        let payload = |takes: bool| Snapshot::for_core(host.clone(), takes, &mut None).unwrap().0.payload;
+        let before: SharedBefore = serde_json::from_str(&payload(false)).expect("an older core takes the rest");
+        assert_eq!(before.max_helpers, 7);
+        assert!(serde_json::from_str::<SharedBefore>(&payload(true)).is_err(), "why it is not sent the texts");
+
+        let mut local = Settings::default();
+        serde_json::from_str::<Shared>(&payload(true)).unwrap().merge(&mut local);
+        assert_eq!(local.waiting_texts, host.waiting_texts);
+        serde_json::from_str::<Shared>(&payload(false)).unwrap().merge(&mut local);
+        assert_eq!(local.waiting_texts, WaitingTexts::default(), "from a Luna rolled back");
+
+        // Known by what installed the core, and of no other core.
+        let mut entry = super::super::driver::test_creation_entry("work");
+        entry.extra.clear();
+        record_environment_seed(&mut entry);
+        assert!(!takes_waiting_texts(&entry), "installed before the texts were");
+        entry.extra.extend(capabilities(&entry.core_hash));
+        assert!(environment_seed(&entry) && takes_waiting_texts(&entry));
+        entry.core_hash = "a".repeat(64);
+        assert!(!takes_waiting_texts(&entry), "an older host put another core in");
     }
 
     #[test]

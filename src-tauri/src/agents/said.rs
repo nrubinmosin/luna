@@ -52,7 +52,7 @@ pub(super) fn messages_at(path: &std::path::Path, provider: Provider, from: u64)
     read_at(path, provider, from).0
 }
 
-fn read_at(path: &std::path::Path, provider: Provider, from: u64) -> (Vec<Message>, u64) {
+pub(super) fn read_at(path: &std::path::Path, provider: Provider, from: u64) -> (Vec<Message>, u64) {
     match provider {
         Provider::Claude => crate::claude::session::messages_from(path, from, false),
         Provider::Codex => crate::codex::session::messages_from(path, from),

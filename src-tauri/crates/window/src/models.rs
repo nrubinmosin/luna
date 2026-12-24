@@ -551,7 +551,9 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
         }
         event::NOTIFY if models.host.binding().target != crate::identity::Target::ThisPc => {}
         event::NOTIFY => match serde_json::from_value::<CoreNotice>(payload) {
-            Ok(n) => models.workspace.update(cx, |w, cx| w.on_notice(n.title, n.body, n.chat_id, cx)),
+            Ok(n) => models.workspace.update(cx, |w, cx| {
+                w.on_notice(n.title, n.body, n.chat_id, cx);
+            }),
             Err(e) => log::warn!("{name}: {e}"),
         },
         // `cli://status` is the panels' too (their Settings shows each CLI's

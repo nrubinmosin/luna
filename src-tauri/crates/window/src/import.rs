@@ -318,6 +318,7 @@ fn chat(c: &Value) -> Option<Chat> {
         network: c.get("network").and_then(Value::as_bool).unwrap_or(false),
         read_only: flag("readOnly"),
         agent: str_of(c, "agent"),
+        question_told: None,
         model_seen: str_of(c, "modelSeen"),
         adopt: None,
         id,

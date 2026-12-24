@@ -237,7 +237,7 @@ const OPENS: &[Opens] = &[
     popup("environments-broke-off", "environment-finish-update", "environments"),
     popup("environments-docker", "environment-status-retry", "environments"),
     popup("settings-window", "settings-gsync-turn-off", "settings"),
-    popup("settings-chats", "settings-copy-on-select-2", "settings"),
+    popup("settings-chats", "settings-waiting-save", "settings"),
     popup("settings-helpers", "settings-open-accounts", "settings"),
     popup("settings-unread-page", "settings-helpers", "settings"),
     popup("settings-unread-once", "settings-read-again", "settings"),

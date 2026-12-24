@@ -787,6 +787,20 @@ pub fn looks() -> Value {
     ])
 }
 
+/// The same chats, three of them with something to ask: one at work, one with
+/// its turn over, one with a helper at work.
+fn asking_looks() -> Value {
+    let mut looks = looks();
+    for (i, status, count, goes_on) in [(0, "busy", 1, true), (1, "idle", 2, false), (2, "background", 1, true)] {
+        looks[i]["meta"]["status"] = status.into();
+        looks[i]["meta"]["held"] = 0.into();
+        looks[i]["meta"]["draft"] = false.into();
+        looks[i]["meta"]["question"] =
+            json!({ "count": count, "waits": !goes_on, "goesOn": goes_on, "key": format!("k{i}"), "tell": format!("k{i}") });
+    }
+    looks
+}
+
 /// The window's state from the synthetic 0.19 store, on board I in
 /// `layout`, its panes filled in tile order, the sidebar pinned or not.
 pub fn chats_state(layout: usize, pinned: bool) -> crate::state::WindowState {
@@ -830,6 +844,7 @@ pub fn term_state() -> crate::state::WindowState {
         name: "What the parser thread does".into(),
         name_source: Some(crate::state::NameSource::Cli),
         status: crate::state::Status::Working,
+        question_told: None,
         provider: Provider::Claude,
         account: "work".into(),
         board: 0,
@@ -1019,6 +1034,10 @@ pub fn scenes() -> Vec<Scene> {
         };
         let mut overflow = chats("skills-overflow", chats_state(2, true));
         overflow.answers.push((cmd::ENSURE_CODEX_SESSION, json!({ "generation": 1, "skillsUnhidden": 12 })));
+        let mut questions = chats("chats-questions", chats_state(4, true));
+        questions.answers.push((cmd::SESSIONS_META, asking_looks()));
+        let mut questions_wide = chats("chats-questions-strip", chats_state(1, false));
+        questions_wide.answers.push((cmd::SESSIONS_META, asking_looks()));
         let mut peek = chats("peek", chats_state(2, true));
         peek.click = Some("c-notes");
         let mut menu = chats("pane-menu", chats_state(2, true));
@@ -1149,6 +1168,8 @@ pub fn scenes() -> Vec<Scene> {
             overflow,
             chats("chats-3", chats_state(3, true)),
             chats("chats-4", chats_state(4, true)),
+            questions,
+            questions_wide,
             chats("sidebar-pinned", sidebar_state),
             chats("sidebar-collapsed", chats_state(2, false)),
             sidebar_overlay,

@@ -510,7 +510,11 @@ ones the person was told.
 The [guest launch transaction](docker-environments.md#discovery-and-seeded-starts)
 and later control updates share an allowlist. This PC supplies the blocked
 agent accounts, helper limit, delegate compaction setting, copy-on-select
-preference and library reach and audience choices. Claude Code and Codex
+preference, the waiting texts and library reach and audience choices. A guest
+refuses the whole document over a member it does not know, its start included,
+so the waiting texts go only to a core installed by a Luna that has them
+([capabilities](docker-environments.md#session-environment-facts)), as must
+any member added later. Claude Code and Codex
 continue to consume these through their existing launch paths.
 
 Account roots, Codex trust, account health, library source and per-folder

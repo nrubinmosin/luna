@@ -140,8 +140,9 @@ impl Observation {
                 if let Some(failure) = Failure::reported(why) {
                     // Report this launch's refusal even if an earlier
                     // live transfer was backing off on the same revision.
-                    let mut failed = Delivery::default();
-                    let _ = failed.update(Snapshot::current(), |_| Ok(Err(failure)));
+                    let waiting_texts = self.delivery.waiting_texts;
+                    let mut failed = Delivery { waiting_texts, ..Delivery::default() };
+                    let _ = failed.update(Snapshot::current(waiting_texts), |_| Ok(Err(failure)));
                     self.delivery = failed;
                     failure.message()
                 } else {
@@ -509,7 +510,8 @@ pub(super) fn confirm() -> Result<Vec<Sealed>, String> {
         Some(fleet) => fleet.checks()?,
         None => return Ok(Vec::new()),
     };
-    let revision = || Snapshot::current().map(|(doc, _)| doc.revision().clone());
+    // The fuller document: whatever changed for either kind of core.
+    let revision = || Snapshot::current(true).map(|(doc, _)| doc.revision().clone());
     let before = (!checks.live.is_empty()).then(revision);
     let seals = decide(checks)?;
     if before.is_some_and(|version| version != revision()) || !seals.iter().all(Sealed::valid) {
@@ -657,6 +659,9 @@ pub(super) struct Delivery {
     state: DeliveryState,
     library: Option<String>,
     skipped: Skipped,
+    /// Which of the two documents its core takes (`seed::takes_waiting_texts`).
+    #[serde(skip)]
+    waiting_texts: bool,
     #[serde(skip)]
     retry_after: Option<Instant>,
     #[serde(skip)]
@@ -699,7 +704,7 @@ impl Delivery {
     }
 
     fn refresh(&mut self, link: &mut Link) -> Result<(), String> {
-        self.update(Snapshot::current(), |doc| link.sync(doc))
+        self.update(Snapshot::current(self.waiting_texts), |doc| link.sync(doc))
     }
 
     fn defer(&mut self, why: Failure) -> DeliveryState {
@@ -761,7 +766,7 @@ pub(super) fn delivery(id: &EnvironmentId) -> Delivery {
     if delivery.state == DeliveryState::UnsupportedLayout {
         return delivery;
     }
-    match Snapshot::current() {
+    match Snapshot::current(delivery.waiting_texts) {
         Ok((doc, skipped)) => {
             if delivery.desired.as_ref() != Some(doc.revision()) {
                 delivery.desired = Some(doc.revision().clone());
@@ -860,7 +865,7 @@ fn observe(entry: Entry, report: Arc<Mutex<Observation>>, rx: mpsc::Receiver<Com
     let mut retry = Backoff::default();
     let mut inactive = Duration::ZERO;
     let mut wait = Duration::ZERO;
-    let mut delivery = Delivery::default();
+    let mut delivery = Delivery { waiting_texts: super::seed::takes_waiting_texts(&entry), ..Delivery::default() };
     let mut running = false;
     let mut published = None;
     loop {

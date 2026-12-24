@@ -3,6 +3,7 @@
 //! the webview's localStorage because background threads (models.rs) need
 //! them before, and without, any window asking.
 
+use luna_window::dto::WaitingTexts;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -52,6 +53,9 @@ pub struct Settings {
     /// Claude Code account's `.claude.json` before each of its chats starts
     /// (claude/config.rs).
     pub copy_on_select: CopyOnSelect,
+    /// What a chat's report ends on when it asks something of its person
+    /// (agents/question.rs).
+    pub waiting_texts: WaitingTexts,
     /// The user's skills and instructions, and where they are laid out
     /// (library/).
     pub library: LibrarySettings,
@@ -564,6 +568,7 @@ impl Default for Settings {
             codex_trusted_roots: Vec::new(),
             trust_codex_hooks: starts::TRUST_CODEX_HOOKS,
             copy_on_select: CopyOnSelect::default(),
+            waiting_texts: WaitingTexts::default(),
             library: LibrarySettings::default(),
         }
     }
@@ -585,6 +590,17 @@ pub fn copy_on_select() -> CopyOnSelect {
 
 pub fn set_copy_on_select(value: CopyOnSelect) -> Result<CopyOnSelect, String> {
     update(|s| s.copy_on_select = value)?;
+    Ok(value)
+}
+
+/// Settings → New chats: the texts a report ends on when it waits for the person.
+pub fn waiting_texts() -> Result<WaitingTexts, String> {
+    Ok(get_checked()?.waiting_texts)
+}
+
+pub fn set_waiting_texts(value: WaitingTexts) -> Result<WaitingTexts, String> {
+    let value = value.checked()?;
+    update(|s| s.waiting_texts = value.clone())?;
     Ok(value)
 }
 

@@ -351,7 +351,7 @@ impl Driver {
         Ok(Entry {
             migration: None,
             sidecar: Some(super::store::Sidecar::new()),
-            extra: super::seed::environment_capability(&core_hash),
+            extra: super::seed::capabilities(&core_hash),
             record,
             image_id,
             core_hash,

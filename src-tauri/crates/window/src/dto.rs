@@ -9,6 +9,95 @@ pub use crate::environments::Environments;
 mod properties;
 pub use properties::*;
 
+/// What a chat's last report leaves with its person, by the words its last line
+/// ends on (`agents/question.rs` in luna_lib). Beside the chat's state, never part of it.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Question {
+    /// How many it says there are; 0 where it says only that it waits.
+    pub count: u32,
+    /// The same line says that the chat waits for them.
+    pub waits: bool,
+    /// Or that it works on meanwhile. With neither, only that there are questions.
+    pub goes_on: bool,
+    /// The report it stands on: what a clear by hand names.
+    pub key: String,
+    /// The report it was last worth telling the person of: another one than
+    /// was told is told once.
+    pub tell: String,
+}
+
+/// The texts a report's last line is held against (`agents/question.rs` in
+/// luna_lib): one of them there, and the chat waits for its person. A text
+/// ending in a colon takes a number, and 0 is no question.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WaitingTexts {
+    pub on: bool,
+    pub texts: Vec<String>,
+}
+
+impl Default for WaitingTexts {
+    fn default() -> Self {
+        Self { on: true, texts: vec!["AWAITING OPERATOR".into(), "QUESTIONS:".into()] }
+    }
+}
+
+/// `text` without the marks Markdown sets words off with: emphasis, a heading,
+/// and one pair of backticks round the whole of it.
+pub fn bare(text: &str) -> &str {
+    let mut text = text;
+    loop {
+        let was = text;
+        text = text.trim().trim_matches(['*', '_', '#']).trim();
+        if let Some(inner) = text.strip_prefix('`').and_then(|t| t.strip_suffix('`')).filter(|t| !t.contains('`')) {
+            text = inner;
+        }
+        if text == was {
+            return text;
+        }
+    }
+}
+
+impl WaitingTexts {
+    /// What a part of a report's last line, or a listed text, comes to without
+    /// its marks: whether it opens `STATUS:`, and the words after that.
+    pub fn words(text: &str) -> (bool, &str) {
+        let text = bare(text);
+        text.strip_prefix("STATUS:").map_or((false, text), |rest| (true, bare(rest)))
+    }
+
+    /// How many there may be, and how long each.
+    pub const MOST: usize = 20;
+    pub const LONGEST: usize = 80;
+
+    /// The texts as they are kept: trimmed, each once, none empty; or why not.
+    pub fn checked(self) -> Result<Self, String> {
+        let mut texts: Vec<String> = Vec::new();
+        for text in self.texts.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+            if text.chars().count() > Self::LONGEST || text.chars().any(char::is_control) {
+                return Err(format!("A text is one line of at most {} characters.", Self::LONGEST));
+            }
+            // The line is looked at part by part, so neither could ever match.
+            if text.contains('\u{b7}') {
+                return Err(format!(
+                    "\u{201c}{text}\u{201d} is more than one part of the line. List what stands before and after \u{201c}\u{b7}\u{201d} as texts of their own."
+                ));
+            }
+            if Self::words(text).1.is_empty() {
+                return Err(format!("\u{201c}{text}\u{201d} has no words to look for."));
+            }
+            if !texts.iter().any(|t| t == text) {
+                texts.push(text.into());
+            }
+        }
+        if texts.len() > Self::MOST {
+            return Err(format!("At most {} texts.", Self::MOST));
+        }
+        Ok(Self { on: self.on, texts })
+    }
+}
+
 /// One stretch of PTY output up to a reattach, in the same UTF-8 byte
 /// offsets as output events, at the PTY size before the repaint nudge.
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,5 +245,28 @@ impl ThemePref {
             ThemePref::Light => "light",
             ThemePref::Dark => "dark",
         }
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::WaitingTexts;
+
+    #[test]
+    fn the_waiting_texts_are_kept_trimmed_each_once_and_within_bounds() {
+        let checked =
+            |texts: &[&str]| WaitingTexts { on: true, texts: texts.iter().map(|t| (*t).into()).collect() }.checked().map(|w| w.texts);
+        assert_eq!(checked(&[" ASK ", "", "ASK", "N:"]), Ok(vec!["ASK".into(), "N:".into()]));
+        assert_eq!(checked(&[]), Ok(vec![]));
+        assert!(checked(&["two\nlines"]).is_err());
+        assert!(checked(&[&"x".repeat(WaitingTexts::LONGEST + 1)]).is_err());
+        let many: Vec<String> = (0..=WaitingTexts::MOST).map(|n| n.to_string()).collect();
+        assert!(checked(&many.iter().map(String::as_str).collect::<Vec<_>>()).is_err());
+        // What could never match is refused, saying why; the rest is kept as typed.
+        assert!(checked(&["BLOCKED \u{b7} QUESTIONS:"]).unwrap_err().contains("more than one part"));
+        for empty in ["STATUS:", "**", "`STATUS:`"] {
+            assert!(checked(&[empty]).unwrap_err().contains("no words"), "{empty}");
+        }
+        assert_eq!(checked(&["STATUS: BLOCKED", "**ASK**"]), Ok(vec!["STATUS: BLOCKED".into(), "**ASK**".into()]));
     }
 }

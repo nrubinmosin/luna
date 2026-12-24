@@ -655,7 +655,8 @@ has read the file, so an empty registry never overwrites it.
 an answer by or holds text for, or with a helper that may run unrestricted, its `Ties`, turn count and transcript, and the
 sends Luna holds (`Held`); and the lines still to be told (`Registry::news`,
 such as a parent's "the person took over your helper"), so one is said once
-whatever comes between. `restore_chats` reads it; a chat is `Known::waiting`
+whatever comes between; and what each chat's reports ask of their person
+(`questions`, `agents/question.rs`). `restore_chats` reads it; a chat is `Known::waiting`
 until the window starts it and `register` clears the mark. The count goes on
 (`activity::keep_count`). A debt the count had not passed is one whose turn went
 too (`Owed::cut_short`). A chat not back within `SESSION_RETURN_MS` (1 min) is

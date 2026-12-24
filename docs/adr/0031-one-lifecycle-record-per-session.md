@@ -150,6 +150,8 @@ record is serialized as is on the power board (`power://state`'s
   the record cannot say.
 - The waiting marker (a chat waiting because its last line holds a word) is
   gone with the sampler: a CLI's own question or permission is `asking`.
+  (Since 2026-12-24 a report's question is shown beside the record, which
+  still does not know of it: ADR-0030, that day's amendment.)
 
 ## Amendment, 2026-11-20: Codex status hooks
 

@@ -407,6 +407,9 @@ pub mod cmd {
     /// Every chat's session as the core sees it: `{ chats: [{ id,
     /// accountPath }] }`, answered `[{ id, meta }]` (`SessionMetaDto`).
     pub const SESSIONS_META: &str = "sessions_meta";
+    /// `{ id, key }`: the person has dealt with what a chat's report asks,
+    /// the one they saw (`Question::key`).
+    pub const CLEAR_QUESTION: &str = "clear_question";
     /// The CLI's title for a session not running: `{ provider, accountPath,
     /// sessionId }`, answered `{ title, renamed }` or null.
     pub const SAVED_TITLE: &str = "saved_title";
@@ -454,6 +457,7 @@ pub mod cmd {
         FLUSH_WINDOW_STATE,
         LIST_ACCOUNTS,
         SESSIONS_META,
+        CLEAR_QUESTION,
         SAVED_TITLE,
         WORKTREE_REMOVALS,
         READ_TEXT_FILE,

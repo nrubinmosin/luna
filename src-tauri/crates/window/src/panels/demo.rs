@@ -359,6 +359,8 @@ pub fn answer_all(host: &FakeHost) {
     host.respond(cmd::SET_TRUST_CODEX_HOOKS, |args| args["on"].clone());
     host.answer(cmd::COPY_ON_SELECT, json!("off"));
     host.respond(cmd::SET_COPY_ON_SELECT, |args| args["value"].clone());
+    host.answer(cmd::WAITING_TEXTS, json!(crate::dto::WaitingTexts::default()));
+    host.respond(cmd::SET_WAITING_TEXTS, |args| args["value"].clone());
     clis(host);
     host.answer(cmd::CLI_ROLL_BACK, json!({ "from": "2.1.330", "to": "2.1.328" }));
     host.answer(cmd::CLI_UPDATE_NOW, Value::Null);

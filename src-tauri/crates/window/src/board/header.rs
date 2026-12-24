@@ -13,7 +13,7 @@ use crate::scale::{self, u};
 use crate::selector::Selector;
 use crate::state::WindowState;
 use crate::theme::Palette;
-use crate::workspace::Live;
+use crate::workspace::{CLEAR_QUESTION, CLEAR_QUESTION_TIP, Live};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Div, Font, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
@@ -481,6 +481,13 @@ impl Board {
             } else {
                 look.trim(status_chip(p, status)).into_any_element()
             })
+            .children(live.question_tag(look.narrow()).filter(|_| look.shows("question", renaming)).map(|label| {
+                let selector = format!("{key}-question");
+                look.trim(capsule_gel(Gel::attention(p), false, text(&label)))
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .tip(self.tips, p, live.question_tip().into_iter().collect())
+            }))
             .children(draft.as_ref().filter(|_| look.shows("draft", renaming)).map(|label| {
                 let gel = Gel::attention(p);
                 look.trim(capsule_gel(gel, false, text(label)))
@@ -598,6 +605,13 @@ impl Board {
                 }
             });
             lines.push(Line::Item(id.decorate(item, &chat, self.tips, width >= u(208.))));
+        }
+        if live.question.is_some() {
+            let asked = place.id().to_owned();
+            let ws = owner.workspace.clone();
+            lines.push(self.action("clear-question", CLEAR_QUESTION.into(), vec![CLEAR_QUESTION_TIP.into()], cx, move |_, _, cx| {
+                ws.update(cx, |w, cx| w.clear_question(&asked, cx))
+            }));
         }
         let session = place.clone();
         lines.push(self.action("properties", "Properties…".into(), vec![], cx, move |_, window, cx| {

@@ -325,6 +325,10 @@ pub struct ChatLook {
     /// None: no live session (its CLI exited or never started), or an
     /// account folder that is none of Luna's.
     pub meta: Option<SessionMeta>,
+    /// Without a live session: what its last report still asks (`SessionMeta`
+    /// has it otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<luna_window::dto::Question>,
 }
 
 /// Name, status and context of every chat the window shows, read off what
@@ -339,14 +343,16 @@ pub struct ChatLook {
 /// failed did. The files read are kept by their stamp (`stamped`), so at
 /// idle a tick reads next to nothing.
 pub fn sessions_meta(chats: Vec<MetaAsk>) -> Vec<ChatLook> {
-    looks(chats, |path| crate::boundary::AccountPath::try_from(path.to_string()).is_ok(), session_meta)
+    looks(chats, |path| crate::boundary::AccountPath::try_from(path.to_string()).is_ok(), session_meta, crate::agents::question_of)
 }
 
-/// `sessions_meta`, the account check and the look at one chat given.
+/// `sessions_meta`, the account check, the look at one chat and what one at
+/// rest asks given.
 fn looks(
     chats: Vec<MetaAsk>,
     mut account_ok: impl FnMut(&str) -> bool,
     mut look: impl FnMut(&str, String) -> Option<SessionMeta>,
+    mut asks: impl FnMut(&str) -> Option<luna_window::dto::Question>,
 ) -> Vec<ChatLook> {
     let mut checked: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     chats
@@ -357,7 +363,8 @@ fn looks(
                 None => *checked.entry(c.account_path.clone()).or_insert(account_ok(&c.account_path)),
             };
             let meta = if ok { look(&c.id, c.account_path) } else { None };
-            ChatLook { id: c.id, meta }
+            let question = if ok && meta.is_none() { asks(&c.id) } else { None };
+            ChatLook { id: c.id, meta, question }
         })
         .collect()
 }
@@ -387,6 +394,7 @@ fn window_meta(probe: &Probe) -> Option<SessionMeta> {
     m.held = crate::agents::held_count(id);
     m.prompt_hidden = m.held > 0 && probe.provider == Provider::Codex && draft.is_none();
     m.limit = crate::activity::limit_of(id);
+    m.question = crate::agents::question_of(id);
     if let Some((tokens, window)) = m.context_tokens.zip(m.context_window) {
         let launch = probe.compaction_launch(m.cwd.clone());
         if let Some((context, left)) =
@@ -414,7 +422,7 @@ pub(crate) fn resumed_claude_look_for_test(id: &str, account: &str, pid: u32) ->
         account_path: account.into(),
         codex_compaction: None,
     };
-    ChatLook { id: probe.id.clone(), meta: window_meta(&probe) }
+    ChatLook { id: probe.id.clone(), meta: window_meta(&probe), question: None }
 }
 
 impl PtyManager {
@@ -523,7 +531,7 @@ mod pin_tests {
     #[test]
     fn a_chat_on_a_refused_account_is_not_looked_at_and_each_account_is_checked_once() {
         let ask = |id: &str, account: &str| MetaAsk { id: id.into(), account_path: account.into() };
-        let (mut checks, mut looked) = (Vec::new(), Vec::new());
+        let (mut checks, mut looked, mut asked) = (Vec::new(), Vec::new(), Vec::new());
         let got = looks(
             vec![ask("lk-1", "A"), ask("lk-2", "bad"), ask("lk-3", "A"), ask("lk-4", "bad")],
             |path| {
@@ -534,7 +542,13 @@ mod pin_tests {
                 looked.push(format!("{id}@{account}"));
                 (id == "lk-1").then(SessionMeta::default)
             },
+            |id| {
+                asked.push(id.to_owned());
+                Some(Default::default())
+            },
         );
+        assert_eq!(asked, ["lk-3"], "what one at rest asks, its account passed");
+        assert!(got[2].question.is_some() && got.iter().filter(|l| l.question.is_some()).count() == 1);
         assert_eq!(checks, ["A", "bad"]);
         assert_eq!(looked, ["lk-1@A", "lk-3@A"]);
         let ids: Vec<(&str, bool)> = got.iter().map(|l| (l.id.as_str(), l.meta.is_some())).collect();

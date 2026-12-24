@@ -79,6 +79,15 @@ fn every_switch_and_choice_of_settings_sends_its_own_command(cx: &mut TestAppCon
         hit(&mut f, &format!("settings-copy-on-select-{i}"));
         assert_eq!(f.calls(cmd::SET_COPY_ON_SELECT).last(), Some(&json!({ "value": value })));
     }
+    let texts = json!(["AWAITING OPERATOR", "QUESTIONS:"]);
+    hit(&mut f, "settings-waiting");
+    hit(&mut f, "settings-waiting-save");
+    assert_eq!(f.calls(cmd::SET_WAITING_TEXTS), [json!({ "value": { "on": false, "texts": texts } })], "nothing typed, nothing to save");
+    f.cx.update(|window, cx| s.update(cx, |v, cx| v.type_waiting("NEEDS INPUT, QUESTIONS:", window, cx)));
+    f.cx.run_until_parked();
+    hit(&mut f, "settings-waiting-save");
+    let typed = json!({ "value": { "on": false, "texts": ["NEEDS INPUT", "QUESTIONS:"] } });
+    assert_eq!(f.calls(cmd::SET_WAITING_TEXTS).last(), Some(&typed));
 
     hit(&mut f, "settings-page-helpers");
     hit(&mut f, "settings-helpers-inc");

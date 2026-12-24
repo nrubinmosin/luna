@@ -303,6 +303,40 @@ Ctrl+Shift+W skips them. Chats on other targets keep working.
 A chat that starts waiting sends a desktop notification if enabled in Settings.
 With multiple targets the notification names the target. Click it to open that chat.
 
+### Chats that ask you something
+
+A chat can end its turn with a question in its report. If the report's last
+line says so, Luna shows the chat as waiting for you, in the list, in its pane
+and in the status bar, and Ctrl+Shift+W goes to it. By default it looks for
+`AWAITING OPERATOR` and for `QUESTIONS: 1` or more, at the start of that line,
+after `STATUS:`, or after a ` · ` in it. Change the texts or turn this off in
+**Settings → New chats**. Ask your agents to end their reports
+that way, for example in your instructions file.
+
+- A chat that works on with a question open (`STATUS: WORKING · QUESTIONS: 1`)
+  stays **working**, with a yellow **1 question** beside it. The status bar
+  counts the questions of such chats in a pill of their own.
+- The notification says with how many questions, and whether the chat waits or
+  goes on, where the report says either: `STATUS: SESSION COMPLETE · QUESTIONS: 1`,
+  or `QUESTIONS: 1` alone, says neither. A chat that waits notifies you each
+  time. Any other does when it has more questions than before, or the first
+  since you last wrote; so a bare `QUESTIONS: 1` in one report after another
+  notifies you once.
+- It ends when you write to the chat, a command file or a skill
+  (`/review`, `$review` in Codex) included, when a newer report has a status line
+  without a question (`STATUS: WORKING`, `STATUS: SESSION COMPLETE`), or with
+  **Clear question** in the chat's menu, in the list or the pane. Luna's own
+  notices typed into the chat do not end it, nor does a message from another
+  session, a command such as `/model`, or a report with no status line. After a clear, the same question repeated by a chat that goes on
+  stays away.
+- It stays when the chat's CLI ends and when Luna restarts, without a second
+  notification, whether you open the chat again or not. A fork of the
+  conversation keeps it too.
+- Helpers are not marked: their parent chat hears their questions. A chat whose
+  helpers still work is.
+- It keeps neither the PC awake nor
+  [an action set for when every session is done](power.md) waiting.
+
 ## The status bar
 
 The row along the foot of the native window says what Luna is doing and what

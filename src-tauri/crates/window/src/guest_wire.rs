@@ -244,7 +244,9 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
             Root::deserialize(value).is_ok_and(|v| v.is_default && v.path.starts_with('/') && v.path.len() <= 4096)
         }
         "orphan_live" => value.is_boolean(),
+        "waiting_texts" | "set_waiting_texts" => typed::<dto::WaitingTexts>(value),
         "kill_session"
+        | "clear_question"
         | "kill_orphan"
         | "background_delete"
         | "background_kill"
