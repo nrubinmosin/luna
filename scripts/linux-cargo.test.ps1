@@ -7,6 +7,7 @@ param([Parameter(Mandatory)][string]$Shell)
 $scratch = New-Item -ItemType Directory -Force (Join-Path $RepoRoot "test-build/linux-cargo-$([guid]::NewGuid().ToString('n'))")
 $stderr = Join-Path $scratch.FullName 'stderr.txt'
 function docker {
+    if ($args[0] -ceq 'info') { $global:LASTEXITCODE = 0; return '4' }
     if ($args[-3] -cne 'bash' -or $args[-2] -cne '-c') { throw 'Expected the Linux Cargo shell wrapper' }
     $wrapper = $args[-1].Replace('exec 9>/target/.linux-check.lock', 'exec 9>./linux-check.lock').Replace('cd /app/src-tauri', 'cd .')
     if ($wrapper -eq $args[-1] -or $wrapper.Contains('/target/')) { throw 'Could not isolate the wrapper lock file' }
@@ -55,6 +56,7 @@ New-Item -ItemType Directory -Force (Join-Path $scratch.FullName 'app') | Out-Nu
 $calls = [Collections.Generic.List[string]]::new()
 function docker {
     $global:LASTEXITCODE = 0
+    if ($args[0] -ceq 'info') { return '4' }
     if ($args[0] -ceq 'volume') { $calls.Add("$args"); return }
     $mounts = @(for ($i = 0; $i -lt $args.Count; $i++) { if ($args[$i] -ceq '-v') { $args[$i + 1] } })
     if ($mounts -ccontains "${RepoRoot}:/checkout:ro") {

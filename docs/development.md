@@ -20,6 +20,12 @@ digest. Build images are tagged by a hash of their Dockerfile.
 container arguments. A test that runs a build script against a fake `docker`
 names a lock of its own (`$LunaBuildLockName`), so it waits for no build.
 
+A container that compiles, and the build of a toolchain image, gets half of
+Docker's processors (at least one), so that a build leaves room for other work
+on the PC; cargo starts as many jobs. `LUNA_BUILD_CPUS` sets another number, or
+`none` for no limit. GitHub's runners have none. An image build is limited only
+where `docker build` has `--resource`.
+
 ## First clone
 
 ```powershell
@@ -127,7 +133,7 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/build-windows.ps1 -Installer` | and the unsigned NSIS setup, made by makensis from `src-tauri/windows/installer.nsi`: `…/release/bundle/nsis/rm-luna_*_x64-setup.exe` ([below](#installer)) |
 | `./scripts/build-linux-core.ps1 -Out <directory>` | the Linux x86-64 release core and its build fingerprint, from the pinned Debian 13 Rust image. Its output path must have no links or junctions. Release builds get a fresh anonymous target volume, removed with the build container. A separate Debian 13 runtime container loads the exe as an unprivileged user with no network or capabilities and checks its fingerprint |
 | `sh scripts/macos-app.sh <exe> <version> <out-dir>` | `Luna.app` from a macOS build of the exe, with an ad-hoc seal (`codesign -s -`, no identity) where `codesign` is there; on a Mac (`LUNA_APP_DRY_RUN=1` elsewhere, as `scripts/macos-app.test.sh` in the gate does). No workflow runs it yet |
-| `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <parts of names>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Size 683x400` at those window sizes; `-Cpus 4` holds its containers to that many CPUs; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
+| `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <parts of names>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Size 683x400` at those window sizes; `-Cpus 4` holds its containers to that many CPUs instead of half of Docker's, `-Cpus 0` to none; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
 | `./scripts/fuzz.ps1` | the fuzz targets over the transcript readers, built and run in `docker/fuzz.Dockerfile`'s image; `-Seconds`, `-Reproduce <file>`, `-Minimize` (see [testing.md](testing.md#fuzzing)) |
 | `./scripts/live-tests.ps1` | the live suite on real CLIs and throwaway accounts (`scripts/test-accounts.ps1`); without a signed-in account, the tests that need none; exits 2 when some were left out; never run by CI, see [testing.md](testing.md). It runs the test build's managed CLIs, found through their `state.json` record, or else the matching `.exe` on `PATH` (`scripts/live-tests-lib.ps1`, which also picks the tests; tested on made-up input by `scripts/live-tests-lib.test.ps1`, a step of the gate) |
 | `./scripts/release.ps1` | bump the version and collect changelog fragments, or tag a release for the workflow (see [releasing.md](releasing.md)) |
@@ -311,7 +317,8 @@ image, then shoots every scene at each of its sizes into
 Up to four of the harness run at once (`--part N/OF` gives each its share of the
 scenes), at about 5 s a shot each. `-Scenes` takes several parts of names
 (`-Scenes peek,title`). `-Size 683x400` shoots at a window size of your own, in
-logical pixels, and `-Cpus` caps the build's and the fit check's containers.
+logical pixels, and `-Cpus` sets the cap of the build's and the fit check's
+containers.
 
 The same exe runs the terminal's burst bench:
 `test-build/luna-window-shots.exe --bench 60 test-build/bench.json` feeds a

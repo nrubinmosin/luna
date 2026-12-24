@@ -91,6 +91,7 @@ $steps = @(
                 @{ Name = 'Linux Cargo lock-wait stream test'; File = 'scripts/linux-cargo.test.ps1'; Args = '-Shell', $shell }
                 @{ Name = 'trim-target tests'; File = 'scripts/trim-target.test.sh' }
                 @{ Name = 'stale build image tests'; File = 'scripts/build-images.test.ps1' }
+                @{ Name = 'build processor limit tests'; File = 'scripts/build-cpus.test.ps1' }
                 @{ Name = 'clean.ps1 tests'; File = 'scripts/clean-lib.test.ps1' }
             )
             # The slowest takes about a minute on a busy machine here, and CI

@@ -96,6 +96,41 @@ function Remove-StaleBuildImages([string]$Keep, [timespan]$Unused = '7.00:00:00'
     $global:LASTEXITCODE = 0
 }
 
+# How many of Docker's processors a container that compiles may use, 0 for all:
+# half of them, so that a build leaves room for the other work on a person's
+# PC. GitHub's runners do nothing else and give all. LUNA_BUILD_CPUS overrides
+# both: a number, or `none` for no limit.
+function Get-BuildCpus {
+    $set = "$env:LUNA_BUILD_CPUS".Trim()
+    if ($set -eq 'none') { return 0 }
+    if ($set) {
+        # A cast reads the point as the decimal sign in any culture.
+        if ($set -match '^\d{1,4}(\.\d{1,2})?$' -and [double]$set) { return [double]$set }
+        throw "LUNA_BUILD_CPUS takes a number of processors above 0, or none, not '$set'"
+    }
+    if ($env:GITHUB_ACTIONS -ceq 'true') { return 0 }
+    # Docker's own count: Docker Desktop's machine may have fewer than the PC.
+    $count = "$(docker info --format '{{.NCPU}}')"
+    if ($LASTEXITCODE -or $count -notmatch '^[1-9]\d*$') { throw "docker info did not say how many processors Docker has (exit $LASTEXITCODE)" }
+    [math]::Max(1, [math]::Floor([int]$count / 2))
+}
+
+# That limit as `docker run` arguments. Cargo and the test harness read
+# the quota it sets and start as many jobs, rounded down. Of two --cpus Docker
+# takes the last, so a caller's own goes after these.
+function Get-BuildCpuArgs {
+    $cpus = Get-BuildCpus
+    if ($cpus) { '--cpus', $cpus.ToString([cultureinfo]::InvariantCulture) }
+}
+
+# The same limit for `docker build`, which counts in microseconds of each
+# 100 ms. A Docker without --resource builds unlimited. The flag is no part of
+# the layer cache's key.
+function Get-ImageCpuArgs {
+    $cpus = Get-BuildCpus
+    if ($cpus -and "$(docker build --help)" -match '--resource\b') { '--resource', "cpu-quota=$([int]($cpus * 100000))" }
+}
+
 # Builds one of the toolchain images in docker/
 # and returns the image to run. The tag is a hash of what the image is built
 # from, the Dockerfile: every checkout on the machine shares Docker, and under a
@@ -107,8 +142,9 @@ function Build-Image([string]$Name, [string]$Dockerfile) {
     $sha = [Security.Cryptography.SHA256]::Create()
     $hash = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))[0..5] | ForEach-Object { $_.ToString('x2') })
     $image = "${Name}:$hash"
+    $cpus = @(Get-ImageCpuArgs)
     Invoke-Checked "docker build of $image" {
-        docker build -t $image -f $file (Join-Path $RepoRoot 'docker') | Out-Host
+        docker build @cpus -t $image -f $file (Join-Path $RepoRoot 'docker') | Out-Host
     }
     Remove-StaleBuildImages $image
     $image
@@ -167,8 +203,9 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
     $cmd = ConvertTo-BashScript "set -e`n$Script"
     Initialize-HostDirs -Root $Root
     $volumes = Get-WinBuildVolumes
+    $cpus = @(Get-BuildCpuArgs)
     Invoke-Checked $What {
-        docker run --rm `
+        docker run --rm @cpus `
           -e LUNA_BUILD=$Build `
           -e CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS="-C link-arg=/IGNORE:4099" `
           @DockerArgs `
@@ -227,6 +264,7 @@ trap 'if [ -f /app/scripts/trim-target.sh ]; then bash /app/scripts/trim-target.
 cd /app/src-tauri
 $Script
 "@
+    $cpus = @(Get-BuildCpuArgs)
     $volume = if ($Copy) { "luna-checkout-$([guid]::NewGuid().ToString('n'))" }
     $source = if ($volume) { $volume } else { $RepoRoot }
     try {
@@ -238,7 +276,7 @@ $Script
         # --init: the keeper's tests leave orphans to PID 1, and only a real init
         # reaps them; otherwise they stay zombies and look alive to kill(pid, 0).
         Invoke-Checked $What {
-            docker run --rm --init `
+            docker run --rm --init @cpus `
               -e CI `
               -e LUNA_BUILD=$Build `
               -e LUNA_FLAVOR=test `

@@ -43,7 +43,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $out 'proxy') -Destination $exe
     } else {
         Use-BuildLock {
-            Invoke-Engine run --rm @labels -v "${RepoRoot}:/app:ro" -v "${out}:/out" -v luna-linux-target:/target `
+            $cpus = @(Get-BuildCpuArgs)
+            Invoke-Engine run --rm @cpus @labels -v "${RepoRoot}:/app:ro" -v "${out}:/out" -v luna-linux-target:/target `
                 -v luna-linux-cargo-registry:/usr/local/cargo/registry -e CARGO_TARGET_DIR=/target -w /app/src-tauri `
                 -e "OUTPUT=/out/$run-proxy" $toolchain bash -c 'exec 9>/target/.linux-check.lock && flock 9 && cargo clean --locked -p luna-docker-proxy && cargo build --locked -p luna-docker-proxy && cp /target/debug/luna-docker-proxy "$OUTPUT"'
         }

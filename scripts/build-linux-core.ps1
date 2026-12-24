@@ -36,11 +36,12 @@ $targetMount = if ($Test) { 'luna-linux-target:/target' } else { '/target' }
 Use-BuildLock {
     $build = Build-Image luna-linuxcheck linux-check.Dockerfile
     $runtime = Build-Image luna-linux-core-runtime linux-core-runtime.Dockerfile
+    $cpus = @(Get-BuildCpuArgs)
     try {
         Assert-PlainReleasePath $Source
         Assert-PlainReleasePath $Out
         Invoke-Checked 'build Linux x86-64 core' {
-            docker run --rm --name $container --platform linux/amd64 `
+            docker run --rm @cpus --name $container --platform linux/amd64 `
               -e LUNA_BUILD=$stamp -e "LUNA_FLAVOR=$flavor" -e CARGO_TARGET_DIR=/target `
               -e "LUNA_CORE_ASSET=$name" -e "LUNA_CORE_PROFILE=$profile" @owner `
               -v "${Source}:/app:ro" -v "${Out}:/out" -v $targetMount `

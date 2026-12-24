@@ -41,10 +41,11 @@ param(
     # Strings split at commas: `pwsh -File` hands `100,125,175` over whole.
     [string[]]$Scale = @(),
     [string[]]$Size = @(),
-    # CPUs the build's and the fit check's containers may use; all when 0. The
-    # harness runs on this machine, outside them.
+    # CPUs the build's and the fit check's containers may use, all when 0;
+    # lib.ps1's Get-BuildCpus says how many when not given. The harness runs on
+    # this machine, outside them.
     [ValidateRange(0, 1024)]
-    [double]$Cpus = 0
+    [double]$Cpus
 )
 . "$PSScriptRoot/lib.ps1"
 
@@ -52,7 +53,7 @@ $names = @($Scenes -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_
 $sizes = @($Size -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if (@($sizes -notmatch '^\d+x\d+$')) { throw "-Size takes WIDTHxHEIGHT, such as 683x400, not $($Size -join ',')" }
 $percents = @($Scale -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_ })
-$cpuArgs = @(if ($Cpus) { '--cpus', $Cpus.ToString([cultureinfo]::InvariantCulture) })
+$cpuArgs = @(if ($PSBoundParameters.ContainsKey('Cpus')) { '--cpus', $Cpus.ToString([cultureinfo]::InvariantCulture) })
 
 $exe = Join-Path $RepoRoot 'test-build/luna-window-shots.exe'
 $unfit = $null

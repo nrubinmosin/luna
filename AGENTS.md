@@ -78,6 +78,8 @@ Rules for anyone (person or agent) changing Luna.
   its touched tests on Windows (`./scripts/windows-tests.ps1 -Build -Run`,
   narrowed to them) before the commit is pushed. Linux CI does not run that
   code, and a Windows failure found only in CI costs a full extra round.
+- The scripts' builds take half of Docker's processors on a PC, all on GitHub's
+  runners; `LUNA_BUILD_CPUS` sets another number, or `none`.
 - Run `docker` from pwsh, not from Git Bash (the shell of Claude Code's Bash
   tool on Windows). There MSYS rewrites a bind mount like
   `-v /e/Projects/x:/app` into `E:\Projects\x;C:\<Git's folder>\app`, and
