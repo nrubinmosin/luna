@@ -176,13 +176,46 @@ impl Docker {
             return script(args);
         }
         let mut cmd = self.command(args)?;
-        let (status, out, err) = capture_admitted(&mut cmd, input, within, admit)?;
+        let (status, out, err) = capture_admitted(&mut cmd, &operation(args), input, within, admit)?;
         if status.success() {
             return Ok(out);
         }
         let message = String::from_utf8_lossy(&err);
         let message: String = message.trim().chars().take(500).map(|c| if c.is_control() { ' ' } else { c }).collect();
         Err(format!("docker {} failed ({status}): {message}", args[0]))
+    }
+}
+
+/// What a Docker command does, for the error of one that ran out of time.
+/// Known words alone: the other arguments hold names, IDs and paths.
+fn operation(args: &[&str]) -> String {
+    const GROUPS: [&str; 4] = ["container", "image", "network", "volume"];
+    const ACTIONS: [&str; 10] = ["create", "inspect", "ls", "pull", "rename", "rm", "start", "stop", "top", "wait"];
+    const COMMANDS: [&str; 4] = ["exec", "info", "run", "top"];
+    // What Luna runs in a container.
+    const EXECS: [&str; 9] = [
+        "inspect",
+        "relay-maintenance",
+        "relay-readback",
+        "relay-seeded",
+        "--docker-proxy-control",
+        "/bin/sh",
+        "/usr/bin/curl",
+        "/usr/bin/sha256sum",
+        "/usr/local/bin/install-core.sh",
+    ];
+    let known = |list: &[&'static str], arg: &str| list.iter().find(|word| **word == arg).copied();
+    let (first, rest) = args.split_first().unwrap_or((&"", &[]));
+    let (first, second) = if let Some(group) = known(&GROUPS, first) {
+        (group, rest.first().and_then(|arg| known(&ACTIONS, arg)))
+    } else if let Some(command) = known(&COMMANDS, first) {
+        (command, rest.iter().filter(|_| command == "exec").find_map(|arg| known(&EXECS, arg)))
+    } else {
+        ("other", None)
+    };
+    match second.and_then(|word| word.rsplit('/').next()) {
+        Some(second) => format!("{first} {}", second.trim_start_matches('-')),
+        None => first.to_owned(),
     }
 }
 
@@ -350,11 +383,12 @@ fn first_response(mut pipe: impl Read, consumed: mpsc::Sender<()>) -> io::Result
 /// deadline aborts and reaps this CLI child, never a guest/core PID.
 #[cfg(any(test, all(luna_test, windows)))]
 pub(super) fn capture(cmd: &mut Command, input: Input<'_>, within: Duration) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    capture_admitted(cmd, input, within, || Ok(()))
+    capture_admitted(cmd, "fixture", input, within, || Ok(()))
 }
 
 fn capture_admitted<G>(
     cmd: &mut Command,
+    operation: &str,
     input: Input<'_>,
     within: Duration,
     admit: impl FnOnce() -> Result<G, String>,
@@ -438,7 +472,7 @@ fn capture_admitted<G>(
                 match rx.recv_timeout(wait) {
                     Ok(data) => break data,
                     Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => {}
-                    Err(_) => return Err("Docker command did not finish in time".to_string()),
+                    Err(_) => return Err(format!("Docker command did not finish in time ({operation}, limit {within:?})")),
                 }
             };
             if idx == 2 {
@@ -453,7 +487,7 @@ fn capture_admitted<G>(
                 break status;
             }
             if start.elapsed() >= within {
-                return Err("Docker command did not exit in time".into());
+                return Err(format!("Docker command did not exit in time ({operation}, limit {within:?})"));
             }
             std::thread::sleep(Duration::from_millis(10));
         };
@@ -568,7 +602,7 @@ mod tests {
         }
         let began = Instant::now();
         let err = capture(&mut fixture_child("hold", &pid_file), Input::None, deadline).unwrap_err();
-        assert!(err.contains("did not finish in time"), "{err}");
+        assert!(err.contains("did not finish in time (fixture, limit 5s)"), "{err}");
         assert!(began.elapsed() < deadline + Duration::from_secs(3));
         let pid: u32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
         let until = Instant::now() + Duration::from_secs(2);
@@ -584,7 +618,32 @@ mod tests {
         let mut command = Command::new("/bin/sleep");
         command.arg("10");
         let start = Instant::now();
-        assert!(capture(&mut command, Input::None, Duration::from_millis(100)).is_err());
+        let err = capture_admitted(&mut command, "container start", Input::None, Duration::from_millis(100), || Ok(())).unwrap_err();
+        assert_eq!(err, "Docker command did not finish in time (container start, limit 100ms)");
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_operation_is_named_without_what_it_is_run_on() {
+        let id = "a".repeat(64);
+        let exe = "/home/agent/.luna/luna";
+        for (args, name) in [
+            (&["container", "start", &id][..], "container start"),
+            (&["volume", "rm", "my-work"], "volume rm"),
+            (&["container", "my-work"], "container"),
+            (&["image", "pull", "--quiet", "example.invalid/image"], "image pull"),
+            (&["info", "--format", "{{json .}}"], "info"),
+            (&["top", &id, "-eo", "pid,args"], "top"),
+            (&["run", "--rm", "--label", "inspect"], "run"),
+            (&["exec", "-u", "agent", &id, exe, "relay-maintenance"], "exec relay-maintenance"),
+            (&["exec", "-i", "--env", "LUNA_ENVIRONMENT_NAME=my-work", &id, exe, "relay-seeded", "b"], "exec relay-seeded"),
+            (&["exec", "-i", &id, "/usr/local/bin/install-core.sh", "b"], "exec install-core.sh"),
+            (&["exec", &id, exe, "--docker-proxy-control"], "exec docker-proxy-control"),
+            (&["exec", &id, "/home/agent/my-tool"], "exec"),
+            (&["my-work"], "other"),
+            (&[], "other"),
+        ] {
+            assert_eq!(operation(args), name, "{args:?}");
+        }
     }
 }

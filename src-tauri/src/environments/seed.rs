@@ -197,6 +197,14 @@ fn replaced_line(names: &[String]) -> String {
     )
 }
 
+/// What the window's "could not write and verify" stands for, for the log.
+/// The error's own text may hold a path, so its kind and code stand in.
+#[cfg(any(test, target_os = "linux"))]
+fn failed_line(step: &str, error: &std::io::Error) -> String {
+    let code = error.raw_os_error().map(|code| format!(", OS error {code}")).unwrap_or_default();
+    format!("Settings from This PC could not be applied: {step} failed ({:?}{code})", error.kind())
+}
+
 /// Writes a delivery into the environment's settings and keeps a copy of it,
 /// which the next one reads to tell an ordinary change on This PC from a
 /// value set here.
@@ -217,11 +225,15 @@ fn write_delivery(snapshot: &Snapshot, shared: Shared, dir: &std::path::Path, mu
         shared.merge(s);
         names = replaced(&held, s, &sent);
     };
+    let mut failed = |step: &str, error: std::io::Error| {
+        report(&failed_line(step, &error));
+        Failure::Apply
+    };
     settings::apply_guest_snapshot(&dir.join("settings.json"), change, private_copy).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::WouldBlock {
+        if e.error.kind() == std::io::ErrorKind::WouldBlock {
             Failure::Busy
         } else {
-            Failure::Apply
+            failed(e.step, e.error)
         }
     })?;
     // Said as soon as the settings are written: a retry finds nothing left.
@@ -229,9 +241,14 @@ fn write_delivery(snapshot: &Snapshot, shared: Shared, dir: &std::path::Path, mu
         report(&replaced_line(&names));
     }
     let bytes = snapshot.encode()?;
-    private_copy(&path, &bytes).map_err(|_| Failure::Apply)?;
-    if crate::secret::read_private(&path, MAX as u64).map_err(|_| Failure::Apply)?.as_deref() != Some(&bytes) {
-        return Err(Failure::Apply);
+    let mut failed = |step: &str, error: std::io::Error| {
+        report(&failed_line(step, &error));
+        Failure::Apply
+    };
+    private_copy(&path, &bytes).map_err(|e| failed("writing the copy of the delivery", e))?;
+    const VERIFY: &str = "verifying the copy of the delivery";
+    if crate::secret::read_private(&path, MAX as u64).map_err(|e| failed(VERIFY, e))?.as_deref() != Some(&bytes) {
+        return Err(failed(VERIFY, std::io::ErrorKind::InvalidData.into()));
     }
     Ok(())
 }
@@ -642,7 +659,10 @@ mod launch {
                 match std::fs::remove_file(ipc::core_dir().join("quit")) {
                     Ok(()) => Ok(()),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                    Err(_) => Err(failure(Failure::Apply)),
+                    Err(e) => {
+                        crate::log::warn("environment", &failed_line("clearing the previous Quit", &e));
+                        Err(failure(Failure::Apply))
+                    }
                 }
             }
             Started::Contended => Ok(()),
@@ -942,13 +962,62 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_delivery_says_its_step_and_kind_and_no_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let (doc, _) = Snapshot::from_settings(Settings::default(), &mut None).unwrap();
+        let deliver = || {
+            let mut lines = Vec::new();
+            let result = write_delivery(&doc, doc.validate().unwrap(), dir, |line| lines.push(line.to_owned()));
+            (result, lines)
+        };
+
+        write_private_synced(&dir.join("settings.json"), b"{").unwrap();
+        let (result, lines) = deliver();
+        assert!(matches!(result, Err(Failure::Apply)));
+        assert_eq!(lines, ["Settings from This PC could not be applied: parsing the settings failed (InvalidData)"]);
+
+        // Being busy is a retry, not a failure to explain.
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        let lock = open_private(&dir.join("settings.json.lock")).unwrap();
+        lock.lock().unwrap();
+        let (result, lines) = deliver();
+        assert!(matches!(result, Err(Failure::Busy)) && lines.is_empty(), "{lines:?}");
+        drop(lock);
+
+        // The settings are written, and their copy cannot be.
+        std::fs::create_dir(dir.join("guest-settings.json")).unwrap();
+        let (result, lines) = deliver();
+        assert!(matches!(result, Err(Failure::Apply)));
+        let [line] = &lines[..] else { panic!("{lines:?}") };
+        assert!(line.contains("writing the copy of the delivery failed ("), "{line}");
+        assert!(!line.contains("guest-settings") && !line.contains(&*dir.to_string_lossy()), "{line}");
+    }
+
+    #[test]
+    fn a_failed_step_keeps_the_errors_kind_and_code_and_drops_its_text() {
+        let full = settings::apply_guest_snapshot(
+            &tempfile::tempdir().unwrap().path().join("settings.json"),
+            |_| {},
+            |_, _| Err(std::io::ErrorKind::StorageFull.into()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            failed_line(full.step, &full.error),
+            "Settings from This PC could not be applied: writing the settings failed (StorageFull)"
+        );
+        assert!(failed_line("writing", &std::io::Error::from_raw_os_error(5)).ends_with(", OS error 5)"));
+        assert!(!failed_line("writing", &std::io::Error::other("/home/someone/file")).contains("someone"));
+    }
+
+    #[test]
     fn busy_partial_or_failed_writes_never_verify() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("settings.json");
         let lock = open_private(&path.with_extension("json.lock")).unwrap();
         lock.lock().unwrap();
         assert_eq!(
-            settings::apply_guest_snapshot(&path, |_| panic!(), write_private_synced).unwrap_err().kind(),
+            settings::apply_guest_snapshot(&path, |_| panic!(), write_private_synced).unwrap_err().error.kind(),
             std::io::ErrorKind::WouldBlock
         );
         drop(lock);

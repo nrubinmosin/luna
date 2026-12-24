@@ -805,12 +805,27 @@ pub(crate) fn snapshot() -> std::io::Result<Settings> {
     }
 }
 
+/// Why This PC's settings were not written here, and at which step.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct NotApplied {
+    pub step: &'static str,
+    pub error: std::io::Error,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl NotApplied {
+    pub fn at<E: Into<std::io::Error>>(step: &'static str) -> impl FnOnce(E) -> Self {
+        move |error| Self { step, error: error.into() }
+    }
+}
+
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) fn apply_guest_snapshot(
     path: &std::path::Path,
     change: impl FnOnce(&mut Settings),
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> Result<(), NotApplied> {
     apply_guest_snapshot_noticing(path, change, write, legacy_notices(), write_legacy_notice)
 }
 
@@ -821,15 +836,17 @@ fn apply_guest_snapshot_noticing(
     write: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<()>,
     notices: &LegacyNotices,
     log: impl FnMut(&str) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> Result<(), NotApplied> {
     use std::io::{Error, ErrorKind};
-    let lock = crate::secret::open_private(&path.with_extension("json.lock"))?;
-    lock.try_lock().map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
-        std::fs::TryLockError::Error(e) => e,
-    })?;
-    let mut local = match crate::secret::read_private(path, 2 << 20)? {
-        Some(raw) => parse(&raw).map_err(|_| Error::other("invalid settings"))?,
+    let lock = crate::secret::open_private(&path.with_extension("json.lock")).map_err(NotApplied::at("opening the settings lock"))?;
+    lock.try_lock()
+        .map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => Error::from(ErrorKind::WouldBlock),
+            std::fs::TryLockError::Error(e) => e,
+        })
+        .map_err(NotApplied::at("locking the settings"))?;
+    let mut local = match crate::secret::read_private(path, 2 << 20).map_err(NotApplied::at("reading the settings"))? {
+        Some(raw) => parse(&raw).map_err(|_| Error::from(ErrorKind::InvalidData)).map_err(NotApplied::at("parsing the settings"))?,
         // Gone since it was read: from what it said.
         None if path == file() && cached().1.is_some() => cached().0.clone(),
         // The first settings write initializes the target-local list. An
@@ -838,19 +855,20 @@ fn apply_guest_snapshot_noticing(
     };
     // The guest refresh also serializes settings without the old field.
     // Refuse to replace that file if its choices cannot be logged first.
-    notice_legacy_choices(&local, notices, log)?;
+    notice_legacy_choices(&local, notices, log).map_err(NotApplied::at("logging the replaced folder choices"))?;
     change(&mut local);
-    let bytes = serde_json::to_vec_pretty(&local)?;
-    let invalid = || Error::other("settings verification failed");
+    let bytes = serde_json::to_vec_pretty(&local).map_err(NotApplied::at("encoding the settings"))?;
     if bytes.len() > 2 << 20 {
-        return Err(invalid());
+        return Err(NotApplied::at("encoding the settings")(Error::from(ErrorKind::FileTooLarge)));
     }
-    write(path, &bytes)?;
-    let saved = crate::secret::read_private(path, 2 << 20)?.ok_or_else(invalid)?;
+    write(path, &bytes).map_err(NotApplied::at("writing the settings"))?;
+    const VERIFY: &str = "verifying the settings";
+    let differs = || NotApplied::at(VERIFY)(Error::from(ErrorKind::InvalidData));
+    let saved = crate::secret::read_private(path, 2 << 20).map_err(NotApplied::at(VERIFY))?.ok_or_else(differs)?;
     if saved != bytes {
-        return Err(invalid());
+        return Err(differs());
     }
-    let verified: Settings = serde_json::from_slice(&saved).map_err(|_| invalid())?;
+    let verified: Settings = serde_json::from_slice(&saved).map_err(|_| differs())?;
     if path == file() {
         unread::unmark();
         *cached() = (verified, stamp(path), Seen::Read);
