@@ -1722,9 +1722,22 @@ Tab and Shift+Tab for the same PTY input path as the other terminal keys.
   (xterm stops at 223); past it, a position is reported there. Each
   button is tracked on its own so overlapping presses release the right one;
   Shift bypasses them. Otherwise drag, double-click and triple-click select
-  (simple, word, line). The wheel scrolls the scrollback, reports buttons 64
-  and 65 to a program that takes the mouse, and sends arrows in the alternate
-  screen with mode 1007.
+  (simple, word, line). On the alternate screen such a selection copies each
+  row as a line of its own, whatever the grid marks as wrapped (`copied.rs`):
+  the CLIs place every row themselves, and ConPTY marks real line ends as
+  wraps after a resize. A copy of several rows from a CLI that takes the
+  mouse says in the pane's strip how a drag without Shift copies a wrapped
+  line whole. Whether Ctrl+C belongs after it goes by the Copy on select the
+  chat was started with, which its core's launch record holds
+  (`copied::copies_on_select`). Where that is not known, the words hold either
+  way: the setting left to the account, a value that could not be written, a
+  core that does not say, or a Claude Code chat started under another setting
+  than today's, since another chat's start may have rewritten the account's
+  file since. A change made in the CLI's own settings is not seen. An editor
+  opened from a CLI looks the same to the pane, so the words name the CLIs.
+  The wheel scrolls the scrollback, reports buttons 64 and 65 to a program
+  that takes the mouse, and sends arrows in the alternate screen with mode
+  1007.
 - Focus in and out (mode 1004) go as writes of their own, so the core tells
   them from keys; the focus follows the window's activation.
 
@@ -1767,9 +1780,13 @@ OSC 52 clipboard write (`term/osc_copy.rs`). A successfully reported left
 drag across cells or multiple-click release opens one 250 ms grant in
 the focused pane of the active window. Luna infers selection from the
 mouse reports because the CLI sends no selection state. A fresh Claude
-Code Ctrl+C or Codex Ctrl+O can open another grant only after such a
-release and before other local input. Focus or attachment loss clears
-that evidence. Native Shift selection uses the direct grid copy path.
+Code Ctrl+C, or Codex Ctrl+C or Ctrl+O, can open another grant only after such a
+release and before other local input. Pointer motion with no button held
+is not such input. A button pressed or the wheel turned anywhere in the
+window is, and so is motion with a button held since elsewhere: the element
+listens for them in the capture phase, before the board's divider or
+another pane takes them. Focus or attachment loss clears that evidence. Native
+Shift selection uses the direct grid copy path.
 
 The scanner follows the live stream across chunks, including OSC framing
 before the gesture. Backlogs, held output and chunks straddling the

@@ -1,0 +1,91 @@
+[8;52;60t[H[K[38;2;215;119;87m
+ ▐[48;2;0;0;0m▛███▛█[m   [1mClaude Code[22m [38;2;168;168;168mv2.1.358[K[38;2;215;119;87m
+▝▜[48;2;0;0;0m█████[49m█▀  [38;2;168;168;168mOpus 5.6 · API Usage Billing[K[38;2;215;119;87m
+ ▝▝   ▝▝   [38;2;168;168;168mC:\work\example\services\exporter\checkout\deploy[m
+[K[38;2;215;119;87m
+▎ [m[1mAuto mode is now Claude Code's default permission mode.[22m   [38;2;215;119;87m
+▎ [38;2;168;168;168mAuto mode lets Claude handle permission prompts automatica[38;2;215;119;87m
+▎ [38;2;168;168;168mrisky actions and prompt injection before executing, runs [38;2;215;119;87m▎ [38;2;168;168;168mblocks the rest.[K[38;2;215;119;87m
+▎ [38;2;168;168;168m]8;id=00000000000000000000000000000;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[m]8;;\[K
+[K[38;2;168;168;168m[48;2;50;50;50m
+> [38;2;255;255;255mGOMARK please                                             [m
+[K[38;2;255;255;255m
+● [mProse starts here and it is one single paragraph with no l  every pane wraps it at least once, and it ends with the wo
+[K
+  install -m 600 /home/agent/projects/example-service/deploy
+  /home/agent/.config/example-service/credentials.json && sy
+  example-service.service[K
+[K
+  [36mcd [m/srv/example[K
+  [94mfor [mf [94min [mone two; [94mdo[K[m
+      [36mecho [31m"[m$f"[K
+  [94mdone[K[m
+[K
+  - Item one: [38;2;177;185;249mdocker run --rm -v /srv/example/data:/data -v [m
+    [38;2;177;185;249mregistry.example.com/tools/exporter:1.4.2 --format json [m
+  - Item two is short[K
+[K
+  ┌───────┬─────────────────────────────────────────────────
+  │ Name  │                                What it does     
+  ├───────┼─────────────────────────────────────────────────
+  │ alpha │ A long table cell that has to be wrapped because
+  ├───────┼─────────────────────────────────────────────────
+  │ beta  │ short[K
+  └───────┴─────────────────────────────────────────────────
+[K
+  R058_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz#
+  next58[K
+  R059_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza
+  next59[K
+[K
+  END-OF-ANSWER[K
+[K[38;2;168;168;168m
+✻ Cooked for 0s · done 10:41 AM[K[m
+[K
+[K
+[K[38;2;136;136;136m
+────────────────────────────────────────────────────────────[m> [7m [27m[K[38;2;136;136;136m
+────────────────────────────────────────────────────────────[m  [38;2;255;193;7m⏵⏵ auto mode on [38;2;168;168;168m(shift+tab to cycle) · ← for agents       [?1000h[?1002h[?1003h[?1006h[m[2J[38;2;215;119;87m[H▎ [m[1mAuto mode is now Claude Code's default permission mode.[22m   [38;2;215;119;87m
+▎ [38;2;168;168;168mAuto mode lets Claude handle permission prompts[K[38;2;215;119;87m
+▎ [38;2;168;168;168mautomatically. Claude checks each tool call for risky     [38;2;215;119;87m
+▎ [38;2;168;168;168mactions and prompt injection before executing, runs the   [38;2;215;119;87m
+▎ [38;2;168;168;168mones it assesses as lower-risk, and blocks the rest.      [38;2;215;119;87m
+▎ [38;2;168;168;168m]8;id=00000000000000000000000000000;https://code.claude.com/docs/en/permission-modes\https://code.claude.com/docs/en/permission-modes[m]8;;\[K
+[K[38;2;168;168;168m[48;2;50;50;50m
+> [38;2;255;255;255mGOMARK please                                             [m
+[K[38;2;255;255;255m
+● [mProse starts here and it is one single paragraph with no  
+  line break in it at all, long enough that every pane wraps  it at least once, and it ends with the word finish.       
+[K
+  install -m 600 /home/agent/projects/example-service/deploy  /config/credentials.template.json[K
+  /home/agent/.config/example-service/credentials.json &&   
+  systemctl --user restart example-service.service[K
+[K
+  [36mcd [m/srv/example[K
+  [94mfor [mf [94min [mone two; [94mdo[K[m
+      [36mecho [31m"[m$f"[K
+  [94mdone[K[m
+[K
+  - Item one: [38;2;177;185;249mdocker run --rm -v /srv/example/data:/data -v [m    [38;2;177;185;249m/srv/example/config:/config[K[m
+    [38;2;177;185;249mregistry.example.com/tools/exporter:1.4.2 --format json [m    [38;2;177;185;249m--output /data/export-latest.json[K[m
+  - Item two is short[K
+[K
+  ┌───────┬──────────────────────────────────────────────┐  
+  │ Name  │                 What it does                 │  
+  ├───────┼──────────────────────────────────────────────┤  
+  │ alpha │ A long table cell that has to be wrapped     │  
+  │       │ because it is longer than the pane           │  
+  ├───────┼──────────────────────────────────────────────┤  
+  │ beta  │ short                                        │  
+  └───────┴──────────────────────────────────────────────┘  
+[K
+  R058_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz#  next58[K
+  R059_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyza  #[K
+  next59[K
+[K
+  END-OF-ANSWER[K
+[K[38;2;168;168;168m
+✻ Cooked for 0s · done 10:41 AM[K[m
+[40X[38;2;168;168;168m[40C◐ medium · /effort  [38;2;136;136;136m
+────────────────────────────────────────────────────────────[m> [7m [27m[K[38;2;136;136;136m
+────────────────────────────────────────────────────────────[m  [38;2;255;193;7m⏵⏵ auto mode on [38;2;168;168;168m(shift+tab to cycle) · ← for agents       

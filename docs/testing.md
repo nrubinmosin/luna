@@ -90,6 +90,11 @@ or messages to its own window handles. Never use global input (`SendInput`,
 `keybd_event`, `mouse_event`, `SendKeys`, cursor moves), `SetForegroundWindow`,
 or target any other window.
 
+`LUNA_TEST_CLIPBOARD` stands in for the clipboard for Luna's own reads and
+writes only: a CLI on Windows or macOS writes the real one itself, so never
+drag in its screen or press its copy key there, in the test build or in a
+PTY of your own; test a CLI's copy in a Linux container.
+
 ### Fake provider smoke
 
 Run `./scripts/fake-cli-tests.ps1 -Platform Windows` on Windows for ConPTY, or

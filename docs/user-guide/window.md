@@ -457,9 +457,16 @@ there. Codex takes its colors as it starts and keeps them.
   first, then use Tab or Shift+Tab.
 - **Copy:** select with the mouse (drag; a double-click takes a word, a
   triple-click a line). Ctrl+C over a selection copies it and clears it; with
-  nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert also
-  copy. Selecting alone copies nothing. Hold Shift to select where the CLI
-  takes the mouse.
+  nothing selected it interrupts the CLI. Ctrl+Shift+C and Ctrl+Insert copy and
+  clear it too. Where the CLI takes the mouse, as both do in a chat, a plain drag
+  selects in the CLI and Shift+drag in Luna's terminal. To copy a command,
+  drag without Shift: the CLI knows which line breaks it only drew, and a
+  command it wrapped over several rows comes out as one line. Shift+drag
+  copies the rows as you see them, each on a line of its own, and says so
+  when there is more than one. Selecting with Shift alone copies nothing;
+  whether a plain drag copies by itself is
+  [Copy on select](settings.md#sections), and Ctrl+C copies it otherwise (in
+  a Docker chat, see [Terminal input and clipboard](chats.md#terminal-input-and-clipboard)).
 - **Paste:** Ctrl+V, Ctrl+Shift+V or Shift+Insert (Cmd+V on macOS). Text goes
   in as a paste the CLI can tell from typing, without the control characters
   it may hold (all but tabs and line breaks), so a pasted text never acts as

@@ -3153,6 +3153,80 @@ mod clicks {
         assert_eq!(w.state().current().splits(), Splits::default(), "every layout's");
     }
 
+    /// The copy key's grant in an environment's pane is for the press
+    /// straight after a selection there. What is done elsewhere in the window
+    /// ends that, though the pane is under none of it and keeps the keyboard.
+    #[gpui::test]
+    fn a_gesture_elsewhere_in_the_window_takes_the_copy_keys_grant_back(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, ScrollDelta, ScrollEvent, point, px};
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(2, true)), up(), json!([]), |host| {
+            host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+            *host.target.lock().unwrap() =
+                crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+            *host.coordinator.lock().unwrap() = Some(("a".repeat(32), 1));
+        });
+        w.cx.update(|window, _| window.activate_window());
+        w.focus("c-parser");
+        let none = Modifiers::none();
+        let cell = |w: &mut W<'_>, pane: usize, col: f32| {
+            let g = w.view.read_with(w.cx, |v, cx| v.board.read(cx).terminal_in(pane, cx).unwrap().read(cx).geom());
+            point(g.origin.x + g.cell_w * col, g.origin.y + g.line_h * 1.5)
+        };
+        // Whether Ctrl+C is granted a copy after `between`.
+        let granted = |w: &mut W<'_>, what: &str, between: &dyn Fn(&mut W<'_>)| {
+            let before = w.host.desktop.written.lock().unwrap().len();
+            assert!(w.host.output("c-parser", b"\x1b[?1003h\x1b[?1006h"));
+            w.cx.run_until_parked();
+            let (from, to) = (cell(w, 0, 0.5), cell(w, 0, 4.5));
+            drag(w, Some(from), &[to]);
+            let_go(w, to);
+            // The release's own grant, used up.
+            assert!(w.host.output("c-parser", b"\x1b]52;c;?\x07"));
+            w.cx.run_until_parked();
+            between(w);
+            let back = cell(w, 0, 6.5);
+            w.cx.simulate_mouse_move(back, None, none);
+            assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"), "{what}: the pane keeps the keyboard");
+            w.keys("ctrl-c");
+            assert!(w.host.output("c-parser", b"\x1b]52;c;c2VsZWN0aW9u\x07"));
+            w.cx.run_until_parked();
+            w.host.desktop.written.lock().unwrap().len() - before
+        };
+        let divider = |w: &mut W<'_>| w.cx.debug_bounds("split-col").expect("a divider between two panes").center();
+        assert_eq!(granted(&mut w, "nothing between", &|_| {}), 1);
+        let over = |w: &mut W<'_>| {
+            let there = cell(w, 1, 3.5);
+            w.cx.simulate_mouse_move(there, None, none);
+        };
+        assert_eq!(granted(&mut w, "the pointer alone, over the other pane and back", &over), 1);
+        let moved = |w: &mut W<'_>| {
+            let at = divider(w);
+            let to = at + point(px(40.), px(0.));
+            drag(w, Some(at), &[to]);
+            let_go(w, to);
+        };
+        assert_eq!(granted(&mut w, "the divider dragged", &moved), 0);
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            let pressed = |w: &mut W<'_>| {
+                let at = divider(w);
+                w.cx.simulate_mouse_down(at, button, none);
+                w.cx.simulate_mouse_up(at, button, none);
+                // The divider takes the left button alone: past it, any
+                // other gives the keyboard to the window.
+                if button != MouseButton::Left {
+                    w.focus("c-parser");
+                }
+            };
+            assert_eq!(granted(&mut w, &format!("{button:?} pressed on the divider"), &pressed), 0);
+        }
+        let turned = |w: &mut W<'_>| {
+            let position = cell(w, 1, 3.5);
+            w.cx.simulate_event(ScrollEvent { position, delta: ScrollDelta::Lines(point(0., 1.)), ..Default::default() });
+        };
+        assert_eq!(granted(&mut w, "the wheel turned over the other pane", &turned), 0);
+        assert_eq!(granted(&mut w, "a new selection", &|_| {}), 1);
+    }
+
     /// A press, one move and the release move the divider: the window's own
     /// listeners take the first move, which gpui's drag would not.
     #[gpui::test]

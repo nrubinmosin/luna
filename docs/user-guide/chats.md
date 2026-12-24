@@ -504,17 +504,28 @@ See [The terminal](window.md#the-terminal) for transfer progress and limits.
 In a Docker chat, drag to select in the CLI's fullscreen view. If the CLI
 copies on selection, Luna puts up to 100,000 UTF-8 bytes on your clipboard.
 After a reported selection and before other input, you can also press
-**Ctrl+C** in Claude Code or **Ctrl+O** in Codex. Codex uses **Ctrl+O** to
-copy its latest reply. Keep the pane focused until the copy completes.
+**Ctrl+C** to copy what you selected. Moving the pointer in between is fine;
+a click or a turn of the wheel anywhere in the window is not, and the key
+then only reaches the CLI.
+In Codex, **Ctrl+O** copies its whole latest reply instead. Keep the pane
+focused until the copy completes.
 
 Guest output can substitute the text during that brief copy window. The
 pane shows the character and line counts and a clipped first line of what
 reached the clipboard. Check the strip before pasting.
 
-For a long selection or when a CLI copy does not arrive, hold **Shift** while
-dragging to select in Luna's terminal, then press **Ctrl+C** (**Cmd+C** on
-macOS). In an environment, use this selection method for text you plan to
-paste into a shell so you can see exactly what you selected.
+To copy a command, drag without **Shift**, then press **Ctrl+C**, on This PC
+and in a Docker chat alike. With [Copy on select](settings.md#sections) on,
+the drag alone copies; it is off by default. Both CLIs break a long line
+into rows to fit the pane, and only they know which breaks are theirs: their
+own copy gives the command back as one line. In a Docker chat, read the
+strip before you paste it into a shell.
+
+When a CLI copy does not arrive, or to copy exactly the rows you see, hold
+**Shift** while dragging to select in Luna's terminal, then press **Ctrl+C**
+(**Cmd+C** on macOS). Every row becomes a line of its own, so a command that
+was wrapped pastes as several: join them before you run it. Luna says so in
+the pane when it copies more than one row.
 
 When the chat runs on Linux or macOS, **Ctrl+Z** and **Ctrl+Shift+Z** use
 the CLI's composer undo shortcut when Luna can verify it. Claude Code uses

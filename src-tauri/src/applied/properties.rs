@@ -328,6 +328,7 @@ impl PropertyScrub {
                     Item::LibraryHidden => "Library skills hidden",
                     // A path of the person's: which program is in Settings.
                     Item::Editor => "The editor of Settings, as VISUAL",
+                    Item::CopyOnSelect => copy_on_select(&item.value),
                     _ => REDACTED,
                 }
                 .to_owned();
@@ -344,6 +345,19 @@ impl PropertyScrub {
             .take(128)
             .cloned()
             .collect()
+    }
+}
+
+/// The words of Settings for what the start put in place. A refusal's own
+/// text can name a file of the account, and stays out.
+fn copy_on_select(value: &str) -> &'static str {
+    match value {
+        "-c tui.copy_on_select=\"always\"" => LaunchRecord::COPY_ON_SELECT_ON,
+        "-c tui.copy_on_select=\"never\"" => LaunchRecord::COPY_ON_SELECT_OFF,
+        v if v.contains("not written") => "Not written into the account",
+        v if v.starts_with("on: ") => LaunchRecord::COPY_ON_SELECT_ON,
+        v if v.starts_with("off: ") => LaunchRecord::COPY_ON_SELECT_OFF,
+        _ => REDACTED,
     }
 }
 
@@ -396,6 +410,30 @@ mod tests {
         assert_eq!(applied[2].value, "The editor of Settings, as VISUAL");
         assert_eq!(applied[0].value, "Luna server enabled");
         assert_eq!(applied[1].value, REDACTED);
+    }
+
+    #[test]
+    fn copy_on_select_leaves_the_core_as_what_the_start_put_in_place() {
+        let shown = |value: &str| {
+            let applied = [Item::CopyOnSelect.with(value)];
+            let record = record_launch(Provider::Claude, [""; 0], &applied, "", &PropertyScrub::default());
+            (record.applied[0].value.clone(), record.copies_on_select())
+        };
+        for on in ["on: written into .claude.json", "on: as .claude.json has it already", "-c tui.copy_on_select=\"always\""] {
+            assert_eq!(shown(on), ("On".into(), Some(true)), "{on}");
+        }
+        for off in ["off: written into .claude.json", "off: as .claude.json has it already", "-c tui.copy_on_select=\"never\""] {
+            assert_eq!(shown(off), ("Off".into(), Some(false)), "{off}");
+        }
+        for not in [
+            "off: not written, the account has no .claude.json yet",
+            "on: not written: /accounts/one/.claude.json: denied",
+            "not written: Luna's settings do not read: broken",
+        ] {
+            assert_eq!(shown(not), ("Not written into the account".into(), None), "{not}");
+        }
+        assert_eq!(shown("something else"), (REDACTED.into(), None));
+        assert_eq!(record_launch(Provider::Codex, [""; 0], &[], "", &PropertyScrub::default()).copies_on_select(), None);
     }
 
     #[test]

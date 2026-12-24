@@ -152,6 +152,22 @@ pub struct AppliedSetting {
     pub why: String,
 }
 
+impl LaunchRecord {
+    pub const COPY_ON_SELECT: &str = "copy-on-select";
+    pub const COPY_ON_SELECT_ON: &str = "On";
+    pub const COPY_ON_SELECT_OFF: &str = "Off";
+
+    /// Copy on select as the CLI was started with it; None where Luna left it
+    /// to the account, could not set it, or its core says nothing of it.
+    pub fn copies_on_select(&self) -> Option<bool> {
+        match self.applied.iter().find(|setting| setting.key == Self::COPY_ON_SELECT)?.value.as_str() {
+            Self::COPY_ON_SELECT_ON => Some(true),
+            Self::COPY_ON_SELECT_OFF => Some(false),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AppliedGroup {

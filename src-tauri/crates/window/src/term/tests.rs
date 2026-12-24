@@ -187,6 +187,117 @@ mod osc_copy {
         assert_eq!(*p.host.desktop.written.lock().unwrap(), ["forged"]);
     }
 
+    /// Ctrl+C is the interrupt too, pressed often and with no wish to copy:
+    /// it opens a grant only straight after a selection made in this pane,
+    /// and only once. It reaches the CLI every time.
+    #[gpui::test]
+    fn osc_copy_ctrl_c_grants_once_and_only_straight_after_a_selection(cx: &mut TestAppContext) {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut p = guest(cx, provider);
+            let copies = |p: &mut Pane<'_>| p.host.desktop.written.lock().unwrap().len();
+            let press = |p: &mut Pane<'_>, why: &str, granted: bool| {
+                let before = copies(p);
+                p.take();
+                p.cx.simulate_keystrokes("ctrl-c");
+                assert_eq!(p.take(), "\x03", "{why}: the CLI gets the key");
+                p.output(OFFER);
+                assert_eq!(copies(p) - before, usize::from(granted), "{why}");
+            };
+            press(&mut p, "nothing selected", false);
+
+            select_for_cli(&mut p);
+            // The release's own grant runs out unused, as with copy on
+            // select off.
+            p.output(b"\x1b]52;c;?\x07");
+            press(&mut p, "after a drag", true);
+            press(&mut p, "a second press", false);
+
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            p.cx.simulate_input("x");
+            press(&mut p, "typed since", false);
+
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            let elsewhere = p.at(2.0, 1.0);
+            p.cx.simulate_click(elsewhere, Modifiers::none());
+            press(&mut p, "clicked since", false);
+
+            // Under mode 1003, as both CLIs ask, a pointer moved with no
+            // button is reported too, and takes nothing back.
+            select_for_cli(&mut p);
+            p.output(b"\x1b[?1003h\x1b]52;c;?\x07");
+            p.take();
+            for col in [6.0, 5.0, 3.0] {
+                let aside = p.at(col, 2.0);
+                p.cx.simulate_mouse_move(aside, None, Modifiers::none());
+            }
+            assert!(!p.take().is_empty(), "the CLI hears of the motion");
+            press(&mut p, "pointer moved since", true);
+            let aside = p.at(6.0, 2.0);
+            p.cx.simulate_mouse_move(aside, None, Modifiers::none());
+            press(&mut p, "moved and pressed again", false);
+
+            // Nor does it grant anything of its own.
+            let elsewhere = p.at(2.0, 1.0);
+            p.cx.simulate_click(elsewhere, Modifiers::none());
+            p.cx.simulate_mouse_move(aside, None, Modifiers::none());
+            press(&mut p, "motion with no drag before it", false);
+
+            // A button held since somewhere else is another gesture.
+            select_for_cli(&mut p);
+            p.output(b"\x1b[?1003h\x1b]52;c;?\x07");
+            p.cx.simulate_mouse_move(aside, MouseButton::Left, Modifiers::none());
+            press(&mut p, "a drag from elsewhere passed over", false);
+
+            // The same under mode 1002, where the CLI is not told of it: no
+            // button is held as far as this pane knows.
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            p.take();
+            p.cx.simulate_mouse_move(aside, MouseButton::Left, Modifiers::none());
+            assert_eq!(p.take(), "", "the CLI hears nothing of it");
+            press(&mut p, "a drag from elsewhere passed over, mode 1002", false);
+
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            p.scroll(1.0, Modifiers::none());
+            press(&mut p, "the wheel turned since", false);
+
+            // Another pane had the keyboard in between.
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            p.cx.update(|window, cx| window.blur(cx));
+            p.settle();
+            let view = p.view.clone();
+            p.cx.update(|window, cx| window.focus(&view.read(cx).focus_handle(cx), cx));
+            p.settle();
+            press(&mut p, "the keyboard was elsewhere", false);
+
+            // The CLI's answer comes at once or not at all.
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            p.cx.simulate_mouse_move(aside, None, Modifiers::none());
+            p.cx.simulate_keystrokes("ctrl-c");
+            let before = copies(&mut p);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            p.output(OFFER);
+            assert_eq!(copies(&mut p), before, "too late");
+
+            // A key held down repeats: only its first press was one.
+            select_for_cli(&mut p);
+            p.output(b"\x1b]52;c;?\x07");
+            let before = copies(&mut p);
+            p.cx.simulate_event(KeyDownEvent {
+                keystroke: Keystroke::parse("ctrl-c").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            });
+            p.output(OFFER);
+            assert_eq!(copies(&mut p), before, "a repeat");
+        }
+    }
+
     #[gpui::test]
     fn osc_copy_arms_on_a_cli_drag_release_and_preserves_shift_copy(cx: &mut TestAppContext) {
         let mut p = guest(cx, Provider::Claude);
@@ -921,6 +1032,78 @@ fn ctrl_c_copies_a_selection_and_interrupts_without_one(cx: &mut TestAppContext)
     assert_eq!(p.take(), "\x03");
 }
 
+/// Shift+drag over a screen the CLI draws copies its rows, one the terminal
+/// wrapped too, says so and names the way to copy a line whole, by what the
+/// chat was started with; Shift+drag within one row says nothing.
+#[gpui::test]
+fn shift_drag_over_a_cli_screen_copies_rows_and_says_so(cx: &mut TestAppContext) {
+    let shift = Modifiers::shift();
+    let copy = |p: &mut Pane<'_>, to: (f32, f32)| {
+        let (from, to) = (p.at(-0.3, 0.0), p.at(to.0, to.1));
+        p.cx.simulate_mouse_down(from, MouseButton::Left, shift);
+        p.cx.simulate_mouse_move(to, MouseButton::Left, shift);
+        p.cx.simulate_mouse_up(to, MouseButton::Left, shift);
+        p.cx.simulate_keystrokes("ctrl-c");
+        p.cx.run_until_parked();
+        let said = p.view.read_with(p.cx, |view, _| view.copy_hint.as_ref().map(|(text, _)| text.clone()));
+        (p.clipboard_text().unwrap(), said)
+    };
+    let with_key = "Copied 2 rows as drawn. In Claude Code and Codex, drag without Shift, then Ctrl+C, to copy a wrapped line whole.";
+    let without = "Copied 2 rows as drawn. In Claude Code and Codex, drag without Shift to copy a wrapped line whole.";
+    let either = "Copied 2 rows as drawn. In Claude Code and Codex, drag without Shift, then Ctrl+C if nothing was copied, to copy a wrapped line whole.";
+    let started = |value: &str| {
+        let applied = json!([{"key": "copy-on-select", "group": "runtime", "value": value, "why": ""}]);
+        json!({"children": [], "constraints": [], "launch": {"command": "", "applied": applied}})
+    };
+    let draw = |p: &mut Pane<'_>| {
+        let full = "x".repeat(p.view.read_with(p.cx, |p, _| p.parser().term.lock().columns()));
+        p.output(format!("\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[1;1H{full}tail").as_bytes());
+        format!("{full}\ntail")
+    };
+    // A Codex chat keeps what it was started with, whatever the setting is now.
+    let mut p = open_with(cx, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    let rows = draw(&mut p);
+    for (value, today, said) in [("Off", "on", with_key), ("On", "off", without), ("[redacted]", "on", either)] {
+        p.host.answer(cmd::SESSION_PROPERTIES, started(value));
+        p.host.answer(crate::panels::cmd::COPY_ON_SELECT, json!(today));
+        assert_eq!(copy(&mut p, (3.0, 1.0)), (rows.clone(), Some(said.into())), "Codex: {value}, now {today}");
+    }
+
+    let mut p = open(cx);
+    let rows = draw(&mut p);
+    assert_eq!(copy(&mut p, (3.0, 0.0)), ("xxxx".into(), None));
+    for (value, today, said) in [
+        ("Off", "off", with_key),
+        ("On", "on", without),
+        ("Off", "on", either),
+        ("On", "off", either),
+        ("Off", "account", either),
+        ("Not written into the account", "off", either),
+    ] {
+        p.host.answer(cmd::SESSION_PROPERTIES, started(value));
+        p.host.answer(crate::panels::cmd::COPY_ON_SELECT, json!(today));
+        assert_eq!(copy(&mut p, (3.0, 1.0)), (rows.clone(), Some(said.into())), "Claude: {value}, now {today}");
+    }
+    p.host.answer(cmd::SESSION_PROPERTIES, json!({"children": [], "constraints": [], "launch": {"command": "", "applied": []}}));
+    assert_eq!(copy(&mut p, (3.0, 1.0)), (rows.clone(), Some(either.into())), "as the account has it");
+    p.host.fail(cmd::SESSION_PROPERTIES, Some("the core is away"));
+    assert_eq!(copy(&mut p, (3.0, 1.0)), (rows, Some(either.into())), "not known");
+    assert_eq!(p.take(), "", "neither the drag nor the copy reaches the CLI");
+
+    // A triple-click keeps its line end.
+    let line = p.at(1.0, 1.0);
+    p.cx.simulate_event(gpui::MouseDownEvent {
+        position: line,
+        modifiers: shift,
+        button: MouseButton::Left,
+        click_count: 3,
+        first_mouse: false,
+    });
+    p.cx.simulate_mouse_up(line, MouseButton::Left, shift);
+    p.cx.simulate_keystrokes("ctrl-shift-c");
+    assert!(p.clipboard_text().unwrap().ends_with("tail\n"));
+}
+
 #[gpui::test]
 fn selection_by_drag_word_and_line_and_copy(cx: &mut TestAppContext) {
     let mut p = open(cx);
@@ -937,6 +1120,7 @@ fn selection_by_drag_word_and_line_and_copy(cx: &mut TestAppContext) {
     p.cx.simulate_mouse_up(word, MouseButton::Left, none);
     p.cx.simulate_keystrokes("ctrl-shift-c");
     assert_eq!(p.clipboard_text().as_deref(), Some("beta"));
+    assert!(p.view.read_with(p.cx, |p, _| p.selection().is_none()), "cleared, so the next Ctrl+C is the CLI's");
     let line = p.at(1.0, 1.0);
     p.cx.simulate_event(gpui::MouseDownEvent {
         position: line,

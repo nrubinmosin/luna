@@ -26,8 +26,8 @@ use gpui::prelude::{ParentElement, Styled};
 use gpui::{
     AnyElement, App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, ElementId, ElementInputHandler, Entity,
     FocusHandle, Font, FontId, FontStyle, FontWeight, GlobalElementId, GlyphId, Hitbox, HitboxBehavior, Hsla, InspectorElementId,
-    IntoElement, LayoutId, MouseButton, MouseUpEvent, PathBuilder, Pixels, Point, Style, TextRun, UnderlineStyle, Window, fill, font,
-    outline, point, px, quad, relative, size,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent, Style,
+    TextRun, UnderlineStyle, Window, fill, font, outline, point, px, quad, relative, size,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -382,6 +382,29 @@ impl gpui::Element for TermElement {
             if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
                 let inside = cx.has_active_drag() && bounds.contains(&e.position);
                 view.update(cx, |p, cx| p.drag_released(inside, window, cx));
+            }
+        });
+        // On the way down, before whatever takes them for its own (the
+        // board's divider stops them there): a copy key is granted a write
+        // only straight after a selection. The pointer alone is on its way
+        // anywhere, and takes nothing back: the CLIs keep their selection
+        // under it.
+        let view = self.view.clone();
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                view.update(cx, |p, _| p.gesture_in_window());
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture {
+                view.update(cx, |p, _| p.gesture_in_window());
+            }
+        });
+        let view = self.view.clone();
+        window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+            if phase == DispatchPhase::Capture && e.pressed_button.is_some() {
+                view.update(cx, |p, _| p.dragged_in_window());
             }
         });
         window.with_content_mask(Some(ContentMask { bounds }), |window| {

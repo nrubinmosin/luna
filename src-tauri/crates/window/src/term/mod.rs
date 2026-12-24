@@ -41,6 +41,7 @@ mod io;
 #[cfg(test)]
 pub(crate) use io::HELD_GAP;
 mod attachment;
+mod copied;
 mod keys;
 pub(crate) mod links;
 mod mouse;
@@ -1464,11 +1465,11 @@ impl TermPane {
                     && !ev.is_held
                     && !ev.prefer_character_input
                     && mods == (Mods { ctrl: true, ..Mods::NONE })
-                    && ks.key
-                        == match self.spec.provider {
-                            Provider::Claude => "c",
-                            Provider::Codex => "o",
-                        }
+                    // Codex copies the selection on Ctrl+C, its reply on Ctrl+O.
+                    && match self.spec.provider {
+                        Provider::Claude => ks.key == "c",
+                        Provider::Codex => matches!(ks.key.as_str(), "c" | "o"),
+                    }
                     && window.is_some_and(|window| self.can_osc_copy(window, cx));
                 if copy {
                     self.parser.arm_copy();
@@ -1483,26 +1484,68 @@ impl TermPane {
 
     /// The selection's text, if there is any.
     fn selection(&self) -> Option<String> {
-        self.parser.term.lock().selection_to_string().filter(|t| !t.is_empty())
+        copied::text(&self.parser.term.lock()).filter(|t| !t.is_empty())
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_osc_copy();
-        if let Some(text) = self.selection() {
-            self.write_clipboard(text, cx);
-        }
+        self.copy_selection(cx);
     }
 
-    /// `text` onto the host's clipboard, off the window's thread.
+    /// Luna's own selection copied and cleared; false where there is none.
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection() else { return false };
+        self.write_clipboard(text, cx);
+        self.parser.term.lock().selection = None;
+        cx.notify();
+        true
+    }
+
+    /// `text`, a selection of the pane's own, onto the host's clipboard, off
+    /// the window's thread. Rows of a screen the CLI draws are said to be
+    /// that once they are there.
     fn write_clipboard(&self, text: String, cx: &mut Context<Self>) {
         self.parser.cancel_copy();
+        // A sign-in pane names no other way: an environment's takes no copy
+        // of the CLI's.
+        let rows = copied::rows(&text, self.mode()).filter(|_| self.login_scope.is_none());
+        let drawn = rows.map(|rows| (rows, self.copies_on_select()));
         let written = self.scope.write_clipboard_text(text);
-        cx.background_spawn(async move {
+        cx.spawn(async move |this, cx| {
             if let Err(e) = written.await {
                 log::warn!("copy: {e}");
+            } else if let Some((rows, copies)) = drawn {
+                let said = copied::notice(rows, copies.await);
+                let _ = this.update(cx, |pane, cx| pane.say_copied(said, cx));
             }
         })
         .detach();
+    }
+
+    /// `copied::copies_on_select` of this pane's chat, as its core tells it.
+    fn copies_on_select(&self) -> impl Future<Output = Option<bool>> + use<> {
+        let provider = self.spec.provider;
+        let started = self.scope.call(cmd::SESSION_PROPERTIES, json!({ "id": self.spec.id }));
+        let today = self.scope.call(crate::panels::cmd::COPY_ON_SELECT, json!({}));
+        async move {
+            let started = started.await.ok().and_then(|v| serde_json::from_value::<Option<crate::dto::SessionProperties>>(v).ok()?);
+            let today = today.await.ok();
+            let started = started.and_then(|chat| chat.launch?.copies_on_select());
+            copied::copies_on_select(provider, started, today.as_ref().and_then(Value::as_str))
+        }
+    }
+
+    /// `said` of a copy in the pane's strip, for a few seconds.
+    fn say_copied(&mut self, said: String, cx: &mut Context<Self>) {
+        let dismiss = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.copy_hint = None;
+                cx.notify();
+            });
+        });
+        self.copy_hint = Some((said, dismiss));
+        cx.notify();
     }
 
     fn can_osc_copy(&self, window: &Window, cx: &App) -> bool {
@@ -1512,6 +1555,23 @@ impl TermPane {
             && window.is_window_active()
             && self.focus.is_focused(window)
             && self.accepts_input(cx)
+    }
+
+    /// A button pressed or the wheel turned anywhere in the window: whatever
+    /// comes next is no longer straight after the selection. The pane's own
+    /// handlers run after this and start from nothing.
+    fn gesture_in_window(&mut self) {
+        self.cancel_osc_copy();
+    }
+
+    /// The pointer moved with a button held, anywhere in the window and
+    /// whether or not the CLI asks for it. A press in this pane has taken a
+    /// selection's evidence back already, so with any left the button is held
+    /// since somewhere else.
+    fn dragged_in_window(&mut self) {
+        if self.cli_selection {
+            self.cancel_osc_copy();
+        }
     }
 
     fn cancel_osc_copy(&mut self) {
@@ -1576,17 +1636,7 @@ impl TermPane {
         let written = self.models.host.write_clipboard_text_if(text, allowed);
         cx.spawn(async move |this, cx| {
             if written.await == Ok(true) {
-                let _ = this.update(cx, |pane, cx| {
-                    let dismiss = cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(Duration::from_secs(4)).await;
-                        let _ = this.update(cx, |pane, cx| {
-                            pane.copy_hint = None;
-                            cx.notify();
-                        });
-                    });
-                    pane.copy_hint = Some((summary, dismiss));
-                    cx.notify();
-                });
+                let _ = this.update(cx, |pane, cx| pane.say_copied(summary, cx));
             }
         })
         .detach();
@@ -1595,14 +1645,11 @@ impl TermPane {
     /// Ctrl+C: a selection is copied and cleared, as in any Windows terminal;
     /// with none it goes on to the session as ^C.
     fn copy_or_interrupt(&mut self, _: &CopyOrInterrupt, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(text) = self.selection() else {
+        if self.copy_selection(cx) {
+            self.cancel_osc_copy();
+        } else {
             cx.propagate();
-            return;
-        };
-        self.cancel_osc_copy();
-        self.write_clipboard(text, cx);
-        self.parser.term.lock().selection = None;
-        cx.notify();
+        }
     }
 
     /// What the host's clipboard holds, read off the window's thread, typed
@@ -1883,14 +1930,11 @@ impl TermPane {
                 .find_map(|(b, down)| down.then_some(b));
             if self.last_cell != Some((col, row)) && mouse::wants(mode, mouse::Action::Motion, held.is_some()) {
                 let button = held.unwrap_or(mouse::Button::None);
-                if self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row) {
-                    if button == mouse::Button::Left
-                        && let Some(selection) = self.reported_selection.as_mut()
-                    {
-                        selection.dragged = selection.start != (col, row);
-                    } else if self.cli_selection {
-                        self.cancel_osc_copy();
-                    }
+                if self.report(button, mouse::Action::Motion, mods_of(&ev.modifiers), col, row)
+                    && button == mouse::Button::Left
+                    && let Some(selection) = self.reported_selection.as_mut()
+                {
+                    selection.dragged = selection.start != (col, row);
                 }
                 self.last_cell = Some((col, row));
             }
@@ -2187,7 +2231,6 @@ impl Render for TermPane {
                     .right_0()
                     .px(u(8.))
                     .py(u(2.))
-                    .truncate()
                     .bg(shell.info)
                     .text_color(shell.on_status)
                     .border_b_1()

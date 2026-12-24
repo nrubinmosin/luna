@@ -29,6 +29,31 @@ The binary inspection used throwaway containers without accounts. Local
 Linux and macOS desktop delivery and copying through the full Luna relay
 were not tested live.
 
+## Wrapped lines and copying
+
+Recorded with Claude Code 2.1.358 and Codex 0.180.0 on throwaway accounts
+against a local stand-in for the model, at 60 and 120 columns and across
+resizes, from a Linux PTY and through ConPTY on Windows 11 24H2. The answer
+held prose, long commands, an indented block, a list, a table and lines just
+short of, exactly at and just over the pane's width.
+
+| What | Claude Code | Codex |
+| --- | --- | --- |
+| How a wrapped line is written | Fullscreen, each row placed on its own: CR, two cells right, one down (`CR ESC [2C ESC [1B`), then the rest, indented like the first row. Code blocks, prose and list items alike | The same with an absolute move (`ESC [58;3H`). A long word can also break after a `/` or `-` |
+| A real line end | The same bytes. After a line exactly as wide as the pane, `next58` on a line of its own and the last character of a line one cell longer arrive alike | The same |
+| Copying a selection the CLI made itself (drag without Shift) | Joins the rows of a wrapped line, keeps real line ends, the exactly wide line's too, and drops the indent the CLI added. A wrapped table cell stays in rows. Seen in the OSC 52 text on Linux (2.1.353 too) and through ConPTY | Joins them too, a table as Markdown. With `tui.copy_on_select="never"`, Ctrl+C copies the selection and Ctrl+O the whole reply. Seen in the OSC 52 text on Linux. In ConPTY it writes the Windows clipboard itself, and its "Copied 382 chars" is the joined text's length |
+
+So no terminal can tell a wrap from a line end by the bytes, and Luna does
+not guess: its own selection (Shift+drag) copies the rows as drawn
+(`term/copied.rs`). ConPTY makes the terminal's own wrap marks wrong as well.
+When it repaints after a resize, it sends no line end after a row that fills
+the pane, so alacritty marks a real line end there as a wrap, and joined
+`...#` with the `next58` below it. The recordings are in
+`src-tauri/fixtures/terminal/`.
+
+The Windows runs were in ConPTY, not in Luna's window. Claude Code's own
+write to the Windows clipboard is not confirmed.
+
 ## Ctrl+Z in a chat
 
 | CLI | What the CLI does with Ctrl+Z and its undo key |
