@@ -116,7 +116,7 @@ impl View {
         submit(self.drop_edits, cx);
     }
 
-    fn says(&self) -> Vec<String> {
+    pub(super) fn says(&self) -> Vec<String> {
         let only_idle = |what: &str| format!("Luna {what} it only while no chat or helper in it is at work.");
         match &self.question {
             Question::Stop => {

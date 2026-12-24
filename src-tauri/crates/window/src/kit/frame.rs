@@ -19,8 +19,8 @@ use crate::selector::Selector;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful, Styled, div,
-    hsla, relative,
+    Div, Entity, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, div, hsla, relative,
 };
 use gpui_component::input::{Input, InputState};
 use std::borrow::Cow;
@@ -189,6 +189,8 @@ pub struct Confirm {
     pub title: SharedString,
     pub body: SharedString,
     pub yes: SharedString,
+    /// The yes destroys or stops something.
+    pub danger: bool,
     pub on_yes: OnClick,
     pub on_no: OnClick,
 }
@@ -197,14 +199,12 @@ impl Confirm {
     /// Over the whole panel, which it keeps from being clicked: a sheet
     /// coming down from the top of it.
     pub fn render(self, p: &Palette, id: &str) -> Div {
-        let Confirm { title, body, yes, on_yes, on_no } = self;
-        let no = on_no.clone();
-        let buttons = div()
-            .flex()
-            .justify_end()
-            .gap(u(6.))
-            .child(Button::new(format!("{id}-no"), "Cancel").on_click(move |w, cx| no(w, cx)).render(p))
-            .child(Button::new(format!("{id}-yes"), yes).gel().on_click(move |w, cx| on_yes(w, cx)).render(p));
+        let Confirm { title, body, yes, danger, on_yes, on_no } = self;
+        let yes = Button::new(format!("{id}-yes"), yes).on_click_rc(on_yes);
+        let yes = if danger { yes.danger() } else { yes.gel() };
+        let no = Button::new(format!("{id}-no"), "Cancel").on_click_rc(on_no.clone());
+        let buttons = [no, yes].map(|button| button.render(p).focusable().tab_stop(true));
+        let buttons = div().flex().justify_end().gap(u(6.)).children(buttons);
         let body = div().flex().flex_col().min_h_0().gap(u(10.)).p(u(10.)).child(div().flex_none().child(body)).child(buttons.flex_none());
         div()
             .absolute()
@@ -313,7 +313,7 @@ pub fn setting_row(
     p: &Palette,
     tips: bool,
     label: impl Into<SharedString>,
-    desc: impl Into<SharedString>,
+    desc: impl IntoElement,
     control: impl IntoElement,
 ) -> Stateful<Div> {
     let label = label.into();
@@ -323,7 +323,7 @@ pub fn setting_row(
         div().truncate().font_weight(FontWeight::BOLD).child(label.clone()),
         // Muted, and a step clearer on the lit row, where the muted gray
         // would read badly.
-        Some(div().text_color(if posed_lit() { lit } else { p.muted() }).group_hover(ROW, move |s| s.text_color(lit)).child(desc.into())),
+        Some(div().text_color(if posed_lit() { lit } else { p.muted() }).group_hover(ROW, move |s| s.text_color(lit)).child(desc)),
         control,
     )
     .id(id_of(id))
@@ -337,7 +337,7 @@ pub fn next_setting_row(
     p: &Palette,
     tips: bool,
     label: impl Into<SharedString>,
-    desc: impl Into<SharedString>,
+    desc: impl IntoElement,
     control: impl IntoElement,
 ) -> Stateful<Div> {
     let line = fade_line(p).absolute().top_0().left(u(10.)).right(u(10.)).group_hover(ROW, |s| s.opacity(0.));

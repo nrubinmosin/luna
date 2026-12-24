@@ -90,7 +90,7 @@ fn controls(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
         .child(check("k-c3", p, "Off", true, false, none()))
         .child(switch("k-t1", p, true, true, none()))
         .child(switch("k-t2", p, false, true, none()))
-        .child(stepper("k-step", p, "12", Some(none()), Some(none())));
+        .child(stepper("k-step", p, "12", Some(none()), Some(none()), false));
     let text = input("k-input", "new-skill-name", window, cx);
     let fields = line("Fields")
         .child(segments("k-seg", p, true))
@@ -204,7 +204,7 @@ fn states(p: &Palette, window: &mut Window, cx: &mut App) -> Div {
             }),
         ),
         ("Segments", Box::new(|id, on| segments(id, p, on))),
-        ("Stepper", Box::new(|id, on| stepper(id, p, "12", on.then(none), on.then(none)).into_any_element())),
+        ("Stepper", Box::new(|id, on| stepper(id, p, "12", on.then(none), on.then(none), false).into_any_element())),
         ("Field", Box::new(|id, on| div().w(u(130.)).child(field(p, &inputs[of(id)], on)).into_any_element())),
         ("Drop-down", Box::new(|id, on| dropdown(id, p, "main", on))),
         ("Row", Box::new(|id, _| div().w(u(130.)).child(list::label_row(p, false, "codex").id(id_of(id))).into_any_element())),

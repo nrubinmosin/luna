@@ -620,7 +620,7 @@ impl EnvironmentsPanel {
                     end(self.link(
                         "environment-open-trusted",
                         "Open Trusted folders",
-                        self.to_settings(crate::settings::Page::Agents, cx),
+                        self.to_settings(crate::settings::Page::Trust, cx),
                         p,
                     )),
                     false,

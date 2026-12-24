@@ -58,7 +58,7 @@ and a why. Per provider:
 | --- | --- | --- |
 | Self-update off (Runtime) | `DISABLE_AUTOUPDATER=1` | `-c check_for_update_on_startup=false` per start, never written |
 | Renderer and TUI (Runtime) | `tui: "fullscreen"` in the `--settings` file and `CLAUDE_CODE_NO_FLICKER=1`, chats and logins | `-c tui.notifications=false`, chats only |
-| Copy on select (UserAction, Settings › Chats) | `copyOnSelect` written into `.claude.json` before a chat's start where it differs (`claude/config.rs`); off by default, nothing written for "as the account has it" | `-c tui.copy_on_select="never"` (off, the default) or `"always"` (on), none for "as the account has it"; chats only |
+| Copy on select (UserAction, Settings → New chats) | `copyOnSelect` written into `.claude.json` before a chat's start where it differs (`claude/config.rs`); off by default, nothing written for "as the account has it" | `-c tui.copy_on_select="never"` (off, the default) or `"always"` (on), none for "as the account has it"; chats only |
 | Approval of a helper (UserAction) | n/a | `-c approval_policy` only as its parent named it (`on-failure` read as `on-request`), or closed `on-request`; none otherwise; a reviewer named goes as `approvalsReviewer` and `-c approvals_reviewer`. What is named also goes typed in `thread/start` or `thread/resume`, and Luna checks the settings the server answers with before `turn/start`, as a resumed thread's own can outrank `-c` |
 | Windows sandbox (Workaround) | n/a | `unelevated` unless the account's `config.toml` names one, whose value goes as it is: so Codex runs commands at all, not a guarantee |
 | Trust | the CLI's prompt, or the dialog's write | the CLI's screen, the dialog's write, or a helper's `-c` for its run |
@@ -267,7 +267,7 @@ a rollback on two threads are run too, which shows only that the outcomes it
 happens on are sound.
 
 **Rollback by hand.** `cli_roll_back(provider, from)` (the new window's
-Settings → Updates → Roll back; `from` is the version the person saw current)
+Settings → Updates → Back to…; `from` is the version the person saw current)
 calls the same `roll_back_by` the canary's rollback does: the same checks,
 the same hashing outside the lock, the same one write and sweep. `from` is
 the version it rolls back from, so a click on a screen a pass has since moved
@@ -289,7 +289,9 @@ afterwards, a second press refuses. `cli_versions` carries `wayBack` (`dir`,
 `version`, `refusal`) for the button, read with the current version from one
 read of the record: its `previous`, with the refusal that costs no hashing
 (below the floor, turned away, not whole, no sha256 kept); a hash that no
-longer matches shows only when the command runs. Codex needs nothing of its
+longer matches shows only when the command runs. Its `bad` names the versions
+turned away that are newer than the current one, with why: the one rolled back
+from is swept, so the window tells of it by that alone. Codex needs nothing of its
 own: the record, the floor and the checks are the same for both CLIs.
 
 A pass sweeps whatever it decides, installing nothing included (the pointer

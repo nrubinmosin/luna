@@ -82,9 +82,9 @@ impl AccountRename {
 /// Where the accounts live (`AccountsRootInfo`).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct AccountsRoot {
-    path: String,
-    is_default: bool,
+pub(crate) struct AccountsRoot {
+    pub path: String,
+    pub is_default: bool,
 }
 
 fn badge(p: &Palette, provider: Provider) -> Div {

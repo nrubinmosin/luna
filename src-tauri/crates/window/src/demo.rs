@@ -360,7 +360,7 @@ impl Scene {
                 json!([{"serial":1,"id":"0123456789abcdef0123456789abcdef","name":"work","phase":"replacing","result":null}]),
             );
         }
-        if matches!(self.name, "settings-agents" | "settings-agents-browser" | "settings-updates-environments") {
+        if matches!(self.name, "settings-trust" | "settings-trust-browser" | "settings-updates-environments") {
             host.answer(
                 crate::panels::cmd::ENVIRONMENT_LIST,
                 json!({
@@ -453,17 +453,31 @@ impl Scene {
             host.answer(crate::dialogs::cmd::CODEX_DEFAULTS, defaults);
         }
         crate::viewer::demo::answer(&host, self.name);
-        if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-editor") {
+        if matches!(self.name, "viewer-editor" | "viewer-binary-editor" | "settings-window") {
             host.answer(crate::panels::cmd::WINDOW_PREFS, json!({ "editor": "code --reuse-window" }));
         }
         match self.name {
-            "settings-editor" => host.answer(
+            "settings-window" => host.answer(
                 crate::desktop::cmd::GSYNC_STATUS,
                 json!({
                     "state": "available", "profile": "Luna", "shared": { "kind": "names", "value": ["luna.exe", "game-launcher.exe"] },
                 }),
             ),
-            "settings-editor-default" => host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "off" })),
+            "settings" => host.answer(crate::desktop::cmd::GSYNC_STATUS, json!({ "state": "off" })),
+            "settings-helpers" => host.answer(
+                crate::panels::cmd::HELPER_SETTINGS,
+                json!({ "maxHelpers": 12, "min": 1, "max": 64, "delegateAutoCompactTokens": 400_000 }),
+            ),
+            "settings-pc" => {
+                host.answer(crate::panels::cmd::GET_ACCOUNTS_ROOT, json!({ "path": "D:\\accounts", "isDefault": false }));
+            }
+            "settings-updates" => crate::panels::demo::troubled_clis(&host),
+            "settings-unread-page" => host.answer(cmd::SETTINGS_UNREAD, settings_unread()),
+            "settings-unread-once" => {
+                for c in [crate::panels::cmd::HELPER_SETTINGS, crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS] {
+                    host.fail(c, Some("The core did not answer in time."));
+                }
+            }
             _ => {}
         }
         if let Some((state, _)) = crate::state::WindowState::read(&self.kept["saved"]) {
@@ -541,8 +555,8 @@ impl Scene {
                     | "environments-stop"
                     | "environments-update"
                     | "environments-stopping"
-                    | "settings-agents"
-                    | "settings-agents-browser"
+                    | "settings-trust"
+                    | "settings-trust-browser"
                     | "settings-updates-environments"
             )
         {
@@ -657,7 +671,7 @@ impl Scene {
                 crate::panels::demo::clis(&guest);
                 guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
             }
-            if matches!(self.name, "settings-agents" | "settings-agents-browser") {
+            if matches!(self.name, "settings-trust" | "settings-trust-browser") {
                 guest.answer(crate::panels::cmd::CODEX_TRUSTED_ROOTS, json!(["/home/agent/projects"]));
                 guest.answer(crate::panels::cmd::TRUST_CODEX_HOOKS, json!(true));
                 guest.answer(

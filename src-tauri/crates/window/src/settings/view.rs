@@ -1,105 +1,131 @@
-//! The settings window's view, and what each of its rows asks of the host.
+//! The Settings panel: what it reads and writes, its list and its page's
+//! frame. The pages are parts.rs and updates.rs.
 
-use super::{COPY_ON_SELECT, CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
+use super::parts::Draw;
+use super::{CliState, CliStatus, CliVersions, HelperSettings, Page, RolledBack};
+use crate::accounts::AccountsRoot;
+use crate::banner;
 use crate::desktop::{GsyncStatus, Pick, PickKind, cmd as desktop_cmd};
 use crate::dto::LinkState;
 use crate::environments::{Environment, Store, WayIn, start_environment, way_in};
 use crate::host::Attachment;
 use crate::identity::{EnvironmentId, Target};
 use crate::kit::{self as ui, Confirm, OnClick, Tipped, Tone};
+use crate::library::Overview;
 use crate::models::{Models, NewEpoch};
-use crate::motion;
-use crate::panels::{self, NewChatStart, PanelLayer, Prefs, Provider, ask, cmd};
+use crate::panels::{self, PanelLayer, Prefs, Provider, ask, cmd};
 use crate::scale::{self, u};
 use crate::selector::Selector;
-use crate::status::Update;
+use crate::status::power::awake_failed;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, WeakEntity, Window, div, point, px,
+    App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, WeakEntity, Window, div, relative,
 };
 use gpui_component::input::{InputEvent, InputState};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+/// Below it the list and the page take turns.
+const NARROW: f32 = 800.;
 
 /// A question the window waits on.
 #[derive(Clone)]
-enum Ask {
-    /// A CLI's rollback, from the version the person saw current to the one
-    /// the record keeps: made only while `from` still is the current one.
-    RollBack { place: Place, provider: Provider, from: String, to: String, scope: Attachment },
+pub(super) enum Ask {
+    RollBack(Box<RollBack>),
+    /// What runs the sessions, while it runs them, as the link stood at
+    /// `revision`.
+    Restart {
+        revision: u64,
+    },
+    /// Another accounts folder, or Luna's `own`.
+    AccountsRoot {
+        own: bool,
+    },
+}
+
+/// Going back to a CLI's earlier version, from the version the person saw
+/// current to the one the record keeps: made only while `from` still is the
+/// current one.
+#[derive(Clone)]
+pub(super) struct RollBack {
+    place: Place,
+    provider: Provider,
+    from: String,
+    to: String,
+    scope: Attachment,
+}
+
+/// A setting that could not be read, by what asked for it.
+struct Unread {
+    pages: &'static [Page],
+    what: String,
+    why: String,
+    scope: Attachment,
 }
 
 /// Whose CLIs: This PC's, or an environment's by its ID.
-type Place = Option<String>;
+pub(super) type Place = Option<String>;
 
 /// The CLIs of an environment that is up.
-struct GuestClis {
+pub(crate) struct GuestClis {
     scope: Attachment,
-    clis: [CliState; 2],
+    pub clis: [CliState; 2],
 }
 
-struct GuestTrust {
-    scope: Attachment,
-    roots: Option<Vec<String>>,
-    hooks: Option<bool>,
-    error: Option<String>,
+pub(super) struct GuestTrust {
+    pub scope: Attachment,
+    pub roots: Option<Vec<String>>,
+    pub hooks: Option<bool>,
+    pub error: Option<String>,
 }
 
 pub struct SettingsPanel {
-    models: Models,
+    pub(crate) models: Models,
     layer: WeakEntity<PanelLayer>,
     pub(crate) focus: FocusHandle,
     /// The page list's rows, in `Page::ALL`'s order.
     nav_focus: [FocusHandle; Page::ALL.len()],
+    page: Page,
+    /// In a narrow window: the page is up, not the list.
+    opened: bool,
     scroll: ScrollHandle,
-    jump: Option<Jump>,
-    editor: Entity<InputState>,
-    editor_loaded: bool,
-    gsync: GsyncStatus,
-    gsync_busy: bool,
+    pub(super) editor: Entity<InputState>,
+    pub(super) editor_loaded: bool,
+    pub(super) gsync: GsyncStatus,
+    pub(super) gsync_busy: bool,
     /// The environments, listed beside This PC where a setting is theirs too.
     pub(crate) environments: Entity<Store>,
     /// Luna's version, as the host says it.
     pub version: Option<String>,
     pub helpers: Option<HelperSettings>,
     pub trusted: Option<Vec<String>>,
-    guest_trust: HashMap<String, GuestTrust>,
-    trust_writes: HashMap<Target, Attachment>,
-    trust_browser: Option<(String, Entity<crate::guest_folders::Browser>, Subscription)>,
-    /// Claude Code's copy-on-select: `off`, `on` or `account`.
+    pub(super) guest_trust: HashMap<String, GuestTrust>,
+    pub(super) trust_writes: HashMap<Target, Attachment>,
+    pub(super) trust_browser: Option<(String, Entity<crate::guest_folders::Browser>, Subscription)>,
     pub trust_codex_hooks: Option<bool>,
+    /// Both CLIs' copy on select: `off`, `on` or `account`.
     pub copy_on_select: Option<String>,
+    /// The accounts helpers may not use, as `provider/name`.
+    pub(super) closed: Option<Vec<String>>,
+    pub(super) accounts_root: Option<AccountsRoot>,
+    pub(super) library: Option<Overview>,
+    /// Another folder for either is with the core.
+    pub(super) moving: bool,
     pub clis: [CliState; 2],
-    guest_clis: HashMap<String, GuestClis>,
+    pub(crate) guest_clis: HashMap<String, GuestClis>,
     /// Why the last change of a setting failed, by the page it is on.
     pub error: Option<(Page, String)>,
+    failed: Vec<Unread>,
     ask: Option<Ask>,
     _subs: Vec<Subscription>,
 }
 
-struct Jump {
-    page: Page,
-    from: Pixels,
-    started: Instant,
-}
-
-const JUMP_TIME: Duration = Duration::from_millis(350);
-const COMPACT_BELOW: f32 = 900.;
-
-fn group(p: &Palette, title: &'static str) -> Div {
-    div().flex().items_center().gap(u(8.)).px(u(10.)).pt(u(8.)).text_color(p.muted()).font_weight(FontWeight::BOLD).child(title)
-}
-
-fn note(p: &Palette, text: &'static str) -> Div {
-    ui::note(p, text).mx(u(10.)).px(u(8.)).py(u(4.)).rounded(u(ui::R_WELL)).bg(p.well)
-}
-
-fn slot(p: Provider) -> usize {
+pub(super) fn slot(p: Provider) -> usize {
     match p {
         Provider::Claude => 0,
         Provider::Codex => 1,
@@ -143,9 +169,10 @@ impl SettingsPanel {
             models,
             layer,
             focus: cx.focus_handle(),
-            nav_focus: Page::ALL.map(|page| cx.focus_handle().tab_index(page as isize).tab_stop(true)),
+            nav_focus: Page::ALL.map(|_| cx.focus_handle()),
+            page: Page::Window,
+            opened: false,
             scroll: ScrollHandle::new(),
-            jump: None,
             editor,
             editor_loaded: false,
             gsync: GsyncStatus::NoNvidia,
@@ -159,9 +186,14 @@ impl SettingsPanel {
             trust_browser: None,
             trust_codex_hooks: None,
             copy_on_select: None,
+            closed: None,
+            accounts_root: None,
+            library: None,
+            moving: false,
             clis: Default::default(),
             guest_clis: HashMap::new(),
             error: None,
+            failed: Vec::new(),
             ask: None,
             _subs: subs,
         };
@@ -169,7 +201,7 @@ impl SettingsPanel {
         panel
     }
 
-    fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
+    pub(super) fn act(&self, cx: &Context<Self>, f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static) -> OnClick {
         let this = cx.weak_entity();
         Rc::new(move |window, cx| {
             let _ = this.update(cx, |v, cx| f(v, window, cx));
@@ -198,24 +230,55 @@ impl SettingsPanel {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
+        self.answered(scope, command, args, cx, move |v, got, _, cx| match got {
+            Ok(t) => {
+                if v.error.as_ref().is_some_and(|(p, _)| *p == page) {
+                    v.error = None;
+                }
+                then(v, t, cx)
+            }
+            Err(e) => v.error = Some((page, e)),
+        });
+    }
+
+    /// Asks for a setting shown on `pages`, which say so while it could not
+    /// be read.
+    fn read_on<T: DeserializeOwned + 'static>(
+        &self,
+        scope: &Attachment,
+        pages: &'static [Page],
+        command: &str,
+        args: Value,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        let what = format!("{command} {args} {:?}", scope.target());
+        self.answered(scope, command, args, cx, move |v, got, scope, cx| {
+            v.failed.retain(|failed| failed.what != what && failed.scope.ensure_current().is_ok());
+            match got {
+                Ok(t) => then(v, t, cx),
+                Err(why) => v.failed.push(Unread { pages, what, why, scope: scope.clone() }),
+            }
+        });
+    }
+
+    fn answered<T: DeserializeOwned + 'static>(
+        &self,
+        scope: &Attachment,
+        command: &str,
+        args: Value,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, Result<T, String>, &Attachment, &mut Context<Self>) + 'static,
+    ) {
         let scope = scope.clone();
         let answer = ask::<T>(&scope, command, args);
         cx.spawn(async move |this, cx| {
             let got = answer.await;
             let _ = this.update(cx, |v, cx| {
-                if scope.ensure_current().is_err() {
-                    return;
+                if scope.ensure_current().is_ok() {
+                    then(v, got, &scope, cx);
+                    cx.notify();
                 }
-                match got {
-                    Ok(t) => {
-                        if v.error.as_ref().is_some_and(|(p, _)| *p == page) {
-                            v.error = None;
-                        }
-                        then(v, t, cx)
-                    }
-                    Err(e) => v.error = Some((page, e)),
-                }
-                cx.notify();
             });
         })
         .detach();
@@ -230,7 +293,7 @@ impl SettingsPanel {
         }
     }
 
-    fn check_gsync(&mut self, turn_off: Option<(String, bool)>, cx: &mut Context<Self>) {
+    pub(super) fn check_gsync(&mut self, turn_off: Option<(String, bool)>, cx: &mut Context<Self>) {
         if self.gsync_busy {
             return;
         }
@@ -263,28 +326,150 @@ impl SettingsPanel {
         let scope = Attachment::for_target(&self.models.host);
         // Shown and changed from the workspace's (`settled_prefs`); the
         // host's are offered to it, for a start whose own ask failed.
-        self.call_on(&scope, Page::General, cmd::WINDOW_PREFS, json!({}), cx, |v, p: Prefs, cx| {
+        self.read_on(&scope, &[Page::Window, Page::Chats], cmd::WINDOW_PREFS, json!({}), cx, |v, p: Prefs, cx| {
             v.models.workspace.update(cx, |w, cx| w.offer_prefs(p, cx))
         });
-        self.call_on(&scope, Page::Updates, cmd::APP_VERSION, json!({}), cx, |v, version: String, _| v.version = Some(version));
+        self.read_on(&scope, &[Page::Updates], cmd::APP_VERSION, json!({}), cx, |v, version: String, _| v.version = Some(version));
     }
 
     /// Do not bind initial reads to the missing connection before hello.
-    /// Re-read on each new epoch; writes and confirmations keep their own scope.
+    /// Re-read on each new epoch, settings that read again among them (what
+    /// came before were the defaults); writes and confirmations keep their own scope.
     fn load_core(&mut self, cx: &mut Context<Self>) {
         let scope = Attachment::capture(&self.models.host);
         self.helpers = None;
         self.trusted = None;
         self.trust_codex_hooks = None;
         self.copy_on_select = None;
-        self.call_on(&scope, Page::Agents, cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
-        self.call_on(&scope, Page::Agents, cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
-        self.call_on(&scope, Page::Agents, cmd::TRUST_CODEX_HOOKS, json!({}), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
-        self.call_on(&scope, Page::Chats, cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
+        self.closed = None;
+        self.accounts_root = None;
+        self.library = None;
+        self.moving = false;
+        self.read_on(&scope, &[Page::Helpers], cmd::HELPER_SETTINGS, json!({}), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
+        self.read_on(&scope, &[Page::Helpers], cmd::AGENT_BLOCKED_ACCOUNTS, json!({}), cx, |v, c: Vec<String>, _| v.closed = Some(c));
+        self.read_on(&scope, &[Page::Trust], cmd::CODEX_TRUSTED_ROOTS, json!({}), cx, |v, r: Vec<String>, _| v.trusted = Some(r));
+        self.read_on(&scope, &[Page::Trust], cmd::TRUST_CODEX_HOOKS, json!({}), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
+        self.read_on(&scope, &[Page::Chats], cmd::COPY_ON_SELECT, json!({}), cx, |v, c: String, _| v.copy_on_select = Some(c));
         for p in Provider::ALL {
             self.refresh_cli_on(&scope, None, p, cx);
         }
+        self.load_places(cx);
         cx.notify();
+    }
+
+    /// Where Luna keeps things, once its page is up: the library is looked
+    /// through for it.
+    fn load_places(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Pc || self.models.core.read(cx).link().state != LinkState::Up {
+            return;
+        }
+        let scope = Attachment::capture(&self.models.host);
+        if self.accounts_root.is_none() {
+            self.read_on(&scope, &[Page::Pc], cmd::GET_ACCOUNTS_ROOT, json!({}), cx, |v, root: AccountsRoot, _| {
+                v.accounts_root = Some(root)
+            });
+        }
+        if self.library.is_none() {
+            self.read_on(&scope, &[Page::Pc], cmd::LIBRARY_OVERVIEW, json!({}), cx, |v, library: Option<Overview>, _| v.library = library);
+        }
+    }
+
+    /// Try again, on what could not be read, in every place.
+    fn read_again(&mut self, cx: &mut Context<Self>) {
+        let failed = std::mem::take(&mut self.failed);
+        let guests = self.guest_clis.iter().filter(|(_, guest)| failed.iter().any(|unread| unread.scope.same(&guest.scope)));
+        let guests: Vec<_> = guests.map(|(id, guest)| (id.clone(), guest.scope.clone())).collect();
+        for (id, scope) in guests {
+            for p in Provider::ALL {
+                self.refresh_cli_on(&scope, Some(id.clone()), p, cx);
+            }
+        }
+        self.load_host(cx);
+        if self.models.core.read(cx).link().state == LinkState::Up {
+            self.load_core(cx);
+        }
+        cx.notify();
+    }
+
+    /// `page`, in the narrow window over the list.
+    pub(crate) fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        self.opened = true;
+        self.scroll.set_offset(Default::default());
+        self.load_places(cx);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page(&self) -> Page {
+        self.page
+    }
+
+    /// The list's lines, for the tests.
+    #[cfg(test)]
+    pub(crate) fn lines(&self, cx: &App) -> Vec<String> {
+        Page::ALL.map(|page| self.line(page, cx)).to_vec()
+    }
+
+    /// Why nothing the core keeps can be read or changed now.
+    pub(super) fn core_says(&self, cx: &App) -> Option<String> {
+        self.core_said(cx).map(|(_, text)| text)
+    }
+
+    fn core_said(&self, cx: &App) -> Option<(Tone, String)> {
+        let core = self.models.core.read(cx);
+        if let Some(said) = banner::said(core.link(), core.was_up()) {
+            let tone = match said.tone {
+                banner::Tone::Waiting => Tone::Working,
+                banner::Tone::Decide => Tone::Attention,
+                banner::Tone::Trouble => Tone::Trouble,
+            };
+            return Some((tone, said.text));
+        }
+        banner::settings_said(core).map(|text| (Tone::Trouble, text))
+    }
+
+    /// A setting the core keeps, while what was read of it can be trusted.
+    pub(super) fn known<'a, T>(&self, value: &'a Option<T>, cx: &App) -> Option<&'a T> {
+        value.as_ref().filter(|_| self.core_says(cx).is_none())
+    }
+
+    /// What stands in for a setting of this page that is not known.
+    pub(super) fn not_known(&self, cx: &App) -> String {
+        if self.core_says(cx).is_some() {
+            "Luna does not know it now.".into()
+        } else if self.unread_here().next().is_some() {
+            "Luna could not read it.".into()
+        } else {
+            "Not read yet.".into()
+        }
+    }
+
+    fn unread_here(&self) -> impl Iterator<Item = &Unread> {
+        self.failed.iter().filter(|failed| failed.pages.contains(&self.page) && failed.scope.ensure_current().is_ok())
+    }
+
+    /// The same for one the window keeps itself (`prefs`).
+    pub(crate) fn prefs_not_known(&self) -> &'static str {
+        if self.failed.iter().any(|failed| failed.what.starts_with(cmd::WINDOW_PREFS)) {
+            "Luna could not read it."
+        } else {
+            "Not read yet."
+        }
+    }
+
+    pub(super) fn prefs<'a>(&self, cx: &'a App) -> Option<&'a Prefs> {
+        self.models.workspace.read(cx).settled_prefs()
+    }
+
+    /// Nothing is over the page: its controls take the keyboard.
+    pub(super) fn reachable(&self) -> bool {
+        self.ask.is_none() && self.trust_browser.is_none()
+    }
+
+    /// `control` as a stop of the keyboard's, while it takes a click.
+    pub(super) fn stop(&self, control: Stateful<Div>, enabled: bool) -> Stateful<Div> {
+        if enabled && self.reachable() { control.focusable().tab_stop(true) } else { control }
     }
 
     /// What each environment that is up says of itself.
@@ -328,8 +513,8 @@ impl SettingsPanel {
         }
     }
 
-    /// A CLI's status and versions read again (as Settings opens, after Check
-    /// now, on `cli://canary`).
+    /// A CLI's status and versions read again (as Settings opens, after
+    /// Check, on `cli://canary`).
     pub(crate) fn refresh_cli(&mut self, models: &Models, p: Provider, cx: &mut Context<Self>) {
         let place = Self::place_of(models);
         if let Some(scope) = self.cli_scope(&place) {
@@ -341,7 +526,7 @@ impl SettingsPanel {
         let Some(clis) = self.clis_of(&place, scope) else { return };
         let n = clis[slot(p)].status_read.ask();
         let (of, on) = (place.clone(), scope.clone());
-        self.call_on(scope, Page::Updates, cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
+        self.read_on(scope, &[Page::Updates], cmd::CLI_STATUS, json!({ "provider": p }), cx, move |v, s: Option<CliStatus>, _| {
             if let Some(c) = v.clis_of(&of, &on).map(|clis| &mut clis[slot(p)])
                 && c.status_read.take(n)
             {
@@ -357,7 +542,7 @@ impl SettingsPanel {
         let Some(clis) = self.clis_of(&place, scope) else { return };
         let n = clis[slot(p)].versions_read.ask();
         let on = scope.clone();
-        self.call_on(scope, Page::Updates, cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
+        self.read_on(scope, &[Page::Updates], cmd::CLI_VERSIONS, json!({ "provider": p }), cx, move |v, s: Option<CliVersions>, _| {
             if let Some(c) = v.clis_of(&place, &on).map(|clis| &mut clis[slot(p)])
                 && c.versions_read.take(n)
             {
@@ -401,56 +586,6 @@ impl SettingsPanel {
         }
     }
 
-    /// The driver takes the same jump without waiting for animation frames.
-    pub(crate) fn jump_to(&mut self, page: Page, animate: bool, cx: &mut Context<Self>) {
-        let index = page as usize;
-        if animate && !motion::still(cx) && self.scroll.bounds_for_item(index).is_some() {
-            self.jump = Some(Jump { page, from: self.scroll.offset().y, started: Instant::now() });
-        } else {
-            self.jump = None;
-            self.scroll.scroll_to_top_of_item(index);
-        }
-        cx.notify();
-    }
-
-    fn advance_jump(&mut self, window: &Window, cx: &App) {
-        let Some(jump) = &self.jump else { return };
-        let Some(bounds) = self.scroll.bounds_for_item(jump.page as usize) else {
-            self.jump = None;
-            return;
-        };
-        let end = (self.scroll.bounds().top() - bounds.top()).clamp(-self.scroll.max_offset().y, px(0.));
-        let t = jump.started.elapsed().as_secs_f32() / JUMP_TIME.as_secs_f32();
-        if t >= 1. || motion::still(cx) {
-            // Let the layout resolve the final position, even on a resize.
-            self.scroll.scroll_to_top_of_item(jump.page as usize);
-            self.jump = None;
-        } else {
-            let y = jump.from + (end - jump.from) * motion::EASE_OUT.at(t);
-            self.scroll.set_offset(point(px(0.), y));
-            window.request_animation_frame();
-        }
-    }
-
-    fn section_at(scroll: &ScrollHandle) -> Page {
-        let moved = -scroll.offset().y;
-        let limit = scroll.max_offset().y;
-        if limit > px(0.) && moved >= limit - px(2.) {
-            return Page::Updates;
-        }
-        let edge = scroll.bounds().top() + moved + u(24.);
-        Page::ALL
-            .into_iter()
-            .rev()
-            .find(|&page| scroll.bounds_for_item(page as usize).is_some_and(|b| b.top() <= edge))
-            .unwrap_or(Page::General)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn visible_section(&self) -> Page {
-        Self::section_at(&self.scroll)
-    }
-
     /// A preference changed: kept at once, sent to the host to keep. Made
     /// from the workspace's as they stand (`settled_prefs`), so never over
     /// a copy older than what the import took; nothing before they settle.
@@ -458,14 +593,14 @@ impl SettingsPanel {
         let Some(mut prefs) = self.models.workspace.read(cx).settled_prefs().cloned() else { return };
         change(&mut prefs);
         if let Err(e) = self.models.host.send(cmd::SET_WINDOW_PREFS, json!({ "prefs": prefs })) {
-            self.error = Some((Page::General, e));
+            self.error = Some((self.page, e));
         }
         // The new-chat dialog starts from these (`Workspace::new_chat_start`).
         self.models.workspace.update(cx, |w, cx| w.take_prefs(prefs, cx));
         cx.notify();
     }
 
-    fn save_editor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_editor(&mut self, cx: &mut Context<Self>) {
         let value = self.editor.read(cx).value().trim().to_owned();
         if self.editor_loaded && self.models.workspace.read(cx).prefs().editor != value {
             self.set_prefs(|prefs| prefs.editor = value, cx);
@@ -473,11 +608,11 @@ impl SettingsPanel {
     }
 
     pub fn set_max_helpers(&mut self, n: u32, cx: &mut Context<Self>) {
-        self.call(Page::Agents, cmd::SET_MAX_HELPERS, json!({ "n": n }), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
+        self.call(Page::Helpers, cmd::SET_MAX_HELPERS, json!({ "n": n }), cx, |v, h: HelperSettings, _| v.helpers = Some(h));
     }
 
-    fn set_delegate_auto_compact_tokens(&mut self, tokens: u32, cx: &mut Context<Self>) {
-        self.call(Page::Agents, cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS, json!({ "tokens": tokens }), cx, |v, h: HelperSettings, _| {
+    pub(super) fn set_delegate_auto_compact_tokens(&mut self, tokens: u32, cx: &mut Context<Self>) {
+        self.call(Page::Helpers, cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS, json!({ "tokens": tokens }), cx, |v, h: HelperSettings, _| {
             v.helpers = Some(h);
         });
     }
@@ -487,7 +622,7 @@ impl SettingsPanel {
         self.edit_trusted_on(&Attachment::capture(&self.models.host), Target::ThisPc, root, add, cx);
     }
 
-    fn edit_trusted_on(&mut self, scope: &Attachment, target: Target, root: String, add: bool, cx: &mut Context<Self>) {
+    pub(super) fn edit_trusted_on(&mut self, scope: &Attachment, target: Target, root: String, add: bool, cx: &mut Context<Self>) {
         if scope.ensure_current().is_err() || self.trust_writes.get(&target).is_some_and(|pending| pending.same_reader(scope)) {
             return;
         }
@@ -516,7 +651,7 @@ impl SettingsPanel {
                                 }
                             }
                         },
-                        Err(why) => v.error = Some((Page::Agents, why)),
+                        Err(why) => v.error = Some((Page::Trust, why)),
                     }
                 }
                 cx.notify();
@@ -527,7 +662,7 @@ impl SettingsPanel {
     }
 
     /// The window's side of an environment that is up, or why there is none.
-    fn guest(&self, row: &Environment, cx: &App) -> Result<Models, String> {
+    pub(super) fn guest(&self, row: &Environment, cx: &App) -> Result<Models, String> {
         if let Some(doing) = self.environments.read(cx).pending(&row.id, cx) {
             return Err(doing.label().into());
         }
@@ -548,14 +683,14 @@ impl SettingsPanel {
 
     /// Start for a stopped environment, its page for one in trouble: what
     /// there is to do where a setting of its cannot be read.
-    fn way(&self, prefix: &str, row: &Environment, p: &Palette, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
+    pub(super) fn way(&self, prefix: &str, row: &Environment, p: &Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let guest = EnvironmentId::try_from(row.id.clone()).ok().and_then(|id| crate::target_models(&Target::Docker(id), cx));
         if self.environments.read(cx).pending(&row.id, cx).is_some() {
             return None;
         }
         let name = row.name.clone();
         let way = guest.as_ref().map_or(Some(WayIn::Open), |guest| way_in(guest, cx));
-        Some(match (way?, guest) {
+        let button = match (way?, guest) {
             (WayIn::Start, Some(guest)) => {
                 let start: OnClick = Rc::new(move |_, cx| start_environment(guest.clone(), cx, |_| true));
                 ui::button(&format!("{prefix}-start"), p, "Start", true, start)
@@ -567,7 +702,8 @@ impl SettingsPanel {
                 });
                 ui::button(&format!("{prefix}-open"), p, "Open", true, open)
             }
-        })
+        };
+        Some(self.stop(button, true))
     }
 
     fn refresh_guest_trust(&mut self, cx: &mut Context<Self>) {
@@ -618,12 +754,12 @@ impl SettingsPanel {
     }
 
     pub fn set_trust_codex_hooks(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.call(Page::Agents, cmd::SET_TRUST_CODEX_HOOKS, json!({ "on": on }), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
+        self.call(Page::Trust, cmd::SET_TRUST_CODEX_HOOKS, json!({ "on": on }), cx, |v, on: bool, _| v.trust_codex_hooks = Some(on));
     }
 
-    fn set_guest_trust_codex_hooks(&mut self, id: String, scope: &Attachment, on: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_guest_trust_codex_hooks(&mut self, id: String, scope: &Attachment, on: bool, cx: &mut Context<Self>) {
         let authority = scope.clone();
-        self.call_on(scope, Page::Agents, cmd::SET_TRUST_CODEX_HOOKS, json!({ "on": on }), cx, move |v, on: bool, _| {
+        self.call_on(scope, Page::Trust, cmd::SET_TRUST_CODEX_HOOKS, json!({ "on": on }), cx, move |v, on: bool, _| {
             if let Some(guest) = v.guest_trust.get_mut(&id).filter(|g| g.scope.same(&authority)) {
                 guest.hooks = Some(on);
             }
@@ -634,14 +770,14 @@ impl SettingsPanel {
         self.call(Page::Chats, cmd::SET_COPY_ON_SELECT, json!({ "value": value }), cx, |v, c: String, _| v.copy_on_select = Some(c));
     }
 
-    /// Check now: the CLI's release is looked at and, if newer, installed.
+    /// Check: the CLI's release is looked at and, if newer, installed.
     /// What it does next comes as `cli://status`.
     #[cfg(any(test, luna_test, feature = "shots"))]
     pub fn check_cli(&mut self, p: Provider, cx: &mut Context<Self>) {
         self.check_cli_of(None, p, cx);
     }
 
-    fn check_cli_of(&mut self, place: Place, p: Provider, cx: &mut Context<Self>) {
+    pub(super) fn check_cli_of(&mut self, place: Place, p: Provider, cx: &mut Context<Self>) {
         let Some(scope) = self.cli_scope(&place) else { return };
         let Some(clis) = self.clis_of(&place, &scope) else { return };
         clis[slot(p)].error = None;
@@ -664,20 +800,124 @@ impl SettingsPanel {
         cx.notify();
     }
 
-    /// Roll back: asks first, naming the two versions, when the record keeps
+    /// Back to…: asks first, naming the two versions, when the record keeps
     /// a way back that nothing refuses and a current version is shown.
-    #[cfg(test)]
-    pub fn ask_roll_back(&mut self, p: Provider, cx: &mut Context<Self>) {
-        self.ask_roll_back_of(None, p, cx);
-    }
-
-    fn ask_roll_back_of(&mut self, place: Place, p: Provider, cx: &mut Context<Self>) {
+    pub(super) fn ask_roll_back_of(&mut self, place: Place, p: Provider, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scope) = self.cli_scope(&place) else { return };
         let Some(clis) = self.clis_of(&place, &scope) else { return };
-        let Some(versions) = clis[slot(p)].versions.as_ref().filter(|v| v.roll_back_offer().2) else { return };
-        let (Some(from), Some(back)) = (versions.current(), versions.way_back.as_ref()) else { return };
-        let (from, to) = (from.version.clone(), back.version.clone());
-        self.ask = Some(Ask::RollBack { place, provider: p, from, to, scope });
+        let Some(versions) = clis[slot(p)].versions.as_ref() else { return };
+        let (Some(from), Some((to, None))) = (versions.current(), versions.back_to()) else { return };
+        let (from, to) = (from.version.clone(), to.to_owned());
+        self.question_up(Ask::RollBack(Box::new(RollBack { place, provider: p, from, to, scope })), window, cx);
+    }
+
+    /// Puts a question over the page, which takes the keyboard from it.
+    pub(super) fn question_up(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask = Some(ask);
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Restart: asks first, about the core there is now.
+    pub(super) fn ask_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.models.core.read(cx).link().revision;
+        self.question_up(Ask::Restart { revision }, window, cx);
+    }
+
+    /// Why Restart, asked about the core at `revision`, does nothing now.
+    fn no_restart(&self, revision: u64, cx: &App) -> Option<&'static str> {
+        if self.models.status.read(cx).core_held() {
+            Some("Luna is being updated. The update stops what runs your sessions itself, and nothing is restarted here.")
+        } else if self.models.core.read(cx).link().revision != revision {
+            Some("What runs your sessions has changed since you were asked, so nothing is restarted. Look at it again.")
+        } else {
+            None
+        }
+    }
+
+    /// `settings-ask <question>`: the question its button asks.
+    #[cfg(any(test, luna_test, feature = "shots"))]
+    pub(crate) fn drive_ask(&mut self, which: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match which {
+            "restart" => self.ask_restart(window, cx),
+            "accounts-root" => self.question_up(Ask::AccountsRoot { own: false }, window, cx),
+            _ => match Provider::ALL.into_iter().find(|p| p.key() == which) {
+                Some(provider) => self.ask_roll_back_of(None, provider, window, cx),
+                None => return false,
+            },
+        }
+        true
+    }
+
+    fn pick_accounts_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_place("The accounts folder", window, cx, Self::set_accounts_root);
+    }
+
+    pub(super) fn pick_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_place("The library folder", window, cx, Self::set_library);
+    }
+
+    fn pick_place(
+        &mut self,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, String, &mut Context<Self>) + 'static,
+    ) {
+        let scope = Attachment::capture(&self.models.host);
+        let pick = Pick { kind: PickKind::Folder, title: Some(title.into()), start: None, filters: Vec::new() };
+        let picked = self.models.host.pick(pick, Some(window));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |v, cx| match result {
+                _ if scope.ensure_current().is_err() => {}
+                Ok(Some(path)) => then(v, path.to_string_lossy().into_owned(), cx),
+                Ok(None) => {}
+                Err(why) => {
+                    v.error = Some((Page::Pc, why));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Another accounts folder; empty, Luna's own.
+    pub(crate) fn set_accounts_root(&mut self, path: String, cx: &mut Context<Self>) {
+        self.move_to(cmd::SET_ACCOUNTS_ROOT, path, cx, |v, root: AccountsRoot| v.accounts_root = Some(root));
+    }
+
+    /// Another folder for the library; empty, Luna's own.
+    pub(crate) fn set_library(&mut self, path: String, cx: &mut Context<Self>) {
+        self.move_to(cmd::LIBRARY_SET_SOURCE, path, cx, |v, library: Option<Overview>| v.library = library);
+    }
+
+    fn move_to<T: DeserializeOwned + 'static>(&mut self, command: &str, path: String, cx: &mut Context<Self>, then: fn(&mut Self, T)) {
+        if self.moving {
+            return;
+        }
+        self.moving = true;
+        let scope = Attachment::capture(&self.models.host);
+        let mut answer = scope.call(command, json!({ "path": path }));
+        if command == cmd::SET_ACCOUNTS_ROOT {
+            answer = self.models.workspace.update(cx, |w, cx| w.accounts_changed_by(answer, cx));
+        }
+        cx.spawn(async move |this, cx| {
+            let got = answer.await.and_then(|value| serde_json::from_value::<T>(value).map_err(|e| e.to_string()));
+            let _ = this.update(cx, |v, cx| {
+                if scope.ensure_current().is_err() {
+                    return;
+                }
+                v.moving = false;
+                v.error = v.error.take().filter(|(page, _)| *page != Page::Pc);
+                match got {
+                    Ok(t) => then(v, t),
+                    Err(why) => v.error = Some((Page::Pc, why)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -730,7 +970,7 @@ impl SettingsPanel {
         });
     }
 
-    /// `trust-folder <environment>`: Add folder... of its trusted folders.
+    /// `trust-folder <environment>`: Add a folder… of its trusted folders.
     #[cfg(any(test, luna_test, feature = "shots"))]
     pub(crate) fn drive_trust_folder(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let row = self.environments.read(cx).rows().iter().find(|row| row.name == name);
@@ -739,7 +979,7 @@ impl SettingsPanel {
         true
     }
 
-    fn pick_trusted_folder(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_trusted_folder(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         if let Target::Docker(id) = &target {
             let Some(row) = self.environments.read(cx).row(id.as_str()) else { return };
             let Ok(guest) = self.guest(row, cx) else { return };
@@ -774,773 +1014,182 @@ impl SettingsPanel {
         self.edit_trusted_on(scope, target, scope.session_paths().expand(path).into_owned(), true, cx);
     }
 
-    fn yes(&mut self, cx: &mut Context<Self>) {
+    fn yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.ask.take() {
-            Some(Ask::RollBack { place, provider, from, scope, .. }) => self.roll_back(scope, place, provider, from, cx),
+            Some(Ask::RollBack(back)) => self.roll_back(back.scope, back.place, back.provider, back.from, cx),
+            // It says why instead, where it came to that as it was clicked.
+            Some(Ask::Restart { revision }) if self.no_restart(revision, cx).is_some() => self.ask = Some(Ask::Restart { revision }),
+            Some(Ask::Restart { revision }) => self.models.restart_core_at(revision, cx),
+            Some(Ask::AccountsRoot { own: true }) => self.set_accounts_root(String::new(), cx),
+            Some(Ask::AccountsRoot { own: false }) => self.pick_accounts_root(window, cx),
             None => {}
         }
         cx.notify();
     }
-}
 
-impl Render for SettingsPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderSettings);
-        self.advance_jump(window, cx);
-        if !self.editor_loaded
-            && let Some(prefs) = self.models.workspace.read(cx).settled_prefs()
-        {
-            let value = prefs.editor.clone();
-            self.editor_loaded = true;
-            self.editor.update(cx, |field, cx| field.set_value(value, window, cx));
-        }
-        let p = self.models.shell.read(cx).palette();
-        let tips = ui::tips_on(window);
-        let width = scale::width(window);
-        let compact = width < COMPACT_BELOW;
-        let selected = self.jump.as_ref().map_or_else(|| Self::section_at(&self.scroll), |jump| jump.page);
-        let close = self.act(cx, |v, _, cx| {
-            if v.may_close(cx) {
-                v.close(cx);
-            }
-        });
-        let nav = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .w(u(if compact { 112. } else { 176. }))
-            .py(u(4.))
-            .bg(p.ground)
-            .rounded(u(ui::R_CARD))
-            .shadow(ui::sunk_deep(&p))
-            .tab_group()
-            .child(div().px(u(12.)).py(u(4.)).text_color(p.muted()).font_weight(FontWeight::BOLD).child("Jump to"))
-            .children(Page::ALL.into_iter().zip(&self.nav_focus).map(|(page, focus)| {
-                let chosen = page == selected;
-                let id = format!("settings-page-{}", page.key());
-                let selector = id.clone();
-                ui::list::label_row_for(&p, chosen, focus, page.title())
-                    .id(SharedString::from(id))
-                    .selector(move || selector.clone())
-                    .track_focus(focus)
-                    .on_click(cx.listener(move |v, _, _, cx| v.jump_to(page, true, cx)))
-            }));
-        let cards = Page::ALL.map(|page| {
-            let content = match page {
-                Page::General => self.general(&p, tips, width, cx),
-                Page::Chats => self.chats(&p, tips, cx),
-                Page::Agents => self.agents(&p, tips, cx),
-                Page::Updates => self.updates(&p, tips, cx),
-            };
-            let error = self.error.as_ref().filter(|(on, _)| *on == page).map(|(_, e)| ui::alert(&p, Tone::Trouble, e.clone()));
-            ui::card(&p)
-                .debug_selector(move || format!("settings-section-{}", page.key()))
-                .child(div().px(u(10.)).pt(u(2.)).font_weight(FontWeight::BOLD).text_size(u(14.)).child(page.title()))
-                .children(error)
-                .child(content)
-        });
-        let handle = self.scroll.clone();
-        let follow = self.jump.is_none();
-        let cancel_jump = |v: &mut Self, cx: &mut Context<Self>| {
-            if v.jump.take().is_some() {
-                cx.notify();
-            }
-        };
-        let column = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .gap(u(12.))
-            .px(u(4.))
-            .children(cards)
-            // Enough trailing room for Updates to align with the top even
-            // when its rows take less than the viewport.
-            .child(div().flex_none().h_full())
-            .on_children_prepainted(move |_, window, _| {
-                if follow && Self::section_at(&handle) != selected {
-                    window.request_animation_frame();
-                }
-            });
-        let scroll = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .tab_group()
-            .tab_index(1)
-            .tab_stop(false)
-            .on_scroll(cx.listener(move |v, _, _, cx| cancel_jump(v, cx)))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| cancel_jump(v, cx)))
-            .child(ui::scroll("settings-scroll", &p, column).tracked(&self.scroll));
-        let body = div().flex().flex_1().min_h_0().gap(u(6.)).p(u(8.)).child(nav).child(scroll);
-        let title = div()
-            .flex()
-            .gap(u(8.))
-            .items_center()
-            .child(div().flex_none().font_weight(FontWeight::BOLD).child("Settings"))
-            .child(div().min_w_0().truncate().text_color(p.text_dim).child("Luna's own behavior"));
-        let frame =
-            ui::frame_title(&p, "settings", title, u(1100.), close, body).h(u(650.)).relative().track_focus(&self.focus).on_key_down(
-                cx.listener(|v, e: &gpui::KeyDownEvent, window, cx| {
-                    let key = &e.keystroke;
-                    let m = &key.modifiers;
-                    if v.ask.is_none() && key.key == "tab" && !(m.control || m.alt || m.platform || m.function) {
-                        if m.shift {
-                            window.focus_prev(cx);
-                        } else {
-                            window.focus_next(cx);
-                        }
-                        cx.stop_propagation();
-                    }
-                }),
-            );
-        let frame = match self.ask.clone() {
-            Some(ask) => frame.child(self.question(ask, &p, cx).render(&p, "settings-ask")),
-            None => frame,
-        };
-        frame.children(self.trust_browser.as_ref().map(|(id, browser, _)| {
-            let title = self
-                .environments
-                .read(cx)
-                .row(id)
-                .map_or_else(|| "Choose a trusted folder".into(), |row| format!("Choose a trusted folder for {}", row.name));
-            let close = self.act(cx, |v, window, cx| {
-                v.trust_browser = None;
-                v.focus.focus(window, cx);
-                cx.notify();
-            });
-            div().absolute().inset_0().flex().items_center().justify_center().p(u(12.)).bg(ui::scrim(&p)).occlude().child(ui::frame(
-                &p,
-                "settings-trusted-browser",
-                title,
-                u(620.),
-                close,
-                div().p(u(12.)).tab_group().child(browser.clone()),
-            ))
-        }))
-    }
-}
-
-impl SettingsPanel {
-    fn general(&self, p: &Palette, tips: bool, width: f32, cx: &Context<Self>) -> Div {
-        let prefs = self.models.workspace.read(cx).settled_prefs();
-        let pct = self.models.workspace.read(cx).state.ui_scale;
-        let steps = scale::STEPS
-            .iter()
-            .map(|&n| {
-                let ws = self.models.workspace.clone();
-                let pick: OnClick = Rc::new(move |_, cx| ws.update(cx, |w, cx| w.set_ui_scale(n, cx)));
-                (SharedString::from(format!("{n}%")), n == pct, pick)
-            })
-            .collect();
-        let system = scale::system();
-        let key = crate::keys::primary_modifier();
-        let mut about =
-            format!("Everything in the window, the terminals included. {key}+= and {key}+- step it, {key}+0 goes back to 100%.");
-        if (system - 1.).abs() > 0.01 {
-            about.push_str(&format!(" The system's text size, {:.0}%, is on top of it.", system * 100.));
-        }
-        if scale::current() < scale::of(pct, system) - 0.001 {
-            about.push_str(&format!(
-                " The window is too small for all of it: it is drawn at {:.0}% until it is bigger.",
-                scale::current() * 100.
-            ));
-        }
-        let steps = ui::segmented("settings-ui-scale", p, steps, true);
-        let scale = if width < COMPACT_BELOW {
-            // All ten steps fit beneath the description on a small window.
-            div()
-                .flex()
-                .flex_col()
-                .child(ui::next_setting_row("settings-scale-row", p, tips, "Window scale", about, div()))
-                .child(div().px(u(10.)).child(steps.when(width < 720., |d| d.max_w(u(370.)))))
-                .into_any_element()
-        } else {
-            ui::next_setting_row("settings-scale-row", p, tips, "Window scale", about, steps).into_any_element()
-        };
-        div()
-            .flex()
-            .flex_col()
-            .child(group(p, "Window"))
-            .child(ui::setting_row(
-                "settings-editor-row",
-                p,
-                tips,
-                "Editor",
-                if cfg!(windows) {
-                    "Used by Open in editor, and by Ctrl+G in a chat, where it must wait until you close the file: code --wait. Leave blank to use Notepad."
-                } else {
-                    "Used by Open in editor, and by Ctrl+G in a chat, where it must wait until you close the file: code --wait. Leave blank for neither."
-                },
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(u(6.))
-                    .child(
-                        ui::field(p, &self.editor, self.editor_loaded)
-                            .w(u(if width < 720. { 190. } else { 244. }))
-                            .relative()
-                            .selector(|| "settings-editor-input".into()),
-                    )
-                    .child(ui::primary(
-                        "settings-editor-save",
-                        p,
-                        "Save",
-                        prefs.is_some_and(|p| p.editor != self.editor.read(cx).value().trim()),
-                        self.act(cx, |v, _, cx| v.save_editor(cx)),
-                    )),
-            ))
-            .child(scale)
-            .child(group(p, "Notifications"))
-            .child(ui::setting_row(
-                "settings-sound-row",
-                p,
-                tips,
-                "Play a sound",
-                "Desktop notifications play the system's notification sound.",
-                ui::switch(
-                    "settings-sound",
-                    p,
-                    prefs.is_none_or(|x| x.sound),
-                    prefs.is_some(),
-                    self.act(cx, |v, _, cx| v.set_prefs(|x| x.sound = !x.sound, cx)),
-                ),
-            ))
-            .children(self.gsync_row(p, tips, cx))
-    }
-
-    fn gsync_row(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Option<Div> {
-        const GUIDE: &str = "See G-SYNC in the user guide's The window and panes.";
-        let mut button = None;
-        let detail = match &self.gsync {
-            GsyncStatus::NoNvidia => return None,
-            GsyncStatus::Off => "G-SYNC is off for Luna.".to_owned(),
-            GsyncStatus::Available { profile, shared } => {
-                let profile = profile.clone();
-                let own = shared.is_none();
-                let detail = shared.as_ref().map_or_else(
-                    || "G-SYNC is not off for Luna.".to_owned(),
-                    |apps| format!("G-SYNC is not off for Luna. {}", apps.scope(&profile)),
+    fn question(&self, ask: &Ask, cx: &Context<Self>) -> Confirm {
+        let (title, body, yes, danger) = match ask {
+            Ask::RollBack(back) => {
+                let RollBack { place, provider, from, to, .. } = &**back;
+                let row = place.as_ref().and_then(|id| self.environments.read(cx).row(id));
+                let on = row.map_or("This PC", |row| row.name.as_str());
+                let body = format!(
+                    "On {on}. Sessions already running keep the version they run; the next ones start on {to}. {from} is not installed again. When a \
+                     newer one is out, Luna takes that."
                 );
-                button = Some(ui::button(
-                    "settings-gsync-turn-off",
-                    p,
-                    if self.gsync_busy { "Turning off…" } else { "Turn off" },
-                    !self.gsync_busy,
-                    self.act(cx, move |v, _, cx| v.check_gsync(Some((profile.clone(), own)), cx)),
-                ));
-                detail
+                (format!("Go back to {} {to}?", provider.label()), body, "Go back", false)
             }
-            GsyncStatus::Unavailable { reason } => format!("{reason} {GUIDE}"),
-            GsyncStatus::Unreadable => format!("Luna could not read its G-SYNC setting. {GUIDE}"),
-        };
-        Some(div().child(group(p, "Display")).child(ui::setting_row(
-            "settings-gsync-row",
-            p,
-            tips,
-            "NVIDIA G-SYNC",
-            detail,
-            div().children(button),
-        )))
-    }
-
-    fn chats(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let start = self.models.workspace.read(cx).settled_prefs().map(|x| x.new_chat);
-        let on = start.is_some();
-        let NewChatStart { worktree, tools } = start.unwrap_or_default();
-        let copy = self.copy_on_select.as_deref();
-        let copy_choices = COPY_ON_SELECT
-            .iter()
-            .map(|&(value, label)| {
-                (SharedString::from(label), copy == Some(value), self.act(cx, move |v, _, cx| v.set_copy_on_select(value, cx)))
-            })
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .child(group(p, "New chats"))
-            .child(ui::setting_row(
-                "settings-new-worktree-row",
-                p,
-                tips,
-                "New chats start in a git worktree",
-                "In a folder in git, a new chat starts in its own worktree. The new-chat dialog's box is for that chat alone.",
-                ui::switch(
-                    "settings-new-worktree",
-                    p,
-                    worktree,
-                    on,
-                    self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.worktree = !x.new_chat.worktree, cx)),
-                ),
-            ))
-            .child(ui::next_setting_row(
-                "settings-new-tools-row",
-                p,
-                tips,
-                "New chats get Luna tools",
-                "Tools such as starting helpers cost about 2,500 tokens per request.",
-                ui::switch(
-                    "settings-new-tools",
-                    p,
-                    tools,
-                    on,
-                    self.act(cx, |v, _, cx| v.set_prefs(|x| x.new_chat.tools = !x.new_chat.tools, cx)),
-                ),
-            ))
-            .child(group(p, "Selection"))
-            .child(ui::setting_row(
-                "settings-copy-on-select-row",
-                p,
-                tips,
-                "Copy on select",
-                "Choose whether terminal selection copies text. As the account has it leaves the CLI's own setting.",
-                ui::segmented("settings-copy-on-select", p, copy_choices, copy.is_some()),
-            ))
-    }
-
-    fn agents(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        use super::{DELEGATE_COMPACT_DEFAULT, DELEGATE_COMPACT_MAX, DELEGATE_COMPACT_MIN, DELEGATE_COMPACT_STEP};
-
-        let h = self.helpers.clone();
-        let ready = h.is_some();
-        let h = h.unwrap_or_default();
-        let n = h.max_helpers;
-        let (min, max) = (h.min, h.max);
-        let stepper = ui::stepper(
-            "settings-helpers",
-            p,
-            n.to_string(),
-            (ready && n > min).then(|| self.act(cx, move |v, _, cx| v.set_max_helpers(n - 1, cx))),
-            (ready && n < max).then(|| self.act(cx, move |v, _, cx| v.set_max_helpers(n + 1, cx))),
-        );
-        let tokens = h.delegate_auto_compact_tokens;
-        let choices = [("CLI default", 0), ("Custom", if tokens == 0 { DELEGATE_COMPACT_DEFAULT } else { tokens })];
-        let compaction = div()
-            .flex()
-            .items_center()
-            .gap(u(4.))
-            .child(ui::segmented(
-                "settings-delegate-compact",
-                p,
-                choices
-                    .into_iter()
-                    .map(|(label, value)| {
-                        (label.into(), value == tokens, self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(value, cx)))
-                    })
-                    .collect(),
-                ready,
-            ))
-            .child(ui::stepper(
-                "settings-delegate-compact-step",
-                p,
-                format!("{}k", choices[1].1 / 1_000),
-                (ready && tokens > DELEGATE_COMPACT_MIN)
-                    .then(|| self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens - DELEGATE_COMPACT_STEP, cx))),
-                (ready && tokens != 0 && tokens < DELEGATE_COMPACT_MAX)
-                    .then(|| self.act(cx, move |v, _, cx| v.set_delegate_auto_compact_tokens(tokens + DELEGATE_COMPACT_STEP, cx))),
-            ));
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(2.))
-            .child(group(p, "Helpers"))
-            .child(ui::setting_row(
-                "settings-helpers-row",
-                p,
-                tips,
-                "Helpers per chat",
-                "The most helpers at work under one chat, including their helpers. A turn running or waiting on a question takes a place.",
-                stepper,
-            ))
-            .child(ui::next_setting_row(
-                "settings-delegate-compact-row",
-                p,
-                tips,
-                "Delegates' auto-compaction",
-                "By default, the CLI manages compaction. Custom sets a limit in thousands of tokens at each delegate's start.",
-                compaction,
-            ))
-            .child(group(p, "Trusted folders"))
-            .child(self.trusted_group("This PC", Target::ThisPc, None, p, tips, cx))
-            .children(self.environments.read(cx).rows().iter().filter_map(|row| {
-                let target = Target::Docker(EnvironmentId::try_from(row.id.clone()).ok()?);
-                Some(div().child(ui::fade(p)).child(self.trusted_group(&row.name, target, Some(row), p, tips, cx)))
-            }))
-    }
-
-    fn trusted_group(&self, name: &str, target: Target, row: Option<&Environment>, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        if let Some(row) = row
-            && let Err(why) = self.guest(row, cx)
-        {
-            let id = format!("settings-trusted-row-{}", row.id);
-            let way = self.way(&format!("settings-trusted-{}", row.id), row, p, cx);
-            return div().child(ui::setting_row(&id, p, tips, name.to_owned(), why, div().children(way)));
-        }
-        let guest = row.and_then(|row| self.guest_trust.get(&row.id));
-        let (key, roots, scope) = match &target {
-            Target::ThisPc => (String::new(), self.trusted.as_ref(), Some(Attachment::capture(&self.models.host))),
-            Target::Docker(id) => (format!("-{}", id.as_str()), guest.and_then(|g| g.roots.as_ref()), guest.map(|g| g.scope.clone())),
-        };
-        let reason = guest
-            .and_then(|g| g.error.clone())
-            .or_else(|| {
-                self.trust_writes
-                    .get(&target)
-                    .filter(|pending| pending.ensure_current().is_ok())
-                    .map(|_| "Saving trusted folders...".into())
-            })
-            .or_else(|| roots.is_none().then(|| "Reading trusted folders...".into()));
-        let pick_target = target.clone();
-        let mut list = div().flex().flex_col().child(ui::setting_row(
-            &format!("settings-trusted-row{key}"),
-            p,
-            tips,
-            name.to_owned(),
-            reason.clone().unwrap_or_else(|| "Codex trusts projects under these folders.".into()),
-            ui::button(
-                &format!("settings-trusted-add{key}"),
-                p,
-                "Add folder...",
-                reason.is_none(),
-                self.act(cx, move |v, window, cx| v.pick_trusted_folder(pick_target.clone(), window, cx)),
-            )
-            .tip(tips && reason.is_some(), p, reason.clone().into_iter().map(Into::into).collect()),
-        ));
-        let hooks = match &target {
-            Target::ThisPc => self.trust_codex_hooks,
-            Target::Docker(_) => guest.and_then(|g| g.hooks),
-        };
-        let switch_scope = scope.clone();
-        let switch_target = target.clone();
-        list = list.child(ui::next_setting_row(
-            &format!("settings-trust-codex-hooks-row{key}"),
-            p,
-            tips,
-            "Trust hooks in trusted Codex folders",
-            "New and edited hooks can run outside the sandbox without review on the next start or resume.",
-            ui::switch(
-                &format!("settings-trust-codex-hooks{key}"),
-                p,
-                hooks.unwrap_or_default(),
-                hooks.is_some() && reason.is_none(),
-                self.act(cx, move |v, _, cx| {
-                    if let (Some(on), Some(scope)) = (hooks, &switch_scope) {
-                        match &switch_target {
-                            Target::ThisPc => v.set_trust_codex_hooks(!on, cx),
-                            Target::Docker(id) => v.set_guest_trust_codex_hooks(id.as_str().into(), scope, !on, cx),
-                        }
-                    }
-                }),
-            ),
-        ));
-        if let (Some(roots), Some(scope)) = (roots, scope) {
-            if roots.is_empty() {
-                list = list.child(ui::note(p, "No trusted folders.").px(u(10.)));
+            Ask::Restart { revision } => {
+                let title = "Restart what runs your sessions?".into();
+                if let Some(why) = self.no_restart(*revision, cx) {
+                    return self.notice(title, why, cx);
+                }
+                (title, self.restart_text(cx), "Restart", true)
             }
-            for (i, root) in roots.iter().enumerate() {
-                let remove = root.clone();
-                let scope = scope.clone();
-                let target = target.clone();
-                let paths = scope.session_paths();
-                list = list.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(u(6.))
-                        .px(u(10.))
-                        .py(u(2.))
-                        .child(
-                            ui::target_path(p, paths, root).flex_1().id(SharedString::from(format!("settings-trusted-path{key}-{i}"))).tip(
-                                tips,
-                                p,
-                                vec![paths.full_display(root).into_owned().into()],
-                            ),
-                        )
-                        .child(
-                            ui::button(
-                                &format!("settings-trusted-remove{key}-{i}"),
-                                p,
-                                "Remove",
-                                reason.is_none(),
-                                self.act(cx, move |v, _, cx| v.edit_trusted_on(&scope, target.clone(), remove.clone(), false, cx)),
-                            )
-                            .tip(
-                                tips && reason.is_some(),
-                                p,
-                                reason.clone().into_iter().map(Into::into).collect(),
-                            ),
-                        ),
+            Ask::AccountsRoot { own } => {
+                let now = self.accounts_root.as_ref().map(|root| format!("\n\nNow: {}", root.path)).unwrap_or_default();
+                let body = format!(
+                    "Luna then lists the accounts it finds in {}: Claude Code's in anthropic, Codex's in openai. It moves nothing. To keep the \
+                     accounts you have, move their folders there first. Running sessions stay where they are.{now}",
+                    if *own { "its own folder" } else { "the new folder" }
                 );
+                let title = if *own { "Use Luna's own accounts folder?" } else { "Choose another accounts folder?" };
+                (title.into(), body, if *own { "Use it" } else { "Choose…" }, false)
             }
-        }
-        list
-    }
-
-    /// A CLI in every place: This PC, then each environment.
-    fn cli_group(&self, provider: Provider, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let gel = match provider {
-            Provider::Claude => ui::Gel::claude(p),
-            Provider::Codex => ui::Gel::codex(p),
-        };
-        let rows = self.environments.read(cx).rows();
-        let here = (!rows.is_empty()).then_some("This PC");
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(3.))
-            .child(group(p, provider.label()).child(ui::capsule_gel(gel, false, provider.label())))
-            .child(self.cli_rows(None, here, &self.clis[slot(provider)], provider, p, tips, cx))
-            .children(rows.iter().map(|row| match self.guest(row, cx).map(|_| self.guest_clis.get(&row.id)) {
-                Ok(Some(guest)) => {
-                    let state = &guest.clis[slot(provider)];
-                    self.cli_rows(Some(row.id.clone()), Some(&row.name), state, provider, p, tips, cx)
-                }
-                other => {
-                    let id = format!("settings-cli-version-{}-{}", provider.key(), row.id);
-                    let why = other.err().unwrap_or_else(|| "Connecting…".into());
-                    let way = self.way(&format!("settings-cli-{}-{}", provider.key(), row.id), row, p, cx);
-                    div().child(ui::next_setting_row(&id, p, tips, row.name.clone(), why, div().children(way)))
-                }
-            }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn cli_rows(
-        &self,
-        place: Place,
-        name: Option<&str>,
-        state: &CliState,
-        provider: Provider,
-        p: &Palette,
-        tips: bool,
-        cx: &Context<Self>,
-    ) -> Div {
-        let status = state.status.clone();
-        let versions = state.versions.clone().unwrap_or_default();
-        let passing = status.as_ref().is_some_and(CliStatus::passing);
-        let version = versions
-            .current()
-            .map(|r| r.version.clone())
-            .or_else(|| status.as_ref().and_then(|s| s.version.clone()))
-            .unwrap_or_else(|| "-".into());
-        let key = place.as_ref().map_or_else(|| provider.key().to_owned(), |id| format!("{}-{id}", provider.key()));
-        let (rolled_place, checked_place) = (place.clone(), place);
-        let line = status.as_ref().map_or_else(|| "No status yet.".into(), CliStatus::line);
-        let (label, desc, open) = versions.roll_back_offer();
-        let rollback = ui::button(
-            &format!("settings-cli-rollback-{key}"),
-            p,
-            if state.rolling { "Rolling back...".to_owned() } else { label },
-            open && !state.rolling,
-            self.act(cx, move |v, _, cx| v.ask_roll_back_of(rolled_place.clone(), provider, cx)),
-        )
-        .tip(tips, p, vec![desc.into()]);
-        let done = state.rolled.as_ref().map(|r| match r {
-            Ok(done) => ui::alert(p, Tone::Done, format!("Rolled back {}: {} \u{2192} {}.", provider.label(), done.from, done.to)),
-            Err(e) => ui::alert(p, Tone::Trouble, e.clone()),
-        });
-        let title = name.map_or_else(|| format!("Version {version}"), |name| format!("{name}: version {version}"));
-        let mut group = div()
-            .flex()
-            .flex_col()
-            .gap(u(3.))
-            .child(ui::setting_row(
-                &format!("settings-cli-version-{key}"),
-                p,
-                tips,
-                title,
-                line,
-                div()
-                    .flex()
-                    .gap(u(4.))
-                    .items_center()
-                    .child(ui::button(
-                        &format!("settings-cli-check-{key}"),
-                        p,
-                        if passing { "Checking..." } else { "Check" },
-                        !passing,
-                        self.act(cx, move |v, _, cx| v.check_cli_of(checked_place.clone(), provider, cx)),
-                    ))
-                    .child(rollback),
-            ))
-            .children(done);
-        if let Some(c) = versions.canary.as_ref().filter(|c| !c.failures.is_empty()) {
-            group = group.child(ui::alert(
-                p,
-                Tone::Attention,
-                format!(
-                    "{} of the {} sessions started on {} {} so far failed soon after starting.",
-                    c.failures.len(),
-                    c.watched,
-                    provider.label(),
-                    c.version
-                ),
-            ));
-        }
-        for row in versions.versions.iter().filter(|r| r.bad.as_deref().is_some_and(|b| b.starts_with("rolled back"))) {
-            group = group.child(ui::next_setting_row(
-                &format!("settings-{key}-rolled-back-{}", row.dir),
-                p,
-                tips,
-                format!("Rolled back from {}", row.version),
-                row.bad.as_deref().unwrap_or_default(),
-                ui::badge(p, Some(p.error), "Turned away"),
-            ));
-        }
-        let installed: Vec<String> = versions
-            .versions
-            .iter()
-            .map(|r| {
-                let tags: Vec<&str> = [
-                    r.current.then_some("current"),
-                    r.previous.then_some("previous"),
-                    (r.in_use && !r.current).then_some("in use"),
-                    r.bad.is_some().then_some("turned away"),
-                    r.below_floor.then_some("too old to run"),
-                ]
-                .into_iter()
-                .flatten()
-                .collect();
-                if tags.is_empty() { r.version.clone() } else { format!("{} ({})", r.version, tags.join(", ")) }
-            })
-            .collect();
-        if !installed.is_empty() {
-            group = group.child(ui::note(p, format!("Installed: {}", installed.join(", "))).px(u(10.)));
-        }
-        group.children(state.error.clone().map(|e| ui::alert(p, Tone::Trouble, e)))
-    }
-
-    fn updates(&self, p: &Palette, tips: bool, cx: &Context<Self>) -> Div {
-        let vitals = self.models.status.read(cx);
-        let phase = vitals.phase();
-        let checking = vitals.checking();
-        let (status, can_install, update_label) = match phase {
-            _ if checking => ("Checking for an update...".into(), false, "Update..."),
-            Update::Idle => (
-                vitals.current_at().map_or_else(
-                    || "Not checked yet.".into(),
-                    |at| format!("This is the newest version (checked {}).", panels::local_time(at as i64)),
-                ),
-                false,
-                "Update...",
-            ),
-            Update::Available(offer) => (format!("Version {} is out.", offer.version), true, "Update..."),
-            Update::Downloading { offer, got, total } => {
-                let pct = crate::status::percent(*got, *total).map(|p| format!(": {p}%")).unwrap_or_default();
-                (format!("Downloading {}{pct}", offer.version), false, "Update...")
-            }
-            Update::Stopping(offer) => (format!("Stopping the sessions before installing {}...", offer.version), false, "Update..."),
-            Update::Installing(offer) => {
-                (format!("Starting the installer of {}: Luna closes and comes back on it.", offer.version), false, "Update...")
-            }
-            Update::Unsaved { offer, .. } => {
-                (format!("{} waits: Luna could not write what it holds first.", offer.version), true, "Choose...")
-            }
-            Update::Failed { offer, why } => (format!("The update failed: {why}"), offer.is_some(), "Update..."),
-        };
-        let buttons = div()
-            .flex()
-            .gap(u(4.))
-            .items_center()
-            .child(ui::button("settings-update-check", p, "Check", !checking && !phase.busy(), self.act(cx, |v, _, cx| v.check_update(cx))))
-            .child(ui::primary("settings-update-install", p, update_label, can_install, self.act(cx, |v, _, cx| v.open_update(cx))));
-        let core = self.models.core.read(cx).link();
-        let core_status = match (&core.state, &core.core) {
-            (LinkState::Up, Some(c)) => {
-                let version = if self.version.as_deref() == Some(c.version.as_str()) {
-                    "Same version as Luna.".into()
-                } else {
-                    format!("Version {}.", c.version)
-                };
-                format!("Running since {}, pid {}. {version}", panels::local_time(c.started as i64), c.pid)
-            }
-            (LinkState::Starting, _) => "Starting...".into(),
-            (_, _) => format!("Not running{}", core.error.as_ref().map(|e| format!(": {e}")).unwrap_or_default()),
-        };
-        let held = vitals.core_held();
-        let up = core.state == LinkState::Up;
-        let starting = core.state == LinkState::Starting;
-        div()
-            .flex()
-            .flex_col()
-            .gap(u(3.))
-            .child(group(p, "Luna"))
-            .child(ui::setting_row(
-                "settings-luna-update",
-                p,
-                tips,
-                format!("Version {}", self.version.as_deref().unwrap_or("-")),
-                status,
-                buttons,
-            ))
-            .child(ui::next_setting_row(
-                "settings-core-update",
-                p,
-                tips,
-                "Luna core",
-                core_status,
-                ui::button(
-                    "settings-core-restart",
-                    p,
-                    if up { "Restart" } else { "Start" },
-                    !starting && !held,
-                    self.act(cx, |v, _, cx| v.models.restart_core(cx)),
-                ),
-            ))
-            .child(note(p, "Restarting the core ends its sessions. Chats resume from their transcripts."))
-            .children(Provider::ALL.map(|provider| self.cli_group(provider, p, tips, cx)))
-            .children((!self.environments.read(cx).rows().is_empty()).then(|| {
-                let open = self.act(cx, |_, window, cx| window.defer(cx, |window, cx| panels::open_environment(None, window, cx)));
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_x(u(8.))
-                    .px(u(10.))
-                    .child(ui::note(p, "An environment's own updates are on its page."))
-                    .child(ui::link("settings-open-environments", p, "Open Environments", true, open))
-            }))
-            .child(note(p, "Luna watches the first three sessions on a new CLI version. Two early failures trigger an automatic rollback. Rolling back uses the previous version and checks its files and minimum supported version. Running sessions keep the version they started with."))
-    }
-
-    fn question(&self, ask: Ask, _p: &Palette, cx: &Context<Self>) -> Confirm {
-        let (title, body, yes): (String, String, String) = match &ask {
-            Ask::RollBack { place, provider, from, to, .. } => (
-                roll_back_title(*provider, from, to),
-                format!(
-                    "{}Luna goes back to {to}, the version it kept before {from}. {from} is not installed again while it is the newest \
-                     release, only a different one. Sessions already running keep the version they started with.",
-                    place
-                        .as_ref()
-                        .and_then(|id| self.environments.read(cx).row(id))
-                        .map_or_else(String::new, |row| format!("In {}: ", row.name)),
-                ),
-                "Roll back".to_owned(),
-            ),
         };
         Confirm {
             title: title.into(),
             body: body.into(),
             yes: yes.into(),
-            on_yes: self.act(cx, |v, _, cx| v.yes(cx)),
-            on_no: self.act(cx, |v, _, cx| {
-                v.ask = None;
-                cx.notify();
-            }),
+            danger,
+            on_yes: self.act(cx, |v, window, cx| v.yes(window, cx)),
+            on_no: self.no(cx),
         }
     }
 
-    /// For the tests: the question up, by what it asks.
-    #[cfg(test)]
-    pub fn asking(&self) -> Option<&'static str> {
-        self.ask.as_ref().map(|a| match a {
-            Ask::RollBack { .. } => "roll-back",
+    fn no(&self, cx: &Context<Self>) -> OnClick {
+        self.act(cx, |v, _, cx| {
+            v.ask = None;
+            cx.notify();
         })
+    }
+
+    /// A question there is nothing left to say yes to: `why`, and a way out.
+    fn notice(&self, title: String, why: &'static str, cx: &Context<Self>) -> Confirm {
+        Confirm { title: title.into(), body: why.into(), yes: "Close".into(), danger: false, on_yes: self.no(cx), on_no: self.no(cx) }
+    }
+
+    // ------------------------------------------------------------- drawing
+
+    fn list(&self, d: &Draw<'_>, cx: &Context<Self>) -> Div {
+        let p = d.p;
+        let mut col = div().size_full().flex().flex_col().py(u(4.));
+        for (page, focus) in Page::ALL.into_iter().zip(&self.nav_focus) {
+            let chosen = page == self.page && !(d.narrow && !self.opened);
+            let line = self.line(page, cx);
+            let marked = page == Page::Updates && self.updates_marked(cx);
+            let title = div()
+                .flex()
+                .items_center()
+                .gap(u(6.))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::BOLD).child(page.title()))
+                .children(marked.then(|| ui::badge(p, Some(p.attention), "!")));
+            let under = div().truncate().font_weight(FontWeight::NORMAL).when(!chosen, |d| d.text_color(p.text_dim)).child(line.clone());
+            let id = format!("settings-page-{}", page.key());
+            let selector = id.clone();
+            col = col.child(
+                ui::list::row_for(p, chosen, focus)
+                    .h(u(41.))
+                    .child(div().relative().flex_1().min_w_0().flex().flex_col().child(title).child(under))
+                    .id(SharedString::from(id))
+                    .selector(move || selector.clone())
+                    .track_focus(&focus.clone().tab_stop(self.reachable()))
+                    .tip(d.tips, p, vec![page.title().into(), line.into()])
+                    .on_click(cx.listener(move |v, _, _, cx| v.show(page, cx))),
+            );
+        }
+        let list = ui::inset(p, ui::scroll("settings-list", p, col)).flex_none();
+        if d.narrow { list.w_full() } else { list.w(u(278.)) }
+    }
+
+    fn head(&self, d: &Draw<'_>, cx: &Context<Self>) -> Div {
+        let back = d.narrow.then(|| {
+            let list = self.act(cx, |v, _, cx| {
+                v.opened = false;
+                cx.notify();
+            });
+            self.stop(ui::button("settings-back", d.p, "‹ List", true, list), true)
+        });
+        let title = div().flex_1().min_w_0().truncate().text_size(u(14.)).font_weight(FontWeight::BOLD).child(self.page.title());
+        let check = (self.page == Page::Updates).then(|| {
+            let what = ui::note(d.p, "Also installs the CLIs' updates.").selector(|| "settings-check-all-says".into());
+            div().flex().flex_none().items_center().gap(u(8.)).child(what).child(self.check_all_button(d, cx))
+        });
+        div().flex().flex_none().items_center().gap(u(8.)).min_h(u(26.)).children(back).child(title).children(check)
+    }
+
+    /// What is in the way of the page's settings, over them.
+    fn alerts(&self, d: &Draw<'_>, cx: &Context<Self>) -> Vec<Div> {
+        let mut all = Vec::new();
+        if self.page.of_core()
+            && let Some((tone, text)) = self.core_said(cx)
+        {
+            all.push(ui::alert(d.p, tone, text).selector(|| "settings-core".into()));
+        }
+        let mut why: Vec<&str> = self.unread_here().map(|failed| failed.why.trim_end_matches('.')).collect();
+        why.dedup();
+        if !why.is_empty() {
+            let again = self.act(cx, |v, _, cx| v.read_again(cx));
+            let again = ui::Button::new("settings-read-again", "Try again").small().on_click_rc(again).render(d.p);
+            let words = div().flex_1().min_w(u(200.)).child(format!("Luna could not read all of this: {}.", why.join(". ")));
+            let line = div().flex().flex_wrap().items_center().gap(u(8.)).child(words).child(self.stop(again, true));
+            all.push(ui::alert_content(d.p, Tone::Trouble, line).selector(|| "settings-unread".into()));
+        }
+        if self.page == Page::Pc
+            && let Some(why) = self.models.status.read(cx).awake_failed()
+        {
+            all.push(ui::alert(d.p, Tone::Trouble, awake_failed(why)).selector(|| "settings-awake-failed".into()));
+        }
+        if let Some((_, why)) = self.error.as_ref().filter(|(page, _)| *page == self.page) {
+            all.push(ui::alert(d.p, Tone::Trouble, why.clone()).selector(|| "settings-error".into()));
+        }
+        all
+    }
+
+    fn page_up(&self, d: &Draw<'_>, cx: &Context<Self>) -> Div {
+        let parts = match self.page {
+            Page::Window => self.window_page(d, cx),
+            Page::Chats => self.chats_page(d, cx),
+            Page::Helpers => self.helpers_page(d, cx),
+            Page::Trust => self.trust_page(d, cx),
+            Page::Pc => self.pc_page(d, cx),
+            Page::Updates => self.updates_page(d, cx),
+        };
+        let area = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(u(8.))
+            .px(u(4.))
+            .pb(u(4.))
+            .child(self.head(d, cx))
+            .children(self.alerts(d, cx).into_iter().map(|alert| alert.flex_none()))
+            .children(parts);
+        div().flex_1().min_w_0().min_h_0().child(ui::scroll("settings-scroll", d.p, area).tracked(&self.scroll))
+    }
+
+    /// For the tests: the question up, its title and what it says.
+    #[cfg(test)]
+    pub fn asking(&self, cx: &mut Context<Self>) -> Option<(String, String)> {
+        let ask = self.ask.clone()?;
+        let question = self.question(&ask, cx);
+        Some((question.title.to_string(), question.body.to_string()))
     }
 
     /// The question answered yes, as its button does.
     #[cfg(test)]
-    pub fn answer_yes(&mut self, cx: &mut Context<Self>) {
-        self.yes(cx);
+    pub fn answer_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.yes(window, cx);
     }
 
     /// The question's Cancel.
@@ -1551,16 +1200,52 @@ impl SettingsPanel {
     }
 }
 
-fn roll_back_title(provider: Provider, from: &str, to: &str) -> String {
-    format!("Roll back {} from {from} to {to}?", provider.label())
+/// `text`, what stands between `**` in bold.
+pub(super) fn words(p: &Palette, text: &str) -> StyledText {
+    ui::bold(text, p.text)
 }
 
-/// The question's title where it is a rollback's, for the tests.
-#[cfg(test)]
-pub fn roll_back_asked(panel: &SettingsPanel) -> Option<String> {
-    match &panel.ask {
-        Some(Ask::RollBack { provider, from, to, .. }) => Some(roll_back_title(*provider, from, to)),
-        _ => None,
+/// The sentence at the top of a page.
+pub(super) fn sentence(p: &Palette, narrow: bool, text: &str) -> Div {
+    div()
+        .flex_none()
+        .selector(|| "settings-say".into())
+        .text_size(u(if narrow { 14. } else { 15. }))
+        .line_height(relative(1.45))
+        .child(ui::bold(text, p.accent()))
+}
+
+impl Render for SettingsPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _activity = crate::diagnostics::doing(crate::diagnostics::Activity::RenderSettings);
+        if !self.editor_loaded
+            && let Some(prefs) = self.models.workspace.read(cx).settled_prefs()
+        {
+            let value = prefs.editor.clone();
+            self.editor_loaded = true;
+            self.editor.update(cx, |field, cx| field.set_value(value, window, cx));
+        }
+        let p = self.models.shell.read(cx).palette();
+        let d = Draw { p: &p, tips: ui::tips_on(window), narrow: scale::width(window) < NARROW };
+        let close = self.act(cx, |v, _, cx| {
+            if v.may_close(cx) {
+                v.close(cx);
+            }
+        });
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .p(u(if d.narrow { 8. } else { 10. }))
+            .gap(u(10.))
+            .when(!d.narrow || !self.opened, |body| body.child(self.list(&d, cx)))
+            .when(!d.narrow || self.opened, |body| body.child(self.page_up(&d, cx)));
+        ui::frame(&p, "settings", "Settings", u(1240.), close, body)
+            .h(u(1080.))
+            .relative()
+            .track_focus(&self.focus)
+            .children(self.ask.as_ref().map(|ask| self.question(ask, cx).render(&p, "settings-ask")))
+            .children(self.browser(&p, cx))
     }
 }
 

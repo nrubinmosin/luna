@@ -18,7 +18,7 @@ follows the system preference for reduced motion. Screen readers are unsupported
 **Size.** The window follows the display's scaling (Windows' "Scale" for each
 monitor, including a move to a monitor with another), and on Windows its
 "Text size" (Settings, Accessibility) as well, as the 0.19 window did. On
-top of both, **Window scale** in Settings (80% to 250%, 100% to start)
+top of both, **Size of everything** in Settings (80% to 250%, 100% to start)
 makes everything in the window bigger or smaller, the terminals included:
 Ctrl+= (or Ctrl++) and Ctrl+- step it, Ctrl+0 puts it back to 100% (Cmd on
 macOS). The
@@ -81,7 +81,7 @@ profile, including programs with other exe names.
   again, use the NVIDIA Control Panel's **Program Settings** for that profile.
 - **Not now** asks again the next time Luna starts.
 - **Don't ask again** hides the notice on future starts. You can still
-  turn G-SYNC off in **Settings → General → Display**.
+  turn G-SYNC off in **Settings → Window**.
 
 The **NVIDIA G-SYNC** row reads the current setting for Luna. If you changed
 Luna's own profile, **Turn off** can reapply Force Off there. When the driver

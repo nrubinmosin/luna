@@ -676,7 +676,7 @@ pub(crate) fn open_environment(name: Option<String>, window: &mut Window, cx: &m
     });
 }
 
-/// Settings, on one of its sections, as `open_environment` brings its panel.
+/// Settings, on one of its pages, as `open_environment` brings its panel.
 pub(crate) fn open_settings(page: crate::settings::Page, window: &mut Window, cx: &mut App) {
     let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
     layer.update(cx, |l, cx| {
@@ -685,7 +685,7 @@ pub(crate) fn open_settings(page: crate::settings::Page, window: &mut Window, cx
         }
         l.open(Panel::Settings, window, cx);
         if let Some(Open::Settings(v)) = &l.open {
-            v.update(cx, |v, cx| v.jump_to(page, false, cx));
+            v.update(cx, |v, cx| v.show(page, cx));
         }
     });
 }
@@ -827,7 +827,7 @@ impl Render for PanelLayer {
             .selector(|| "panels".into())
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .when(matches!(open, Open::Library(_) | Open::Environments(_)), |d| {
+            .when(matches!(open, Open::Library(_) | Open::Environments(_) | Open::Settings(_)), |d| {
                 d.tab_group().on_key_down(|e: &gpui::KeyDownEvent, window, cx| {
                     let key = &e.keystroke;
                     let m = &key.modifiers;
@@ -890,7 +890,8 @@ pub(crate) fn describe(cx: &App) -> String {
 /// [chat|lead|helper] [<cli>/<account>] [at=<environment>|pc] [in=<folder>]`
 /// (Check a session), `library-hook <action> [text]` (view/hooks.rs),
 /// `library-page-end`, `library-confirm-layout`, `library-edit <n>` (Review's nth), `compare <system text>`,
-/// `page <key>`, `setting sound on|off`, `setting copy-on-select
+/// `page <key>`, `settings-ask restart|accounts-root|claude|codex` (a
+/// question of Settings put up), `setting sound on|off`, `setting copy-on-select
 /// off|on|account`, `cli-check claude|codex`,
 /// `update-check`, `update-confirm`, `add-account claude|codex <name>`,
 /// `adding` (the add form open), `rename <n>` (the nth account's name in edit),
@@ -1036,11 +1037,12 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         }
         ("page", Some(Open::Settings(v))) => match crate::settings::Page::ALL.into_iter().find(|p| p.key() == rest) {
             Some(page) => {
-                v.clone().update(cx, |v, cx| v.jump_to(page, false, cx));
+                v.clone().update(cx, |v, cx| v.show(page, cx));
                 true
             }
             None => false,
         },
+        ("settings-ask", Some(Open::Settings(v))) => v.clone().update(cx, |v, cx| v.drive_ask(rest, window, cx)),
         ("setting", Some(Open::Settings(v))) => match rest.split_once(' ') {
             Some(("sound", on)) => {
                 let on = on == "on";

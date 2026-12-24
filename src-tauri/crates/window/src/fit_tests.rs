@@ -236,13 +236,19 @@ const OPENS: &[Opens] = &[
     popup("environments-half-made", "environment-make", "environments"),
     popup("environments-broke-off", "environment-finish-update", "environments"),
     popup("environments-docker", "environment-status-retry", "environments"),
-    popup("settings-editor", "settings-gsync-turn-off", "settings"),
-    popup("settings-editor-default", "settings-editor-input", "settings"),
-    popup("settings-chats", "settings-close", "settings"),
-    popup("settings-agents", "settings-close", "settings"),
-    popup("settings-agents-browser", "guest-folder-go", "settings-trusted-browser"),
-    popup("settings-updates", "settings-close", "settings"),
-    popup("settings-updates-environments", "settings-close", "settings"),
+    popup("settings-window", "settings-gsync-turn-off", "settings"),
+    popup("settings-chats", "settings-copy-on-select-2", "settings"),
+    popup("settings-helpers", "settings-open-accounts", "settings"),
+    popup("settings-unread-page", "settings-helpers", "settings"),
+    popup("settings-unread-once", "settings-read-again", "settings"),
+    popup("settings-trust", "settings-trusted-add", "settings"),
+    popup("settings-trust-browser", "guest-folder-go", "settings-trusted-browser"),
+    popup("settings-pc", "settings-accounts-root-own", "settings"),
+    popup("settings-accounts-root", "settings-ask-yes", "settings-ask"),
+    popup("settings-updates", "settings-update-install", "settings"),
+    popup("settings-restart", "settings-ask-yes", "settings-ask"),
+    popup("settings-back", "settings-ask-yes", "settings-ask"),
+    popup("settings-updates-environments", "settings-open-environments", "settings"),
     popup("settings-update-confirm", "update-install", "update-panel"),
     popup("accounts", "accounts-create", "accounts"),
     popup("accounts-targets", "accounts-unblock-0", "accounts"),
@@ -1113,6 +1119,7 @@ fn accounts_rename_controls_fit_on_a_near_limit_card(cx: &mut TestAppContext) {
 fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
     match frame {
         Some("settings-trusted-browser") => selector != "settings-trusted-browser-close" && selector.starts_with("settings-"),
+        Some("settings-ask") => selector.starts_with("settings-") && !selector.starts_with("settings-ask"),
         // The questions about an environment, and its page's own menu.
         Some("environment-ask" | "environment-new") => {
             selector.starts_with("environments")

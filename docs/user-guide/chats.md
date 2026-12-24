@@ -331,8 +331,8 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
 - Isolation runs `codex --worktree` (Codex 0.169.0): Codex checks the current commit out into
   `<account>/worktrees/<4 hex>/<repo>` on a detached HEAD. A resumed chat goes
   back into that checkout.
-- **Settings → Agents → Trust hooks in trusted Codex folders** is on by
-  default. When you start or resume a chat or helper, Luna approves new
+- **Settings → Trusted folders → Run the hooks of these projects without
+  review** is on by default. When you start or resume a chat or helper, Luna approves new
   and edited hooks in the project's `.codex/hooks.json` and
   `.codex/config.toml` for that run. This applies to project layers Codex
   loads. For account trust, Codex checks the folder, then its project
@@ -519,7 +519,7 @@ applies to Docker chats even when the Luna window runs on Windows. Windows
 chats and sign-in terminals use the CLI's native keys.
 
 In a chat on This PC, **Ctrl+G** opens the whole prompt you are writing, pasted
-parts included, in the [editor you set](settings.md#sections), or in Notepad on
+parts included, in the [editor you set](settings.md#window), or in Notepad on
 Windows if you set none. Save and close it, and the text is back in the prompt.
 Both CLIs do this themselves: Luna gives them the editor as `VISUAL`. If
 `VISUAL` or `EDITOR` is already set where Luna was started, or in the `env` of
@@ -559,7 +559,7 @@ Source wraps long lines and lets you select and copy text. **Ctrl+F**
 panel or dialog is in front. Find switches rendered Markdown to Source.
 The terminal keeps the shortcut while it has keyboard focus.
 **Open folder** opens the file's parent in the file manager.
-**Open in editor** opens the file in the [editor you set](settings.md#sections),
+**Open in editor** opens the file in the [editor you set](settings.md#window),
 including files the viewer can't preview. Windows uses Notepad for files on
 This PC when the setting is blank.
 If the editor can't start or the file fails the local-file check, the

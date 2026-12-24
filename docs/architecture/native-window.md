@@ -1876,7 +1876,7 @@ checks its commands (`panels::cmd`) alongside `cmd::ALL`.
 | Module | Shows | Commands |
 | --- | --- | --- |
 | `library/` | a list and a page for each skill, instructions file, hook of an account and text of Luna's, with gpui-component's Markdown editor; **Check a session**; Review ([Library](library.md#the-window)) | `library_*`, `set_library_draft` (sent), `account_hooks`, `account_hook_effects`, `change_account_hook` |
-| `settings/` | General (editor, scale, sound, G-SYNC status), Chats (new chat defaults and copy on select), Agents (helpers, compaction, trusted folders), and Updates (Luna, its core and each CLI) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
+| `settings/` | a list of six pages with a line on how each stands, and the page chosen (`view.rs`): Window, New chats, Helpers, Trusted folders and This PC (`parts.rs`), Updates with Luna, its core and each CLI (`updates.rs`) | `window_prefs`, `set_window_prefs` (sent), the helpers', `codex_trusted_roots`, `copy_on_select`, `set_copy_on_select`, the accounts' folder and the library's, `cli_status`, `cli_versions`, `cli_update_now`, `cli_roll_back`, the updater's |
 | `accounts/` | target selector, account cards grouped by provider, usage, sign-in, per-account settings editor. An account's **Hooks** opens Library on them. This PC also shows shared settings and the accounts folder | `list_accounts`, `create_account`, `account_selectors`, `rename_account`, `move_account_selectors`, `account_identity`, `delete_account_checked`, `account_limits`, `codex_limits`, the settings sync and accounts folder commands, `agent_blocked_accounts`, `set_agent_account`, `ensure_*_session`, `kill_session`, the ADR-0038 editor commands |
 | `panels/properties.rs` | a session's Identity, Launch, State, MCP, and Library | `session_properties` (core), `open_session_folder` (window host) |
 
@@ -2156,13 +2156,13 @@ killed. Esc goes to the CLI while the terminal has the keyboard (the layer's
 
 A CLI's pass comes as `cli://status` (`panels::event`), which the inbox takes
 and hands to the settings window while it is up. `cli://canary` (the canary's
-rollback, a version through its canary, Roll back) has it read that CLI's
+rollback, a version through its canary, **Back to…**) has it read that CLI's
 status and versions again, as no pass tells of those. The host answers each
 read on a thread of its own, so the reads of each CLI's status and versions
 are numbered (`settings::Fresh`): an answer to an earlier read that comes back
 after a later one's is dropped, and a `cli://status` outranks every read asked
 before it. Long work is said in words
-(Syncing..., Checking..., Downloading 0.171.0: 50%), never spun, and a time
+(Syncing..., Checking…, Downloading 0.171.0: 50%), never spun, and a time
 (a check's, a limit's reset) is said as the clock time it falls on, so that
 nothing counts down: the panels run no timer. The library's editor checks a
 SKILL.md or a system text 250 ms after the last key, then nothing more.
@@ -2182,8 +2182,18 @@ account's hooks in Library), `library-hook find <text>|add|edit <n>|remove
 <text>|save|reload|yes`, `library-check <session>`, `library-rule <environment>|pc
 [folder]`, and `yes` for the library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
-with no global input. No line answers a question of Settings': Luna's update takes a
-person's click, and so does a CLI's rollback.
+with no global input. `settings-ask <question>` puts a question of Settings' up; no
+line answers one: Luna's update takes a person's click, and so do a CLI's way back, a
+restart of the core and another accounts folder.
+
+Settings shows nothing it has not read. A setting of the core's (`Page::of_core`) is drawn
+only while the core is up and reads Luna's settings (`known`): meanwhile its page says why
+in the banner's words, its value is not known and its control is off, since what the core
+answers over a file it cannot read are the defaults. Once they read, all of it is asked
+again. A read that failed is kept with the page it is for (`failed`), which says so with
+**Try again**; what the window keeps itself (`settled_prefs`) can be changed throughout.
+Where Luna keeps things is asked for as its page is first shown, as the core looks through
+the library to answer.
 
 ## Dialogs
 

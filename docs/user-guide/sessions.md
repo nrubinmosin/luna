@@ -36,7 +36,8 @@ update can replace the exe), not in the window.
   scrollback.
 - The hooks' listener, the agents' MCP server, activity and power run there too,
   so an agent's `luna_session_wait` keeps working with no window open.
-- Settings → Updates shows the core and can restart it. It leaves by itself
+- Settings → Updates shows the core, as **What runs your sessions**, and can
+  restart it. It leaves by itself
   after ten minutes with no window and no session (a background helper in a
   turn counts, and so does one with what its turns left still running).
 - If the core stops, its sessions end: a banner says so, and **Restart the

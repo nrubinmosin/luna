@@ -168,7 +168,8 @@ pub fn guest_runs_on_overview() -> Value {
 
 /// The CLIs a core runs: their states and the versions it keeps.
 pub fn clis(host: &FakeHost) {
-    // Claude Code keeps a version to go back to; Codex's is one Luna turned away.
+    // Claude Code keeps a version to go back to; Codex's is one older than
+    // any this Luna runs.
     host.respond(cmd::CLI_STATUS, |args| {
         let (provider, version, path) = match args["provider"].as_str() {
             Some("codex") => ("codex", "0.171.0", "C:\\luna\\codex-cli\\current\\codex.exe"),
@@ -178,23 +179,52 @@ pub fn clis(host: &FakeHost) {
                 "error": null, "note": null, "checkedAtMs": 1_763_540_000_000u64 })
     });
     host.respond(cmd::CLI_VERSIONS, |args| {
-        let row = |version: &str, current: bool, previous: bool, bad: Value| {
-            json!({ "dir": version, "version": version, "current": current, "previous": previous, "inUse": current, "belowFloor": false, "bad": bad })
+        let row = |version: &str, current: bool, below: bool| {
+            json!({ "dir": version, "version": version, "current": current, "previous": !current, "inUse": current, "belowFloor": below, "bad": null })
         };
         match args["provider"].as_str() {
             Some("codex") => json!({
                 "provider": "codex",
-                "versions": [row("0.171.0", true, false, Value::Null), row("0.170.0", false, true, json!("rolled back by hand"))],
+                "versions": [row("0.171.0", true, false), row("0.168.0", false, true)],
+                "bad": {},
                 "canary": null,
-                "wayBack": { "dir": "0.170.0", "version": "0.170.0", "refusal": "0.170.0 was turned away (rolled back by hand)" },
+                "wayBack": { "dir": "0.168.0", "version": "0.168.0", "refusal": "0.168.0 is older than 0.169.0, the oldest this Luna runs" },
             }),
             _ => json!({
                 "provider": "claude",
-                "versions": [row("2.1.330", true, false, Value::Null), row("2.1.328", false, true, Value::Null)],
+                "versions": [row("2.1.330", true, false), row("2.1.328", false, false)],
+                "bad": {},
                 "canary": null,
                 "wayBack": { "dir": "2.1.328", "version": "2.1.328", "refusal": null },
             }),
         }
+    });
+}
+
+/// CLIs that ask for the person: Claude Code went back from a new version by
+/// itself, and Codex has no copy that works. As the core leaves them (cli.rs):
+/// the version gone back from is swept, with only its mark kept, and nothing
+/// is left to go back to.
+pub fn troubled_clis(host: &FakeHost) {
+    const FAILED: &str = "rolled back: 2 of the 3 sessions started on Claude Code 2.1.330 failed soon after starting";
+    host.respond(cmd::CLI_STATUS, |args| match args["provider"].as_str() {
+        Some("codex") => json!({ "provider": "codex", "phase": "error", "error": "the release server did not answer" }),
+        _ => {
+            json!({ "provider": "claude", "phase": "idle", "version": "2.1.328", "latest": "2.1.330", "checkedAtMs": 1_763_540_000_000u64,
+                    "note": format!("2.1.330, the newest release, was turned away ({FAILED}); staying on 2.1.328 until a newer one is out") })
+        }
+    });
+    host.respond(cmd::CLI_VERSIONS, |args| match args["provider"].as_str() {
+        Some("codex") => json!({ "provider": "codex", "versions": [] }),
+        _ => json!({
+            "provider": "claude",
+            "versions": [
+                { "dir": "2.1.328", "version": "2.1.328", "current": true },
+                { "dir": "2.1.321", "version": "2.1.321", "inUse": true }
+            ],
+            "bad": { "2.1.330": FAILED },
+            "wayBack": null,
+        }),
     });
 }
 
@@ -407,12 +437,18 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("environments-half-made", vec!["panel environments", "environment show sandbox"]),
         ("environments-broke-off", vec!["panel environments", "environment show parser"]),
         ("environments-docker", vec!["panel environments", "environment show research"]),
-        ("settings-editor", vec!["panel settings"]),
-        ("settings-editor-default", vec!["panel settings"]),
+        ("settings-window", vec!["panel settings", "page window"]),
         ("settings-chats", vec!["panel settings", "page chats"]),
-        ("settings-agents", vec!["panel settings", "page agents"]),
-        ("settings-agents-browser", vec!["panel settings", "page agents", "trust-folder work"]),
+        ("settings-helpers", vec!["panel settings", "page helpers"]),
+        ("settings-unread-page", vec!["panel settings", "page helpers"]),
+        ("settings-unread-once", vec!["panel settings", "page helpers"]),
+        ("settings-trust", vec!["panel settings", "page trust"]),
+        ("settings-trust-browser", vec!["panel settings", "page trust", "trust-folder work"]),
+        ("settings-pc", vec!["panel settings", "page pc"]),
+        ("settings-accounts-root", vec!["panel settings", "page pc", "settings-ask accounts-root"]),
         ("settings-updates", vec!["panel settings", "page updates", "update-check"]),
+        ("settings-restart", vec!["panel settings", "page updates", "settings-ask restart"]),
+        ("settings-back", vec!["panel settings", "page updates", "settings-ask claude"]),
         ("settings-updates-environments", vec!["panel settings", "page updates"]),
         ("settings-update-confirm", vec!["panel settings", "page updates", "update-check", "update-confirm"]),
         ("accounts", vec!["panel accounts"]),

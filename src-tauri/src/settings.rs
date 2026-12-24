@@ -545,22 +545,25 @@ pub struct SettingsParents {
     pub codex: Option<String>,
 }
 
+/// The window says of each setting what Luna starts with, from the same
+/// `starts`.
 impl Default for Settings {
     fn default() -> Self {
+        use luna_window::starts;
         Settings {
             accounts_root: None,
-            keep_awake: true,
+            keep_awake: starts::KEEP_AWAKE,
             quiet_window_s: 120,
             power_action: "shutdown".into(),
             agent_blocked_accounts: Vec::new(),
             provider_account_health: Default::default(),
             max_helpers: crate::agents::spawn::HELPERS_DEFAULT,
-            delegate_auto_compact_tokens: 0,
+            delegate_auto_compact_tokens: starts::DELEGATE_COMPACT_TOKENS,
             settings_parents: SettingsParents::default(),
             settings_sync_on_start: false,
             codex_trusted_roots: Vec::new(),
-            trust_codex_hooks: true,
-            copy_on_select: CopyOnSelect::Off,
+            trust_codex_hooks: starts::TRUST_CODEX_HOOKS,
+            copy_on_select: CopyOnSelect::default(),
             library: LibrarySettings::default(),
         }
     }
@@ -575,7 +578,7 @@ pub fn set_trust_codex_hooks(on: bool) -> Result<bool, String> {
     Ok(on)
 }
 
-/// Settings › Chats: copy on select.
+/// Settings → New chats: copy on select.
 pub fn copy_on_select() -> CopyOnSelect {
     get().copy_on_select
 }
@@ -1066,6 +1069,7 @@ mod tests {
     #[test]
     fn copy_on_select_is_off_unless_named_and_read_by_its_word() {
         assert_eq!(Settings::default().copy_on_select, CopyOnSelect::Off);
+        assert_eq!(serde_json::to_value(CopyOnSelect::default()).unwrap(), luna_window::starts::COPY_ON_SELECT, "as the window says");
         assert_eq!(serde_json::from_str::<Settings>("{}").unwrap().copy_on_select, CopyOnSelect::Off);
         for (word, value) in [("off", CopyOnSelect::Off), ("on", CopyOnSelect::On), ("account", CopyOnSelect::Account)] {
             let read: Settings = serde_json::from_value(serde_json::json!({ "copyOnSelect": word })).unwrap();

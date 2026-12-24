@@ -208,6 +208,9 @@ pub struct Vitals {
     /// Why the last Cancel (a disarm) failed, until the rule is seen
     /// disarmed: the chip says so and offers Retry.
     cancel_failed: Option<String>,
+    /// Why the last change of the keep-awake switch was not made, until the
+    /// next one: said beside the switch, here and in Settings.
+    awake_failed: Option<String>,
     clis: Vec<CliStatus>,
     accounts: Vec<Usage>,
     blocked: Vec<String>,
@@ -335,6 +338,7 @@ impl Vitals {
             power_known: false,
             power_rev: 0,
             cancel_failed: None,
+            awake_failed: None,
             clis: Vec::new(),
             accounts: Vec::new(),
             blocked: Vec::new(),
@@ -506,6 +510,11 @@ impl Vitals {
     /// The orphan whose Kill was clicked once, by id.
     pub fn kill_one_asked(&self) -> Option<&str> {
         self.kill_one.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    /// Why the keep-awake switch stayed as it was.
+    pub fn awake_failed(&self) -> Option<&str> {
+        self.awake_failed.as_deref()
     }
 
     /// A state of the power rule has come from the core that is up.
@@ -715,6 +724,7 @@ impl Vitals {
             // A Cancel that failed was for the old core's rule, and a yes to
             // Kill all, or to a row's Kill, for the old core's sessions.
             self.cancel_failed = None;
+            self.awake_failed = None;
             if self.confirm.take().is_some() | self.kill_one.take().is_some() {
                 self.notify(cx);
             }
@@ -1139,6 +1149,11 @@ impl Vitals {
                 }
                 Err(e) => {
                     log::warn!("{command}: {e}");
+                    if command == cmd::SET_KEEP_AWAKE && epoch == this.epoch {
+                        this.awake_failed = Some(e);
+                        this.notify(cx);
+                        return;
+                    }
                     // A Cancel that did not reach the core leaves the rule
                     // armed there: said on the chip, with Retry, until the
                     // rule is seen disarmed.
@@ -1156,6 +1171,9 @@ impl Vitals {
 
     /// The keep-awake switch.
     pub fn set_keep_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.awake_failed.take().is_some() {
+            self.notify(cx);
+        }
         self.power_call(cmd::SET_KEEP_AWAKE, json!({ "on": on }), cx);
     }
 

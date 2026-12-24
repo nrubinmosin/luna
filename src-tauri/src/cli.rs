@@ -408,21 +408,21 @@ fn launch_in(root: &Path, bin_rel: &str, floor: &str) -> Result<(PathBuf, String
             Ok(c) => c,
             Err(NoCurrent::NotInstalled) => {
                 return Err(format!(
-                    "not started: Luna has not installed this CLI in {} yet; it downloads it at its start, and Settings → CLIs \
+                    "not started: Luna has not installed this CLI in {} yet; it downloads it at its start, and Settings → Updates \
                      shows how far it has got",
                     root.display()
                 ))
             }
             Err(NoCurrent::Damaged(why)) => {
                 return Err(format!(
-                    "not started: Luna's copy of this CLI in {} is damaged: {why}; Settings → CLIs installs it again",
+                    "not started: Luna's copy of this CLI in {} is damaged: {why}; Settings → Updates installs it again",
                     root.display()
                 ))
             }
         };
         if version_cmp(&c.version, floor).is_lt() {
             return Err(format!(
-                "not started: version {} is older than {floor}, the oldest this Luna lets run; Settings → CLIs installs a newer one",
+                "not started: version {} is older than {floor}, the oldest this Luna lets run; Settings → Updates installs a newer one",
                 c.version
             ));
         }
@@ -536,7 +536,10 @@ fn await_in(name: &str, w: Waits, kick: &mut dyn FnMut()) -> Result<(), String> 
             kick();
         }
         if done > seen && !busy {
-            return Err(format!("not started: {}; Retry on the status bar's {name} chip, or Settings → CLIs, tries again", (w.why_not)()));
+            return Err(format!(
+                "not started: {}; Retry on the status bar's {name} chip, or Settings → Updates, tries again",
+                (w.why_not)()
+            ));
         }
         if since.elapsed() >= w.at_most {
             return Err(format!(
@@ -584,7 +587,7 @@ pub struct RolledBack {
     pub to: String,
 }
 
-/// Settings → CLIs → Roll back: goes back to the version the record keeps
+/// Settings → Updates → Back to: goes back to the version the record keeps
 /// (`CliVersions::way_back`) by the path of the canary's rollback
 /// (`roll_back_by`: only a whole install above the floor not turned away,
 /// its files held to their sha256), and turns the version left away, by a
@@ -614,7 +617,7 @@ fn roll_back_by_hand_in(root: &Path, bin_rel: &str, floor: &str, from: &str) -> 
     Ok(RolledBack { from: from.to_string(), to })
 }
 
-/// One installed version, as Settings → CLIs lists it.
+/// One installed version, as Settings → Updates lists it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionRow {
@@ -641,12 +644,14 @@ pub struct CliVersions {
     pub versions: Vec<VersionRow>,
     /// Nothing older runs (`floor`).
     pub floor: String,
-    /// Every version turned away, installed or not, and why.
+    /// The versions turned away that are newer than the current one,
+    /// installed or not, and why: what Luna skips. One rolled back from is
+    /// swept, and is here alone.
     pub bad: std::collections::BTreeMap<String, String>,
     /// The watch over the current version's first sessions, while it is the
     /// current one's.
     pub canary: Option<Canary>,
-    /// The version Roll back goes to, when the record keeps one.
+    /// The version Back to goes to, when the record keeps one.
     pub way_back: Option<WayBack>,
 }
 
@@ -657,7 +662,7 @@ pub struct WayBack {
     /// Its directory under `versions/`.
     pub dir: String,
     pub version: String,
-    /// Why Roll back would be refused now, from what is cheap to see (the
+    /// Why Back to would be refused now, from what is cheap to see (the
     /// hashing is left to the command): None where it is open.
     pub refusal: Option<String>,
 }
@@ -686,13 +691,12 @@ fn versions_in(root: &Path, bin_rel: &str, floor: &str) -> CliVersions {
     let current = current_of(root, bin_rel, record.clone()).ok();
     let canary = record.canary.clone().filter(|c| current.as_ref().is_some_and(|cur| cur.version == c.version));
     let way_back = current.as_ref().and_then(|cur| way_back_of(root, bin_rel, floor, &record, &cur.version));
-    let current = current.map(|c| c.dir);
     let previous = record.previous.as_ref().map(|p| p.dir.clone());
-    let bad = record.bad_whys();
+    let mut bad = record.bad_whys();
     let versions = installed_all(root, bin_rel)
         .into_iter()
         .map(|(dir, record)| VersionRow {
-            current: current.as_deref() == Some(dir.as_str()),
+            current: current.as_ref().is_some_and(|c| c.dir == dir),
             previous: previous.as_deref() == Some(dir.as_str()),
             in_use: in_use::busy(root, &dir),
             below_floor: version_cmp(&record.version, floor).is_lt(),
@@ -701,6 +705,9 @@ fn versions_in(root: &Path, bin_rel: &str, floor: &str) -> CliVersions {
             dir,
         })
         .collect();
+    // A mark stands until the pointer is read again, though a newer version
+    // may run by then.
+    bad.retain(|version, _| current.as_ref().is_none_or(|c| version_cmp(version, &c.version).is_gt()));
     CliVersions { provider: None, versions, floor: floor.to_string(), bad, canary, way_back }
 }
 
@@ -904,7 +911,7 @@ pub fn download_to(agent: &http::Agent, url: &str, part: &Path, progress: &mut d
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// A pass asked for while one runs (a click on "Check now" meanwhile, say),
+/// A pass asked for while one runs (a click on "Check" meanwhile, say),
 /// for that one to run again once it is done rather than be lost.
 static AGAIN: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
@@ -2391,6 +2398,10 @@ mod tests {
         assert!(bad_of(&root)["2.0.0"].starts_with("rolled back: 2 of the 2 sessions started on Codex 2.0.0"));
         assert_eq!(previous_of(&root), None, "nothing but the failed one to go back to");
         assert_eq!(dirs(&root), ["1.0.0"], "and that one is swept, nothing running from it");
+        // What the window is told of it: the mark alone.
+        let told = versions_in(&root, BIN, "0");
+        assert_eq!(told.versions.iter().map(|v| (v.version.as_str(), v.current, v.previous)).collect::<Vec<_>>(), [("1.0.0", true, false)]);
+        assert!(told.bad["2.0.0"].starts_with("rolled back: ") && told.way_back.is_none());
         assert!(launch_in(&root, BIN, "0").is_ok_and(|(_, v, _)| v == "1.0.0"));
 
         // The pointer still at 2.0.0: not taken again.
@@ -2454,7 +2465,7 @@ mod tests {
         let _ = remove_tree(&legacy);
     }
 
-    /// Roll back goes to the version the record keeps, turns the one left
+    /// Back to goes to the version the record keeps, turns the one left
     /// away as by a person, and a pass with the pointer still on it does not
     /// take it again; only a different release moves on.
     #[test]
@@ -2878,6 +2889,7 @@ mod tests {
         assert_eq!(current_version_in(&root).as_deref(), Some("3.0.0"));
         assert_eq!(previous_of(&root).as_deref(), Some("1.0.0"), "back to what the rollback left current");
         assert_eq!(bad_of(&root).keys().collect::<Vec<_>>(), ["2.0.0"], "until the next pointer read names another");
+        assert!(versions_in(&root, BIN, "0").bad.is_empty(), "older than what runs, it is not skipped");
         let _ = remove_tree(&root);
     }
 

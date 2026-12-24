@@ -82,9 +82,9 @@ items! {
     TuiSettings = "codex.tui-settings", Runtime,
         "Codex's TUI is told, at every start and nothing written into the account, to raise no desktop notification (Luna says when a chat waits).";
     CopyOnSelect = "copy-on-select", UserAction,
-        "Settings › Chats › Copy on select: whether selecting text in a chat copies it at once. Codex is told at every start, nothing written into the account; Claude Code reads it from the account's .claude.json alone, which no start can reach, so Luna writes that one key there before the chat starts, and only where it differs.";
+        "Settings → New chats → Copy text as you select it: whether selecting text in a chat copies it at once. Codex is told at every start, nothing written into the account; Claude Code reads it from the account's .claude.json alone, which no start can reach, so Luna writes that one key there before the chat starts, and only where it differs.";
     Editor = "editor", UserAction,
-        "Settings › Editor: the program that opens this chat's prompt on Ctrl+G. Given only where neither VISUAL nor EDITOR is set already.";
+        "Settings → Window → Editor: the program that opens this chat's prompt on Ctrl+G. Given only where neither VISUAL nor EDITOR is set already.";
     FreshPrompt = "claude.fresh-prompt", Runtime,
         "Claude Code renders this chat's system prompt afresh at every start, a resume's included, rather than reusing the one its conversation began with: the role layers it is given take effect as they are now.";
     NoAutoUpdate = "no-self-update", Runtime,
@@ -128,7 +128,7 @@ items! {
     Agent = "agent", UserAction,
         "The agent that spawned it asked for it to run as this agent.";
     TrustedRoot = "trusted-root", UserAction,
-        "Settings › Trusted roots: the folder is under one, trusted for this run, nothing written.";
+        "Settings → Trusted folders: the folder is under one, trusted for this run, nothing written.";
     SessionTrust = "session-trust", UserAction,
         "You approved this Codex project for runs of this chat.";
     SessionTrustDropped = "session-trust-dropped", Boundary,

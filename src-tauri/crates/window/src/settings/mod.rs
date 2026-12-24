@@ -1,49 +1,78 @@
-//! Settings is a single scrolling page, with a list of sections that
-//! follows the scroll position. Each row reads its setting from the host
-//! as the panel opens and writes it as it changes, answered with the
-//! setting as it then stands.
+//! Settings is a list of pages, each with a line on how its settings stand,
+//! and the page chosen: a sentence, then each setting with what it does and
+//! what its value means now. In a narrow window one of the two is up at a
+//! time. A setting is read from the host as the panel opens, or as its page
+//! is first shown, and written as it changes, answered with the setting as
+//! it then stands. One that was not read says so and takes no click.
 //!
 //! Long work (a CLI's check, an update's download) says where it is in
 //! words; nothing spins.
 
+mod parts;
+mod updates;
 mod view;
 
 pub use view::SettingsPanel;
 #[cfg(test)]
-pub(crate) use view::{cli_line, roll_back_asked};
+pub(crate) use view::cli_line;
 
 use crate::panels::Provider;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
-/// The sections in scroll order.
+/// The pages, in the list's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    General,
+    Window,
     Chats,
-    Agents,
+    Helpers,
+    Trust,
+    Pc,
     Updates,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::General, Page::Chats, Page::Agents, Page::Updates];
+    pub const ALL: [Page; 6] = [Page::Window, Page::Chats, Page::Helpers, Page::Trust, Page::Pc, Page::Updates];
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::General => "General",
-            Page::Chats => "Chats",
-            Page::Agents => "Agents",
+            Page::Window => "Window",
+            Page::Chats => "New chats",
+            Page::Helpers => "Helpers",
+            Page::Trust => "Trusted folders",
+            Page::Pc => "This PC",
             Page::Updates => "Updates",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
-            Page::General => "general",
+            Page::Window => "window",
             Page::Chats => "chats",
-            Page::Agents => "agents",
+            Page::Helpers => "helpers",
+            Page::Trust => "trust",
+            Page::Pc => "pc",
             Page::Updates => "updates",
         }
     }
+
+    /// Whether Luna's core keeps anything on it: said there while it cannot
+    /// be read. Updates says itself how the core is.
+    fn of_core(self) -> bool {
+        !matches!(self, Page::Window | Page::Updates)
+    }
+}
+
+/// What Luna starts with, of the settings its core keeps. The core's own
+/// defaults (its settings.rs) are these, so what the pages say Luna starts
+/// with is what it does; the window's are `Prefs::default`.
+pub mod starts {
+    pub const KEEP_AWAKE: bool = true;
+    pub const MAX_HELPERS: u32 = 32;
+    /// 0: the CLI decides.
+    pub const DELEGATE_COMPACT_TOKENS: u32 = 0;
+    pub const TRUST_CODEX_HOOKS: bool = true;
+    pub const COPY_ON_SELECT: &str = "off";
 }
 
 /// How helpers are held (`HelperSettingsDto`, less the leads' handoff).
@@ -58,7 +87,7 @@ pub struct HelperSettings {
 
 impl Default for HelperSettings {
     fn default() -> Self {
-        HelperSettings { max_helpers: 32, min: 1, max: 64, delegate_auto_compact_tokens: 0 }
+        HelperSettings { max_helpers: starts::MAX_HELPERS, min: 1, max: 64, delegate_auto_compact_tokens: starts::DELEGATE_COMPACT_TOKENS }
     }
 }
 
@@ -68,8 +97,8 @@ pub const DELEGATE_COMPACT_MAX: u32 = 1_000_000;
 pub const DELEGATE_COMPACT_STEP: u32 = 50_000;
 
 /// Copy on select, both CLIs' (`CopyOnSelect` in the host's settings.rs):
-/// the value the host keeps, and its words on the Chats page.
-pub const COPY_ON_SELECT: [(&str, &str); 3] = [("off", "Off"), ("on", "On"), ("account", "As the account has it")];
+/// the value the host keeps, and its words on the New chats page.
+pub const COPY_ON_SELECT: [(&str, &str); 3] = [("off", "Off"), ("on", "On"), ("account", "As set")];
 
 /// A CLI's update pass as it stands (`CliStatusDto`).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -100,16 +129,20 @@ impl CliStatus {
     /// The line under the version, in words.
     pub fn line(&self) -> String {
         match self.phase.as_str() {
-            "checking" => "Checking for a new version...".into(),
+            "checking" => "Looking for a new version…".into(),
             "downloading" => {
                 let pct = self.total.filter(|t| *t > 0).map(|t| format!(": {}%", (self.got * 100 / t).min(100))).unwrap_or_default();
                 format!("Downloading {}{pct}", self.latest.as_deref().unwrap_or("the new version"))
             }
-            "error" => format!("The update failed: {}", self.error.as_deref().unwrap_or("unknown error")),
-            _ if self.version.is_none() => "No working copy yet: sessions start once Luna has installed one.".into(),
+            "error" if self.version.is_none() => {
+                let why = self.error.as_deref().unwrap_or("the download failed");
+                format!("No working copy yet. Sessions can start once Luna has one: {why}")
+            }
+            "error" => format!("The update failed: {}", self.error.as_deref().unwrap_or("Luna does not know why")),
+            _ if self.version.is_none() => "No working copy yet. Sessions can start once Luna has one.".into(),
             _ => match (&self.note, self.checked_at_ms) {
                 (Some(n), _) => n.clone(),
-                (None, Some(at)) => format!("Checked {}", crate::panels::local_time(at as i64)),
+                (None, Some(at)) => format!("Checked at {}", crate::panels::local_time(at as i64)),
                 (None, None) => "Not checked since Luna started.".into(),
             },
         }
@@ -149,8 +182,11 @@ pub struct Canary {
 pub struct CliVersions {
     /// Newest first.
     pub versions: Vec<VersionRow>,
+    /// The versions newer than the current one that Luna turned away, and
+    /// why. One it went back from is here alone: its files are gone.
+    pub bad: BTreeMap<String, String>,
     pub canary: Option<Canary>,
-    /// The version Roll back goes to, when the record keeps one.
+    /// The version there is a way back to, when the record keeps one.
     pub way_back: Option<WayBack>,
 }
 
@@ -159,7 +195,7 @@ pub struct CliVersions {
 #[serde(rename_all = "camelCase", default)]
 pub struct WayBack {
     pub version: String,
-    /// Why Roll back would be refused now, in the core's words; None where
+    /// Why going back would be refused now, in the core's words; None where
     /// it is open.
     pub refusal: Option<String>,
 }
@@ -176,34 +212,26 @@ impl CliVersions {
         self.versions.iter().find(|r| r.current)
     }
 
-    /// What the Roll back row says: the button's label, the line beside it,
-    /// and whether the button works: only where the record keeps a way back,
-    /// nothing refuses it and a current version is shown to go back from.
-    pub fn roll_back_offer(&self) -> (String, String, bool) {
-        match &self.way_back {
-            None => ("Roll back".into(), "No earlier version is kept to go back to.".into(), false),
-            Some(b) => {
-                let label = format!("Roll back to {}", b.version);
-                match &b.refusal {
-                    Some(why) => (label, format!("Roll back is refused: {why}."), false),
-                    None => (label, format!("Goes back to {}, the version kept before this one.", b.version), self.current().is_some()),
-                }
-            }
-        }
+    /// The version there is a way back to, and why Luna would refuse it now;
+    /// None where the record keeps none, or no current one is known to go
+    /// back from.
+    pub fn back_to(&self) -> Option<(&str, Option<&str>)> {
+        let back = self.way_back.as_ref().filter(|_| self.current().is_some())?;
+        Some((&back.version, back.refusal.as_deref()))
     }
 }
 
-/// One CLI on the CLIs page.
+/// One CLI of a place on the Updates page.
 #[derive(Clone, Debug, Default)]
 pub struct CliState {
     pub status: Option<CliStatus>,
     pub versions: Option<CliVersions>,
     /// Why the last Check failed.
     pub error: Option<String>,
-    /// How the last Roll back went: what it did, or the core's words for why
+    /// How going back last went: what it did, or the core's words for why
     /// it did nothing.
     pub rolled: Option<Result<RolledBack, String>>,
-    /// A Roll back is with the core.
+    /// Going back is with the core.
     pub rolling: bool,
     /// The reads of `status` and of `versions` asked and taken, in order.
     pub status_read: Fresh,
@@ -250,11 +278,15 @@ mod tests {
     #[test]
     fn a_clis_status_says_where_its_pass_is() {
         let s = |v: serde_json::Value| serde_json::from_value::<CliStatus>(v).unwrap().line();
-        assert_eq!(s(json!({ "phase": "checking", "version": "1.0.0" })), "Checking for a new version...");
+        assert_eq!(s(json!({ "phase": "checking", "version": "1.0.0" })), "Looking for a new version…");
         assert_eq!(s(json!({ "phase": "downloading", "latest": "1.1.0", "got": 50, "total": 200 })), "Downloading 1.1.0: 25%");
-        assert_eq!(s(json!({ "phase": "error", "error": "offline" })), "The update failed: offline");
+        assert_eq!(
+            s(json!({ "phase": "error", "error": "offline" })),
+            "No working copy yet. Sessions can start once Luna has one: offline"
+        );
+        assert_eq!(s(json!({ "phase": "error", "version": "1.0.0", "error": "offline" })), "The update failed: offline");
         assert!(s(json!({ "phase": "idle" })).starts_with("No working copy"));
         assert_eq!(s(json!({ "phase": "idle", "version": "1.0.0", "note": "held back" })), "held back");
-        assert!(s(json!({ "phase": "idle", "version": "1.0.0", "checkedAtMs": 1_763_500_000_000u64 })).starts_with("Checked "));
+        assert!(s(json!({ "phase": "idle", "version": "1.0.0", "checkedAtMs": 1_763_500_000_000u64 })).starts_with("Checked at "));
     }
 }

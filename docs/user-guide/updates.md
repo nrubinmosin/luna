@@ -181,7 +181,7 @@ nothing depends on a global install.
 
 - Each CLI is kept at its newest release. Luna asks the CLI's own release
   channel as its window starts and every six hours while the window runs (or
-  when you click **Check** for that CLI in Settings → Updates); a newer version installs into `<data>/claude-cli/versions/<ver>/` or
+  when you click **Check** for that CLI, or **Check all**, in Settings → Updates); a newer version installs into `<data>/claude-cli/versions/<ver>/` or
   `<data>/codex-cli/versions/<ver>/` beside the old one. A download is checked
   whole before it counts, so one cut short (Luna closed, the PC off) is simply
   fetched again on the next check.
@@ -222,8 +222,8 @@ nothing depends on a global install.
   the CLI ended on (for a chat, the last line it printed); the next session
   is watched in its place. If the version gone back to fails its first
   sessions too, Luna stays on it: the failures were then not the version's.
-- **Roll back to** (and the version) in Settings → Updates does the same on your word: it
-  goes back to the version before (shown beside the button) and does not take
+- **Back to** (and the version) in Settings → Updates does the same on your word: it
+  goes back to the version before and does not take
   the version it left again while that is the newest release; the next
   different release installs as usual. It checks what the automatic rollback
   checks and refuses, saying why, when nothing is kept to go back to or that
@@ -262,7 +262,8 @@ nothing depends on a global install.
 ## Where to see versions
 
 Open **Menu → Settings → Updates** for Luna's version and last check, the
-core's start time and restart action, and each CLI's installed versions.
-The CLI rows show the versions Luna turned away and the reason. The status bar speaks up only while there is news: an
+start time and restart of what runs your sessions, and each CLI's versions in
+each place, with a version Luna skips and why. The page's first sentence says
+what waits for you, if anything does. The status bar speaks up only while there is news: an
 update on offer, a download running, a failure worth a retry, or a new CLI version whose
 first sessions failed with nothing to go back to.

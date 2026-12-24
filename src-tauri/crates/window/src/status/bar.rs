@@ -635,7 +635,8 @@ impl StatusBar {
                     ))
                     .child("Keep the PC awake while sessions work"),
             )
-            .child(Self::fine(p, power::KEEP_AWAKE_NOTE));
+            .child(Self::fine(p, power::KEEP_AWAKE_NOTE))
+            .children(v.awake_failed().map(|why| kit::alert(p, kit::Tone::Trouble, power::awake_failed(why)).mt(u(4.))));
         if state.holding {
             let held = power::holders(state, name);
             body = body.child(Self::fine(

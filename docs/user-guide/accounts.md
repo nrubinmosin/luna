@@ -139,7 +139,7 @@ Luna writes the CLI's own trust bit for a folder before a session starts:
 `--worktree`, and Codex follows its trust screen with a Windows sandbox
 question. Codex can also be trusted for one run (`-c projects=…`), which writes
 nothing: background Codex helpers are trusted that way wherever they are sent,
-and so is any Codex session under a folder in Settings → Agents →
+and so is any Codex session under a folder in Settings →
 Trusted folders. Codex matches trust by the exact path, so a parent folder in its
 config would not do.
 
@@ -158,10 +158,11 @@ pass: Claude Code's copy-on-select (below).
   the variable outranks). `--system-prompt-snapshot off` renders the system
   prompt fresh so a resumed chat uses the instructions Luna passes at that start.
 - **Copy on select**, in both CLIs: whether selecting text in a chat copies
-  it at once. Settings › Chats › Copy on select: **Off** (the default, as
-  Luna's terminal has it), **On**, or **As the account has it**. A Codex chat
+  it at once. Settings → New chats → Copy text as you select it: **Off** (the
+  default, as Luna's terminal has it), **On**, or **As set**, which leaves it to
+  the account. A Codex chat
   is told at every start: `-c tui.copy_on_select="never"` for Off, `"always"`
-  for On, and nothing for As the account has it, so its `config.toml` (or
+  for On, and nothing for As set, so its `config.toml` (or
   Codex's own default, `auto`) decides; nothing is written into the account.
   Claude Code reads it from the account's `.claude.json` alone, so before each
   Claude Code chat starts, Luna sets `copyOnSelect` there when it differs from

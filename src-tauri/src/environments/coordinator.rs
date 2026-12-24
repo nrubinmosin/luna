@@ -492,8 +492,7 @@ impl Connection {
                 result
             }
             Operation::Lifecycle { action, request } => {
-                let name = registered(&request.id).ok().map(|record| record.name);
-                let notice = maintain(&crate::paths::data_dir(), &request.id, Kind::of(action), |target| {
+                let notice = change(&crate::paths::data_dir(), &request.id, action, |target| {
                     // A queued request cannot begin after its window has
                     // disconnected. Once begun, List sees the busy target.
                     if self.closed.load(Ordering::Acquire) {
@@ -505,11 +504,6 @@ impl Connection {
                     }
                     result
                 })?;
-                if matches!(action, Action::Remove | Action::Forget) {
-                    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(&request.id);
-                    work::forget(&request.id, name.as_ref());
-                    STARTUP.lock().unwrap_or_else(|e| e.into_inner()).restarting.remove(&request.id);
-                }
                 Ok(json!({"cleanupNotice":notice}))
             }
             Operation::Update { request } => {
@@ -649,6 +643,28 @@ fn maintain<T>(root: &std::path::Path, id: &EnvironmentId, kind: Kind, run: impl
     let result = run(target);
     clear.succeeded.set(result.is_ok());
     result
+}
+
+/// A lifecycle action on its target. Of one removed or forgotten nothing is
+/// kept, the making that failed under its name included; the name is the
+/// target's own, as one whose removal broke off is not among the registered.
+fn change<T>(
+    root: &std::path::Path,
+    id: &EnvironmentId,
+    action: Action,
+    run: impl FnOnce(Target) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut name = None;
+    let done = maintain(root, id, Kind::of(action), |target| {
+        name = Some(target.entry.record.name.clone());
+        run(target)
+    })?;
+    if matches!(action, Action::Remove | Action::Forget) {
+        TARGETS.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+        work::forget(id, name.as_ref());
+        STARTUP.lock().unwrap_or_else(|e| e.into_inner()).restarting.remove(id);
+    }
+    Ok(done)
 }
 
 fn pending_maintenance() -> Vec<EnvironmentId> {
@@ -1188,6 +1204,32 @@ mod tests {
         let outcome = reopened.as_array().unwrap().iter().find(|row| row["id"] == id.as_str()).unwrap();
         assert_eq!(outcome["reported"], true);
         work::forget(&id, None);
+    }
+
+    /// The making that failed had no ID: it goes by the name, of one whose
+    /// removal had broken off too.
+    #[test]
+    fn a_removal_ends_the_failed_making_of_that_name() {
+        use super::super::store::{Removal, RemovalPhase};
+        let _alone = crate::agents::stops_for_test();
+        for broke_off in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut entry = super::super::driver::test_creation_entry("made-badly");
+            if broke_off {
+                entry.volume_created = Some("then".into());
+                entry.removal = Some(Removal { nonce: "a".repeat(32), phase: RemovalPhase::RemovingVolume, extra: Default::default() });
+            }
+            let (id, name) = (entry.record.id.clone(), entry.record.name.clone());
+            drop(Target::insert(root.path(), entry).unwrap());
+            let phase = maintenance::Progress::CheckingImage;
+            work::Operation::run(None, name.clone(), phase, |_| Err::<(), _>("No room.".into())).unwrap();
+            let failed = || work::snapshot().as_array().unwrap().iter().any(|row| row["name"] == name.as_str());
+            assert!(failed());
+            assert!(change(root.path(), &id, Action::Remove, |_| Err::<(), _>("Docker refused.".into())).is_err());
+            assert!(failed(), "it is still there");
+            change(root.path(), &id, Action::Remove, Target::remove).unwrap();
+            assert!(!failed(), "gone with it, its removal broken off before: {broke_off}");
+        }
     }
 
     #[test]

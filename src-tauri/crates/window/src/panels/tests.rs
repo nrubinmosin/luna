@@ -8,6 +8,8 @@ mod library_hooks;
 #[cfg(debug_assertions)]
 mod library_questions;
 mod library_runs_on;
+#[cfg(debug_assertions)]
+mod settings;
 
 use super::{Open, Panel, cmd, demo};
 use crate::accounts::AccountsPanel;
@@ -948,6 +950,7 @@ fn settings_gsync_turn_off_is_available_after_dont_ask_again(cx: &mut TestAppCon
         host.answer(GSYNC_TURN_OFF, json!({ "state": "off" }));
     });
     f.settings();
+    press(&mut f, "settings-page-window");
     assert!(f.host.calls_of(GSYNC_TURN_OFF).is_empty());
     press(&mut f, "settings-gsync-turn-off");
     assert_eq!(f.host.calls_of(GSYNC_TURN_OFF), [json!({ "profile": "Luna", "own": false })]);
@@ -1095,7 +1098,7 @@ fn settings_read_every_row_and_write_each_change(cx: &mut TestAppContext) {
     f.host.fail(cmd::SET_MAX_HELPERS, Some("refused"));
     s.update(f.cx, |v, cx| v.set_max_helpers(40, cx));
     f.cx.run_until_parked();
-    assert_eq!(s.read_with(f.cx, |v, _| v.error.clone()), Some((Page::Agents, "refused".into())));
+    assert_eq!(s.read_with(f.cx, |v, _| v.error.clone()), Some((Page::Helpers, "refused".into())));
 }
 
 #[gpui::test]
@@ -1123,8 +1126,6 @@ fn a_clis_check_goes_to_the_host_and_its_pass_is_followed(cx: &mut TestAppContex
     assert_eq!(s.read_with(f.cx, |v, _| v.clis[0].error.clone()).as_deref(), Some("offline"));
 }
 
-/// What the Roll back row of `provider` offers: its label, its line and
-/// whether the button works.
 /// The canary's rollback moves a CLI's version with no pass to tell of it:
 /// `cli://canary` has an open Settings read that CLI's status and versions
 /// again.
@@ -1162,48 +1163,44 @@ fn a_late_answer_to_an_earlier_read_does_not_undo_the_rollbacks(cx: &mut TestApp
     assert_eq!(current(&mut f, 1).as_deref(), Some("0.170.0"), "another CLI's read is its own");
 }
 
-fn roll_back_offer(f: &mut Fixture<'_>, provider: Provider) -> (String, String, bool) {
-    let s = f.settings();
-    s.read_with(f.cx, |v, _| v.clis[usize::from(provider == Provider::Codex)].versions.clone().unwrap_or_default().roll_back_offer())
-}
-
 #[gpui::test]
-fn roll_back_is_open_only_where_a_way_back_is_kept_and_nothing_refuses_it(cx: &mut TestAppContext) {
+fn going_back_is_open_only_where_a_version_is_kept_and_nothing_refuses_it(cx: &mut TestAppContext) {
     let mut f = open(cx);
-    // Open: the version it goes to is in the label.
-    let (label, line, open) = roll_back_offer(&mut f, Provider::Claude);
-    assert_eq!((label.as_str(), open), ("Roll back to 2.1.328", true));
-    assert_eq!(line, "Goes back to 2.1.328, the version kept before this one.");
-    // Refused: shut, and the core's words for why are the line.
-    let (label, line, open) = roll_back_offer(&mut f, Provider::Codex);
-    assert_eq!((label.as_str(), open), ("Roll back to 0.170.0", false));
-    assert_eq!(line, "Roll back is refused: 0.170.0 was turned away (rolled back by hand).");
     let s = f.settings();
-    s.update(f.cx, |v, cx| v.ask_roll_back(Provider::Codex, cx));
-    assert_eq!(s.read_with(f.cx, |v, _| v.asking()), None, "a refused rollback asks nothing");
+    let versions = |f: &mut Fixture<'_>, i: usize| s.read_with(f.cx, |v, _| v.clis[i].versions.clone().unwrap());
+    assert_eq!(versions(&mut f, 0).back_to(), Some(("2.1.328", None)));
+    // Refused: the core's words for why.
+    assert_eq!(versions(&mut f, 1).back_to(), Some(("0.168.0", Some("0.168.0 is older than 0.169.0, the oldest this Luna runs"))));
+    s.update_in(f.cx, |v, window, cx| assert!(v.drive_ask("codex", window, cx)));
+    assert_eq!(asked(&mut f, &s), None, "a refused one asks nothing");
     // Nothing kept.
-    assert_eq!(
-        crate::settings::CliVersions::default().roll_back_offer(),
-        ("Roll back".into(), "No earlier version is kept to go back to.".into(), false)
-    );
+    assert_eq!(crate::settings::CliVersions::default().back_to(), None);
     // No current version shown to go back from.
     let mut versions = crate::settings::CliVersions { way_back: Some(Default::default()), ..Default::default() };
-    assert!(!versions.roll_back_offer().2);
+    assert_eq!(versions.back_to(), None);
     versions.versions.push(crate::settings::VersionRow { version: "2.1.330".into(), current: true, ..Default::default() });
-    assert!(versions.roll_back_offer().2);
+    assert!(versions.back_to().is_some());
     assert!(f.calls(cmd::CLI_ROLL_BACK).is_empty());
+}
+
+/// The question Settings has up: its title and what it says.
+fn asked(f: &mut Fixture<'_>, s: &Entity<SettingsPanel>) -> Option<(String, String)> {
+    s.update(f.cx, |v, cx| v.asking(cx))
+}
+
+/// Puts a question of Settings up, as its button does.
+fn ask_of(f: &mut Fixture<'_>, s: &Entity<SettingsPanel>, which: &str) {
+    s.update_in(f.cx, |v, window, cx| assert!(v.drive_ask(which, window, cx)));
 }
 
 #[gpui::test]
 fn roll_back_asks_once_naming_both_versions_and_then_goes_back_from_the_one_seen(cx: &mut TestAppContext) {
     let mut f = open(cx);
     let s = f.settings();
-    s.update(f.cx, |v, cx| v.ask_roll_back(Provider::Claude, cx));
-    assert_eq!(s.read_with(f.cx, |v, _| v.asking()), Some("roll-back"));
-    assert_eq!(
-        s.read_with(f.cx, |v, _| crate::settings::roll_back_asked(v)).as_deref(),
-        Some("Roll back Claude Code from 2.1.330 to 2.1.328?")
-    );
+    ask_of(&mut f, &s, "claude");
+    let (title, body) = asked(&mut f, &s).unwrap();
+    assert_eq!(title, "Go back to Claude Code 2.1.328?");
+    assert!(body.starts_with("On This PC. Sessions already running keep the version they run; the next ones start on 2.1.328."), "{body}");
     // No: nothing is sent.
     s.update(f.cx, |v, cx| v.answer_no(cx));
     f.cx.run_until_parked();
@@ -1212,8 +1209,8 @@ fn roll_back_asks_once_naming_both_versions_and_then_goes_back_from_the_one_seen
     // Yes: the version the person saw is the `from`, and what the core says
     // it did is shown; the CLI's versions are read again.
     let (statuses, versions) = (f.calls(cmd::CLI_STATUS).len(), f.calls(cmd::CLI_VERSIONS).len());
-    s.update(f.cx, |v, cx| v.ask_roll_back(Provider::Claude, cx));
-    s.update(f.cx, |v, cx| v.answer_yes(cx));
+    ask_of(&mut f, &s, "claude");
+    s.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::CLI_ROLL_BACK), vec![json!({ "provider": "claude", "from": "2.1.330" })]);
     assert_eq!(
@@ -1222,7 +1219,7 @@ fn roll_back_asks_once_naming_both_versions_and_then_goes_back_from_the_one_seen
     );
     assert_eq!((f.calls(cmd::CLI_STATUS).len(), f.calls(cmd::CLI_VERSIONS).len()), (statuses + 1, versions + 1));
     assert!(!s.read_with(f.cx, |v, _| v.clis[0].rolling));
-    assert_eq!(s.read_with(f.cx, |v, _| v.asking()), None);
+    assert_eq!(asked(&mut f, &s), None);
 }
 
 #[gpui::test]
@@ -1233,8 +1230,8 @@ fn a_rollback_the_core_refuses_says_why_and_a_moved_version_is_looked_at_again(c
     // Something else moved the CLI between the look and the click.
     let moved = "the current version changed (it is 2.1.331 now); look again";
     f.host.fail(cmd::CLI_ROLL_BACK, Some(moved));
-    s.update(f.cx, |v, cx| v.ask_roll_back(Provider::Claude, cx));
-    s.update(f.cx, |v, cx| v.answer_yes(cx));
+    ask_of(&mut f, &s, "claude");
+    s.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert_eq!(s.read_with(f.cx, |v, _| v.clis[0].rolled.clone()), Some(Err(moved.into())));
     assert_eq!(f.calls(cmd::CLI_VERSIONS).len(), versions + 1, "the versions are read again");
@@ -1243,15 +1240,15 @@ fn a_rollback_the_core_refuses_says_why_and_a_moved_version_is_looked_at_again(c
     // Any other refusal is said and nothing is read again; asking again
     // clears it, and a success replaces it.
     f.host.fail(cmd::CLI_ROLL_BACK, Some("2.1.328: no longer whole"));
-    s.update(f.cx, |v, cx| v.ask_roll_back(Provider::Claude, cx));
-    s.update(f.cx, |v, cx| v.answer_yes(cx));
+    ask_of(&mut f, &s, "claude");
+    s.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert_eq!(s.read_with(f.cx, |v, _| v.clis[0].rolled.clone()), Some(Err("2.1.328: no longer whole".into())));
     assert_eq!(f.calls(cmd::CLI_VERSIONS).len(), versions + 1);
     assert_eq!(f.calls(cmd::CLI_ROLL_BACK).len(), 2);
     f.host.fail(cmd::CLI_ROLL_BACK, None);
-    s.update(f.cx, |v, cx| v.ask_roll_back(Provider::Claude, cx));
-    s.update(f.cx, |v, cx| v.answer_yes(cx));
+    ask_of(&mut f, &s, "claude");
+    s.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
     assert!(s.read_with(f.cx, |v, _| v.clis[0].rolled.clone()).is_some_and(|r| r.is_ok()));
 }
@@ -1963,7 +1960,7 @@ fn the_drivers_lines_reach_the_panels(cx: &mut TestAppContext) {
     };
     assert!(drive(&mut f, "panel library"));
     assert!(drive(&mut f, "select skill review"));
-    assert!(!drive(&mut f, "page updates"), "only Settings has section navigation");
+    assert!(!drive(&mut f, "page updates"), "only Settings has pages");
     assert!(drive(&mut f, "panel settings"));
     assert!(drive(&mut f, "setting sound off"));
     assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS).last().map(|v| v["prefs"]["sound"].clone()), Some(json!(false)));
@@ -1991,7 +1988,7 @@ fn the_panels_commands_are_named_once_and_beside_the_others() {
 #[cfg(debug_assertions)]
 mod title_bar {
     use super::*;
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, ScrollDelta, ScrollEvent, point, px, size};
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, px, size};
 
     fn click(f: &mut Fixture<'_>, selector: &'static str) {
         let at = f.cx.debug_bounds(selector).unwrap_or_else(|| panic!("no {selector} drawn")).center();
@@ -2090,46 +2087,155 @@ mod title_bar {
         }
     }
 
+    /// In a small window the list and the page take turns, by the pointer
+    /// and by the keyboard alike.
     #[gpui::test]
-    fn settings_jumps_to_sections_and_follows_the_wheel(cx: &mut TestAppContext) {
+    fn settings_show_the_list_and_then_the_page_chosen(cx: &mut TestAppContext) {
         let mut f = open(cx);
         f.cx.simulate_resize(size(px(683.), px(400.)));
         f.cx.run_until_parked();
         f.cx.simulate_keystrokes("f6");
         let panel = f.settings();
-        let section = |f: &mut Fixture<'_>| panel.read_with(f.cx, |v, _| v.visible_section());
-        assert_eq!(section(&mut f), Page::General);
+        let page = |f: &mut Fixture<'_>| panel.read_with(f.cx, |v, _| v.page());
+        assert_eq!(page(&mut f), Page::Window);
+        assert!(f.cx.debug_bounds("settings-say").is_none(), "the list is up first");
         f.cx.simulate_keystrokes("tab");
         f.cx.simulate_keystrokes("tab");
         f.cx.simulate_keystrokes("enter");
         // GPUI activates focused buttons when Enter is released.
         f.cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
         f.cx.run_until_parked();
-        assert_eq!(section(&mut f), Page::Chats);
-        click(&mut f, "settings-page-updates");
-        assert_eq!(section(&mut f), Page::Updates);
-        let frame = crate::selector::clips::of("settings-cli-check-claude").unwrap();
-        let updates = f.cx.debug_bounds("settings-section-updates").unwrap();
-        assert!((frame.top() - updates.top()).abs() < px(2.), "Updates aligns at the top");
-        for _ in 0..16 {
-            f.cx.simulate_event(ScrollEvent {
-                position: frame.center(),
-                delta: ScrollDelta::Pixels(point(px(0.), px(80.))),
-                ..Default::default()
-            });
-            f.cx.run_until_parked();
-            if section(&mut f) == Page::Agents {
-                return;
-            }
+        assert_eq!(page(&mut f), Page::Chats);
+        assert!(f.cx.debug_bounds("settings-page-updates").is_none(), "the page took the list's place");
+        for p in Page::ALL {
+            click(&mut f, "settings-back");
+            click(&mut f, Box::leak(format!("settings-page-{}", p.key()).into_boxed_str()));
+            assert_eq!(page(&mut f), p);
+            assert!(f.cx.debug_bounds("settings-say").is_some(), "{p:?}");
         }
-        panic!("the wheel never scrolled back into Agents");
+        // Side by side where both fit.
+        f.cx.simulate_resize(size(px(1280.), px(800.)));
+        f.cx.run_until_parked();
+        assert!(f.cx.debug_bounds("settings-back").is_none());
+        assert!(f.cx.debug_bounds("settings-page-window").is_some() && f.cx.debug_bounds("settings-say").is_some());
+    }
+
+    /// While the core cannot read Luna's settings nothing it keeps is shown
+    /// or changed; what the window keeps is. Once they read, all is read
+    /// again: what came meanwhile were the defaults.
+    #[gpui::test]
+    fn settings_that_do_not_read_are_neither_shown_nor_changed(cx: &mut TestAppContext) {
+        use crate::host::{cmd as host_cmd, event};
+        let mut f = open_as(cx, |host| host.answer(host_cmd::SETTINGS_UNREAD, crate::demo::settings_unread()));
+        let s = f.settings();
+        let lines = s.read_with(f.cx, |v, cx| v.lines(cx));
+        assert_eq!(lines[2..5], ["not known now", "not known now", "not known now"]);
+        let inert = |f: &mut Fixture<'_>, page, controls: &[&'static str], command| {
+            click(f, page);
+            assert!(f.cx.debug_bounds("settings-core").is_some(), "{page} says why");
+            for control in controls {
+                click(f, control);
+            }
+            assert!(f.calls(command).is_empty(), "{command}");
+        };
+        inert(&mut f, "settings-page-helpers", &["settings-helpers-inc", "settings-helpers-dec"], cmd::SET_MAX_HELPERS);
+        inert(&mut f, "settings-page-trust", &["settings-trust-codex-hooks"], cmd::SET_TRUST_CODEX_HOOKS);
+        inert(&mut f, "settings-page-chats", &["settings-copy-on-select-1"], cmd::SET_COPY_ON_SELECT);
+        click(&mut f, "settings-new-tools");
+        assert_eq!(f.host.sends_of(cmd::SET_WINDOW_PREFS).len(), 1, "the window's own can be changed");
+        inert(&mut f, "settings-page-pc", &["settings-keep-awake"], crate::status::cmd::SET_KEEP_AWAKE);
+        assert!(s.read_with(f.cx, |v, _| v.error.is_none()));
+
+        let reads = f.calls(cmd::HELPER_SETTINGS).len();
+        f.host.answer(host_cmd::SETTINGS_UNREAD, json!(null));
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+        f.cx.run_until_parked();
+        assert_eq!(f.calls(cmd::HELPER_SETTINGS).len(), reads + 1);
+        assert!(f.cx.debug_bounds("settings-core").is_none());
+        click(&mut f, "settings-page-helpers");
+        click(&mut f, "settings-helpers-inc");
+        assert_eq!(f.calls(cmd::SET_MAX_HELPERS), [json!({ "n": 33 })]);
+    }
+
+    #[gpui::test]
+    fn a_setting_that_could_not_be_read_says_so_and_is_read_again(cx: &mut TestAppContext) {
+        let mut f = open_as(cx, |host| host.fail(cmd::HELPER_SETTINGS, Some("no answer in time")));
+        let s = f.settings();
+        assert!(f.cx.debug_bounds("settings-unread").is_none(), "said on its own page alone");
+        click(&mut f, "settings-page-helpers");
+        assert!(f.cx.debug_bounds("settings-unread").is_some());
+        f.host.fail(cmd::HELPER_SETTINGS, None);
+        click(&mut f, "settings-read-again");
+        assert!(f.cx.debug_bounds("settings-unread").is_none());
+        assert!(s.read_with(f.cx, |v, _| v.helpers.is_some()));
+    }
+
+    #[gpui::test]
+    fn where_luna_keeps_things_is_read_and_changed_on_its_page(cx: &mut TestAppContext) {
+        let mut f = open(cx);
+        let s = f.settings();
+        assert!(f.calls(cmd::GET_ACCOUNTS_ROOT).is_empty() && f.calls(cmd::LIBRARY_OVERVIEW).is_empty());
+        click(&mut f, "settings-page-pc");
+        assert_eq!((f.calls(cmd::GET_ACCOUNTS_ROOT).len(), f.calls(cmd::LIBRARY_OVERVIEW).len()), (1, 1));
+        assert!(f.cx.debug_bounds("settings-accounts-root-own").is_none(), "it is Luna's own already");
+
+        // Another accounts folder is asked about, and the old one named.
+        click(&mut f, "settings-accounts-root-change");
+        let (title, body) = asked(&mut f, &s).unwrap();
+        assert_eq!(title, "Choose another accounts folder?");
+        assert!(body.contains("It moves nothing") && body.ends_with(r"Now: C:\Users\me\luna-accounts"), "{body}");
+        click(&mut f, "settings-ask-no");
+        assert!(asked(&mut f, &s).is_none() && f.calls(cmd::SET_ACCOUNTS_ROOT).is_empty());
+        s.update(f.cx, |v, cx| v.set_accounts_root(r"D:\accounts".into(), cx));
+        f.cx.run_until_parked();
+        assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT), [json!({ "path": r"D:\accounts" })]);
+        f.host.answer(cmd::SET_ACCOUNTS_ROOT, json!({ "path": r"C:\Users\me\luna-accounts", "isDefault": true }));
+        click(&mut f, "settings-accounts-root-own");
+        click(&mut f, "settings-ask-yes");
+        assert_eq!(f.calls(cmd::SET_ACCOUNTS_ROOT).last(), Some(&json!({ "path": "" })));
+        assert!(f.cx.debug_bounds("settings-accounts-root-own").is_none());
+
+        f.host.fail(cmd::LIBRARY_SET_SOURCE, Some("that folder is an account's"));
+        s.update(f.cx, |v, cx| v.set_library(r"D:\library".into(), cx));
+        f.cx.run_until_parked();
+        assert_eq!(f.calls(cmd::LIBRARY_SET_SOURCE), [json!({ "path": r"D:\library" })]);
+        assert!(f.cx.debug_bounds("settings-error").is_some());
+    }
+
+    #[gpui::test]
+    fn updates_say_first_what_asks_for_the_person(cx: &mut TestAppContext) {
+        let mut f = open_as(cx, demo::troubled_clis);
+        let s = f.settings();
+        click(&mut f, "settings-page-updates");
+        let say = s.read_with(f.cx, |v, cx| v.updates_say(cx));
+        assert!(say.contains("**Claude Code 2.1.330** did not work on This PC, so Luna went back to 2.1.328."), "{say}");
+        assert!(say.contains("**Codex** has no working copy on This PC yet."), "{say}");
+        // Luna's own update comes before what is wrong with a CLI, and the
+        // list has room for one of them.
+        assert!(say.starts_with("**Luna 0.20.1** is out."), "{say}");
+        assert_eq!(s.read_with(f.cx, |v, cx| v.lines(cx)).last().map(String::as_str), Some("Luna 0.20.1 is out"));
+        // Nothing kept to go back to: no button for it.
+        assert!(f.cx.debug_bounds("settings-cli-rollback-codex").is_none());
+
+        // What runs the sessions is asked about before it stops.
+        click(&mut f, "settings-core-restart");
+        let (title, body) = asked(&mut f, &s).unwrap();
+        assert_eq!(title, "Restart what runs your sessions?");
+        assert!(body.ends_with("Chats come back with their history once it runs again."), "{body}");
+        assert!(f.host.calls_of(crate::host::cmd::CORE_RESTART).is_empty());
+        click(&mut f, "settings-ask-yes");
+        assert_eq!(f.host.calls_of(crate::host::cmd::CORE_RESTART).len(), 1);
+
+        let checks = f.calls(cmd::CLI_UPDATE_NOW).len();
+        click(&mut f, "settings-check-all");
+        assert_eq!(f.calls(cmd::CLI_UPDATE_NOW).len(), checks + 2);
     }
 
     #[gpui::test]
     fn delegate_auto_compaction_selects_the_hosts_answer(cx: &mut TestAppContext) {
         let mut f = open(cx);
         f.settings();
-        click(&mut f, "settings-page-agents");
+        click(&mut f, "settings-page-helpers");
         let cli_default = "settings-delegate-compact-0";
         let custom = "settings-delegate-compact-1";
         let command = cmd::SET_DELEGATE_AUTO_COMPACT_TOKENS;

@@ -81,6 +81,11 @@ fn blocked(more: Value) -> Case {
     case
 }
 
+/// An update that broke off as another container had the name it needed.
+fn name_taken() -> Case {
+    blocked(json!({"provisioning":"missingReceipt","recovery":{"nonce":"n","candidateDigest":"new"}}))
+}
+
 /// What a button of the page asks the core for.
 fn asks(act: Act) -> &'static str {
     act.command().unwrap_or(act.key())
@@ -186,6 +191,7 @@ fn each_state_has_its_sentence_and_what_can_be_done() {
         (row(recovery.clone()), "An update of work broke off halfway.", Some(cmd::ENVIRONMENT_RECOVER), &[], &[]),
         (unsure(recovery.clone()), "An update of work broke off halfway.", Some(cmd::ENVIRONMENT_LIST), &[FinishUpdate], &[]),
         (blocked(recovery), "An update of work broke off halfway.", Some(cmd::ENVIRONMENT_FORGET), &[FinishUpdate], &[]),
+        (name_taken(), "An update of work broke off halfway.", Some(cmd::ENVIRONMENT_RECOVER), &[], &[Forget]),
         (blocked(json!({})), foreign, Some(cmd::ENVIRONMENT_FORGET), &[], &[]),
         (blocked(json!({"provisioning":"retryCreation"})), foreign, Some(cmd::ENVIRONMENT_FORGET), &[], &[]),
         (row(json!({"status":"Needs recovery"})), "Part of work is missing in Docker.", Some(cmd::ENVIRONMENT_REMOVE), &[], &[]),
@@ -226,6 +232,14 @@ fn each_state_has_its_sentence_and_what_can_be_done() {
         let elsewhere = ["Forget takes", "remove it, and"].iter().any(|to| s.hint.contains(to));
         assert!(s.main != Some(Act::Look) || !elsewhere, "{}: {}", case.row, s.hint);
     }
+}
+
+/// The way that keeps everything is named first, and nothing sends the person
+/// to Forget.
+#[test]
+fn a_taken_name_is_freed_before_the_update_is_finished() {
+    let s = name_taken().standing();
+    assert!(s.hint.contains("in Docker Desktop first, then finish the update") && !s.hint.contains("Forget"), "{}", s.hint);
 }
 
 /// The buttons whose words are not the act's own.

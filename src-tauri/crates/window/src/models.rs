@@ -351,7 +351,12 @@ impl Models {
         if self.status.read(cx).core_held() {
             return log::warn!("core_restart: not while an update is being installed");
         }
-        let revision = self.core.read(cx).link.revision;
+        self.restart_core_at(self.core.read(cx).link.revision, cx);
+    }
+
+    /// The same for the state at `revision`, which a question named: the
+    /// host leaves the core alone where that is not the state any more.
+    pub fn restart_core_at(&self, revision: u64, cx: &mut App) {
         let answer = self.host.call(cmd::CORE_RESTART, json!({ "revision": revision }));
         cx.background_spawn(async move {
             if let Err(e) = answer.await {

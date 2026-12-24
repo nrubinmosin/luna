@@ -1,4 +1,21 @@
-//! Show invisible Unicode characters in labels for paths and settings values.
+//! Show invisible Unicode characters in labels for paths and settings values,
+//! and a text's `**bold**` parts.
+
+use gpui::{FontWeight, HighlightStyle, Hsla, StyledText};
+
+/// `text` with what stands between `**` bold and in `strong`.
+pub(crate) fn bold(text: &str, strong: Hsla) -> StyledText {
+    let strong = HighlightStyle { color: Some(strong), font_weight: Some(FontWeight::BOLD), ..Default::default() };
+    let (mut plain, mut marked) = (String::new(), Vec::new());
+    for (i, part) in text.split("**").enumerate() {
+        let from = plain.len();
+        plain.push_str(part);
+        if i % 2 == 1 {
+            marked.push((from..plain.len(), strong));
+        }
+    }
+    StyledText::new(plain).with_highlights(marked)
+}
 
 pub(crate) fn unsafe_text(c: char) -> bool {
     use regex_syntax::hir::{Class, ClassUnicode, HirKind};

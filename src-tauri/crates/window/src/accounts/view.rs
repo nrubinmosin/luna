@@ -1336,6 +1336,7 @@ impl AccountsPanel {
             title: crate::target_text(scope.target(), "Delete account".into(), cx).into(),
             body: self.question_text(&a, &id, cx).into(),
             yes: "Delete".into(),
+            danger: true,
             on_yes: self.act_on_display(cx, move |v, _, cx| {
                 if !v.deleting.as_ref().is_some_and(|(current, identity, _)| current == &a && identity == &id) {
                     return;

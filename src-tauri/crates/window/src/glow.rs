@@ -24,7 +24,7 @@ use crate::theme::gb;
 use gpui::{
     App, Bounds, BoxShadow, ContentMask, Corners, DispatchPhase, Edges, Element, ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
-    Position, Style, Window, fill, hsla, point, px, quad, size,
+    Position, Style, Window, fill, hsla, point, px, quad, size, transparent_black,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -32,6 +32,8 @@ use std::time::Instant;
 
 /// How much of a face that takes no click is painted.
 pub(crate) const OFF: f32 = 0.45;
+/// How much of an empty box's line is left where it takes no click.
+const OFF_LINE: f32 = 0.7;
 
 /// What the face is.
 #[derive(Clone, Debug)]
@@ -501,10 +503,15 @@ fn sunken(window: &mut Window, b: Bounds<Pixels>, radius: Pixels, well: Hsla, su
     let radii = Corners::all(radius);
     if alpha < 1. {
         // A drop shadow is painted under the whole face and would show
-        // through a faint one, so its shade inside is all that is left.
+        // through a faint one: its shade inside is left, and its line is
+        // drawn as a border, or an empty box could not be seen.
         let inside: Vec<_> = sunk.iter().filter(|s| s.inset).map(|s| BoxShadow { color: s.color.opacity(alpha), ..*s }).collect();
         window.paint_quad(fill(b, well.opacity(alpha)).corner_radii(radii));
         window.paint_inset_shadows(b, radii, &inside);
+        if let Some(line) = sunk.iter().find(|s| !s.inset && s.blur_radius == px(0.) && s.spread_radius > px(0.)) {
+            let edge = quad(b, radii, transparent_black(), line.spread_radius, line.color.opacity(OFF_LINE), Default::default());
+            window.paint_quad(edge);
+        }
         return;
     }
     drop_shadows(window, b, radius, sunk);

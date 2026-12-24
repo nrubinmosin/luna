@@ -30,7 +30,7 @@ use std::time::Instant;
 /// (`Settings::max_helpers`), and the range they may set it in: each place is
 /// a turn running, its CLI process and its tokens. A value past the range, in
 /// a file written by hand, is held to it where it is read.
-pub(crate) const HELPERS_DEFAULT: u32 = 32;
+pub(crate) const HELPERS_DEFAULT: u32 = luna_window::starts::MAX_HELPERS;
 pub(crate) const HELPERS_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 
 /// The most sessions one line may have at work under its top chat, as the

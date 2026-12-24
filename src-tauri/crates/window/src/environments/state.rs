@@ -303,8 +303,14 @@ fn settled(seen: &Seen<'_>, up: bool, link: Option<LinkState>) -> Standing {
     if row.recovery.is_some() && row.intent(seen.revision).is_some() {
         let hint = "Its accounts and projects are safe. It can be used again once the update is finished.";
         let mut s = with(trouble("an update broke off", ("An update of ", " broke off halfway."), hint), Act::FinishUpdate);
-        // It cannot be finished while Docker's side of it stands in the way.
-        if forget_only || row.status_retry && !row.checking() {
+        if forget_only && matches!(row.provisioning, Some(Provisioning::MissingReceipt)) {
+            // Another container has the name the new one is to take. Nothing
+            // is lost: once the name is free the update can be finished, and
+            // Forget, which cannot be undone, stays under More.
+            s.hint = "Its accounts and projects are safe. Another container has the name the update needs: remove or rename that one \
+                      in Docker Desktop first, then finish the update.";
+        } else if forget_only || row.status_retry && !row.checking() {
+            // It cannot be finished while Docker's side of it stands in the way.
             s = way_out(s);
             s.beside.push(Act::FinishUpdate);
         }

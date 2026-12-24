@@ -103,8 +103,16 @@ pub fn switch(id: &str, p: &Palette, on: bool, enabled: bool, on_click: OnClick)
         })
 }
 
-/// A stepper: a number between a minus and a plus, in one well.
-pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, dec: Option<OnClick>, inc: Option<OnClick>) -> Stateful<Div> {
+/// A stepper: a number between a minus and a plus, in one well; `keyboard`,
+/// each a stop of it while it takes a click.
+pub fn stepper(
+    id: &str,
+    p: &Palette,
+    value: impl Into<SharedString>,
+    dec: Option<OnClick>,
+    inc: Option<OnClick>,
+    keyboard: bool,
+) -> Stateful<Div> {
     let text = if dec.is_some() || inc.is_some() { p.text } else { disabled_text(p) };
     let part = |key: &str, label: &'static str, on_click: Option<OnClick>| {
         let enabled = on_click.is_some();
@@ -123,7 +131,7 @@ pub fn stepper(id: &str, p: &Palette, value: impl Into<SharedString>, dec: Optio
             .child(gel(g, r()).enabled(enabled).hover())
             .child(div().relative().child(label));
         div().id(id_of(&sel)).selector(move || sel.clone()).ring_round(p, R).child(face).when_some(on_click, |d, on_click| {
-            d.on_click(move |_: &ClickEvent, window, cx| {
+            d.when(keyboard, |d| d.focusable().tab_stop(true)).on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx)
             })

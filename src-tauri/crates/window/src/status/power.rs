@@ -9,6 +9,11 @@ use super::dto::{PowerState, SessionActivity, Turn};
 /// question is not over, and nothing is measured of what a terminal prints.
 pub const KEEP_AWAKE_NOTE: &str = "Held while any session is active: mid-turn, waiting for your answer, running something in its CLI's background, or in a state Luna cannot tell. Let go a minute after the last one goes quiet.";
 
+/// What the switch says of a change the core did not make.
+pub fn awake_failed(why: &str) -> String {
+    format!("Luna could not change whether the PC stays awake: {}.", why.trim_end_matches('.'))
+}
+
 /// What the chip is, which decides its fill and its click.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

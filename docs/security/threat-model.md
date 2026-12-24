@@ -1067,7 +1067,7 @@ trusted for these downloads until the next start.
   pointer names it and swept, while one that could not be asked (not run,
   out of time, output unread or past its cap) is not turned away, and is
   asked again. The only ways back to an older version are the canary's
-  rollback, in the core, and the person's Roll back (`cli_roll_back`, a
+  rollback, in the core, and the person's Back to (`cli_roll_back`, a
   command of the `main` window), both `cli.rs` `roll_back_by`, to the folder
   the record keeps to go back to, not below the floor, once every file matches the
   sha256 its record kept (a record without one per file is refused).

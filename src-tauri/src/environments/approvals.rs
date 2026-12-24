@@ -166,18 +166,9 @@ impl Claim {
             let networks = super::net_join::verify_networks(entry, &networks)?;
             #[cfg(windows)]
             let folders = _folders.as_deref().map(super::host_read::verify_folders).transpose()?.unwrap_or_default();
-            let receipt = fingerprint(entry);
-            Store::edit_grants(
-                &crate::paths::data_dir(),
-                &entry.record.id,
-                |current| current.removal.is_none() && fingerprint(current) == receipt,
-                |grants| {
-                    super::net_join::add_networks(grants, networks)?;
-                    #[cfg(windows)]
-                    super::host_read::add_folders(grants, folders)?;
-                    Ok(())
-                },
-            )
+            #[cfg(not(windows))]
+            let folders = Vec::new();
+            keep(&crate::paths::data_dir(), entry, networks, folders)
         })()
         .map_err(|why| if networks.is_empty() { format!("Docker accepted the one-time approval. {why}") } else { why });
         if let Some(reply) = PENDING.lock().unwrap().get_mut(&self.env).and_then(|p| p.saved.take()) {
@@ -185,6 +176,30 @@ impl Claim {
         }
         Ok(())
     }
+}
+
+/// What an approval is to be remembered as, kept with the environment it was
+/// asked for as it stood then, and only while that is not being removed.
+pub(super) fn keep(
+    root: &std::path::Path,
+    entry: &Entry,
+    networks: Vec<super::store::NetworkGrant>,
+    folders: Vec<String>,
+) -> Result<(), String> {
+    let receipt = fingerprint(entry);
+    Store::give_grants(
+        root,
+        &entry.record.id,
+        |current| fingerprint(current) == receipt,
+        |grants| {
+            super::net_join::add_networks(grants, networks)?;
+            #[cfg(windows)]
+            super::host_read::add_folders(grants, folders)?;
+            #[cfg(not(windows))]
+            let _ = folders;
+            Ok(())
+        },
+    )
 }
 
 impl Drop for Claim {

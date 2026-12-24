@@ -57,7 +57,7 @@ pub(crate) struct ChatStart<'a> {
     /// (pty/start.rs `codex_hook_curl`): Luna's hooks go only with both.
     pub(crate) hooks: Option<(&'a str, &'a str)>,
     pub(crate) skill_args: &'a [String],
-    /// Settings › Chats › Copy on select (`copy_on_select_override`).
+    /// Settings → New chats → Copy text as you select it (`copy_on_select_override`).
     pub(crate) copy_on_select: CopyOnSelect,
 }
 
@@ -323,7 +323,7 @@ pub(crate) fn no_memories_applied() -> Applied {
 /// says when a chat is waiting.
 pub(crate) const TUI_NOTIFICATIONS: &str = "tui.notifications=false";
 
-/// Settings › Chats › Copy on select as a Codex chat's `-c` override, never
+/// Settings → New chats → Copy text as you select it as a Codex chat's `-c` override, never
 /// written into the account: `never` for off, so the clipboard keeps what the
 /// person put there until they copy, `always` for on, and none where it is
 /// left to the account's config. 0.171.0 takes `auto`, `always` or `never`,
@@ -609,7 +609,7 @@ mod tests {
         assert_eq!(login.keys().collect::<Vec<_>>(), ["permissions", "tui"]);
     }
 
-    /// Settings › Chats › Copy on select, at every start and never into the
+    /// Settings → New chats → Copy text as you select it, at every start and never into the
     /// account: off is `never`, the argv as before the setting; on is
     /// `always`; as the account has it passes no key at all. Notifications
     /// stay off whichever it is.

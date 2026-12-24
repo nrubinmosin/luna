@@ -56,17 +56,8 @@ fn row_faced(p: &Palette, selected: bool, focused: Option<Focused>) -> Div {
 /// A page's row in a panel's side list: its name alone, bold, a step
 /// quieter than the chosen one's.
 pub fn label_row(p: &Palette, selected: bool, label: impl IntoElement) -> Div {
-    labeled(p, selected, row(p, selected), label)
-}
-
-/// `label_row` for one the keyboard can be on.
-pub fn label_row_for(p: &Palette, selected: bool, focus: &FocusHandle, label: impl IntoElement) -> Div {
-    labeled(p, selected, row_for(p, selected, focus), label)
-}
-
-fn labeled(p: &Palette, selected: bool, row: Div, label: impl IntoElement) -> Div {
     let lit = p.text;
     let quiet = if posed_lit() { lit } else { p.text_dim };
-    let row = row.font_weight(FontWeight::BOLD).when(!selected, |d| d.text_color(quiet).hover(move |s| s.text_color(lit)));
+    let row = row(p, selected).font_weight(FontWeight::BOLD).when(!selected, |d| d.text_color(quiet).hover(move |s| s.text_color(lit)));
     row.child(div().relative().flex_1().min_w_0().truncate().child(label))
 }

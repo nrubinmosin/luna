@@ -145,8 +145,8 @@ codex [resume <uuid>] -C <cwd> --no-daemon [--worktree] [--model <m>]
 
 `CODEX_HOME` is the account folder. The three `tui`/update `-c`s are what a
 Codex TUI is told at every start instead of a line in the account's
-`config.toml` (keys seen in 0.169.0). `tui.copy_on_select` follows Settings ›
-Chats › Copy on select: `"never"` for off (the default), `"always"` for on,
+`config.toml` (keys seen in 0.169.0). `tui.copy_on_select` follows Settings →
+New chats → Copy text as you select it: `"never"` for off (the default), `"always"` for on,
 and no `-c` at all where it is left to the account (0.171.0 takes `auto`,
 `always` or `never`). A helper's `app-server` has no TUI and
 takes the update check alone. A background helper passes `-c projects=…`

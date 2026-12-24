@@ -159,15 +159,19 @@ pub(crate) struct NewChatStart {
     pub tools: bool,
 }
 
+/// The window's own (`luna_window`'s `Prefs`), which its pages name as what
+/// Luna starts with.
 impl Default for WindowPrefs {
     fn default() -> Self {
-        WindowPrefs { sound: true, editor: String::new(), new_chat: NewChatStart::default(), gsync_ask: true }
+        let luna_window::panels::Prefs { sound, editor, new_chat: _, gsync_ask } = Default::default();
+        WindowPrefs { sound, editor, new_chat: NewChatStart::default(), gsync_ask }
     }
 }
 
 impl Default for NewChatStart {
     fn default() -> Self {
-        NewChatStart { worktree: true, tools: false }
+        let luna_window::panels::NewChatStart { worktree, tools } = Default::default();
+        NewChatStart { worktree, tools }
     }
 }
 

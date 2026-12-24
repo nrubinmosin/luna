@@ -29,7 +29,7 @@ it from running.
   `test-build/claude-cli/versions/<v>/claude.exe`,
   `test-build/codex-cli/versions/<v>/bin/codex.exe` (`state.json` there
   names the current one). The test build installs the newest release like
-  any Luna: start it with `-Background` (or "Check now" in Settings → CLIs)
+  any Luna: start it with `-Background` (or **Check** in Settings → Updates)
   and it fetches the new version. A version the probe found wrong is in
   `state.json`'s `bad`, by `probe`, with the check it failed: that is already
   a finding. One rolled back from is there too, by `rollback`; the log names

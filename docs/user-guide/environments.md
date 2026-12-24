@@ -45,8 +45,9 @@ volume and its projects in a separate volume. While it runs, its page shows:
 - **Accounts**, with those that are not signed in. **Open Accounts** leads to
   them.
 - **Claude Code and Codex**, the versions it has. They are updated apart from
-  those on This PC, in [Settings](settings.md#sections) under **Updates**.
-- **Folders Codex trusts**, which you change in Settings under **Agents**.
+  those on This PC, in [Settings](settings.md#the-pages) under **Updates**.
+- **Folders Codex trusts**, which you change in Settings under **Trusted
+  folders**.
 - **Settings and Library from This PC**: whether the shared settings and the
   Library arrived, and what did not.
 
@@ -119,7 +120,9 @@ seconds for an environment that is in other use, then reports it as busy.
 
 If something interrupts an update, the page says that it **broke off halfway**
 and has **Finish the update**. The environment can be used again after that.
-Its accounts and projects are safe.
+Its accounts and projects are safe. If another container has the name the update
+needs, remove or rename that container in Docker Desktop first; then **Finish the
+update** goes on. **Forget…** is under **More**, for when you do not want to.
 
 Luna looks for updates once each time you open the panel. If that is refused
 because another environment is being made or updated, **Check again** asks

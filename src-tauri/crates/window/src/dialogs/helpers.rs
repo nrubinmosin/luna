@@ -832,6 +832,7 @@ impl HelpersView {
                     title: format!("Open \"{}\" as your chat?", h.label()).into(),
                     body: "It becomes a chat of your own, for good: its agent can no longer send to it, wait on it, stop or delete it, and is told so once. Anything still queued for it is not delivered; whoever sent it hears where it is.".into(),
                     yes: "Open as chat".into(),
+                    danger: false,
                     on_yes: self.act(cx, |v, _, cx| {
                         v.confirm_open(cx);
                         cx.notify();

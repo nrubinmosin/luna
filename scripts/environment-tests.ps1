@@ -268,14 +268,25 @@ function Invoke-Switch {
             } finally { $reader.Dispose() }
         } $Seconds
     }
-    function Start-Chat([string]$Path, [int]$Account) {
-        Drive @("dialog new-chat $Path", "newchat account $Account")
+    function Start-Chat([string]$Path, [int]$Account, [string]$Sandbox) {
+        Drive @("dialog new-chat $Path")
+        # The folder comes once the core is up, and brings its own start for
+        # the boxes: what is picked before it would be lost.
+        Expect-Drive 'dialogs' 'new-chat up, folder "[^"]+", account Some'
+        Drive @("newchat account $Account")
         # Native fixture files live under this checkout's test-build. The
         # normal default offers a worktree there, which the fixture must not
         # ask the provider to create.
         Drive @('newchat worktree off')
+        if ($Sandbox) { Drive @("newchat sandbox $Sandbox") }
         Expect-Drive 'dialogs' 'new-chat up.*can create true'
         Drive @('newchat create')
+    }
+    # The fake CLI in the list's nth chat, told to exit from the first pane.
+    function End-Fake([int]$Chat) {
+        Drive @("put 1 $Chat", 'focus 1')
+        Expect-Drive 'dump' 'seats \[Some.* keyboard terminal active pane 1 '
+        Drive @('terms', 'text exit', 'keys enter')
     }
     function Native-Fakes {
         @(Get-CimInstance Win32_Process -Filter "Name = 'rm-luna-test-core.exe'" | Where-Object {
@@ -350,7 +361,8 @@ function Invoke-Switch {
             Expect-Drive 'links' "This PC Up, $name Up board Docker"
             Start-Chat "$root/projects" 1
             Until 'first guest fake' { @(Guest-Fakes $id).Count -eq 1 }
-            Start-Chat "$root/projects" 2
+            # Docker blocks Codex's own sandboxes, and New chat refuses one.
+            Start-Chat "$root/projects" 2 'danger-full-access'
         }
         Until 'both guest fakes' {
             $p = @(Guest-Fakes $id)
@@ -678,7 +690,8 @@ function Invoke-Switch {
         foreach ($faultKind in 'absent', 'slow', 'eof') {
             [IO.File]::WriteAllText($fault, $faultKind)
             Drive @("environment attach $name")
-            Expect-Drive 'links' "This PC Up, $name Down"
+            # Luna shows an attach that fails as connecting for a minute.
+            Expect-Drive 'links' "This PC Up, $name Down" 75
             Drive @('board-target this-pc')
             Expect-Drive 'links' 'This PC Up.*board ThisPc'
         }
@@ -706,13 +719,13 @@ function Invoke-Switch {
         Drive @('panel close', "board-target $name")
         Expect-Drive 'links' "This PC Up, $name Up"
 
-        Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
+        End-Fake 1
         Until 'first guest fake to exit' { @(Guest-Fakes $id).Count -eq 1 }
-        Drive @('put 1 2', 'focus 1', 'text exit', 'keys enter')
+        End-Fake 2
         Until 'second guest fake to exit' { @(Guest-Fakes $id).Count -eq 0 }
         Drive @('board-target this-pc')
         Expect-Drive 'links' 'This PC Up.*board ThisPc'
-        Drive @('panel close', 'put 1 1', 'focus 1', 'text exit', 'keys enter')
+        End-Fake 1
         Until 'native fake to exit' { @(Native-Fakes).Count -eq 0 }
         Drive @('quit')
         if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }

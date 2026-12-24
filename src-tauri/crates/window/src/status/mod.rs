@@ -26,7 +26,7 @@ pub(crate) mod demo;
 pub mod dto;
 mod orphan;
 mod pills;
-mod power;
+pub(crate) mod power;
 mod updates;
 pub(crate) mod usage;
 pub(crate) mod vitals;

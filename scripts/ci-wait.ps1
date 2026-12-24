@@ -24,6 +24,7 @@
 #   2  -TimeoutMinutes passed first; says what it last saw
 #   3  gh is missing or not logged in, or the repository, branch or commit could
 #      not be worked out, or gh kept failing
+[CmdletBinding()]
 param(
     # The commit to wait for, a full sha or a prefix of at least 7 characters;
     # HEAD of this checkout by default.

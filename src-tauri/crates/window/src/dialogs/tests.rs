@@ -702,7 +702,7 @@ fn trusted_folder_browser_writes_only_to_the_chosen_guest(cx: &mut TestAppContex
     guest.answer(cmd::TRUST_CODEX_HOOKS, json!(true));
     d.mailbox.attachment(1, "work".into(), guest.clone());
     d.settle();
-    for (verb, value) in [("panel", "settings"), ("page", "agents"), ("trust-folder", "offline")] {
+    for (verb, value) in [("panel", "settings"), ("page", "trust"), ("trust-folder", "offline")] {
         d.cx.update(|window, cx| assert!(panels::drive(verb, value, window, cx)));
         d.settle();
     }
@@ -744,6 +744,9 @@ fn lifecycle_confirmation_only_submits_the_displayed_volume_on_click(cx: &mut Te
         d.cx.update(|window, cx| assert!(panels::drive("environment", "remove work", window, cx)));
         d.settle();
         assert_eq!(d.name(), Some("environment-ask"));
+        let Some(Dialog::Environment(question)) = d.dialog() else { panic!("no question") };
+        let says = question.read_with(d.cx, |view, _| view.says());
+        assert!(says[0].contains("all it holds, and its list of chats on This PC"), "{says:?}");
         d.cx.dispatch_action(super::Confirm);
         d.settle();
         assert!(d.calls(cmd::ENVIRONMENT_REMOVE).is_empty());
@@ -810,9 +813,11 @@ fn the_buttons_of_an_environments_page_send_what_they_say(cx: &mut TestAppContex
          "forgetResources":["volume elsewhere-luna"]},
         {"id":"c","name":"refusing","volume":"refusing-luna","status":"Stopped","fingerprint":"fc"},
         {"id":"d","name":"halfway","volume":"halfway-luna","status":"Needs recovery","fingerprint":"fd",
-         "recovery":{"nonce":"n","candidateDigest":"new"}}
+         "recovery":{"nonce":"n","candidateDigest":"new"}},
+        {"id":"e","name":"silent","volume":"silent-luna","status":"Running","fingerprint":"fe","containerId":"c"}
     ]));
     let mut d = environments_over(cx, &rows, |host| {
+        host.defer(cmd::ENVIRONMENT_ATTACH);
         for command in [cmd::ENVIRONMENT_UPDATE, cmd::ENVIRONMENT_FORGET, cmd::ENVIRONMENT_START, cmd::ENVIRONMENT_RECOVER] {
             host.defer(command);
         }
@@ -854,6 +859,10 @@ fn the_buttons_of_an_environments_page_send_what_they_say(cx: &mut TestAppContex
     d.click("environment-finish-update");
     assert_eq!(d.name(), None);
     assert_eq!(d.calls(cmd::ENVIRONMENT_RECOVER), [json!({"id":"d","nonce":"n","candidateDigest":"new","expectedRevision":3})]);
+
+    show(&mut d, "silent");
+    d.click("environment-connect");
+    assert_eq!(d.calls(cmd::ENVIRONMENT_ATTACH), [json!({"id":"e","expectedRevision":3})]);
 }
 
 #[gpui::test]

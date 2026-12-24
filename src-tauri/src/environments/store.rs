@@ -445,9 +445,19 @@ impl Store {
         }
     }
 
-    /// Changes what an environment may use, where `check` allows it: a right
-    /// is given only to one that is not being removed, and taken back from
-    /// any.
+    /// Gives an environment a right, where `check` allows it and it is not
+    /// being removed.
+    pub fn give_grants(
+        root: &Path,
+        id: &super::EnvironmentId,
+        check: impl FnOnce(&Entry) -> bool,
+        edit: impl FnOnce(&mut Grants) -> Result<(), String>,
+    ) -> Result<(), String> {
+        Self::edit_grants(root, id, |entry| entry.removal.is_none() && check(entry), edit)
+    }
+
+    /// Changes what an environment may use, where `check` allows it. A right
+    /// is taken back from any; one is given by `give_grants`.
     pub fn edit_grants(
         root: &Path,
         id: &super::EnvironmentId,
@@ -850,8 +860,12 @@ mod tests {
         store.extra.insert(GRANTS.into(), serde_json::json!({(id.as_str()):{"hostRead":[r"D:\fixtures"]}}));
         store.save().unwrap();
         drop(store);
-        let given = |entry: &Entry| entry.removal.is_none();
-        assert!(Store::edit_grants(root, &id, given, |_| Ok(())).is_err(), "none is given to it");
+        let folder = r"E:\fixtures".to_owned();
+        #[cfg(windows)]
+        assert!(super::super::host_read::give(root, &id, folder.clone()).is_err(), "no folder is given to it");
+        let entry = Store::snapshot(root).unwrap().remove(0);
+        assert!(super::super::approvals::keep(root, &entry, vec![], vec![folder]).is_err(), "nor what an approval remembers");
+        assert_eq!(Store::grants(root).unwrap()[id.as_str()].host_read, [r"D:\fixtures"]);
         let taken = |grants: &mut Grants| {
             grants.host_read.clear();
             Ok(())

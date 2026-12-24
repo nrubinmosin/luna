@@ -1,18 +1,19 @@
 # Settings
 
-Open **Menu → Settings** in the title bar. Settings starts at General.
-Scroll the right side to read all four sections. The highlighted item on the
-left follows the scroll position. Click an item to jump there, or use Tab to
-focus it and Enter to open it. Esc and the close button dismiss a pending
-rollback question first, then close Settings.
+Open **Menu → Settings** in the title bar. On the left is a list of six pages,
+each with a line on how its settings stand now; on the right is the page you
+chose. In a small window the two take turns: a click opens a page, and
+**‹ List** goes back. Tab and Enter work too. Esc and the close button dismiss
+a question first, then close Settings.
 
-Each setting is a row: its name and a line on what it does on the left, its
-control on the right.
+A page starts with a sentence that says how things are. Under it, each setting
+says what it does and what its value means now, and what Luna starts with where
+yours is another.
 
-The core that runs your chats also owns their CLI installs, trusted folders
-and helper settings. The title bar, sound and editor preference stay with
-the desktop. App installation and power actions are available only on
-**This PC**.
+Settings are the same in every place unless the page lists the places apart.
+Trusted folders and the CLIs' versions belong to one place each: This PC, or an
+[environment](environments.md). One that is not up is listed with the reason,
+and with **Start** or **Open**, which leads to its page.
 
 ## When the settings cannot be read
 
@@ -30,7 +31,10 @@ with it:
   that is blank).
 - **Try again** reads it again. Luna also looks by itself every second.
 
-**New chat** says the same in place of its page until the file reads.
+**New chat** says the same in place of its page until the file reads. Settings
+says it on every page that has settings from that file: it shows no values
+there and takes no changes. What the window keeps itself (size, sound, editor,
+how a new chat starts) can still be changed.
 
 Once the file reads, the chats on the board start, helpers with work waiting
 go on, and the line goes. Luna does not need a restart. Nothing that waited is
@@ -48,40 +52,22 @@ start and begins with the defaults without asking.
 
 If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
 
-## Sections
+## The pages
 
-[Docker environments](environments.md) have a panel of their own. Settings
-keeps two things of each, beside those of This PC: the folders Codex trusts
-there, under **Agents**, and its Claude Code and Codex versions, under
-**Updates**. One that is not up is listed with the reason, and with **Start**
-or **Open**, which leads to its page. **Open Environments** under **Updates**
-opens the panel.
-
-Use **This PC** to install an app update or use the PC's power
-controls.
-
-| Section | Settings |
+| Page | What is there |
 | --- | --- |
-| General | Editor for the file viewer, window scale (80% to 250%, on top of the display's scaling and Windows' text size), notification sound, and G-SYNC status (Windows with an NVIDIA driver). See [The window and panes](window.md). |
-| Chats | Git worktree (offered by the new-chat dialog only in a folder in git) and Luna tools, as the new-chat dialog starts them; copy on select, for Claude Code and Codex chats (Off, On, As the account has it) |
-| Agents | Helpers per chat, delegates' auto-compaction (CLI default or Custom), and Codex trusted folders for This PC and each environment. |
-| Updates | Luna's version and update status, the core's status and restart action, and each CLI's version, check, and rollback, on This PC and in each environment. See [Updates](updates.md). |
+| Window | The size of everything (80% to 250%), the sound of notifications, the editor, and NVIDIA G-SYNC on Windows with an NVIDIA driver. See [The window and panes](window.md). |
+| New chats | Whether a new chat starts in a git worktree and gets Luna tools; for every chat, whether selecting text copies it. |
+| Helpers | How many helpers one chat can have at work, when their long conversations are shortened, and the accounts they may not use. |
+| Trusted folders | The folders whose projects Codex trusts, on This PC and in each environment. |
+| This PC | Whether it stays awake while sessions work, and where Luna keeps the accounts and the library. |
+| Updates | Luna, what runs your sessions, and Claude Code and Codex in each place. A **!** in the list says that something here waits for you. See [Updates](updates.md). |
 
-Window scale and the Git worktree and Luna tools defaults apply to This PC
-and all environments. Zoom shortcuts change the whole window from any board.
+### Window
 
-- **Trusted folders** in **Agents** has a list for each target. Choose
-  **Add folder...** in that target's group. The environment picker shows
-  guest paths and can make a new folder under `~/projects`. An unavailable
-  environment's group shows why and becomes editable when Luna is connected to it. A new
-  environment starts with `~/projects` trusted for Codex. Removing it
-  keeps it removed through updates. Codex loads the
-  project settings and automatically approves eligible project hooks
-  under these roots when automatic hook trust is on. Each target has its
-  own **Trust hooks in trusted Codex folders** switch. Claude Code uses
-  its own per-account folder trust, including the trust choice in New chat.
-- **New chats start with** sets the defaults for a folder with no choices
-  of its own. A change in the dialog applies to that chat alone.
+- **Size of everything** goes in ten steps from 80% to 250%, on top of the
+  display's scaling and Windows' text size. **Back to 100%** is there while it
+  is another. Ctrl+=, Ctrl+- and Ctrl+0 change it too (Cmd on macOS).
 - **Editor** sets the command for **Open in editor** in the file viewer and
   for **Ctrl+G** in a chat on This PC, which opens the prompt you are writing
   ([chats](chats.md#terminal-input-and-clipboard)).
@@ -103,29 +89,84 @@ and all environments. Zoom shortcuts change the whole window from any board.
 - **NVIDIA G-SYNC** shows whether G-SYNC is off for Luna and offers **Turn off**
   when Luna can change the setting. See [the manual steps](window.md#g-sync-and-other-variable-refresh)
   if Luna cannot change it.
-- **Copy on select** (both CLIs): Off by default. A Codex chat is told at
-  every start (`never` or `always`); Off and On are written into each Claude
-  Code account's `.claude.json` before its next chat starts, where it differs.
-  As the account has it passes nothing to Codex and leaves Claude Code's file
-  alone ([accounts](accounts.md#what-luna-passes-at-every-start)). It is kept in
-  `settings.json` in Luna's data folder, as `copyOnSelect`.
 
-Gone: the cap on helpers' privilege and a helper's default mode,
-the waiting marker, Codex hooks without asking, the wait guard, the worktree fetch and delete defaults, auto-handoff for leads, the
-CLIs' channels, Use, marks, known-good list and Keep it. Long work says where
-it is in words (Checking..., Downloading 0.171.0: 50%), and a time is the clock
-time it happened. Auto-tile is on the title bar ([the window](window.md)). The editor command,
-sound, G-SYNC notice preference, and the new chat's boxes are kept in
-`window.json` in Luna's data folder. The window scale is kept with the chat
-list (`window\chats.json`), and Ctrl+=, Ctrl+- and Ctrl+0 change it too
-(Cmd on macOS).
+### New chats
 
-**Roll back** asks once, naming the CLI and both versions ("Roll back Claude
-Code from 2.1.330 to 2.1.328?"), and then says what it did ("Rolled back Claude
-Code: 2.1.330 → 2.1.328.") or why it did nothing, in the core's words. If the
-current version is no longer the one you saw (a check installed another), it
-says so and the versions on the page are read again; look and press it again.
+- **Start in a git worktree** and **Give Luna tools** are how a new chat starts
+  in a folder with no choices of its own; the page names the folders that have
+  some. A change in New chat applies to that chat alone.
+- **Copy text as you select it** (both CLIs) is off by default. A Codex chat is
+  told at every start (`never` or `always`); Off and On are written into each
+  Claude Code account's `.claude.json` before its next chat starts, where it
+  differs. **As set** passes nothing to Codex and leaves Claude Code's file
+  alone ([accounts](accounts.md#what-luna-passes-at-every-start)).
+
+### Helpers
+
+- **Helpers at work in one chat** is 32 to start with, from 1 to 64, their own
+  helpers included. One more has to wait
+  ([agents and tools](agents-and-tools.md)).
+- **Shorten long conversations** is up to the CLI, or done at a size you set
+  (100,000 to 1,000,000 tokens).
+- **Accounts helpers may not use** lists them; **Open Accounts** leads to where
+  that is changed.
+
+### Trusted folders
+
+Each place has its own list of folders whose projects Codex trusts. **Add a
+folder…** opens the system's folder picker for This PC. For an environment it
+shows the folders there and can make a new one under `~/projects`. A new
+environment starts with `~/projects` trusted; removing it keeps it removed
+through updates.
+
+**Run the hooks of these projects without review** is on to start with, and is
+each place's own. Codex loads the project settings under these folders either
+way; with the switch off, you review a new or changed hook in Codex first
+([chats](chats.md)).
+
+Claude Code has no such list. It trusts one folder at a time, for one account,
+and New chat asks where that is needed.
+
+### This PC
+
+- **Stay awake while sessions work** is the same switch as in
+  [Power](power.md). If the change could not be kept, both say why.
+- **Accounts** and **Library** are the two folders Luna keeps them in.
+  **Change…** picks another, **Use Luna's own** goes back. For the accounts
+  Luna asks first: it moves nothing, and lists what it finds in the new folder.
+  To keep the accounts you have, move their folders there first. The same can be
+  done in Accounts and in Library.
+
+### Updates
+
+The sentence at the top says what waits for you: a new Luna, sessions that still
+run on the version before, a CLI Luna went back from or has no working copy of.
+**Check all** looks for new versions of everything on the page. As **Check** of
+one CLI does, it also installs the CLIs' new versions; Luna's own waits for
+**Update…**. A version that Luna or you went back from is named as skipped until
+a newer one is out.
+
+**Back to** the version before asks once, naming the CLI, the place and both
+versions, and then says what it did or why it did nothing, in the core's words.
+If the current version is no longer the one you saw (a check installed another),
+it says so and the versions on the page are read again; look and press it again.
 Running sessions keep their version ([updates](updates.md#the-clis)).
+
+**Restart…** says how many chats and helpers are working before it stops them.
+It restarts only what it asked about: if that was replaced meanwhile, or an
+update of Luna has begun, it says so and does nothing.
+
+## Where they are kept
+
+The editor command, the sound, the G-SYNC notice's preference and how a new chat
+starts are in `window.json` in Luna's data folder. The size is kept with the
+chat list (`window\chats.json`). The rest is in `settings.json`.
+
+Gone since 0.19: the cap on helpers' privilege and a helper's default mode, the
+waiting marker, Codex hooks without asking, the wait guard, the worktree fetch
+and delete defaults, auto-handoff for leads, the CLIs' channels, Use, marks,
+known-good list and Keep it. Auto-tile is on the title bar
+([the window](window.md)).
 
 ## Repairing Windows data folder permissions
 
