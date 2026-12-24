@@ -25,6 +25,8 @@ fn owns_desktop(cmd: &str) -> bool {
     matches!(
         cmd,
         "coordinate_environment"
+            | "settings_unread"
+            | "settings_defaults"
             | "read_text_file"
             | "open_text_file_editor"
             | "open_text_file_folder"

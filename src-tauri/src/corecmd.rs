@@ -97,6 +97,8 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("library_new_instructions", Lane::Call),
     ("library_rename_instructions", Lane::Call),
     ("library_delete_instructions", Lane::Call),
+    ("settings_unread", Lane::Call),
+    ("settings_defaults", Lane::Call),
     ("get_accounts_root", Lane::Call),
     ("set_accounts_root", Lane::Call),
     ("helper_settings", Lane::Call),
@@ -237,7 +239,7 @@ macro_rules! call {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Args { $($name: $ty),* }
-        let a: Args = serde_json::from_value($args).map_err(|e| format!("bad arguments: {e}"))?;
+        let a: Args = serde_json::from_value($args).map_err(bad_arguments)?;
         a
     }};
     (ok $args:expr, $f:path $(, $name:ident : $ty:ty)*) => {{
@@ -413,6 +415,8 @@ pub fn dispatch_as(
         "library_new_instructions" => call!(library args, lib::library_new_instructions, name: String),
         "library_rename_instructions" => call!(library args, lib::library_rename_instructions, from: String, to: String),
         "library_delete_instructions" => call!(library args, lib::library_delete_instructions, name: String),
+        "settings_unread" => call!(ok args, crate::settings::settings_unread),
+        "settings_defaults" => call!(res args, crate::settings::start_with_defaults),
         "get_accounts_root" => call!(res args, crate::settings::get_accounts_root),
         "set_accounts_root" => {
             #[derive(Deserialize)]
@@ -604,7 +608,19 @@ pub fn dispatch_as(
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T, String> {
-    serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))
+    serde_json::from_value(args).map_err(bad_arguments)
+}
+
+/// An account's folder is checked against the accounts root as the arguments
+/// are read, which settings never read leave unknown: said as that, since
+/// nothing is wrong with the arguments.
+fn bad_arguments(e: serde_json::Error) -> String {
+    let said = e.to_string();
+    if said.starts_with(crate::settings::UNREAD) {
+        said
+    } else {
+        format!("bad arguments: {said}")
+    }
 }
 
 fn answer<T: Serialize>(value: T) -> Result<Value, String> {
@@ -623,7 +639,7 @@ fn saved_title(args: Value) -> Result<Value, String> {
         account_path: OrEmpty<AccountPath>,
         session_id: String,
     }
-    let Args { provider, account_path, session_id } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
+    let Args { provider, account_path, session_id } = serde_json::from_value(args).map_err(bad_arguments)?;
     serde_json::to_value(crate::pty::saved_title(provider, account_path, &session_id)).map_err(|e| e.to_string())
 }
 
@@ -652,6 +668,28 @@ pub fn in_order(cmd: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command about an account says that the settings do not read, not that
+    /// something is wrong with the arguments.
+    #[test]
+    fn a_command_refused_over_unread_settings_says_so() {
+        use crate::settings::{OwnSettings, UNREAD};
+        let own = OwnSettings::new("commands", Some(OwnSettings::CUT));
+        let account = own.dir.join("accounts/anthropic/open");
+        for (cmd, args) in
+            [("list_accounts", json!({})), ("saved_title", json!({ "provider": "claude", "accountPath": account, "sessionId": "s" }))]
+        {
+            let why = dispatch(cmd, args).unwrap_err();
+            assert!(why.starts_with(UNREAD) && why.contains("settings.json"), "{cmd}: {why}");
+        }
+        let said = dispatch("settings_unread", json!({})).unwrap();
+        assert_eq!((&said["path"], &said["gone"]), (&json!(own.path()), &json!(false)));
+        assert!(dispatch("settings_defaults", json!({})).unwrap_err().contains("there again"));
+        own.remove();
+        assert_eq!(dispatch("settings_unread", json!({})).unwrap()["gone"], json!(true));
+        dispatch("settings_defaults", json!({})).unwrap();
+        assert_eq!(dispatch("settings_unread", json!({})).unwrap(), Value::Null);
+    }
 
     #[test]
     fn guest_defaults_validate_on_guest() {

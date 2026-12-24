@@ -1067,9 +1067,13 @@ pub(crate) fn without_handed_off(text: &str) -> Option<String> {
 /// a chat of the person's has none of them.
 pub(super) const HELPER_SETTINGS: [&str; 4] = ["background", "resumeOnRestart", "connectors", "constraints"];
 
-/// How long this core has been up.
+/// How long the sessions of the last core have had to come back: since this
+/// one is up, or since its settings read, as none starts before that.
 pub(super) fn core_up_ms() -> u64 {
     static UP: OnceLock<u64> = OnceLock::new();
+    if crate::settings::unread().is_some() {
+        return 0;
+    }
     now_ms().saturating_sub(*UP.get_or_init(now_ms))
 }
 
@@ -2041,6 +2045,48 @@ mod tests {
         assert!(is_held("ho-parent", "ho-chat"));
         reg().lock().unwrap().held.retain(|h| h.id != "ho-chat");
         forget("ho-chat");
+    }
+
+    /// No session comes back while the settings were never read: nothing held
+    /// or owed is given up meanwhile, and the time to come back counts from
+    /// the read.
+    #[test]
+    fn what_is_held_and_owed_waits_for_settings_never_read() {
+        use crate::settings::OwnSettings;
+        let (chat, caller) = ("ur-chat", "ur-caller");
+        let _sweep = sweep_only(&[chat, caller]);
+        // The time counts already, for a core that knows its settings.
+        core_up_ms();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(core_up_ms() > 0);
+        let own = OwnSettings::new("work-held", Some(OwnSettings::CUT));
+        let send = SavedSend { caller: caller.into(), id: chat.into(), text: "and this".into(), going_in: None, key: None, reply: true };
+        take_up(vec![owed_chat(chat, caller, 3, 40)], vec![send], Vec::new());
+        // One whose time to come back is long over, were it counted.
+        reg().lock().unwrap().known.get_mut(chat).unwrap().waiting = false;
+        let key = (caller.to_string(), chat.to_string());
+        let standing = || {
+            let r = reg().lock().unwrap();
+            let news = r.news.iter().filter(|(to, _)| to == caller).count();
+            (r.held.iter().any(|h| h.id == chat), r.owed[&key].wake.delivery_expired.is_none(), news)
+        };
+        assert_eq!(core_up_ms(), 0);
+        deliver_held(crate::pty::manager());
+        crate::agents::notifier::tick_late_for_test(caller);
+        assert_eq!(standing(), (true, true, 0), "as the last core left it");
+
+        own.write("{}");
+        assert!(core_up_ms() > 0);
+        crate::agents::notifier::tick_late_for_test(caller);
+        deliver_held(crate::pty::manager());
+        assert_eq!(standing(), (false, false, 1), "judged once they read");
+        deliver_held(crate::pty::manager());
+        assert_eq!(standing().2, 1, "once");
+        let mut r = reg().lock().unwrap();
+        r.news.retain(|(to, _)| to != caller);
+        r.owed.remove(&key);
+        drop(r);
+        forget(chat);
     }
 
     #[test]

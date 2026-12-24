@@ -338,6 +338,12 @@ pub mod cmd {
     /// that of the state the window offered it on (`CoreState`). The host does
     /// nothing once the state has moved on from it.
     pub const CORE_RESTART: &str = "core_restart";
+    /// `{}`: whether this core has never been able to read Luna's settings,
+    /// `{ path, why, gone }` or null. It reads the file again to answer.
+    pub const SETTINGS_UNREAD: &str = "settings_unread";
+    /// `{}`: the settings file it could not read is gone, and the person
+    /// starts with the defaults. Refused while there is a file.
+    pub const SETTINGS_DEFAULTS: &str = "settings_defaults";
     /// Keeps the theme the person chose for the next start: `{ theme }`.
     /// Sent, so the choices reach the host in the order they were made.
     pub const SET_WINDOW_THEME: &str = "set_window_theme";
@@ -418,6 +424,8 @@ pub mod cmd {
         CHAT_NAMES,
         CORE_STATE,
         CORE_RESTART,
+        SETTINGS_UNREAD,
+        SETTINGS_DEFAULTS,
         ENSURE_CLAUDE_SESSION,
         ENSURE_CODEX_SESSION,
         KILL_SESSION,
@@ -446,6 +454,8 @@ pub mod cmd {
 pub mod event {
     /// The line to the core changed: a `CoreStateDto` with its `revision`.
     pub const CORE_STATE: &str = "core://state";
+    /// As `cmd::SETTINGS_UNREAD` answers, each time it changes.
+    pub const SETTINGS_UNREAD: &str = "settings://unread";
     pub const LIBRARY_INCOMING: &str = "library://incoming";
     pub const ENVIRONMENT_DELIVERY: &str = "environment://delivery";
     /// A session's output: `{ id, data }`. Never in the inbox: the host hands
@@ -485,6 +495,7 @@ pub mod event {
     /// queued (`wants`). A view that listens to a new event adds it here.
     pub const ALL: &[&str] = &[
         CORE_STATE,
+        SETTINGS_UNREAD,
         ENVIRONMENT_DELIVERY,
         LIBRARY_INCOMING,
         PTY_EXIT,

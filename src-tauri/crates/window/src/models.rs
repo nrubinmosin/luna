@@ -3,7 +3,7 @@
 //! drains the inbox (`deliver`). Views observe the models they show, so a
 //! change re-renders only them; nothing polls.
 
-use crate::dto::{CoreState, LinkState, ThemePref};
+use crate::dto::{CoreState, LinkState, SettingsUnread, ThemePref};
 use crate::host::{Host, Message, cmd, event};
 use crate::status::Vitals;
 use crate::term::TermPane;
@@ -31,6 +31,12 @@ pub struct CoreLink {
     last_up: Option<(u32, u64)>,
     /// A state other than `up` was taken since that one.
     left: bool,
+    /// The core cannot read Luna's settings, and starts nothing.
+    unread: Option<SettingsUnread>,
+    /// Counts what was heard of that, so an answer asked before is dropped.
+    unread_heard: u64,
+    /// Try again was pressed, and they still do not read.
+    unread_tried: bool,
     pub(crate) environment_work: std::collections::HashMap<String, crate::settings::EnvironmentWork>,
     pub(crate) coordinator_work: Option<Vec<crate::settings::CoordinatorWork>>,
     pub(crate) environment_outcomes: crate::settings::EnvironmentOutcomes,
@@ -55,6 +61,36 @@ impl CoreLink {
     /// events are stamped with (`status::event::stamp`).
     pub fn up_revision(&self) -> Option<u64> {
         self.last_up.map(|(_, revision)| revision)
+    }
+
+    pub fn settings_unread(&self) -> Option<&SettingsUnread> {
+        self.unread.as_ref()
+    }
+
+    pub fn settings_tried(&self) -> bool {
+        self.unread_tried
+    }
+
+    fn take_settings(&mut self, unread: Option<SettingsUnread>, tried: bool, cx: &mut Context<Self>) {
+        self.unread_heard += 1;
+        let tried = unread.is_some() && (tried || self.unread_tried);
+        if (&unread, tried) != (&self.unread, self.unread_tried) {
+            self.unread = unread;
+            self.unread_tried = tried;
+            cx.notify();
+        }
+    }
+
+    /// `settings://unread`. None is told once, by a core that starts work
+    /// again: a new epoch, so the panes it refused start and whatever it could
+    /// not answer is asked for again.
+    fn on_settings(&mut self, unread: Option<SettingsUnread>, cx: &mut Context<Self>) {
+        let read = unread.is_none();
+        self.take_settings(unread, false, cx);
+        if read {
+            self.epoch += 1;
+            cx.emit(NewEpoch);
+        }
     }
 
     /// Takes a state the host reported, from a `core://state` event or as
@@ -219,6 +255,9 @@ impl Models {
             epoch: 0,
             last_up: None,
             left: false,
+            unread: None,
+            unread_heard: 0,
+            unread_tried: false,
             environment_work: Default::default(),
             coordinator_work: None,
             environment_outcomes: Default::default(),
@@ -235,6 +274,11 @@ impl Models {
         // The work is This PC's core's: an environment's link refuses the question.
         if models.host.offers_environments() && !models.host.session_paths().is_guest() {
             crate::settings::watch_environment_work(&models, cx);
+        }
+        // An environment's core does not come up without its settings.
+        if !models.host.session_paths().is_guest() {
+            let asks = models.clone();
+            cx.subscribe(&models.core, move |_, _: &NewEpoch, cx| asks.ask_settings_unread(false, cx)).detach();
         }
         models
     }
@@ -262,6 +306,25 @@ impl Models {
         cx.spawn(async move |cx| match answer.await.and_then(|v| serde_json::from_value::<CoreState>(v).map_err(|e| e.to_string())) {
             Ok(link) => core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("core_state: {e}"),
+        })
+        .detach();
+    }
+
+    /// Asks the core whether it could read Luna's settings, which it looks
+    /// at again to answer: as each epoch begins, and on Try again (`tried`).
+    pub fn ask_settings_unread(&self, tried: bool, cx: &mut App) {
+        let answer = self.host.call(cmd::SETTINGS_UNREAD, json!({}));
+        let core = self.core.clone();
+        let heard = core.read(cx).unread_heard;
+        cx.spawn(async move |cx| {
+            match answer.await.and_then(|v| serde_json::from_value::<Option<SettingsUnread>>(v).map_err(|e| e.to_string())) {
+                Ok(unread) => core.update(cx, |c, cx| {
+                    if c.unread_heard == heard {
+                        c.take_settings(unread, tried, cx);
+                    }
+                }),
+                Err(e) => log::warn!("settings_unread: {e}"),
+            }
         })
         .detach();
     }
@@ -400,6 +463,12 @@ pub fn on_event(models: &Models, name: &str, payload: Value, cx: &mut App) {
             Ok(link) => models.core.update(cx, |c, cx| c.take(link, cx)),
             Err(e) => log::warn!("{name}: {e}"),
         },
+        event::SETTINGS_UNREAD if !models.host.session_paths().is_guest() => {
+            match serde_json::from_value::<Option<SettingsUnread>>(payload) {
+                Ok(unread) => models.core.update(cx, |c, cx| c.on_settings(unread, cx)),
+                Err(e) => log::warn!("{name}: {e}"),
+            }
+        }
         event::PTY_EXIT => match serde_json::from_value::<PtyExit>(payload) {
             Ok(exit) => {
                 let panes = models.panes_of(&exit.id, cx);

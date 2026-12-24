@@ -156,6 +156,25 @@ pub(crate) fn test_data_dir() -> Option<PathBuf> {
     DATA_AT.with(|p| p.borrow().clone())
 }
 
+/// This test's thread has a data folder of its own until dropped.
+#[cfg(test)]
+pub(crate) struct TestData;
+
+#[cfg(test)]
+impl TestData {
+    pub(crate) fn at(dir: &Path) -> TestData {
+        DATA_AT.with(|p| *p.borrow_mut() = Some(dir.to_owned()));
+        TestData
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestData {
+    fn drop(&mut self) {
+        DATA_AT.with(|p| *p.borrow_mut() = None);
+    }
+}
+
 fn lock_path() -> PathBuf {
     #[cfg(test)]
     if let Some(path) = LOCK_AT.with(|p| p.borrow().clone()) {
@@ -195,7 +214,12 @@ fn lock() -> Result<Locked, String> {
 }
 
 /// `lock`, its refusal opening with what was not done.
+/// Refused too while the settings were never read: where the library is, and who
+/// gets what of it, is not known, and the default folder is not the person's.
 fn lock_or(refused: &str) -> Result<Locked, String> {
+    if let Some(why) = crate::settings::unread() {
+        return Err(format!("{}. {refused}: {why}", crate::settings::UNREAD));
+    }
     let threads = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = lock_path();
     match lock_file(&path) {

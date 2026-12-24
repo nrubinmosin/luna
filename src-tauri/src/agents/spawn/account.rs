@@ -6,14 +6,15 @@ use crate::provider::Provider;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
-/// The same with each account's folder.
-pub(in crate::agents) fn allowed_account_dirs() -> Vec<crate::accounts::AccountInfo> {
-    let blocked = crate::settings::get().agent_blocked_accounts;
-    crate::accounts::list_accounts()
+/// The accounts agents may use, each with its folder. An error while the
+/// settings were never read: which ones the person closed is not known.
+pub(in crate::agents) fn allowed_account_dirs() -> Result<Vec<crate::accounts::AccountInfo>, String> {
+    let blocked = crate::settings::known()?.agent_blocked_accounts;
+    Ok(crate::accounts::list_accounts()
         .unwrap_or_default()
         .into_iter()
         .filter(|a| !blocked.iter().any(|b| b == &format!("{}/{}", a.provider.as_str(), a.name)))
-        .collect()
+        .collect())
 }
 
 /// Whether an account folder holds a login its CLI can start on: Claude

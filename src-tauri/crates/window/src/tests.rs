@@ -339,6 +339,53 @@ fn restart_asks_the_host_once_and_the_state_tells_the_rest(cx: &mut TestAppConte
     assert_eq!(f.link(), LinkState::Starting);
 }
 
+fn unread(f: &mut Fixture<'_>) -> Option<String> {
+    f.view.read_with(f.cx, |v, cx| v.banner.read(cx).unread_text(cx))
+}
+
+/// Settings the core never read: said by themselves, once it is up, and gone
+/// with the news that they read, which starts a new epoch for what it refused.
+#[gpui::test]
+fn unread_settings_are_said_until_they_read(cx: &mut TestAppContext) {
+    let mut f = open(cx, ThemePref::Light, state(LinkState::Starting));
+    assert_eq!(f.host.calls_of(cmd::SETTINGS_UNREAD).len(), 0, "no core to ask yet");
+    f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+    f.tell(state(LinkState::Up));
+    let text = unread(&mut f).expect("said without a click");
+    assert!(text.contains("settings.json") && text.contains("EOF"), "{text}");
+    // Another reason, as the file is worked on.
+    assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!({ "path": "p", "why": "p: trailing comma" })));
+    f.cx.run_until_parked();
+    assert!(unread(&mut f).unwrap().contains("trailing comma"));
+    // The core's own state comes first.
+    f.tell(state(LinkState::Down));
+    assert_eq!(unread(&mut f), None);
+    f.tell(state(LinkState::Up));
+    assert!(unread(&mut f).is_some());
+
+    let epoch = f.models.core.read_with(f.cx, |c, _| c.epoch());
+    f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+    assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+    f.cx.run_until_parked();
+    assert_eq!(unread(&mut f), None);
+    assert_eq!(f.models.core.read_with(f.cx, |c, _| c.epoch()), epoch + 1);
+}
+
+/// The file repaired while the window's question was on its way: the older
+/// answer does not put the banner back.
+#[gpui::test]
+fn an_answer_about_unread_settings_older_than_their_event_is_dropped(cx: &mut TestAppContext) {
+    let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+    f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+    f.cx.update(|_, cx| {
+        f.models.ask_settings_unread(false, cx);
+        f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+        crate::models::on_event(&f.models, event::SETTINGS_UNREAD, json!(null), cx);
+    });
+    f.cx.run_until_parked();
+    assert_eq!(unread(&mut f), None);
+}
+
 /// The buttons themselves, clicked where they are drawn. Selectors are
 /// recorded only in builds with debug assertions: the Linux tests run these,
 /// the release-built Windows tests do not.
@@ -358,6 +405,62 @@ mod clicks {
         let mut f = open(cx, ThemePref::Light, state(LinkState::Down));
         click(&mut f, "core-restart");
         assert_eq!(f.host.calls_of(cmd::CORE_RESTART).len(), 1);
+    }
+
+    #[gpui::test]
+    fn the_unread_settings_file_opens_and_is_tried_again(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+        assert!(f.cx.debug_bounds("settings-open").is_none());
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
+        f.cx.run_until_parked();
+        f.host.fail(cmd::OPEN_TEXT_FILE_EDITOR, Some("no editor"));
+        click(&mut f, "settings-open");
+        assert_eq!(f.host.calls_of(cmd::OPEN_TEXT_FILE_EDITOR), vec![json!({ "path": demo::settings_unread()["path"] })]);
+        assert!(unread(&mut f).unwrap().ends_with("The file did not open: no editor"));
+
+        f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+        click(&mut f, "settings-retry");
+        let text = unread(&mut f).unwrap();
+        assert!(text.contains("still cannot be read") && !text.contains("no editor"), "{text}");
+        f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+        click(&mut f, "settings-retry");
+        assert_eq!(unread(&mut f), None);
+        assert!(f.cx.debug_bounds("settings-retry").is_none());
+    }
+
+    /// The file moved away since: nothing to open, and the defaults only on a
+    /// click. Refused as the file is back, the banner says what it is now.
+    #[gpui::test]
+    fn a_gone_settings_file_offers_the_defaults(cx: &mut TestAppContext) {
+        let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
+        f.cx.run_until_parked();
+        let stood = ["settings-open", "settings-retry"].map(|b| f.cx.debug_bounds(b).unwrap());
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
+        f.cx.run_until_parked();
+        assert!(unread(&mut f).unwrap().contains("the file is gone"));
+        let defaults = f.cx.debug_bounds("settings-defaults").unwrap();
+        for button in stood {
+            // No click meant for one of them lands on it, wherever the banner's lines end.
+            assert!(defaults.right() < button.left(), "{defaults:?} {button:?}");
+        }
+        assert!(f.cx.debug_bounds("settings-open").is_none() && f.cx.debug_bounds("settings-retry").is_some());
+        assert_eq!(f.host.calls_of(cmd::SETTINGS_DEFAULTS).len(), 0);
+
+        f.host.fail(cmd::SETTINGS_DEFAULTS, Some("it is there again"));
+        f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
+        click(&mut f, "settings-defaults");
+        assert!(unread(&mut f).unwrap().contains("EOF"));
+        assert!(f.cx.debug_bounds("settings-defaults").is_none());
+
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
+        f.cx.run_until_parked();
+        f.host.fail(cmd::SETTINGS_DEFAULTS, None);
+        f.host.answer(cmd::SETTINGS_DEFAULTS, json!(null));
+        f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
+        click(&mut f, "settings-defaults");
+        assert_eq!(f.host.calls_of(cmd::SETTINGS_DEFAULTS).len(), 2);
+        assert_eq!(unread(&mut f), None);
     }
 
     #[gpui::test]

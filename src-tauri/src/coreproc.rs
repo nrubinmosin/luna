@@ -262,14 +262,18 @@ fn run(probe: bool) {
         // A CLI rollback the last core went away in the middle of, finished
         // before any session starts on the version it was rolling back from.
         crate::cli::finish_rollbacks();
-        // Here and not in the window: session_meta, which turns a Claude
-        // transcript's tokens into a share of the window, runs in this process.
-        crate::claude::context::refresh_soon();
         // The helpers the last core left and what it kept of the chats, before a
         // window or an MCP call can ask after them.
         // An update's stop the last core of this build left standing, first:
         // nothing it restores may start while it stands.
         crate::agents::restore_update_stop();
+        // Before anything goes by them, a thread of its own included: with none
+        // read, nothing starts (`crate::starts`) until they are, and a look
+        // before this one would take a file being replaced for a first run.
+        let settings_read = crate::settings::first_read();
+        // Here and not in the window: session_meta, which turns a Claude
+        // transcript's tokens into a share of the window, runs in this process.
+        crate::claude::context::refresh_soon();
         #[cfg(target_os = "linux")]
         crate::library::exchange::watch();
         crate::agents::restore_chats();
@@ -287,11 +291,19 @@ fn run(probe: bool) {
         crate::hub::start();
         crate::agents::init();
         crate::agents::register_dev_caller();
-        crate::background::resume_stopped();
+        if !settings_read {
+            crate::background::hold_resumes();
+        }
         crate::activity::start();
         crate::pty::prune_session_files_periodically();
         crate::media::prune_periodically();
-        start_settings_services();
+        crate::log::info("core", "starting CLI refresh and account settings sync services");
+        crate::cli::refresh_periodically();
+        if settings_read {
+            go_on();
+        } else {
+            crate::settings::watch(settings_read_late);
+        }
         if crate::core_volume::root().is_none() {
             coordinator::watch();
         }
@@ -341,12 +353,23 @@ fn run(probe: bool) {
     }
 }
 
-// Only the process holding the core lock starts these services. Reattaching
-// or restarting a window does not start another pass.
-fn start_settings_services() {
-    crate::log::info("core", "starting CLI refresh and account settings sync services");
-    crate::cli::refresh_periodically();
+/// What a core does by itself that goes by the settings, once in its life: as
+/// it starts, or when they read at last (`settings_read_late`). Reattaching or
+/// restarting a window does not start another pass.
+fn go_on() {
+    crate::background::resume_stopped();
     crate::account_settings::sync_on_start();
+}
+
+/// `go_on` of a core that started without its settings, with what else that
+/// start left.
+fn settings_read_late() {
+    crate::library::merge_old_notes_now();
+    go_on();
+    // On the watch's thread, with no lock held: no need of `starts::reopened`.
+    if crate::starts::open_to_all() {
+        crate::background::resume_waiting();
+    }
 }
 
 /// The socket file to take along on the way out, off Windows, where a pipe
@@ -1090,6 +1113,88 @@ mod tests {
         assert_eq!((closes.get(), reopens.get()), (2, 1), "opened again");
         assert_eq!(run(vec![false, false], false), Ok(()));
         assert_eq!((closes.get(), reopens.get()), (3, 1), "closed, to leave");
+    }
+
+    /// A helper the last core cut off waits for settings never read, with no
+    /// word of a turn cut short meanwhile, and goes on once when they read.
+    /// (Its folder is gone: the turn it starts ends at once.)
+    #[test]
+    fn a_helper_cut_off_waits_for_settings_never_read_and_goes_on_once() {
+        use crate::background::{hold_resumes, resume_stopped, resume_waits, turns_for_test};
+        use crate::settings::OwnSettings;
+        let id = "late-resume";
+        let _sweep = crate::agents::test_support::sweep_only(&[id]);
+        let own = OwnSettings::new("late-resume", Some(OwnSettings::CUT));
+        let resumes = serde_json::json!({ "background": true, "resumeOnRestart": true });
+        crate::agents::register(id, crate::provider::Provider::Claude, "C:\\p", "C:\\acc", None, false, resumes);
+        crate::background::take_up_for_test(id, "C:\\luna-no-such-folder", 3, &[], None);
+        assert_eq!(turns_for_test(id), 4);
+        assert_eq!(hold_resumes(), [id]);
+        // A shutdown taken back meanwhile asks for them too.
+        assert_eq!(resume_stopped(), 0);
+        own.remove();
+        assert_eq!(resume_stopped(), 0);
+        assert!(resume_waits(id), "still to go on");
+        assert_eq!(turns_for_test(id), 4, "nothing started");
+
+        own.write("{}");
+        settings_read_late();
+        let until = Instant::now() + Duration::from_secs(20);
+        while resume_waits(id) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!resume_waits(id));
+        assert_eq!(turns_for_test(id), 5, "one turn tried");
+        crate::background::remove(id);
+        crate::agents::forget(id);
+    }
+
+    /// A turn that waits in a helper's queue, refused at the gate, starts when
+    /// the settings read. (Its folder is gone: the turn ends at once.)
+    #[test]
+    fn a_queued_turn_goes_on_when_the_settings_read_at_last() {
+        use crate::background::{queued_for_test, queued_since_for_test, turns_for_test};
+        use crate::settings::OwnSettings;
+        let id = "late-queue";
+        let _sweep = crate::agents::test_support::sweep_only(&[id]);
+        let own = OwnSettings::new("late-queue", Some(OwnSettings::CUT));
+        crate::background::take_up_for_test(id, "C:\\luna-no-such-folder", 3, &[], None);
+        queued_since_for_test(id, "sent meanwhile");
+        let before = turns_for_test(id);
+        crate::background::resume_waiting();
+        assert_eq!((queued_for_test(id), turns_for_test(id)), (vec!["sent meanwhile".to_owned()], before));
+        own.write("{}");
+        settings_read_late();
+        assert!(queued_for_test(id).is_empty() && turns_for_test(id) > before, "tried");
+        crate::background::remove(id);
+    }
+
+    /// `run`, whose steps no test can take: the settings are looked at before
+    /// anything that goes by them, and what waits for them is held, then done
+    /// at once or handed to the watch.
+    #[test]
+    fn a_core_starts_with_its_settings() {
+        let body: Vec<&str> =
+            include_str!("coreproc.rs").lines().skip_while(|l| !l.starts_with("fn run(probe: bool)")).take_while(|l| *l != "}").collect();
+        let body = body.join("\n");
+        let mut from = 0;
+        for step in [
+            "let settings_read = crate::settings::first_read();",
+            "crate::claude::context::refresh_soon();",
+            "crate::agents::restore_chats();",
+            "crate::background::restore(",
+            "crate::hub::start();",
+            "crate::agents::init();",
+            "if !settings_read {\n            crate::background::hold_resumes();",
+            "crate::cli::refresh_periodically();",
+            "if settings_read {\n            go_on();\n        } else {\n            crate::settings::watch(settings_read_late);",
+            "coordinator::watch();",
+        ] {
+            assert_eq!(body.matches(step).count(), 1, "{step}");
+            let at = body.find(step).unwrap();
+            assert!(at >= from, "{step} comes too early");
+            from = at;
+        }
     }
 
     /// A window's queue is full past its bytes as well as past its frames;

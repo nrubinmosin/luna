@@ -265,6 +265,7 @@ mod tests {
     fn guest_event_cannot_invoke_desktop() {
         for name in [
             event::CORE_STATE,
+            event::SETTINGS_UNREAD,
             event::ENVIRONMENT_DELIVERY,
             event::LIBRARY_INCOMING,
             event::NOTIFY,

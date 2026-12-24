@@ -26,6 +26,9 @@
 //! - `notice save retry`: a notice's button pressed (`retry`, `ok`, or
 //!   `quit` for Quit anyway, or a choice of its own: `notice gsync
 //!   turn-off`).
+//! - `core-restart`: the banner's Restart the core.
+//! - `settings-unread`: what the banner says of settings that do not read, into
+//!   Luna's log; `settings-unread open`, `retry` and `defaults`: its buttons.
 //! - `status`: the status bar's state into Luna's log (counts, accounts and
 //!   their windows, the update, the power rule, the orphans), for the script
 //!   to read; `awake on` / `awake off`: the keep-awake switch; `arm 1800`:
@@ -274,6 +277,20 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
             "quit" => crate::workspace::quit(cx),
             #[cfg(luna_test)]
             "tray-quit" => view.read(cx).models().host.test_tray_quit(),
+            "core-restart" => {
+                let models = view.read(cx).models().clone();
+                models.restart_core(cx);
+            }
+            "settings-unread" => {
+                let banner = view.read(cx).banner.clone();
+                banner.update(cx, |b, cx| match rest {
+                    "" => log::warn!("drive: settings-unread {:?}", b.unread_text(cx)),
+                    "open" => b.open_settings(cx),
+                    "retry" => b.retry_settings(cx),
+                    "defaults" => b.start_with_defaults(cx),
+                    _ => log::warn!("drive: {line}: not understood"),
+                });
+            }
             "notice" => {
                 let ws = view.read(cx).models().workspace.clone();
                 match rest.split_whitespace().collect::<Vec<_>>().as_slice() {

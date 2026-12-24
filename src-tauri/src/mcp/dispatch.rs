@@ -449,7 +449,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         "luna_report_get" => agents::in_scope(caller, &id, scope, "read")
             .and_then(|()| agents::report_get(caller, &id, a["since"].as_u64(), a["ack"].as_bool().unwrap_or(false), this))
             .map(|r| json!(r)),
-        "luna_account_list" => Ok(json!({ "accounts": agents::account_list(a["provider"].as_str()) })),
+        "luna_account_list" => agents::account_list(a["provider"].as_str()).map(|accounts| json!({ "accounts": accounts })),
         "luna_account_get" => folder_arg(a)
             .and_then(|folder| agents::account_get(caller, a["name"].as_str().unwrap_or(""), a["provider"].as_str(), folder))
             .map(|r| json!(r)),

@@ -107,8 +107,8 @@ pub(super) fn run_turn_for(id: &str, prompt: &str, reporting_to_send: Option<&st
 pub(super) fn run_turn_with(id: &str, reporting_to_send: Option<&str>, start: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     let claim = claimed_start(id);
     let started = start();
-    // A power-off being decided or an update's stop let none start (the
-    // gate, `crate::starts`): the batch waits and goes on
+    // A power-off being decided, an update's stop or settings never read let
+    // none start (the gate, `crate::starts`): the batch waits and goes on
     // once the gate is open again (`resume_waiting`, which it calls then)
     // rather than end as an error whose senders would be told it failed. An
     // update installed meanwhile leaves it queued, and the next core keeps it
@@ -189,7 +189,7 @@ fn requeue_refused(id: &str, claim: Option<u64>) -> bool {
     e.queue = std::mem::take(&mut e.in_flight);
     e.queue.extend(behind);
     e.run = None;
-    note(e, "its turn waits: Luna is shutting down or updating, and starts nothing meanwhile");
+    note(e, "its turn waits: Luna starts nothing now");
     true
 }
 
@@ -1673,6 +1673,32 @@ mod tests {
         e.session = Some("sid".into());
         note_opening(&mut e, "do B", "b-id");
         assert_eq!((e.opening.as_deref(), e.opening_id.as_deref()), (None, None));
+    }
+
+    /// Settings this core never read refuse a helper's turn, either CLI's,
+    /// and what was sent to it waits.
+    #[test]
+    fn unread_settings_refuse_a_turn_and_keep_what_it_was_for() {
+        use crate::settings::{OwnSettings, UNREAD};
+        let own = OwnSettings::new("turns", Some(OwnSettings::CUT));
+        for (id, provider) in [("unread-claude", Provider::Claude), ("unread-codex", Provider::Codex)] {
+            let why = spawn_turn(id, "hi", None).unwrap_err();
+            assert!(why.starts_with(UNREAD) && why.contains("settings.json"), "{why}");
+            let mut e = entry(provider);
+            e.run = Some(Run::claimed(None, 0));
+            e.in_flight = vec!["sent".into()];
+            lock().entries.insert(id.into(), e);
+            let _ = run_turn_with(id, None, || spawn_turn(id, "sent", None));
+            {
+                let r = lock();
+                let e = &r.entries[id];
+                assert!(e.run.is_none() && e.error.is_none() && e.undelivered.is_empty(), "{id}");
+                assert_eq!(e.queue, ["sent"]);
+            }
+            gone_for_test(id);
+        }
+        own.write("{}");
+        assert!(!spawn_turn("unread-claude", "hi", None).unwrap_err().starts_with(UNREAD));
     }
 
     /// A turn the gate refuses (a power-off being decided) is not an error to

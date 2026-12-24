@@ -68,7 +68,7 @@ thread_local! {
 
 /// A core sweeps the whole registry. A test sweeps only its fixtures,
 /// since other tests may be partway through setting up theirs.
-pub(super) fn sweep_only(ids: &[&'static str]) -> impl Drop {
+pub(crate) fn sweep_only(ids: &[&'static str]) -> impl Drop {
     struct Scope {
         previous: Vec<&'static str>,
         thread: std::marker::PhantomData<*const ()>,

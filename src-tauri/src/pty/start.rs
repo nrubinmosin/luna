@@ -1581,6 +1581,24 @@ mod tests {
         std::fs::remove_dir(account).unwrap();
     }
 
+    /// Settings this core never read refuse either CLI's new chat and its
+    /// resumed one, the file named, until they read.
+    #[test]
+    fn unread_settings_refuse_a_chat_new_or_resumed() {
+        use crate::settings::{OwnSettings, UNREAD};
+        let own = OwnSettings::new("chats", Some(OwnSettings::CUT));
+        let id = "unread-chat";
+        for resume in [None, Some("0f5a1c1e-1111-4222-8333-444455556666")] {
+            let claude = refused(id, ClaudeAsk { resume: resume.map(str::to_owned), ..ClaudeAsk::chat() }.ensure(id));
+            let codex = refused(id, CodexAsk { resume, ..CodexAsk::chat() }.ensure(id));
+            for why in [claude, codex] {
+                assert!(why.starts_with(UNREAD) && why.contains("settings.json") && why.contains("EOF"), "{why}");
+            }
+        }
+        own.write("{}");
+        assert!(crate::starts::launching(id).is_ok(), "repaired, it starts");
+    }
+
     /// A folder the CLI could not start in is refused by either CLI's start
     /// before its files are written, a token minted or a CLI run: one that is
     /// not there, and a worktree outside a git repository, which Claude Code

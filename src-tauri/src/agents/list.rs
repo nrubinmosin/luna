@@ -618,9 +618,9 @@ pub struct AccountSummary {
 
 /// `luna_account_list`: every account folder an agent may use, `provider`'s alone
 /// if given.
-pub fn account_list(provider: Option<&str>) -> Vec<AccountSummary> {
+pub fn account_list(provider: Option<&str>) -> Result<Vec<AccountSummary>, String> {
     let usage = reg().lock().unwrap_or_else(|e| e.into_inner()).usage.clone();
-    allowed_account_dirs()
+    Ok(allowed_account_dirs()?
         .into_iter()
         .filter(|a| provider.is_none_or(|p| a.provider.as_str() == p))
         .map(|a| AccountSummary {
@@ -629,7 +629,7 @@ pub fn account_list(provider: Option<&str>) -> Vec<AccountSummary> {
             provider: a.provider,
             name: a.name,
         })
-        .collect()
+        .collect())
 }
 
 /// `luna_account_get`: one account with what a helper gets on it in `folder`
@@ -649,7 +649,7 @@ pub fn account_get(caller: &str, name: &str, provider: Option<&str>, folder: Opt
         folder
     };
     let found: Vec<_> =
-        allowed_account_dirs().into_iter().filter(|a| a.name == name && provider.is_none_or(|p| a.provider.as_str() == p)).collect();
+        allowed_account_dirs()?.into_iter().filter(|a| a.name == name && provider.is_none_or(|p| a.provider.as_str() == p)).collect();
     if found.len() > 1 {
         return Err(format!("both providers have an account {name:?}: say which with provider"));
     }

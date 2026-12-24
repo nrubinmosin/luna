@@ -18,6 +18,38 @@ On Windows x64, Docker environments require Docker Desktop installed for
 all users in Program Files, with Linux containers on Docker VMM or WSL 2.
 Luna does not use a per-user Docker Desktop installation.
 
+## When the settings cannot be read
+
+Luna keeps these settings in `settings.json` in its data folder. If that file
+is damaged as Luna starts, or a newer Luna wrote something in it that this one
+does not know, Luna cannot tell which accounts you closed to agents, how many
+helpers you allow or which skills you keep from them. So it starts nothing: no
+chat, new or resumed, no helper and no sign-in, and Accounts lists none. Changes
+to the settings and the Library are refused too.
+
+A red line across the top of the board says so, with the file and what is wrong
+with it:
+
+- **Open the file** opens it in the editor set under **Editor** (Windows Notepad if
+  that is blank).
+- **Try again** reads it again. Luna also looks by itself every second.
+
+Once the file reads, the chats on the board start, helpers with work waiting
+go on, and the line goes. Luna does not need a restart. Nothing that waited is
+lost meanwhile, such as an answer a chat is owed.
+
+If you move the damaged file away or delete it, Luna still starts nothing: the
+line says the file is gone. Put a repaired one back, or choose **Start with the
+defaults**. Then Luna goes on as on its first start: no account is closed to
+agents, and what you set here is gone. This holds after a restart of Luna or the
+PC too: Luna remembers that it could not read the file.
+
+What it cannot know of is a file it never saw damaged. If that one is missing as
+Luna starts, because it was deleted or moved away, Luna takes it for a first
+start and begins with the defaults without asking.
+
+If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
+
 ## Sections
 
 ### Environments

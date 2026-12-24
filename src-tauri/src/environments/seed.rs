@@ -290,8 +290,7 @@ impl Snapshot {
         // window or another local writer. A failed read is never a reset.
         static CURRENT: Mutex<Option<Revision>> = Mutex::new(None);
         let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
-        let path = crate::paths::data_dir().join("settings.json");
-        let s = settings::snapshot(&path).map_err(|_| Failure::Unreadable)?;
+        let s = settings::snapshot().map_err(|_| Failure::Unreadable)?;
         Self::from_settings(s, &mut current)
     }
 
@@ -641,7 +640,12 @@ pub(crate) use launch::{before_restore, incoming, spawn};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secret::{open_private, write_private_synced};
+    use crate::secret::{open_private, read_private, write_private_synced};
+
+    fn saved_at(path: &std::path::Path) -> Result<Settings, String> {
+        let raw = read_private(path, 2 << 20).map_err(|e| e.to_string())?.ok_or("no file")?;
+        serde_json::from_slice(&raw).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn a_rolled_back_host_can_start_with_v4_and_cannot_transfer_seed_capability_to_another_core() {
@@ -788,7 +792,7 @@ mod tests {
         };
         write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
         settings::apply_guest_snapshot(&path, |s| doc.validate().unwrap().merge(s), write_private_synced).unwrap();
-        let saved = settings::snapshot(&path).unwrap();
+        let saved = saved_at(&path).unwrap();
         assert_eq!(saved.accounts_root, local.accounts_root);
         assert_eq!(saved.codex_trusted_roots, local.codex_trusted_roots);
         assert_eq!(saved.max_helpers, 7);
@@ -803,13 +807,13 @@ mod tests {
         let (doc, _) = Snapshot::from_settings(host, &mut None).unwrap();
         let apply = || settings::apply_guest_snapshot(&path, |s| doc.validate().unwrap().merge(s), write_private_synced).unwrap();
         apply();
-        let mut local = settings::snapshot(&path).unwrap();
+        let mut local = saved_at(&path).unwrap();
         assert_eq!(local.codex_trusted_roots, [crate::environments::PROJECTS]);
         assert!(Settings::default().codex_trusted_roots.is_empty());
         local.codex_trusted_roots.clear();
         write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
         apply();
-        assert!(settings::snapshot(&path).unwrap().codex_trusted_roots.is_empty());
+        assert!(saved_at(&path).unwrap().codex_trusted_roots.is_empty());
     }
 
     #[test]
@@ -826,7 +830,7 @@ mod tests {
             lines
         };
         let edit = |change: &dyn Fn(&mut Settings)| {
-            let mut local = settings::snapshot(&path).unwrap();
+            let mut local = saved_at(&path).unwrap();
             change(&mut local);
             write_private_synced(&path, &serde_json::to_vec(&local).unwrap()).unwrap();
         };
@@ -881,7 +885,7 @@ mod tests {
         drop(lock);
         assert!(settings::apply_guest_snapshot(&path, |_| {}, |_, _| Err(std::io::Error::other("full"))).is_err());
         assert!(settings::apply_guest_snapshot(&path, |_| {}, |p, bytes| write_private_synced(p, &bytes[..bytes.len() / 2])).is_err());
-        assert!(settings::snapshot(&path).is_err());
+        assert!(saved_at(&path).is_err());
         assert!(settings::apply_guest_snapshot(&path, |_| panic!(), write_private_synced).is_err());
     }
 

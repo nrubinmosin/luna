@@ -144,6 +144,8 @@ const OWN_NAMES: &[&str] = &[
     "session-skills",
     "settings.json",
     "settings.json.lock",
+    // Says that the settings did not read (settings/unread.rs).
+    "settings.unread",
     "guest-settings.json",
     // Luna 0.28.x wrote this key for the account template projection.
     TEMPLATE_MARKER,

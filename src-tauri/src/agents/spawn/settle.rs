@@ -218,6 +218,46 @@ mod tests {
         forget(caller);
     }
 
+    /// While the settings were never read a spawn the last core left is not
+    /// settled, so not failed over the closed gate either; once they read it
+    /// goes on, once. (Into a folder no agent may name: nothing starts.)
+    #[test]
+    fn a_spawn_waits_for_settings_never_read_and_goes_on_once() {
+        use crate::settings::OwnSettings;
+        let caller = "spawn-unread-caller";
+        let _sweep = sweep_only(&[caller]);
+        let own = OwnSettings::new("spawn-held", Some(OwnSettings::CUT));
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        let mut again = spawn_taken(9_000_400, caller, None, true);
+        again.params.folder = Some("not-absolute".into());
+        take_up(Vec::new(), Vec::new(), vec![again, spawn_taken(9_000_401, caller, None, false)]);
+        let left = || {
+            let r = reg().lock().unwrap();
+            [9_000_400, 9_000_401].map(|n| (r.spawns[&n].settled, r.spawns[&n].news.clone()))
+        };
+        for text in [None, Some(OwnSettings::CUT)] {
+            crate::agents::notifier::tick_for_test(caller);
+            assert_eq!(left(), [(false, None), (false, None)]);
+            match text {
+                Some(text) => own.write(text),
+                None => own.remove(),
+            }
+        }
+        own.write("{}");
+        crate::agents::notifier::tick_for_test(caller);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while left()[0].1.is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let told = left();
+        assert!(told[0].1.as_ref().is_some_and(|n| n.contains("started afresh, it failed too: folder")), "{told:?}");
+        assert!(told[1].1.as_ref().is_some_and(|n| n.contains("never completed")), "{told:?}");
+        crate::agents::notifier::tick_for_test(caller);
+        assert_eq!(left(), told, "not again");
+        reg().lock().unwrap().spawns.retain(|_, s| s.caller != caller);
+        forget(caller);
+    }
+
     #[test]
     fn a_spawn_with_the_flag_is_started_afresh_and_says_so_or_why_not() {
         // No such caller to spawn for: as a spawn would fail, and the caller told.

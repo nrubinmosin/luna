@@ -430,7 +430,8 @@ first. Only on consent does Luna ask guests to wind down in parallel
   the window starts over from that activity. Due, it is decided behind a
   barrier (`power::barrier`): admission closes first, under the power lock
   (`State::closing`, and for whoever asks under other locks the start gate,
-  `starts.rs`, which an update closes too: [Updates](#updates)):
+  `starts.rs`, which an update closes too: [Updates](#updates), and
+  [settings never read](overview.md#settings-never-read)):
   agents' sends, spawns and answers are refused with "Luna is shutting down",
   a helper's turn does not start (`spawn_turn`; its batch is queued again,
   not ended as an error, and started once admission opens: `requeue_refused`,
@@ -854,6 +855,7 @@ through the `log` facade (native.rs `ToLunaLog`).
 | Suspend during the barrier's read, or a clock step across the countdown | no firing; admission opens and the window starts over |
 | A panic in the barrier's read or the firing | admission opens again, the firing over (`Reopen`) |
 | A pane's launch under way as an update's stop begins | the stop waits for it, up to 10 s, and stops it with the rest; past that the stop is refused and the update called off, the launch registering as it would have (`starts::seal`, `stopped_for_update`) |
+| Luna's settings never read by this core | the start gate stays closed until they are: helpers' turns kept from the last core wait, no pane starts, the banner says why, and nothing the last core left is given up; the first good read resumes them (`settings_read_late`) |
 | An update's stop panics, or the install fails | the update is called off and the start gate opens at once (`UpdateStopping`, `update_called_off`) |
 | An update that never comes (the window gone mid-stop, UAC declined, the PC restarted before the install) | the gate stays closed until a window of this build comes (`window_came`), however long; a core of this build started meanwhile starts closed (`restore_update_stop`) |
 | A helper turn that could not be put in its job | `background.unlisted` past its end, until a walk below its CLI finds nothing (off Windows a job is never refused) |

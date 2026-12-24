@@ -26,6 +26,8 @@ pub(super) fn read_source(dirs: &Dirs) -> Result<(Option<Dir>, Manifest, Diagnos
 }
 
 pub(crate) fn list() -> std::result::Result<Value, String> {
+    // Never read, they do not say where the library is or who gets what of it.
+    crate::settings::known()?;
     let _guard = super::super::lock_to_read();
     list_at(&Dirs::current()).map_err(|e| e.to_string())
 }

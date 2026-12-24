@@ -236,6 +236,17 @@ impl Host for FakeHost {
     }
 }
 
+/// `cmd::SETTINGS_UNREAD`'s answer over a file cut short.
+pub(crate) fn settings_unread() -> Value {
+    let path = r"C:\Luna\settings.json";
+    json!({ "path": path, "why": format!("{path}: EOF while parsing a string at line 6 column 17"), "gone": false })
+}
+
+/// The same with the file moved away since.
+pub(crate) fn settings_gone() -> Value {
+    json!({ "path": r"C:\Luna\settings.json", "why": "it could not be read, and now it is gone", "gone": true })
+}
+
 /// A screenshot's state of things: what the fake host answers, and what it
 /// tells the window after.
 /// Something done to the window's views by a scene (`Scene::window_act`).
@@ -1050,8 +1061,15 @@ pub fn scenes() -> Vec<Scene> {
         aside.kept = json!({ "saved": null, "aside": r"C:\Luna\window\chats.unreadable-20261119-101500.json" });
         let mut notices = chats("chats-targets-notices", chats_state(2, true));
         notices.kept = part.kept.clone();
+        // The core is there, and starts nothing: Luna's settings do not read.
+        let mut settings = chats("settings-unread", chats_state(2, true));
+        settings.answers.push((cmd::SETTINGS_UNREAD, settings_unread()));
+        let mut gone = chats("settings-gone", chats_state(2, true));
+        gone.answers.push((cmd::SETTINGS_UNREAD, settings_gone()));
         out.extend([
             notices,
+            settings,
+            gone,
             one("board", up.clone(), vec![]),
             one("core-starting", link(LinkState::Starting, None, None), vec![]),
             one("core-replacing", up.clone(), vec![up.clone(), link(LinkState::Starting, None, None)]),

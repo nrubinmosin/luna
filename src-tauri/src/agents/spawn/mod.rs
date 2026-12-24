@@ -38,8 +38,14 @@ pub(crate) const HELPERS_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 /// settings file's stamp: called before any lock is held. The helpers' gate
 /// reads it from there (background/places.rs `set_most`).
 pub(crate) fn max_descendants() -> usize {
-    let most = crate::settings::get().max_helpers.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()) as usize;
-    crate::background::set_most(most);
+    let known = crate::settings::known();
+    let most = known.as_ref().map_or(HELPERS_DEFAULT, |s| s.max_helpers);
+    let most = most.clamp(*HELPERS_RANGE.start(), *HELPERS_RANGE.end()) as usize;
+    // The default is not kept for the person's number: nothing starts until
+    // that is read (`crate::starts`), and then it counts at once.
+    if known.is_ok() {
+        crate::background::set_most(most);
+    }
     most
 }
 
@@ -524,6 +530,9 @@ pub(super) fn spawn_with(
     if params.prompt.trim().is_empty() {
         return Err("prompt is required".into());
     }
+    // Before an account is chosen or the operator asked: which accounts are
+    // closed to agents is not known.
+    crate::starts::settings_known()?;
     // Kept on disk with the spawn, and read back as it was asked: never as keys.
     plain_text(&params.prompt)?;
     // A blank folder is none named, as `luna_account_get` has it.
@@ -577,7 +586,7 @@ pub(super) fn spawn_with(
         refuse_luna(&project)?;
         in_worktree = params.folder.replace(project);
     }
-    let allowed = allowed_account_dirs();
+    let allowed = allowed_account_dirs()?;
     let (one, list) = match params.account.take() {
         Some(AccountAsk::One(name)) => (Some(name), None),
         Some(AccountAsk::List(names)) => (None, Some(names)),
@@ -902,6 +911,45 @@ mod tests {
 
         assert!(go(["one", "one"], true).contains("withdrawn"), "its call was given up on");
         assert!(open_for_test(caller).is_empty());
+        forget(caller);
+    }
+
+    /// With the settings never read, which accounts are closed to agents is not
+    /// known: a lead and a helper are refused on any, none is listed, and
+    /// text for a helper is not taken. Once they read, the closed one stays so.
+    #[test]
+    fn unread_settings_refuse_a_spawn_and_list_no_account() {
+        use crate::agents::list::account_list;
+        use crate::settings::{OwnSettings, UNREAD};
+        let own = OwnSettings::new("spawns", Some(OwnSettings::CUT));
+        let (caller, helper) = ("unread-top", "unread-helper");
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc", None, true, serde_json::json!({}));
+        register(helper, Provider::Claude, "C:\\p", "C:\\acc", Some(caller), false, serde_json::json!({}));
+        crate::background::idle_for_test(helper, Provider::Claude, 1, false);
+        let named = |why: &str| assert!(why.starts_with(UNREAD) && why.contains("settings.json"), "{why}");
+        for provider in [Provider::Claude, Provider::Codex] {
+            for tools in [true, false] {
+                for account in [None, Some("closed")] {
+                    let params: SpawnParams = serde_json::from_value(serde_json::json!({
+                        "prompt": "go", "provider": provider.as_str(), "tools": tools, "account": account,
+                    }))
+                    .unwrap();
+                    named(&spawn(caller, params).err().unwrap());
+                }
+            }
+        }
+        named(&allowed_account_dirs().err().unwrap());
+        named(&account_list(None).err().unwrap());
+        named(&crate::agents::send(caller, helper, "go on", false, None, true).err().unwrap());
+
+        for name in ["open", "closed"] {
+            std::fs::create_dir_all(own.dir.join("accounts/anthropic").join(name)).unwrap();
+        }
+        own.write(&serde_json::json!({ "accountsRoot": own.dir.join("accounts"), "agentBlockedAccounts": ["claude/closed"] }).to_string());
+        let listed: Vec<_> = account_list(None).unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(listed, ["open"]);
+        crate::background::gone_for_test(helper);
+        forget(helper);
         forget(caller);
     }
 

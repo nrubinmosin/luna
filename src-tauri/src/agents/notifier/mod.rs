@@ -425,6 +425,13 @@ pub(super) fn tick_for_test(caller: &str) {
     );
 }
 
+/// A look past the time a caller has to come back.
+#[cfg(test)]
+pub(super) fn tick_late_for_test(caller: &str) {
+    let looks = (&mut HashMap::new(), &mut HashMap::new());
+    notify_once_since_start(crate::pty::manager(), looks.0, looks.1, CALLER_RETURN_MS, |id| id == caller, |_, _, _| {});
+}
+
 #[cfg(test)]
 pub(super) fn claim_refusal_for_test(caller: &str) -> TypingInto {
     let mut claim = None;
@@ -459,6 +466,12 @@ fn notify_once_since_start(
     caller_in_scope: impl Fn(&str) -> bool,
     mut deliver: impl FnMut(TypingInto, String, Notice),
 ) {
+    // Nothing starts while the settings were never read, so no notice goes in
+    // and no caller comes back: what the last core left owed, queued or half
+    // spawned waits as it is, neither settled nor given up.
+    if crate::settings::unread().is_some() {
+        return;
+    }
     observe_unread(pty, &caller_in_scope);
     let loss_recipients = crate::background::loss_recipients();
     reap_with_losses(pty, &loss_recipients);

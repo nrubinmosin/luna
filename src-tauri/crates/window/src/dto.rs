@@ -56,6 +56,18 @@ pub enum CodexOwnSandbox {
     Unknown,
 }
 
+/// Luna's settings file, which the core has never been able to read, and why:
+/// nothing starts until it can (`settings/unread.rs` in luna_lib).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct SettingsUnread {
+    pub path: String,
+    pub why: String,
+    /// It was there and did not read, and is gone now: the person may start
+    /// with the defaults (`cmd::SETTINGS_DEFAULTS`).
+    #[serde(default)]
+    pub gone: bool,
+}
+
 /// The window's line to the core (corelink.rs `LinkState`; `CoreStateDto` in
 /// src/ipc/coreProcess.ts).
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]

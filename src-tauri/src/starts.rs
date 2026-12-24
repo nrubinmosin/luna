@@ -1,4 +1,4 @@
-//! Whether Luna starts anything new now: one gate, closed for either of two
+//! Whether Luna starts anything new now: one gate, closed for any of three
 //! reasons, and asked by every start of a session's work — a helper's turn
 //! (`background::run`, a new helper's first one included), Luna's own writes
 //! into a pane (`pty::write`) and a pane's CLI
@@ -15,6 +15,9 @@
 //!   the one that asked gone (agents `window_came`). A start refused then is not lost: a helper's batch waits in its
 //!   queue (kept for its senders by the next core, or run once the gate opens
 //!   again), a pane is started again by the updated window.
+//! - **Settings never read**: this core has not once been able to read its
+//!   `settings.json` (settings/unread.rs), so what the person closed or limited
+//!   is not known. Told by the file itself, not by a flag somebody clears.
 //!
 //! A helper's turn is claimed in the helpers' registry before it asks, so a
 //! stop that closes the gate before it lists the turns either sees the claim
@@ -26,6 +29,7 @@
 //! update called off, nothing sealed, and the launch registers as it would
 //! have. Never a session the stop did not see, and none it ends unasked.
 
+use crate::settings::UNREAD;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
@@ -42,16 +46,26 @@ pub(crate) static POWER: AtomicBool = AtomicBool::new(false);
 /// (agents/persist.rs) with `Stop::Update`'s bit.
 static UPDATE: AtomicBool = AtomicBool::new(false);
 
-/// Why `id`'s work may not start now, if it may not. Takes no lock.
+/// Why `id`'s work may not start now, if it may not. Takes no lock but, while
+/// the settings were never read, their cache's.
 fn refusal(id: &str) -> Option<String> {
     if POWER.load(Ordering::SeqCst) {
         return Some(format!("{SHUTTING_DOWN}: the PC is about to be powered off or put to sleep, so nothing new starts."));
     }
-    update_refusal(id)
+    update_refusal(id).or_else(|| settings_known().err())
 }
 
 fn update_refusal(id: &str) -> Option<String> {
     (UPDATE.load(Ordering::SeqCst) && under_update(id)).then(updating)
+}
+
+/// Refuses while the settings were never read, which `refusal` asks too: for
+/// what is to say so to its caller before it takes anything on.
+pub fn settings_known() -> Result<(), String> {
+    match crate::settings::unread() {
+        None => Ok(()),
+        Some(why) => Err(format!("{UNREAD}, so nothing starts: what they limit is not known. {why}")),
+    }
 }
 
 /// What a start the update refuses is told.
@@ -59,7 +73,7 @@ pub fn updating() -> String {
     format!("{UPDATING}: every session is being stopped for the update to be installed, so nothing new starts.")
 }
 
-/// Whether `id`'s work may start now. Takes no lock.
+/// Whether `id`'s work may start now.
 pub fn open(id: &str) -> bool {
     refusal(id).is_none()
 }
@@ -68,7 +82,7 @@ pub fn open(id: &str) -> bool {
 /// outside tests. In a test only what it names is under the update
 /// (`under_update_for_test`), so this is open to every update there.
 pub fn open_to_all() -> bool {
-    !POWER.load(Ordering::SeqCst) && (cfg!(test) || !UPDATE.load(Ordering::SeqCst))
+    !POWER.load(Ordering::SeqCst) && (cfg!(test) || !UPDATE.load(Ordering::SeqCst)) && settings_known().is_ok()
 }
 
 /// `open` as the error the work it refuses is given.
@@ -78,16 +92,16 @@ pub fn open_or_refuse(id: &str) -> Result<(), String> {
 
 /// Whether `err` is the gate's: work that was refused, not work that failed.
 pub fn refused(err: &str) -> bool {
-    err.starts_with(SHUTTING_DOWN) || err.starts_with(UPDATING)
+    [SHUTTING_DOWN, UPDATING, UNREAD].iter().any(|said| err.starts_with(said))
 }
 
-/// One reason let go of: once neither holds, the helper turns refused meanwhile
+/// One reason let go of: once none holds, the helper turns refused meanwhile
 /// start on what waited (`background::resume_waiting`), on a thread of their
 /// own, as this runs under the power lock or the stops', and a turn's start
 /// takes the helpers' registry lock. Not in a test, where a turn would be real.
 pub(crate) fn reopened() {
     #[cfg(not(test))]
-    if !POWER.load(Ordering::SeqCst) && !UPDATE.load(Ordering::SeqCst) {
+    if open_to_all() {
         std::thread::spawn(crate::background::resume_waiting);
     }
 }
@@ -135,7 +149,7 @@ pub struct Launching {
 }
 
 /// Lets `id`'s pane launch in, counted until the ticket is dropped, or refuses
-/// it while a power decision, Quit or update has closed admission.
+/// it while the gate is closed.
 /// Existing tickets stay counted through registration.
 pub fn launching(id: &str) -> Result<Launching, String> {
     let mut l = launches();

@@ -78,6 +78,8 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `guest_attachment` | Copies pasted or dropped files into an environment chat | an environment chat's **terminal**: paste or drop a file on it | none: it carries the person's own paste or drop (window crate `term/attachment.rs`) | environments |
 | `stop_all_sessions` | Stops every session so that an update can install | the update's **Download and install** | none: it stops the person's chats (threat model §3) | This PC |
 | `update_called_off` | Says the update the sessions were stopped for will not install | **Call off** while the sessions stop | none: part of the window's update (threat model §3) | This PC |
+| `settings_unread` | Says whether the core has never been able to read Luna's settings, and why | the core banner's **Try again**; automatic when a core comes up (window crate `models.rs`) | none: `luna_session_spawn` and `luna_account_list` say it in their errors (`starts.rs` `settings_known`) | This PC |
+| `settings_defaults` | Starts with the defaults where the settings file could not be read and is gone | the core banner's **Start with the defaults** | none: it lifts every limit the person set (threat model B3) | This PC |
 | `orphan_sessions` | Finds sessions no chat row reaches | the orphan line above the status bar, **Show** (the look itself is automatic) | gap | both |
 | `kill_orphan` | Stops an orphan | the orphan line's **Kill** and **Kill all** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
 | `orphan_live` | Asks whether an orphan still runs before taking it back | the orphan line's **Adopt** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
@@ -190,7 +192,7 @@ The commands the window's host answers itself (`native.rs` and `native/`).
 | `read_text_file` | Reads a file for the viewer | **Ctrl**+click (**Cmd** on macOS) on a file path in a chat; the viewer's **Reload**; gap: an environment chat has no file links (user guide, chats) | none: the window's own viewer (`native/target.rs` `owns_desktop`) | This PC |
 | `open_session_folder` | Opens a session's folder in the file manager | Properties → **Open** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
 | `open_text_file_folder` | Opens the viewed file's folder | the viewer's **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
-| `open_text_file_editor` | Opens the viewed file in the editor | the viewer's **Open in editor** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
+| `open_text_file_editor` | Opens the viewed file in the editor | the viewer's **Open in editor**; the core banner's **Open the file** (Luna's settings file) | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
 | `pane_repository` | Reads the repository a pane's folder is in | none: automatic in the pane header (window crate `board/`) | none: it labels the window's own pane (window crate `board/`) | This PC |
 | `open_pane_folder` | Opens a pane's folder | a pane's menu → **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
 | `update_check` | Looks for a Luna update | Settings → Updates → **Check** | gap | This PC |

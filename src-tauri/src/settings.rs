@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
+mod unread;
+#[cfg(test)]
+pub(crate) use unread::OwnSettings;
+pub(crate) use unread::{first_read, watch};
+pub use unread::{known, settings_unread, start_with_defaults, unread, UNREAD};
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -595,11 +601,23 @@ fn stamp(path: &std::path::Path) -> Stamp {
     std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
-/// The file's settings; the defaults only when there is no file. One that
-/// will not read or parse is an error: taken for the defaults, it would have
-/// the library take every copy out and the next write throw it all away.
-fn read(path: &std::path::Path) -> Result<Settings, String> {
+/// The file's settings; None only when there is no file. One that will not
+/// read or parse is an error: taken for the defaults, it would have the
+/// library take every copy out and the next write throw it all away.
+fn read(path: &std::path::Path) -> Result<Option<Settings>, String> {
     read_noticing(path, legacy_notices(), write_legacy_notice)
+}
+
+/// Whether nothing is there under its name. A link to a file that is not
+/// there is something: its drive may be back in a moment.
+fn absent(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The settings in `raw`. The mark some programs put before UTF-8 text is no
+/// part of it.
+fn parse(raw: &[u8]) -> serde_json::Result<Settings> {
+    serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw))
 }
 
 type LegacyNotices = Mutex<std::collections::BTreeSet<String>>;
@@ -628,21 +646,89 @@ fn notice_legacy_choices(
     Ok(())
 }
 
-fn read_noticing(path: &std::path::Path, seen: &LegacyNotices, log: impl FnMut(&str) -> std::io::Result<()>) -> Result<Settings, String> {
-    let settings = match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(e) => Err(format!("{}: {e}", path.display())),
-    }?;
+fn read_noticing(
+    path: &std::path::Path,
+    seen: &LegacyNotices,
+    log: impl FnMut(&str) -> std::io::Result<()>,
+) -> Result<Option<Settings>, String> {
+    let settings = match std::fs::read(path) {
+        Ok(raw) => parse(&raw).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return if absent(path) { Ok(None) } else { Err(format!("{} is a link to a file that is not there", path.display())) };
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
     // A read still works with a full disk. A save retries the notice before
     // replacing the settings file and losing the old choices.
     let _ = notice_legacy_choices(&settings, seen, log);
-    Ok(settings)
+    Ok(Some(settings))
 }
 
-fn cache() -> &'static Mutex<(Settings, Stamp)> {
-    static S: OnceLock<Mutex<(Settings, Stamp)>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new((Settings::default(), None)))
+/// What came of this process's looks at its file.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Seen {
+    /// None yet.
+    #[default]
+    Nothing,
+    /// It was there and did not read, and never has; or an earlier process
+    /// found it so, and it is gone (`unread::marked`).
+    Broken,
+    /// It read, or it was not there at the first look: a first run. For the
+    /// rest of the process's life.
+    Read,
+}
+
+/// The settings read last, the file's stamp then, and what is known of it.
+type Cache = (Settings, Stamp, Seen);
+
+fn cache() -> &'static Mutex<Cache> {
+    // Tests have a settings file each, and none may meet another's.
+    #[cfg(test)]
+    {
+        thread_local!(static S: &'static Mutex<Cache> = Box::leak(Box::default()));
+        S.with(|s| *s)
+    }
+    #[cfg(not(test))]
+    static S: OnceLock<Mutex<Cache>> = OnceLock::new();
+    #[cfg(not(test))]
+    S.get_or_init(Mutex::default)
+}
+
+fn cached() -> std::sync::MutexGuard<'static, Cache> {
+    cache().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reads this process's file into what it knows. With no file: what was read
+/// before stays in force, a first look finds a first run, and one seen broken,
+/// by this process or one before it, is an error still, as what it said was
+/// never known.
+fn look(c: &mut Cache, path: &std::path::Path) -> Result<Settings, String> {
+    let now = stamp(path);
+    match read(path) {
+        Ok(Some(s)) => {
+            unread::unmark();
+            *c = (s, now, Seen::Read);
+        }
+        Ok(None) if c.2 == Seen::Broken || c.2 == Seen::Nothing && unread::marked() => {
+            c.2 = Seen::Broken;
+            return Err(unread::gone(path));
+        }
+        Ok(None) => c.2 = Seen::Read,
+        Err(e) => {
+            unread::mark();
+            if c.2 == Seen::Nothing {
+                c.2 = Seen::Broken;
+            }
+            return Err(e);
+        }
+    }
+    Ok(c.0.clone())
+}
+
+/// As in a process that has read nothing yet.
+#[cfg(test)]
+pub(crate) fn forget_for_test() {
+    *cached() = Cache::default();
 }
 
 pub(crate) fn delegate_auto_compact_tokens(tokens: u32) -> Option<u32> {
@@ -656,13 +742,11 @@ pub(crate) fn delegate_auto_compact_tokens(tokens: u32) -> Option<u32> {
 pub fn get() -> Settings {
     let path = file();
     let now = stamp(&path);
-    let Ok(mut c) = cache().lock() else { return read(&path).unwrap_or_default() };
+    let mut c = cached();
     if c.1 != now || now.is_none() {
-        // A file that will not read keeps what was read last, its stamp
-        // unchanged so the next call reads again.
-        if let Ok(s) = read(&path) {
-            *c = (s, now);
-        }
+        // A file that will not read, or is gone, keeps what was read last,
+        // its stamp unchanged so the next call reads again.
+        let _ = look(&mut c, &path);
     }
     c.0.clone()
 }
@@ -670,24 +754,22 @@ pub fn get() -> Settings {
 /// `get` for what must not act on a guess: an error while the file does not
 /// read, rather than what was read last or — in a process that has read
 /// nothing yet — the defaults. A library pass on those would take out every
-/// copy the real settings want.
+/// copy the real settings want. One gone since it was read is none: what it
+/// said last stands (`look`).
 pub fn get_checked() -> Result<Settings, String> {
-    let path = file();
-    let now = stamp(&path);
-    let s = read(&path)?;
-    if let Ok(mut c) = cache().lock() {
-        *c = (s.clone(), now);
-    }
-    Ok(s)
+    look(&mut cached(), &file())
 }
 
-/// Snapshot reads cannot follow a link or silently substitute defaults
-/// for an unreadable host or guest file. Do not copy parser errors into
-/// the control protocol, since they can quote the offending input.
-pub(crate) fn snapshot(path: &std::path::Path) -> std::io::Result<Settings> {
-    match crate::secret::read_private(path, 2 << 20)? {
-        None => Ok(Settings::default()),
-        Some(raw) => serde_json::from_slice(&raw).map_err(|_| std::io::Error::other("invalid settings")),
+/// This process's settings, for its environments. The read cannot follow a
+/// link or silently substitute defaults for an unreadable file: with none
+/// there, they are what was read last or a first run's (`look`). Do not copy
+/// parser errors into the control protocol, since they can quote the
+/// offending input.
+pub(crate) fn snapshot() -> std::io::Result<Settings> {
+    let path = file();
+    match crate::secret::read_private(&path, 2 << 20)? {
+        None => look(&mut cached(), &path).map_err(|_| std::io::Error::other("unread settings")),
+        Some(raw) => parse(&raw).map_err(|_| std::io::Error::other("invalid settings")),
     }
 }
 
@@ -715,7 +797,9 @@ fn apply_guest_snapshot_noticing(
         std::fs::TryLockError::Error(e) => e,
     })?;
     let mut local = match crate::secret::read_private(path, 2 << 20)? {
-        Some(raw) => serde_json::from_slice(&raw).map_err(|_| Error::other("invalid settings"))?,
+        Some(raw) => parse(&raw).map_err(|_| Error::other("invalid settings"))?,
+        // Gone since it was read: from what it said.
+        None if path == file() && cached().1.is_some() => cached().0.clone(),
         // The first settings write initializes the target-local list. An
         // existing settings document, including an empty list, owns its value.
         None => Settings { codex_trusted_roots: vec![crate::environments::PROJECTS.into()], ..Settings::default() },
@@ -736,7 +820,8 @@ fn apply_guest_snapshot_noticing(
     }
     let verified: Settings = serde_json::from_slice(&saved).map_err(|_| invalid())?;
     if path == file() {
-        *cache().lock().unwrap_or_else(|e| e.into_inner()) = (verified, stamp(path));
+        unread::unmark();
+        *cached() = (verified, stamp(path), Seen::Read);
     }
     Ok(())
 }
@@ -744,6 +829,7 @@ fn apply_guest_snapshot_noticing(
 /// Changes one or more fields and writes the file. Under a lock file, and
 /// from what is on disk at that moment rather than from memory: two
 /// processes each writing back their own stale copy would undo each other.
+/// Only a file gone since it was read is written anew from memory.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Result<(), String> {
     update_checked(|settings| {
         f(settings);
@@ -763,12 +849,11 @@ pub(crate) fn update_checked(f: impl FnOnce(&mut Settings) -> Result<(), String>
         lock
     };
 
-    let mut s = read(&path)?;
+    let mut s = look(&mut cached(), &path)?;
     f(&mut s)?;
     save(&path, &mut s, legacy_notices(), write_legacy_notice)?;
-    if let Ok(mut c) = cache().lock() {
-        *c = (s, stamp(&path));
-    }
+    unread::unmark();
+    *cached() = (s, stamp(&path), Seen::Read);
     Ok(())
 }
 
@@ -857,8 +942,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"quietWindowS": 300}"#).unwrap();
-        assert_eq!(read(&path).unwrap().quiet_window_s, 300);
-        assert!(read(&path).unwrap().keep_awake, "missing fields take their defaults");
+        let read = |path| read(path).unwrap().unwrap();
+        assert_eq!(read(&path).quiet_window_s, 300);
+        assert!(read(&path).keep_awake, "missing fields take their defaults");
 
         // Another process rewrites the file: the stamp moves, so a cached
         // copy is not trusted past it.
@@ -866,7 +952,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&path, r#"{"quietWindowS": 60, "keepAwake": false}"#).unwrap();
         assert_ne!(stamp(&path), before);
-        assert_eq!(read(&path).unwrap().quiet_window_s, 60);
+        assert_eq!(read(&path).quiet_window_s, 60);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -885,7 +971,7 @@ mod tests {
             }}"#,
         )
         .unwrap();
-        let old = read(&path).expect("an old file reads");
+        let old = read(&path).expect("an old file reads").unwrap();
         assert_eq!(old.quiet_window_s, 300, "the rest of it as written");
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("browsers").is_none(), "nothing keeps them, so a write leaves them out");
@@ -1090,11 +1176,11 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"library":{"instructions":{"work":["codex/home","!claude"],"backup":["codex/home","!codex"]}}}"#)
             .unwrap();
-        let mut settings = read(&path).unwrap();
+        let mut settings = read(&path).unwrap().unwrap();
         let choice = r#"{"name": "work", "scope": "codex/home", "chosen": true}"#;
         crate::library::choose_instructions(&mut settings.library, &serde_json::from_str(choice).unwrap()).unwrap();
         save(&path, &mut settings, &LegacyNotices::default(), |_| Ok(())).unwrap();
-        let saved = read(&path).unwrap();
+        let saved = read(&path).unwrap().unwrap();
         assert_eq!(saved.library.instructions["work"], ["codex/home"]);
         assert_eq!(saved.library.instructions["backup"], ["codex/home", "!codex"]);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1193,7 +1279,7 @@ mod tests {
         .unwrap();
         let seen = LegacyNotices::default();
         let failed = |_: &str| Err(std::io::ErrorKind::PermissionDenied.into());
-        let mut s = read_noticing(&path, &seen, failed).unwrap();
+        let mut s = read_noticing(&path, &seen, failed).unwrap().unwrap();
         let before = std::fs::read(&path).unwrap();
         assert!(save(&path, &mut s, &seen, failed).unwrap_err().contains("Could not log"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -1204,6 +1290,7 @@ mod tests {
                 logged.push(note.to_string());
                 Ok(())
             })
+            .unwrap()
             .unwrap();
             assert_eq!(s.library.instructions["main"], ["all"]);
             assert_eq!(s.library.folders[0].skills["review"], ["all"]);

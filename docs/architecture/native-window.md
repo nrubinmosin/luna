@@ -428,7 +428,7 @@ on from it. Views observe the models they show:
 | --- | --- | --- |
 | `root.rs` `LunaWindow` | the frame, the font, the import's notice; the window's keys | `Shell`, `Workspace`, the window's appearance |
 | `title_bar.rs` | Luna's name, boards I-V, layouts 1-4, Clear board, Auto-tile, the Menu (Library, Accounts: panels below), the theme button, minimize, maximize, close | `Shell`; `Workspace`'s board, layout and auto-tile only |
-| `banner.rs` | the core banner | `CoreLink`, `Shell` |
+| `banner.rs` | the core banner, unread settings among what it says | `CoreLink`, `Shell` |
 | `sidebar.rs`, `sidebar/groups.rs` | the board's chats by target and folder, link state, Start, the pin, status strip and hover overlay | `Targets`, each `Workspace`, `Vitals` and core, shared `Shell` |
 | `board.rs`, `board/header.rs` | the panes in their layout, their title bars and menus, the peek | `Workspace`, `Shell` |
 | `status/bar.rs` `StatusBar` | chat and helper counts, account pills, the update, CLI and power chips, and their popovers | `Vitals`, `Shell` |
@@ -592,7 +592,17 @@ The core banner (`banner.rs`) explains the core state for
 `down`, `mismatch` and `elevated`, with Restart the core where a restart
 helps (`core_restart`). While the core is being found, started or replaced
 (`starting`) it says the window is waiting for it, in a color of its own: that
-is never told as a failure. `up` has no banner.
+is never told as a failure. `up` has no banner, unless the core has never been
+able to read Luna's settings and so starts nothing
+([overview](overview.md#settings-never-read)): the banner names the file and the
+reason, with **Open the file** (`open_text_file_editor`, on the path the core
+gave) and **Try again** (`settings_unread`). With that file gone since, there is
+nothing to open, and **Start with the defaults** (`settings_defaults`) comes
+under the text, not where **Open the file** stood: a click on its way there must
+not lift every limit. The window asks as each epoch begins
+and hears of changes (`settings://unread`). An answer older than an event is
+dropped. The event's null, sent once by a core whose settings read at last,
+begins a new epoch, so the panes it refused start and the panels ask again.
 
 ## Chats, boards and the window's state
 

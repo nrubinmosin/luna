@@ -20,8 +20,10 @@ pub struct AccountInfo {
 }
 
 /// The folder the user picked in settings, or the default (`default_root`).
+/// Unknown while the settings were never read: the default folder's accounts
+/// are not the ones the person uses.
 pub fn accounts_root() -> Result<PathBuf, String> {
-    accounts_root_for(crate::settings::get().accounts_root.as_deref(), crate::core_volume::root(), default_accounts_root)
+    accounts_root_for(crate::settings::known()?.accounts_root.as_deref(), crate::core_volume::root(), default_accounts_root)
 }
 
 pub(crate) fn default_accounts_root() -> Result<PathBuf, String> {
@@ -90,7 +92,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 /// root that is a file) is an error: an empty list would stop the page's and
 /// the window's retries and leave every chat without an account to start on.
 pub fn list_accounts() -> Result<Vec<AccountInfo>, String> {
-    let snapshot = crate::settings::get();
+    let snapshot = crate::settings::known()?;
     let volume = crate::core_volume::root();
     let root = accounts_root_for(snapshot.accounts_root.as_deref(), volume, default_accounts_root)?;
     let root_id = (!snapshot.provider_account_health.is_empty()).then(|| folder_identity(&root.to_string_lossy())).flatten();

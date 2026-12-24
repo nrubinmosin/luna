@@ -437,6 +437,8 @@ pub fn send(caller: &str, id: &str, text: &str, interrupt: bool, key: Option<&st
     let before = crate::activity::turn_state(id);
     let mut baseline = before.map(|t| t.turns_ended).unwrap_or(0);
     if background {
+        // Queued, it would wait for the file with nobody told.
+        crate::starts::settings_known()?;
         // Taken before the text goes in: a turn it starts may be over, and
         // written, by the time the call returns.
         let cursor = send_cursor(id);

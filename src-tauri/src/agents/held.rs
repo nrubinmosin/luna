@@ -121,8 +121,12 @@ pub(super) fn held_sender() {
 
 /// Types in the sends held for people at their keys (`hold`), each once its
 /// session is clear, in the order they came; tells the caller of a session
-/// that went before its text could.
+/// that went before its text could. None is typed or given up while the
+/// settings were never read, as no session comes back until they are.
 pub(super) fn deliver_held(pty: &crate::pty::PtyManager) {
+    if crate::settings::unread().is_some() {
+        return;
+    }
     // What a core went in the middle of typing, its session back.
     let marked: std::collections::HashSet<String> =
         reg().lock().unwrap_or_else(|e| e.into_inner()).held.iter().filter(|h| h.going_in.is_some()).map(|h| h.id.clone()).collect();

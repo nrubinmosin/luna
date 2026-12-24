@@ -43,6 +43,9 @@ update can replace the exe), not in the window.
   core** brings the chats back from their transcripts. It is never restarted
   behind your back.
 
+- While Luna's settings cannot be read, no session starts, and a banner says
+  why ([settings](settings.md#when-the-settings-cannot-be-read)).
+
 ### Started as administrator
 
 No CLI Luna starts ever runs with administrator rights. Started as
