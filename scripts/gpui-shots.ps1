@@ -31,7 +31,8 @@
 # fails when a control of any scene or popup is out of reach (off the window,
 # cut off by the frame round it with no scrolling to it, or squeezed to
 # nothing) at any of its sizes; then every scene shot at each of those sizes,
-# into -Out/fit as <scene>-<theme>-<w>x<h>.png, to look at.
+# into -Out/fit as <scene>-<theme>-<w>x<h>.png, to look at. They are shot when
+# the fit test fails too, and the script then ends as failed.
 param(
     [string]$Out = 'test-build/shots/gpui',
     [string[]]$Scenes = @(),
@@ -54,6 +55,7 @@ $percents = @($Scale -split ',' | Where-Object { $_ } | ForEach-Object { [int]$_
 $cpuArgs = @(if ($Cpus) { '--cpus', $Cpus.ToString([cultureinfo]::InvariantCulture) })
 
 $exe = Join-Path $RepoRoot 'test-build/luna-window-shots.exe'
+$unfit = $null
 if ($Fit) {
     $build = Get-BuildStamp
     Use-BuildLock {
@@ -61,7 +63,14 @@ if ($Fit) {
         # Selectors are recorded only in a debug build: the test's own profile.
         # The target volume is every checkout's (lib.ps1 Invoke-LinuxCargo):
         # the crate is built anew from this one's sources.
-        Invoke-LinuxCargo 'fit check' $build $image 'cargo clean --locked -p luna-window && cargo test --locked -p luna-window --lib fit_tests' $cpuArgs
+        try {
+            Invoke-LinuxCargo 'fit check' $build $image 'cargo clean --locked -p luna-window && cargo test --locked -p luna-window --lib fit_tests' $cpuArgs
+        } catch {
+            # The shots show what does not fit: they are taken all the same,
+            # and the script fails after them.
+            $script:unfit = "$_"
+            Write-Host "$script:unfit; the shots at its sizes come next"
+        }
     }
 }
 if (-not $NoBuild) {
@@ -109,5 +118,6 @@ $failed = @($jobs | ForEach-Object -ThrottleLimit 4 -Parallel {
         & $using:exe @arguments 2>&1 | ForEach-Object { Write-Host "$_" }
         if ($LASTEXITCODE) { "$($job.What) failed (exit $LASTEXITCODE)" }
     })
-if ($failed) { throw (($failed | Select-Object -Unique) -join '; ') }
-Get-ChildItem $outDir -Filter *.png | Sort-Object Name | ForEach-Object { Write-Host "  $($_.Name)" }
+if (-not $failed) { Get-ChildItem $outDir -Filter *.png | Sort-Object Name | ForEach-Object { Write-Host "  $($_.Name)" } }
+$failed = @($unfit) + @($failed | Select-Object -Unique) | Where-Object { $_ }
+if ($failed) { throw ($failed -join '; ') }

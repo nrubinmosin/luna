@@ -2742,9 +2742,9 @@ reach today is listed exactly with why (`KNOWN`), and fails once it is in
 reach. The test platform lays text out at 0.6 em a character, a little
 wider than Cascadia Mono, so it errs toward failing. Selectors are recorded
 only in debug builds: CI's Linux and macOS jobs run it, the release-built
-Windows tests do not. `gpui-shots.ps1 -Fit` runs it, then shoots every scene
-at those sizes into `test-build/shots/gpui/fit/` (`luna-window-shots --size
-WxH`).
+Windows tests do not. `gpui-shots.ps1 -Fit` runs it, then, passed or
+failed, shoots every scene at those sizes into `test-build/shots/gpui/fit/`
+(`luna-window-shots --size WxH`).
 
 The status bar's scenes (`status-*`, `orphan-*`; the clock stands still at
 2026-11-19T12:00:00Z): the bar with counts, two accounts and the awake chip

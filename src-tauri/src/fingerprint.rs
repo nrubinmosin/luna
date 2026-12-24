@@ -123,16 +123,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `text` without its inline modules gated on `test` (`#[cfg(test)]`,
-    /// `#[cfg(all(test, …))]`), found by their braces: what a build of the
-    /// app compiles of the file. Braces inside the tests' strings come in
-    /// pairs, as format strings do.
+    /// Whether `attribute` keeps what it is on to tests. One that names `test`
+    /// beside something else (`any(test, unix)`) does not.
+    fn for_tests(attribute: &str) -> bool {
+        attribute.starts_with("#[cfg(test)]") || attribute.starts_with("#[cfg(all(test,")
+    }
+
+    /// `text` without its inline modules for tests alone, found by their
+    /// braces: what a build of the app compiles of the file. Braces inside the
+    /// tests' strings come in pairs, as format strings do.
     fn shipped(text: &str) -> String {
         let mut out = String::new();
         let mut lines = text.lines().peekable();
         while let Some(line) = lines.next() {
-            let t = line.trim_start();
-            let gated = t.starts_with("#[cfg(") && t.contains("test") && !t.contains("not(test");
+            let gated = for_tests(line.trim_start());
             // A test module, its helpers shared with other tests' or not.
             let module = |l: &&str| {
                 let l = l.trim_start();
@@ -162,48 +166,109 @@ mod tests {
         assert_eq!(shipped(text), "const A: &str = include_str!(\"a\");\nconst C: u8 = 0;\n");
     }
 
-    /// Every file an `include_str!` / `include_bytes!` outside a test module
-    /// compiles in from outside `src/` is one of `INPUTS`, so a change to it
-    /// moves the fingerprint. A path built with `concat!` is not read here:
-    /// those are test fixtures (session/fixtures.rs, coreproc.rs tests), and
-    /// neither is a file that is itself a test module (golden.rs, live.rs),
-    /// which reads none outside `src/`. Not on Windows: it reads the checkout
-    /// as it runs, and the Windows test executables run away from the
-    /// container they were built in.
-    #[cfg(not(windows))]
-    #[test]
-    fn every_file_the_core_compiles_in_is_fingerprinted() {
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
-        let src = crate_dir.join("src").canonicalize().unwrap();
-        let inputs: Vec<_> = INPUTS.iter().map(|input| crate_dir.join(input).canonicalize().unwrap()).collect();
-        let mut files = Vec::new();
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    /// Where the modules `file` declares for tests alone (`mod x;`) lie: each
+    /// one's file, and the folder of its own modules.
+    fn test_modules(file: &Path, text: &str) -> Vec<PathBuf> {
+        let dir = file.parent().unwrap();
+        let children = match file.file_stem().and_then(|stem| stem.to_str()).unwrap() {
+            "lib" | "main" | "mod" => dir.to_path_buf(),
+            stem => dir.join(stem),
+        };
+        let mut out = Vec::new();
+        let mut attributes = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if line.starts_with("#[") {
+                attributes.push(line);
+                continue;
+            }
+            let name =
+                line.strip_suffix(';').and_then(|l| l.split_once("mod ")).filter(|(vis, _)| vis.is_empty() || vis.starts_with("pub"));
+            if let Some((_, name)) = name.filter(|_| attributes.iter().any(|a| for_tests(a))) {
+                match attributes.iter().find_map(|a| a.strip_prefix("#[path = \"")?.strip_suffix("\"]")) {
+                    Some(path) => out.push(dir.join(path)),
+                    None => out.extend([children.join(format!("{name}.rs")), children.join(name)]),
+                }
+            }
+            attributes.clear();
+        }
+        out
+    }
+
+    /// The files from outside `src` that an `include_str!` / `include_bytes!`
+    /// in what ships of it compiles in.
+    fn compiled_in(src: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
                 let p = e.path();
                 if p.is_dir() {
                     walk(&p, out);
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    out.push(p);
+                    let text = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
+                    out.push((p, text));
                 }
             }
         }
-        walk(&src, &mut files);
+        let mut files = Vec::new();
+        walk(src, &mut files);
+        let tests: Vec<_> = files.iter().flat_map(|(f, text)| test_modules(f, text)).collect();
+        files.retain(|(f, _)| !tests.iter().any(|t| f.starts_with(t)));
         let mut outside = Vec::new();
-        for f in &files {
-            let text = std::fs::read_to_string(f).unwrap().replace("\r\n", "\n");
-            let shipped = shipped(&text);
+        for (f, text) in &files {
+            let shipped = shipped(text);
             for mac in ["include_str!(\"", "include_bytes!(\""] {
                 for (i, _) in shipped.match_indices(mac) {
                     let rest = &shipped[i + mac.len()..];
                     let rel = &rest[..rest.find('"').unwrap()];
                     let target = f.parent().unwrap().join(rel);
                     let target = std::fs::canonicalize(&target).unwrap_or_else(|e| panic!("{}: {rel}: {e}", f.display()));
-                    if !target.starts_with(&src) {
+                    if !target.starts_with(src) {
                         outside.push(target);
                     }
                 }
             }
         }
+        outside
+    }
+
+    #[test]
+    fn a_test_module_in_a_file_of_its_own_is_not_what_ships() {
+        let root = scratch("modules").canonicalize().unwrap();
+        let reads = |up: &str, file: &str| format!("const A: &str = include_str!(\"{up}{file}\");\n");
+        for (f, text) in [
+            ("src/lib.rs", "#[cfg(test)]\nmod tests;\nmod a;\n#[cfg(any(test, unix))]\nmod both;\n".to_owned()),
+            ("src/tests.rs", reads("../", "by-tests") + "mod deeper;\n"),
+            ("src/tests/deeper.rs", reads("../../", "by-tests")),
+            ("src/a.rs", "#[cfg(all(test, unix))]\n#[path = \"a_tests.rs\"]\npub(super) mod tests;\n#[cfg(test)]\nmod kit;\n".to_owned()),
+            ("src/a_tests.rs", reads("../", "by-tests")),
+            ("src/a/kit.rs", reads("../../", "by-tests")),
+            ("src/both.rs", reads("../", "by-both")),
+            // No module of lib.rs's `tests`, whatever its name.
+            ("src/b/tests.rs", reads("../../", "by-b")),
+            ("by-tests", String::new()),
+            ("by-both", String::new()),
+            ("by-b", String::new()),
+        ] {
+            std::fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            std::fs::write(root.join(f), text).unwrap();
+        }
+        let mut found = compiled_in(&root.join("src"));
+        found.sort();
+        assert_eq!(found, [root.join("by-b"), root.join("by-both")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every file an `include_str!` / `include_bytes!` outside a test module
+    /// compiles in from outside `src/` is one of `INPUTS`, so a change to it
+    /// moves the fingerprint. A path built with `concat!` is not read here:
+    /// those are test fixtures (session/fixtures.rs, coreproc.rs tests). Not
+    /// on Windows: it reads the checkout as it runs, and the Windows test
+    /// executables run away from the container they were built in.
+    #[cfg(not(windows))]
+    #[test]
+    fn every_file_the_core_compiles_in_is_fingerprinted() {
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        let inputs: Vec<_> = INPUTS.iter().map(|input| crate_dir.join(input).canonicalize().unwrap()).collect();
+        let outside = compiled_in(&crate_dir.join("src").canonicalize().unwrap());
         assert!(!outside.is_empty(), "the scan found nothing: the role texts at least are compiled in");
         // The window's icons are no input of the core's (INPUTS).
         for f in outside.iter().filter(|f| !f.starts_with(crate_dir.join("icons"))) {
