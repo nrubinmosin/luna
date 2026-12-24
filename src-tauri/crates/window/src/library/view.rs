@@ -11,11 +11,13 @@ mod incoming;
 mod page;
 mod places;
 mod session;
+mod shared;
 
 use super::editor::forget;
 use super::gets::{Ask as Session, Env, Item, Kind, Mark, Say, World, cap, system_who};
 use super::hooks::{Entry as HookEntry, Hooks, Source};
 use super::placement::{AccountFile, Scope, account_files, competing};
+use super::shared::{Settled, SharedHooks};
 use super::{
     AccountRef, Audience, Draft, EditorDoc, Entry, Library, Overview, Place, PlaceTarget, Role, RunPlace, RunsOn, SyncState, SystemCompare,
     shown_system,
@@ -29,6 +31,7 @@ use crate::models::{DeliveryChanged, Models, NewEpoch};
 use crate::panels::{PanelLayer, Save, ask, cmd};
 use crate::scale::u;
 use crate::selector::Selector;
+use crate::shared_hooks::SharedHook;
 use crate::theme::Palette;
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -110,6 +113,8 @@ pub enum Sel {
     Hook(String),
     /// An account's hooks, for one with none or with a file to put right.
     HooksOf(crate::identity::Target, AccountRef),
+    /// One of the Library's own hooks, by its name.
+    Shared(String),
 }
 
 impl Sel {
@@ -127,7 +132,7 @@ impl Sel {
             Sel::Instructions(n) => Some(Entry::Instructions(n.clone())),
             Sel::Skill(n) => Some(Entry::Skill(n.clone())),
             Sel::System(n) => Some(Entry::System(n.clone())),
-            Sel::Hook(_) | Sel::HooksOf(..) => None,
+            Sel::Hook(_) | Sel::HooksOf(..) | Sel::Shared(_) => None,
         }
     }
 
@@ -136,7 +141,7 @@ impl Sel {
             Sel::Instructions(_) => Group::Instructions,
             Sel::Skill(_) => Group::Skills,
             Sel::System(_) => Group::Luna,
-            Sel::Hook(_) | Sel::HooksOf(..) => Group::Hooks,
+            Sel::Hook(_) | Sel::HooksOf(..) | Sel::Shared(_) => Group::Hooks,
         }
     }
 }
@@ -253,6 +258,8 @@ pub struct LibraryPanel {
     layer: WeakEntity<PanelLayer>,
     pub library: Entity<Library>,
     hooks: Entity<Hooks>,
+    /// The Library's own, for the accounts ticked.
+    shared: Entity<SharedHooks>,
     /// The account Accounts asked for the hooks of: a new one is for it, until
     /// something else is picked.
     hooks_of: Option<(crate::identity::Target, AccountRef)>,
@@ -308,8 +315,9 @@ pub struct LibraryPanel {
 impl LibraryPanel {
     pub fn new(models: Models, layer: WeakEntity<PanelLayer>, window: &mut Window, cx: &mut Context<Self>) -> LibraryPanel {
         let scope_host = Attachment::capture(&models.host);
-        let host = scope_host.clone();
+        let (host, shared) = (scope_host.clone(), scope_host.clone());
         let library = cx.new(|_| Library::new(host));
+        let shared = cx.new(|_| SharedHooks::new(shared));
         let hooks = cx.new(|_| Hooks::new());
         let library_sub = cx.observe_in(&library, window, Self::changed);
         let mut field = |hint: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(hint));
@@ -326,6 +334,12 @@ impl LibraryPanel {
                 cx.notify();
             }),
             cx.subscribe(&hooks, |v, _, saved: &super::hooks::Saved, cx| v.hook_saved(saved, cx)),
+            cx.observe_in(&shared, window, |v, _, window, cx| {
+                v.stale();
+                v.settle(window, cx);
+                cx.notify();
+            }),
+            cx.subscribe(&shared, |v, _, settled: &Settled, cx| v.shared_settled(settled, cx)),
             cx.subscribe(&find, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
         for (field, skill) in [(&new_instructions, false), (&new_skill, true)] {
@@ -342,6 +356,7 @@ impl LibraryPanel {
             layer,
             library,
             hooks,
+            shared,
             hooks_of: None,
             finding: false,
             selected: None,
@@ -393,6 +408,8 @@ impl LibraryPanel {
         self.scope_host = Attachment::capture(&self.models.host);
         self.library = cx.new(|_| Library::new(self.scope_host.clone()));
         self.library_sub = cx.observe_in(&self.library, window, Self::changed);
+        let host = self.scope_host.clone();
+        self.shared.update(cx, |s, cx| s.connect(host, cx));
         self.ask = None;
         self.sheet = None;
         self.renaming = None;
@@ -408,6 +425,7 @@ impl LibraryPanel {
     fn load(&mut self, cx: &mut Context<Self>) {
         self.refresh_incoming(cx);
         self.library.update(cx, |l, cx| l.load(cx));
+        self.shared.update(cx, |s, cx| s.load(cx));
         let scope = self.scope_host.clone();
         let kept = ask::<Option<Draft>>(&scope, cmd::LIBRARY_DRAFT, json!({}));
         cx.spawn(async move |this, cx| {
@@ -452,8 +470,9 @@ impl LibraryPanel {
         let world = World::new(pc, envs, unread.iter().map(|u| (u.name.clone(), u.why)).collect());
         let hooks = self.hooks.read(cx);
         let entries = hooks.entries();
-        let rows = rows(&world, &entries);
-        let problems = problems(&world, &entries, &hooks.sources);
+        let shared = self.shared.read(cx);
+        let rows = rows(&world, &entries, shared.hooks());
+        let problems = problems(&world, &entries, &hooks.sources, shared);
         let shown = Rc::new(Shown { world, hooks: entries, rows, problems, unread });
         *self.cache.borrow_mut() = Some(shown.clone());
         Some(shown)
@@ -482,6 +501,7 @@ impl LibraryPanel {
             || self.creation.take().is_some()
             || self.renaming.take().is_some()
             || self.hook_back(window, cx)
+            || self.shared_back(window, cx)
         {
             return false;
         }
@@ -651,6 +671,7 @@ impl LibraryPanel {
             self.group = None;
         }
         if self.selected.as_ref() != Some(&sel) {
+            self.shared.update(cx, |s, _| s.gone_on());
             self.page_scroll.set_offset(Default::default());
             let shown = self.shown(cx);
             if let Some(at) = shown.and_then(|s| list_place(&s, self.group, &sel)) {
@@ -795,6 +816,8 @@ impl LibraryPanel {
     fn save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
         if self.hooks.read(cx).form.is_some() {
             self.hooks.update(cx, |h, cx| h.save(cx));
+        } else if self.shared.read(cx).editing.is_some() {
+            self.shared.update(cx, |s, cx| s.look(cx));
         } else if let Some(e) = &self.editor {
             e.update(cx, |e, cx| e.save(cx));
         }
@@ -891,6 +914,7 @@ impl LibraryPanel {
         self.hooks_of = None;
         if group == Some(Group::Hooks) {
             self.hooks.update(cx, |h, cx| h.reload(cx));
+            self.shared.update(cx, |s, cx| s.load(cx));
         }
         let shown = self.shown(cx);
         let picked = self.selected.as_ref().is_some_and(|sel| group.is_none_or(|g| g == sel.group()));
@@ -935,10 +959,11 @@ fn row_id(sel: &Sel) -> String {
         Sel::System(n) => format!("lib-sys-{n}"),
         Sel::Hook(key) => format!("lib-hook-{}", key.replace('\n', "-")),
         Sel::HooksOf(_, account) => format!("lib-hooks-of-{}", account.key()),
+        Sel::Shared(name) => format!("lib-shared-{name}"),
     }
 }
 
-fn rows(world: &World, entries: &[HookEntry]) -> Vec<Row> {
+fn rows(world: &World, entries: &[HookEntry], shared: &[SharedHook]) -> Vec<Row> {
     let item = |item: Item| {
         let sel = Sel::of(&item.entry());
         let short = world.short(&item);
@@ -946,10 +971,23 @@ fn rows(world: &World, entries: &[HookEntry]) -> Vec<Row> {
     };
     let mut rows: Vec<Row> = world.pc.instructions.iter().map(|i| item(i.into())).collect();
     rows.extend(world.pc.skills.iter().map(|s| item(s.into())));
-    rows.extend(entries.iter().map(|e| {
-        let sel = Sel::Hook(e.key.clone());
-        Row { id: row_id(&sel), sel, name: e.name.clone(), also: e.runs.clone(), short: e.short(), badge: e.badge() }
-    }));
+    let mut hooks: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            let sel = Sel::Hook(e.key.clone());
+            Row { id: row_id(&sel), sel, name: e.name.clone(), also: e.runs.clone(), short: e.short(), badge: e.badge() }
+        })
+        .collect();
+    // Each to its place by name: the entries keep their own order, where two of
+    // one name go by their accounts.
+    for h in shared {
+        let sel = Sel::Shared(h.name.clone());
+        let also = h.approved.iter().filter_map(|a| a.form.as_ref()).map(|f| f.script.clone()).collect();
+        let row = Row { id: row_id(&sel), sel, name: visible(&h.name), also, short: h.short(), badge: h.badge() };
+        let at = hooks.iter().position(|r| r.name.to_lowercase() > row.name.to_lowercase()).unwrap_or(hooks.len());
+        hooks.insert(at, row);
+    }
+    rows.extend(hooks);
     rows.extend(shown_system(&world.pc).map(|s| {
         let sel = Sel::System(s.name.clone());
         let short = match s.state.as_str() {
@@ -970,7 +1008,7 @@ fn rows(world: &World, entries: &[HookEntry]) -> Vec<Row> {
 }
 
 /// What to put right, each with where that is done.
-fn problems(world: &World, entries: &[HookEntry], sources: &[Source]) -> Vec<Problem> {
+fn problems(world: &World, entries: &[HookEntry], sources: &[Source], shared: &SharedHooks) -> Vec<Problem> {
     let o = &world.pc;
     let mut out: Vec<Problem> = Vec::new();
     let mut say = |name: &str, text: String, open: Option<Sel>| {
@@ -1027,6 +1065,14 @@ fn problems(world: &World, entries: &[HookEntry], sources: &[Source]) -> Vec<Pro
         for text in e.to_fix() {
             say(&e.name, text.into(), Some(Sel::Hook(e.key.clone())));
         }
+    }
+    for h in shared.hooks() {
+        for text in h.to_fix() {
+            say(&h.name, text, Some(Sel::Shared(h.name.clone())));
+        }
+    }
+    if let Some(why) = shared.listing.as_ref().and_then(|l| l.problem.as_ref()) {
+        say("Shared hooks", format!("The Library's folder of hooks cannot be read: {}", visible(why)), None);
     }
     for s in sources {
         for text in s.to_fix() {
@@ -1218,7 +1264,23 @@ impl LibraryPanel {
     /// A window over the panel, as tall as what it holds, `foot` under it.
     #[allow(clippy::too_many_arguments)]
     fn dialog(&self, id: &str, title: &str, width: f32, body: Div, foot: Div, close: OnClick, p: &Palette) -> Div {
+        self.dialog_scrolled(id, title, width, body, foot, close, None, p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dialog_scrolled(
+        &self,
+        id: &str,
+        title: &str,
+        width: f32,
+        body: Div,
+        foot: Div,
+        close: OnClick,
+        handle: Option<&ScrollHandle>,
+        p: &Palette,
+    ) -> Div {
         let body = ui::scroll(SharedString::from(format!("{id}-scroll")), p, body.flex().flex_col().min_h_0().p(u(10.)).gap(u(8.)));
+        let body = if let Some(handle) = handle { body.tracked(handle) } else { body };
         let content =
             div().flex().flex_col().min_h_0().child(body).child(foot.flex().flex_none().justify_end().gap(u(6.)).px(u(10.)).pb(u(10.)));
         div()
@@ -1272,6 +1334,15 @@ impl LibraryPanel {
 impl Render for LibraryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.tips = ui::tips_on(window);
+        // A scroll draws the panel again, and with it is known what was read.
+        let to_focus = self.shared.update(cx, |s, _| {
+            let approval = s.approval.as_mut()?;
+            approval.look();
+            std::mem::take(&mut approval.to_focus).then(|| approval.focus.clone())
+        });
+        if let Some(focus) = to_focus {
+            window.defer(cx, move |window, cx| focus.focus(window, cx));
+        }
         let narrow = crate::scale::width(window) < NARROW;
         let p = self.models.shell.read(cx).palette();
         let shown = self.shown(cx);
@@ -1535,8 +1606,10 @@ impl LibraryPanel {
             item(self.item("lib-new-skill", "Skill…", cx, |v, w, cx| v.start_creation(true, w, cx)).enabled(able)),
             item(self.item("lib-new-ins", "Instructions…", cx, |v, w, cx| v.start_creation(false, w, cx)).enabled(able)),
             item(self.item("lib-new-hook", "Hook…", cx, |v, w, cx| v.add_hook(w, cx)).enabled(hooks.can_add()).hint(no_room)),
-            // #244: a hook kept in the library once, for the accounts ticked.
-            Line::Item(self.item("lib-new-shared-hook", "Shared hook", cx, |_, _, _| {}).enabled(false).hint(Some("later".into()))),
+            item(
+                self.item("lib-new-shared-hook", "Shared hook…", cx, |v, w, cx| v.add_shared(w, cx))
+                    .enabled(self.shared.read(cx).ready() && self.shared.read(cx).here()),
+            ),
         ]
     }
 
@@ -1559,7 +1632,9 @@ impl LibraryPanel {
                 col = col.child(self.list_row(&row.id, &row.name, &row.short, row.badge, chosen, p, cx, pick));
             }
             if !any {
-                let reading = g == Group::Hooks && self.hooks.read(cx).loading();
+                let shared = self.shared.read(cx);
+                let waits = shared.here() && shared.listing.is_none() && shared.unread.is_none();
+                let reading = g == Group::Hooks && (waits || self.hooks.read(cx).loading());
                 let away = g != Group::Hooks && shown.world.pc.source_problem.is_some();
                 let text = if reading {
                     "Reading…"
@@ -1574,6 +1649,11 @@ impl LibraryPanel {
             }
             if g == Group::Hooks {
                 col = col.children(self.unread_lines("lib-hooks", shown, "hooks are not listed", p, cx).map(|d| d.px(u(12.)).py(u(3.))));
+                if let Some(why) = &self.shared.read(cx).unread {
+                    let text = format!("Shared hooks are not listed: {}", visible(why));
+                    let text = div().flex_1().min_w_0().child(incoming::wrap(&text));
+                    col = col.child(ui::marked(p, Tone::Trouble, text).flex_none().px(u(12.)).py(u(3.)));
+                }
                 for source in &self.hooks.read(cx).sources {
                     for (tone, text) in source.troubles() {
                         let text = format!("{}: {text}", source.owner.named());
@@ -1713,7 +1793,7 @@ impl LibraryPanel {
         if let Some(ask) = &self.ask {
             return Some(self.question(ask, p, cx));
         }
-        if let Some(over) = self.hook_over(p, cx) {
+        if let Some(over) = self.hook_over(p, cx).or_else(|| self.shared_over(p, cx)) {
             return Some(over);
         }
         if let Some(browser) = self.folder_browser_sheet(p, cx) {

@@ -229,7 +229,10 @@ pub(super) fn entries(sources: &[Source]) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     for source in sources {
         for file in &source.files {
-            for hook in &file.hooks {
+            // The Library's own are on their hooks' pages. Only This PC keeps
+            // such hooks: an environment's word for one is none.
+            let own = |hook: &&Hook| hook.library.is_none() || source.owner.env.is_some();
+            for hook in file.hooks.iter().filter(own) {
                 let matcher = hook.matcher.clone().unwrap_or_default();
                 let key = key_of(hook, &source.owner);
                 let copy =
@@ -494,6 +497,7 @@ fn made(was: Option<&Hook>, draft: &Draft) -> Hook {
         removable: true,
         missing: None,
         review: None,
+        library: None,
     });
     hook.at.event.clone_from(&draft.event);
     (hook.matcher, hook.runs, hook.timeout) = (set(&draft.matcher), draft.command.clone(), set(&draft.timeout));

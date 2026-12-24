@@ -192,6 +192,10 @@ pub(super) fn list(words: &[String]) -> String {
 }
 
 pub(super) fn cap(text: &str) -> String {
+    // A file is called as it is written, at the start of a sentence too.
+    if text.split_whitespace().next().is_some_and(|word| word.trim_end_matches('.').contains('.')) {
+        return text.to_owned();
+    }
     // An account's name is written as it is.
     if text.starts_with("claude/") || text.starts_with("codex/") {
         return text.into();

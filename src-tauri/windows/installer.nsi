@@ -1017,6 +1017,8 @@ Function un.ConfirmLeave
 FunctionEnd
 
 Section Uninstall
+  ; Before anything is closed or removed: what the person may cancel for.
+  Call un.LunaHooksLeft
   ; The window first, then the core: a window still open could start a core
   ; again after the core's stop, and either could write Luna's NVIDIA profile
   ; while the undo runs. (Tauri's template stops the app after its hook.)

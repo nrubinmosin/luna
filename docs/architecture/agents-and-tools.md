@@ -312,7 +312,7 @@ a trusted root. For `.codex directory outside codexTrustedRoots`, check
 the hook source in the main checkout. Luna refreshes grants under trusted
 roots and in account-trusted projects at each start by default. Skips
 include `project layer not trusted by Codex` and `hook launch state exceeds
-8192 bytes`. With **Trust hooks in trusted Codex folders** off, the
+8192 bytes`. With `trustCodexHooks` off, the
 original grants under Settings roots limit later starts. Other reasons are
 `added after the session started` and `changed since the session started`.
 When the initial size omissions exceeded the pin's record, an unknown

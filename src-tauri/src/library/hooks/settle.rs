@@ -21,6 +21,9 @@ pub(super) struct Desk {
     pub now: u64,
     /// Nothing is written: only where each hook stands.
     pub look: bool,
+    /// A version that is no approved one yet, under its digest, for a look at
+    /// what a yes to it would do.
+    pub offered: Option<(String, Version)>,
 }
 
 /// What a caller may do and what the person said.
@@ -69,6 +72,18 @@ struct Spot<'a> {
     name: &'a str,
 }
 
+/// What becomes of an account's own hook that the shared one was made from.
+enum GivesWay {
+    /// There is none.
+    Nothing,
+    /// These steps put Luna's in its place.
+    To(HookFile, Vec<Step>),
+    /// Why it stays, and Luna's is not written.
+    Stays(String),
+}
+
+const MOVED_OTHERS: &str = "Codex would change what it does with the account's other hooks";
+
 /// What came of one write.
 enum Wrote {
     Done,
@@ -89,6 +104,7 @@ impl Desk {
             trusts: settings.trust_codex_hooks,
             now: now(),
             look,
+            offered: None,
         })
     }
 
@@ -101,6 +117,9 @@ impl Desk {
     /// if that still has them. What was added and does not go proves nothing
     /// against the script.
     pub fn version(&self, name: &str, digest: &str) -> Result<Version, Bad> {
+        if let Some((_, version)) = self.offered.as_ref().filter(|(offered, _)| offered == digest) {
+            return Ok(version.clone());
+        }
         self.store.version(digest).or_else(|bad| {
             let Bad::Wrong(why) = &bad else { return Err(bad) };
             let whole = self.store.read(digest, false).ok();
@@ -207,6 +226,7 @@ impl Desk {
         }
         let stands = files.find(&entry.own);
         let [(file, at)] = stands.as_slice() else { return self.changed(index, &on, &files, Some(entry), wish, how) };
+        let now = self.now_there(&files, *file, &entry, at);
         let (file, entry) = (*file, LaidEntry { file: *file, ..entry });
         match wish {
             Wish::Entry(wanted) => {
@@ -217,8 +237,8 @@ impl Desk {
                 if self.look || !how.adds {
                     let effects = files.effects(file, &steps)?;
                     return done(Some(match effects == Effects::default() {
-                        true => Standing::Waits,
-                        false => Standing::Moves { effects, update: true },
+                        true => Standing::Waits { now, out: None },
+                        false => Standing::Moves { effects, update: true, now },
                     }));
                 }
                 match self.write(
@@ -231,7 +251,7 @@ impl Desk {
                     "another version is approved",
                 )? {
                     Wrote::Done | Wrote::Again => Ok(None),
-                    Wrote::Moves(effects) => done(Some(Standing::Moves { effects, update: true })),
+                    Wrote::Moves(effects) => done(Some(Standing::Moves { effects, update: true, now })),
                 }
             }
             gone => {
@@ -244,14 +264,14 @@ impl Desk {
                     // Still there: only a removal that is asked about leaves it so.
                     let effects = files.effects(file, &steps)?;
                     return done(Some(match effects == Effects::default() {
-                        true => Standing::Waits,
-                        false => Standing::Moves { effects, update: false },
+                        true => Standing::Waits { now, out: never },
+                        false => Standing::Moves { effects, update: false, now },
                     }));
                 }
                 let why = never.as_deref().unwrap_or("it is not ticked there any more");
                 match self.write(index, &on, &files, (file, &steps), (Some(entry), None), how.told, why)? {
                     Wrote::Again => Ok(None),
-                    Wrote::Moves(effects) => done(Some(Standing::Moves { effects, update: false })),
+                    Wrote::Moves(effects) => done(Some(Standing::Moves { effects, update: false, now })),
                     Wrote::Done => done(never.map(|why| Standing::Never { why })),
                 }
             }
@@ -282,44 +302,98 @@ impl Desk {
             index.set_laid(&on.key, on.name, Laid { now: Some(wanted.into_entry(*file)), next: None });
             return Ok(None);
         }
-        let form = &self.version(on.name, &item.digest)?.form;
-        let mut file = files.for_new();
-        let mut steps = vec![Step::Add(wanted.own.clone())];
-        // The account's own hook with the script that this one was made from
-        // gives way to it: both would run.
-        let given_way = item.source.as_ref().map(|source| files.running(&form.event, &form.matcher, source)).unwrap_or_default();
-        if !given_way.is_empty() {
-            file = given_way[0].0;
-            let mut places = Vec::new();
-            for (at_file, at, script) in given_way {
-                match script {
-                    Err(why) => return own_hook(why),
-                    Ok(script) => {
-                        if let Some(why) = differs(form, script.interpreter, script.timeout) {
-                            return own_hook(why);
-                        }
-                    }
-                }
-                if at_file != file {
-                    return own_hook("it is in both config.toml and hooks.json".into());
-                }
-                places.push(at);
-            }
-            let first = places.remove(0);
-            steps = places.into_iter().rev().map(Step::Take).chain([Step::Set(first, wanted.own.clone())]).collect();
-        }
+        let (file, steps, swaps) = match self.gives_way(files, item.replaces.as_ref(), &wanted.own)? {
+            GivesWay::Nothing => (files.for_new(), vec![Step::Add(wanted.own.clone())], false),
+            GivesWay::To(file, steps) => (file, steps, true),
+            GivesWay::Stays(why) => return own_hook(why),
+        };
         if let Some(why) = self.hindered(on.provider, &item.program) {
             return done(Standing::Never { why });
         }
         if self.look || !how.adds {
-            return done(Standing::Waits);
+            return done(Standing::Waits { now: Now::Nothing, out: None });
         }
-        let swaps = !matches!(steps.as_slice(), [Step::Add(_)]);
         let next = wanted.into_entry(file);
         match self.write(index, on, files, (file, &steps), (None, Some(next)), None, "the shared one takes its place")? {
             Wrote::Done | Wrote::Again => Ok(None),
-            Wrote::Moves(_) if swaps => own_hook("Codex would change what it does with the account's other hooks".into()),
-            Wrote::Moves(effects) => done(Standing::Moves { effects, update: true }),
+            Wrote::Moves(_) if swaps => own_hook(MOVED_OTHERS.into()),
+            Wrote::Moves(effects) => done(Standing::Moves { effects, update: true, now: Now::Nothing }),
+        }
+    }
+
+    /// What becomes of the account's own hook that the shared one was made
+    /// from: both would run, so it gives way or Luna's is not written. It is
+    /// told by what it was then, never by what the form says now.
+    fn gives_way(&self, files: &HookFiles, replaces: Option<&Replaced>, own: &Own) -> Result<GivesWay, String> {
+        let Some(replaces) = replaces else { return Ok(GivesWay::Nothing) };
+        let mut found = files.running(&replaces.source);
+        found.retain(|run| run.named.at.event == replaces.event && run.matcher == replaces.matcher);
+        let Some(file) = found.first().map(|run| run.file) else { return Ok(GivesWay::Nothing) };
+        let mut places = Vec::new();
+        for run in found {
+            let why = match run.script {
+                Err(why) => Some(why),
+                Ok(script) => differs(replaces, script.interpreter, script.timeout),
+            };
+            if let Some(why) = why {
+                return Ok(GivesWay::Stays(why));
+            }
+            if run.file != file {
+                return Ok(GivesWay::Stays("it is in both config.toml and hooks.json".into()));
+            }
+            places.push(run.named.at);
+        }
+        let first = places.remove(0);
+        let steps: Vec<_> = places.into_iter().rev().map(Step::Take).chain([Step::Set(first, own.clone())]).collect();
+        Ok(match files.effects(file, &steps)? == Effects::default() {
+            true => GivesWay::To(file, steps),
+            false => GivesWay::Stays(MOVED_OTHERS.into()),
+        })
+    }
+
+    /// What the item, as it stands in `index`, comes to on each of `accounts`.
+    /// Nothing is written, neither there nor to the index.
+    pub fn covers(&mut self, index: &Index, name: &str, accounts: BTreeSet<String>) -> Vec<Covered> {
+        let look = std::mem::replace(&mut self.look, true);
+        let mut index = index.clone();
+        let covers = accounts.into_iter().map(|key| self.cover(&mut index, name, key)).collect();
+        self.look = look;
+        covers
+    }
+
+    fn cover(&self, index: &mut Index, name: &str, key: String) -> Covered {
+        let away = Standing::Away { there: index.laid(&key, name) != Laid::default() };
+        let Ok(account) = self.account(&key) else {
+            return Covered { account: key, running: false, standing: Some(away), replaces: false, beside: Vec::new() };
+        };
+        let had = index.laid(&key, name) != Laid::default();
+        let settled = self.settle(index, account, name, How::default());
+        let mut standing = settled.unwrap_or_else(|why| Some(Standing::Failed { why }));
+        let files = HookFiles::read(&self.accounts_root, account.provider, &account.name).ok();
+        let to_write = matches!(standing, Some(Standing::Waits { out: None, .. }));
+        let (mut replaces, mut beside) = (false, Vec::new());
+        let from = index.hooks.get(name).filter(|item| item.accounts.contains(&key)).and_then(|item| item.replaces.as_ref());
+        if let Some((from, files)) = from.zip(files.as_ref()) {
+            for run in files.running(&from.source) {
+                if run.named.at.event == from.event && run.matcher == from.matcher {
+                    replaces |= to_write && !had;
+                } else {
+                    beside.push(run.named);
+                }
+            }
+        }
+        if to_write && files.is_some_and(|files| files.off()) {
+            standing = Some(Standing::AllOff);
+        }
+        Covered { account: key, running: crate::account_use::running(&account.path), standing, replaces, beside }
+    }
+
+    /// Whether an entry of Luna's that is to go or to change is one that runs.
+    fn now_there(&self, files: &HookFiles, file: HookFile, entry: &LaidEntry, at: &Place) -> Now {
+        let whole = self.store.read(&entry.digest, false).is_ok() && runs(Path::new(&entry.program));
+        match whole && self.standing(files, file, &entry.own, at) == Standing::Runs {
+            true => Now::Runs,
+            false => Now::Entry,
         }
     }
 
@@ -418,7 +492,7 @@ impl Desk {
         let after = if more { entry.clone() } else { next };
         match self.write(index, on, files, (file, &steps), (entry, after), how.told, "the person removed it")? {
             Wrote::Again => Ok(None),
-            Wrote::Moves(effects) => Ok(Some(Some(Standing::Moves { effects, update: true }))),
+            Wrote::Moves(effects) => Ok(Some(Some(Standing::Moves { effects, update: true, now: Now::Entry }))),
             Wrote::Done => {
                 how.put_back = None;
                 Ok(None)
@@ -495,13 +569,13 @@ pub(super) fn trust_hash(own: &Own) -> Option<String> {
     crate::codex::project_hooks::trust_identity(&own.event, matcher, &own.handler())?
 }
 
-/// What an account's own hook has otherwise than the form, of what the form
-/// can say.
-pub(super) fn differs(form: &Form, interpreter: Interpreter, timeout: Option<u32>) -> Option<String> {
-    if interpreter != form.interpreter {
+/// What an account's own hook has otherwise than the one that was shared, of
+/// what the form can say.
+pub(super) fn differs(from: &Replaced, interpreter: Interpreter, timeout: Option<u32>) -> Option<String> {
+    if interpreter != from.interpreter {
         return Some(format!("it runs the script with {}", interpreter.name()));
     }
-    (timeout != form.timeout).then(|| match timeout {
+    (timeout != from.timeout).then(|| match timeout {
         Some(timeout) => format!("its timeout is {timeout} s"),
         None => "it has no timeout".into(),
     })

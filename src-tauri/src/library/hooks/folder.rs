@@ -69,6 +69,7 @@ pub(super) fn rename_folder(dirs: &Dirs, from: &str, to: &str) -> Result<bool, S
     let _guard = lock_or("The hook was not renamed")?;
     let (old, new) = (path_of(dirs, from), path_of(dirs, to));
     let refused = |why: String| format!("The hook was not renamed: {why}");
+    open_source(dirs, dirs.is_default).map_err(refused)?;
     no_link_between(&dirs.root, &old)?;
     match std::fs::symlink_metadata(&new) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

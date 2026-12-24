@@ -82,11 +82,21 @@ This PC.
 In this order: one sentence (which accounts, what event, the matcher as it is
 written, which places, "without asking", and for each place whether Codex asks
 in sessions Luna starts there), saying where Codex ignores the matcher; the
-exact command for each CLI; the whole script, with changes since the approved
-version marked. In all three, lines wrap, invisible characters are escaped and
-long runs of spaces are counted, as in the approval dialog (`show`), applied to
-a script line by line with its tabs kept. **Let it run** opens at the script's
-end. The script is UTF-8 text of at most 64 KiB.
+exact command for each CLI; the whole script. For each fact that differs from
+the approved version (the event, the matcher, the timeout, the interpreter with
+its path, each command) the old one stands beside the new, and in the script
+the lines that went and came are marked. What no line shows, other line endings
+or a final line break, is said in words. In all three, lines wrap, invisible
+characters are escaped and long runs of spaces, tabs and blank lines are
+counted, applied to a script line by line. The lines of a script have numbers,
+and what a long one goes on with has none. **Let it run** opens at the script's
+end, which the keyboard reaches too. The script is UTF-8 text of at most
+64 KiB.
+
+Every account that gets the hook by the yes is named, one that is away
+included, as the core gives them with the view. The window sends back what it
+showed, and **the core refuses the yes where it would now do something else**
+in any of them. A deletion is asked and held to the same way.
 
 The core reads the script once, and shows, hashes and saves those bytes. **The
 yes names all that decides the command**, and Luna writes no command that the
@@ -281,7 +291,7 @@ What Luna adds or changes without a click (for an account or environment that
 is back) is what was approved and ticked, and waits for a free account. Taking
 out never waits.
 
-The dialog says how many sessions run: Claude Code's follow at their next turn,
+The dialog names the accounts where sessions run: Claude Code's follow at their next turn,
 Codex's keep the old version until they start again. One that reloads its
 config before that asks about the new version, which its grant does not cover.
 
@@ -290,7 +300,11 @@ config before that asks about the new version, which its grant does not cover.
 **Share…** on an own hook opens the form filled in from it, with the script
 read from its path and the accounts with an equal hook ticked. After the yes
 Luna's entry takes the old one's place **in one write per account**; where the
-old one shares a group, it goes and Luna's group is added at the end. That is
+old one shares a group, it goes and Luna's group is added at the end. What is
+replaced is the hook as it was when the person shared it, by its event, matcher
+and content, whatever they then change in the form. If it changed since, the yes
+is refused. Another hook of the account with that script stays, and the view
+says that both run. That is
 refused where Codex would change its mind about another hook. Share is offered
 for a command that is one interpreter from the list and one script by its full
 path. **It is refused, naming the field, for any field of the handler or its
@@ -335,7 +349,8 @@ says so.
   environment before its first session. A deleted hook's folder goes to
   `library-backups`.
 - **An account off the list** keeps its entries and they go on running; Luna
-  tidies up once it is back. **A renamed one** keeps them too, and its ticks
+  tidies up once it is back. The hook's page and a deletion name it until then.
+  For one that never comes back, **Forget it** drops Luna's record of it. **A renamed one** keeps them too, and its ticks
   and index record move with it; outside Luna Codex asks again, since its key
   has the file's path in it.
 - **An older Luna** ignores `hooks/` and `library-hooks`. Entries go on as the
@@ -355,7 +370,9 @@ says so.
   says what it can see; the session does not.
 - **Uninstalled**, Luna leaves the entries and `library-hooks`, "Delete the
   application data" ticked or not, so the hooks go on running and nothing of
-  Luna's is left to change them. The uninstaller has to say so.
+  Luna's is left to change them. The uninstaller asks before it removes
+  anything, for entries kept as an account's own too, since those run the same
+  scripts. **Cancel** is its default.
 - **The yes is Luna's rule, not the system's.** An unconfined process of this
   user can write `settings.json`, the index, or act as the window (R3 in the
   [threat model](../security/threat-model.md)). A confined session can do

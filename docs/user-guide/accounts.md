@@ -228,7 +228,10 @@ refuses known network and virtual filesystem types.
 
 **Hooks** on an account's card opens [Library](library.md#hooks-of-your-accounts)
 on that account's hooks. The hooks of all your accounts are there, each account
-with a copy of its own that you edit or remove by itself.
+with a copy of its own that you edit or remove by itself. The account's page
+also lists the [shared hooks](library.md#shared-hooks) it gets, marked **From the
+Library**. **Sync now** and **Paste from…** never copy those between accounts:
+each account has the ones ticked for it.
 
 ## Shared settings
 

@@ -522,6 +522,29 @@ fn protect_and_verify(targets: &[PathBuf]) -> Result<Vec<String>, String> {
     }
 }
 
+/// `data_dir` for a run that is to leave nothing behind, not even for a moment
+/// (`--hooks-left`): by the right to put a file there, with none put.
+pub fn data_dir_untouched() -> PathBuf {
+    let beside = exe_dir().filter(|dir| is_test() || (!cfg!(target_os = "macos") && takes_files(dir)));
+    beside.or_else(local_dir).unwrap_or_else(last_resort_dir)
+}
+
+#[cfg(windows)]
+fn takes_files(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS};
+    let mut open = std::fs::OpenOptions::new();
+    open.access_mode(FILE_ADD_FILE.0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir).is_ok()
+}
+
+#[cfg(unix)]
+fn takes_files(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(dir) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return false };
+    // SAFETY: a C string that outlives the call.
+    unsafe { libc::access(dir.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 fn writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".luna-write-probe-{}", std::process::id()));
     let ok = std::fs::write(&probe, b"").is_ok();
@@ -620,6 +643,18 @@ pub fn webview_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_is_asked_whether_it_takes_files_without_one() {
+        let dir = std::env::temp_dir().join(format!("luna-takes-files-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let changed = || std::fs::metadata(&dir).unwrap().modified().unwrap();
+        let before = changed();
+        assert!(takes_files(&dir));
+        assert_eq!((changed(), std::fs::read_dir(&dir).unwrap().count()), (before, 0));
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(!takes_files(&dir), "not there");
+    }
 
     #[test]
     fn a_session_id_becomes_a_file_name_every_volume_takes_and_no_other_id_shares() {

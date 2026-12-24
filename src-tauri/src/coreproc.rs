@@ -1622,6 +1622,24 @@ mod tests {
         }
     }
 
+    /// `--hooks-left` is asked before Luna is closed or anything removed, and
+    /// an update asks nothing (library/hooks).
+    #[test]
+    fn the_uninstaller_asks_about_the_librarys_hooks_first() {
+        let installer = include_str!("../windows/installer.nsi");
+        let section = &installer[installer.find("Section Uninstall").unwrap()..];
+        let asked = section.find("Call un.LunaHooksLeft").expect("the question");
+        assert!(asked < section.find("Call un.LunaCheckIfRunning").unwrap());
+        let hooks = include_str!("../windows/hooks.nsh").replace("\r\n", "\n");
+        assert!(hooks.contains(&format!("!define LUNA_HOOKS_LEFT {}\n", crate::library::HOOKS_LEFT)));
+        for path in [r"$INSTDIR\library-hooks", r"$LOCALAPPDATA\${LOCALDIR}\library-hooks"] {
+            assert!(hooks.contains(path), "{path}");
+        }
+        let asks = &hooks[hooks.find("Function un.LunaHooksLeft").unwrap()..];
+        assert!(asks.find("$UpdateMode = 1").unwrap() < asks.find("--hooks-left").unwrap());
+        assert!(asks.contains("MB_OKCANCEL|MB_DEFBUTTON2"), "Enter goes the way back");
+    }
+
     #[test]
     fn a_core_run_as_administrator_says_who_it_is_and_does_nothing_else() {
         // Elevated itself (CI's runners and containers), the test process is

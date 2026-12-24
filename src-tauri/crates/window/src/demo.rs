@@ -51,6 +51,7 @@ impl FakeHost {
         let host = Arc::new(FakeHost::default());
         host.answer(crate::panels::cmd::LIBRARY_INBOX, json!([]));
         host.answer(crate::panels::cmd::LIBRARY_PENDING, json!({"pending":0}));
+        host.answer(crate::panels::cmd::LIBRARY_HOOKS, json!({ "hooks": [], "problem": null }));
         host
     }
 
@@ -71,6 +72,12 @@ impl FakeHost {
     /// What `cmd` answers from now on; null when nothing was set.
     pub fn answer(&self, cmd: &str, value: Value) {
         self.answers.lock().unwrap().insert(cmd.to_owned(), value);
+    }
+
+    /// What `cmd` answers now.
+    #[cfg(test)]
+    pub fn answers_of(&self, cmd: &str) -> Value {
+        self.answers.lock().unwrap()[cmd].clone()
     }
 
     /// What `cmd` answers from now on, worked out from the arguments of each

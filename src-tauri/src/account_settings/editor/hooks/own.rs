@@ -64,6 +64,15 @@ pub(crate) struct OwnScript {
     pub path: String,
 }
 
+/// One of the account's own hooks that runs a given script.
+pub(crate) struct OwnRun {
+    pub file: HookFile,
+    pub named: Named,
+    pub matcher: String,
+    /// As the form would have it, or what the form has no field for.
+    pub script: Result<OwnScript, String>,
+}
+
 struct Read {
     file: HookFile,
     revision: Option<String>,
@@ -161,23 +170,20 @@ impl HookFiles {
         Ok(texts.collect::<Result<Vec<_>, _>>()?.concat())
     }
 
-    /// The account's own hooks of `event` with `matcher` that run the script at
-    /// `path`, each as the form would have it, or what the form has no field for.
-    pub(crate) fn running(&self, event: &str, matcher: &str, path: &str) -> Vec<(HookFile, Place, Result<OwnScript, String>)> {
+    /// The account's own hooks that run the script at `path`.
+    pub(crate) fn running(&self, path: &str) -> Vec<OwnRun> {
         let key = crate::paths::path_key_loose(path);
         let mut found = Vec::new();
         for f in &self.files {
             for (at, group, handler) in handlers(&f.events) {
-                if at.event != event || group["matcher"].as_str().unwrap_or_default() != matcher {
-                    continue;
-                }
                 let args = args_of(handler, f.file);
                 let command = handler[command_key(handler, f.file)].as_str().unwrap_or_default();
                 let named = script::named(command, args.as_deref());
                 let alone = script::alone(command, args.as_deref()).map(|a| a.script);
                 if named.iter().chain(&alone).any(|p| crate::paths::path_key_loose(p) == key) {
-                    let script = own_script(f.file, group, handler);
-                    found.push((f.file, at, script));
+                    let matcher = group["matcher"].as_str().unwrap_or_default().to_owned();
+                    let named = Named { at, runs: clip(&runs_of(handler, f.file), MAX_TEXT) };
+                    found.push(OwnRun { file: f.file, named, matcher, script: own_script(f.file, group, handler) });
                 }
             }
         }

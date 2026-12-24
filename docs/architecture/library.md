@@ -671,7 +671,7 @@ refuses the commands (`corecmd.rs` `shared_account_command`).
 | --- | --- |
 | `<library>/hooks/<name>/` | `hook.json` and the script, for reading and for a repository. Compared, never run |
 | `<data>/library-hooks/<digest>/` | an approved version: the script that runs, and a `hook.json` with Luna's flags |
-| `<data>/library-hooks/index.json` | per hook the approved digest, the interpreter's path, the ticks and the script it was shared from; per account what Luna wrote (`Laid`); per version when it was last in an account; the accounts folders that Luna wrote under |
+| `<data>/library-hooks/index.json` | per hook the approved digest, the interpreter's path, the ticks and the account's own hook it was shared from (`replaces`); per account what Luna wrote (`Laid`); per version when it was last in an account; the accounts folders that Luna wrote under |
 
 - **Locks:** an account's hold (`account_use::hold`), then
   `account_settings::editing`, then the Library's. The second alone guards the
@@ -685,6 +685,17 @@ refuses the commands (`corecmd.rs` `shared_account_command`).
   `Standing::Changed`, and only `library_hook_settle` goes on from there. So is
   anything that names a path under `library-hooks` when an entry is to be added
   (`settle.rs` `strays`), unless it is another hook's.
+- **What a yes comes to** (`commands.rs` `offer`, `settle.rs` `covers`) is
+  worked out by the code that writes, on an index that has the version as if it
+  were approved (`Desk::offered`). `library_hook_view` answers it for each
+  account, `library_hook_reach` the same for a deletion. The yes and the
+  deletion send it back, and are refused where it no longer agrees (`same`).
+  Whether a session runs on the account is told, not compared.
+- **Share's old hook** is known by `replaces`: event, matcher, timeout,
+  interpreter and the script's path as they were when shared. `settle.rs`
+  `gives_way` finds it in an account. The form may say something else by then.
+- **An account that is not there** and has a tick or a record is
+  `Standing::Away` in the listing. `Choice::Keep` on it drops both.
 - **A version is one hook's alone** (`store.rs` `free`): two would have the same
   entry in an account. `library_hook_rename` moves the Library folder, the
   approval and the records to the new name, and writes into no account.
@@ -694,7 +705,9 @@ refuses the commands (`corecmd.rs` `shared_account_command`).
   removal is logged with its reason.
 - **An update that moves the account's other hooks** in Codex is
   `Standing::Moves` until `Choice::Update` names those effects. The version
-  before runs on, granted by its own record (`start.rs` `runs`).
+  before runs on, granted by its own record (`start.rs` `runs`). `Now` says of
+  every entry that is to change or go whether it is in the file and whether it
+  runs, so the page never calls one gone that is there.
 - **Copies between accounts** (`own.rs` `without`, `with_kept`) go by the path
   under `library-hooks` alone, so they need no index and know kept entries too.
   The target's go back in with all their fields (`text.rs` `carry`), or the copy
@@ -927,6 +940,7 @@ item. What it says and what it writes are worked out apart from what is drawn:
 | `gets.rs` | `World`: This PC's overview, those of the environments that answered and the names of those that did not. Who gets an item, as ticks, as a sentence and for one session, always from the same functions |
 | `change.rs` | the commands behind a click on a box |
 | `hooks.rs` | the accounts' hooks read from every attached core, equal ones as one entry, the form and its questions |
+| `shared.rs`, `view/shared.rs` | the library's own hooks: their list from This PC's core, one command at a time, how each stands in words, the form, the approval |
 | `placement.rs` | which selector decides (`reach_from`, `file_from`) |
 | `view.rs`, `view/` | the list, a page, folders, **Check a session**, **New**, **Review** |
 
@@ -974,9 +988,23 @@ item. What it says and what it writes are worked out apart from what is drawn:
   listing leaves out counts by its digest (`Hook::others`). A page follows the
   hook it changed. A form, a question and an answer on its way hold the account
   itself (`Owner`), never its place in the list, which changes with the
-  accounts. Hooks kept in the library and shared by accounts
-  ([ADR-0049](../adr/0049-shared-hooks-run-only-what-the-person-approved.md)) will have their place in **New** and
-  on a hook's page.
+  accounts.
+- **Shared hooks** ([Hooks](#hooks)) are `SharedHooks`. The core marks its own
+  entries in what `account_hooks` answers (`Hook.library`, `mark_entries`), and
+  the window leaves those out of the accounts' own list, for This PC's accounts
+  alone. Every command that changes a hook answers with the whole listing. A
+  look asked before it is dropped when it comes later (`shown`), and all
+  but what is typed goes with the core it came from (`connect`).
+- **A refusal** is kept with the place of the click (`At`) and drawn there: by
+  the account's box, by **Share…**, over a dialog's buttons, or at the head of
+  the page.
+- **The approval** (`Approval`) holds the form, digest, program and accounts
+  that `library_hook_view` answered, and sends just those. It has the keyboard
+  from the start (`Approval::key`). The script is drawn in blocks with the line
+  numbers in a column of their own (`blocks`). **Let it run** opens after
+  the dialog has been up for half a second and the script's end has been in view.
+  All text of a script or a command goes through `kit::text::show`, which spells
+  out what would be invisible or turn the text around.
 - The world is worked out once for each change of the overviews or the hooks
   (`Shown`), not for each frame: a key typed in the editor draws the panel too.
 

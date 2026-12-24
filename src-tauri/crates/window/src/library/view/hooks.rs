@@ -12,6 +12,7 @@ use crate::kit::text::unsafe_text;
 use crate::kit::{DropItem, Dropdown};
 use crate::panels::Provider;
 
+const SHARE: &str = "Keep the hook and its script in the Library once, and tick the accounts that get it.";
 const SYNCED: &str = "Sync can replace this file with the parent account's settings.";
 
 pub(super) fn provider(p: &Palette, provider: Provider) -> Div {
@@ -63,14 +64,16 @@ impl LibraryPanel {
         let Some(source) = hooks.source_at(&target, &account).filter(|s| s.read || s.error.is_some()) else { return };
         let owner = source.owner.clone();
         self.finding = false;
-        let first = self.shown(cx).and_then(|s| s.hooks.iter().find(|h| h.has(&owner)).map(|h| h.key.clone()));
-        if let Some(key) = first {
-            self.show(Sel::Hook(key), None, window, cx);
+        let own = self.shown(cx).and_then(|s| s.hooks.iter().find(|h| h.has(&owner)).map(|h| Sel::Hook(h.key.clone())));
+        let source = self.hooks.read(cx).source(&owner);
+        let shared = || Some(self.shared_of(source?, cx).first()?.0.clone());
+        if let Some(sel) = own.or_else(shared) {
+            self.show(sel, None, window, cx);
         }
     }
 
     /// The account a new hook is for, where the person came from one.
-    fn hooks_from(&self) -> Option<(&Target, &AccountRef)> {
+    pub(super) fn hooks_from(&self) -> Option<(&Target, &AccountRef)> {
         match &self.selected {
             Some(Sel::HooksOf(target, account)) => Some((target, account)),
             _ => self.hooks_of.as_ref().map(|(target, account)| (target, account)),
@@ -149,8 +152,10 @@ impl LibraryPanel {
         let why = (!source.can_add() && source.read).then(|| format!("No new hook now: {}.", hooks.no_room(source)));
         let new = self.act(cx, |v, window, cx| v.add_hook(window, cx));
         let mut card = ui::card(p);
-        for (i, hook) in mine.iter().enumerate() {
-            let sel = Sel::Hook(hook.key.clone());
+        let own = mine.iter().map(|hook| (Sel::Hook(hook.key.clone()), hook.name.clone(), cap(&event_when(&hook.event))));
+        let rows: Vec<_> = own.chain(self.shared_of(source, cx)).collect();
+        let count = rows.len();
+        for (i, (sel, name, about)) in rows.into_iter().enumerate() {
             let open = self.act(cx, move |v, window, cx| v.select(sel.clone(), window, cx));
             card = card.when(i > 0, |d| d.child(ui::fade(p))).child(
                 div()
@@ -162,8 +167,8 @@ impl LibraryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.short_text(format!("lib-hooks-of-{i}"), hook.name.clone(), None, p).font_weight(FontWeight::BOLD))
-                            .child(ui::note(p, cap(&event_when(&hook.event)))),
+                            .child(self.short_text(format!("lib-hooks-of-{i}"), name, None, p).font_weight(FontWeight::BOLD))
+                            .child(ui::note(p, about)),
                     )
                     .child(self.link(format!("lib-hooks-of-open-{i}"), p, "Open", true, open)),
             );
@@ -177,10 +182,10 @@ impl LibraryPanel {
             .child(self.primary("lib-hooks-of-new", p, "New hook…", hooks.ready() && hooks.form.is_none() && source.can_add(), new))
             .children(why.map(|why| ui::note(p, why).min_w_0()));
         std::iter::once(self.head(&name, "Hooks", Some(self.reload_hooks(p, cx)), narrow, p, cx))
-            .chain([self.said("lib-sentence", &hooks_of_said(source, mine.len()), narrow, p).into_any_element()])
+            .chain([self.said("lib-sentence", &hooks_of_said(source, count), narrow, p).into_any_element()])
             .chain(source.troubles().into_iter().map(|(tone, text)| trouble(p, tone, &text)))
             .chain(self.hook_said(p, cx))
-            .chain((!mine.is_empty()).then(|| card.into_any_element()))
+            .chain((count > 0).then(|| card.into_any_element()))
             .chain([new.into_any_element()])
             .collect()
     }
@@ -229,6 +234,13 @@ impl LibraryPanel {
         let add = self.act(cx, move |v, window, cx| v.copy_hook(&like, window, cx));
         let to = hooks.copy_to(hook);
         let free = hooks.can_add() && to.is_ok();
+        let share = Self::shareable(&hook.copies).cloned().filter(|_| self.shared.read(cx).here()).map(|copy| {
+            let ready = self.shared.read(cx).ready() && hooks.ready() && hooks.form.is_none();
+            let share = self.act(cx, move |v, window, cx| v.share_hook(&copy, window, cx));
+            self.button("lib-hook-share", p, "Share…", ready, share).tip(self.tips, p, vec![SHARE.into()])
+        });
+        // Over the buttons: where the click was, so it cannot be out of view.
+        copies = copies.children(self.share_said(p, cx));
         copies = copies.child(
             div()
                 .flex()
@@ -237,6 +249,8 @@ impl LibraryPanel {
                 .gap_x(u(8.))
                 .pt(u(4.))
                 .child(self.button("lib-hook-more", p, "Add to another account…", free, add))
+                .children(share)
+                .children(self.shared.read(cx).busy.map(|busy| ui::note(p, busy)))
                 .children(to.err().map(|why| ui::note(p, why).min_w_0().debug_selector(|| "lib-hook-more-why".into()))),
         );
         std::iter::once(self.head(&hook.name, "Hook", Some(self.reload_hooks(p, cx)), narrow, p, cx))
@@ -246,13 +260,6 @@ impl LibraryPanel {
             }))
             .chain(self.hook_said(p, cx))
             .chain([facts.into_any_element(), copies.into_any_element()])
-            // The place of shared hooks (#244, ADR-0049).
-            .chain([div()
-                .flex_none()
-                .p(u(8.))
-                .debug_selector(|| "lib-hook-shared".into())
-                .child(ui::note(p, "Later: keep a hook and its script in the library once, and tick the accounts that get it."))
-                .into_any_element()])
             .collect()
     }
 

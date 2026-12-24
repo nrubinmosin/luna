@@ -2,6 +2,8 @@
 //! folder on This PC and one Docker environment, and what a person may meet
 //! besides. Its names are made up.
 
+mod shared;
+
 use crate::account_hooks::HookFile;
 use crate::demo::FakeHost;
 use crate::panels::cmd;
@@ -222,7 +224,8 @@ pub fn has_stopped(name: &str) -> bool {
 }
 
 /// The scene's library on both hosts.
-pub fn answer(host: &FakeHost, guest: &FakeHost, name: &str) {
+pub fn answer(host: &FakeHost, guest: &FakeHost, name: &'static str) {
+    shared::answer(host, name);
     let mut pc = overview(false);
     let read = |entry: &Value, root: &str| {
         let (path, text) = if let Some(name) = entry["instructions"].as_str() {
@@ -400,7 +403,7 @@ pub fn answer(host: &FakeHost, guest: &FakeHost, name: &str) {
 /// The scenes, each with the driver's lines once the window is up.
 pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
     let up = |name, lines: &[&'static str]| (name, std::iter::once("panel library").chain(lines.iter().copied()).collect());
-    vec![
+    let own = vec![
         up("library", &[]),
         up("library-everyone", &["select skill commit-message"]),
         up("library-everyone-end", &["select skill commit-message", "library-page-end"]),
@@ -468,5 +471,6 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         up("library-missing-file", &["select instructions terse"]),
         up("library-empty", &[]),
         ("library-from-accounts", vec!["panel accounts", "hooks 1"]),
-    ]
+    ];
+    own.into_iter().chain(shared::scenes().iter().map(|(name, lines)| up(*name, lines))).collect()
 }

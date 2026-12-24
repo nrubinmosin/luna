@@ -363,6 +363,43 @@ Function un.LunaDataIsLocal
   Pop $0
 FunctionEnd
 
+; `luna --hooks-left`'s exit code where hooks of Luna's Library are still in
+; the accounts (src/library/hooks/mod.rs).
+!define LUNA_HOOKS_LEFT 3
+
+; The accounts' CLIs run the Library's hooks by themselves, from the data
+; folder, which stays: with Luna gone nothing takes them out. Said before
+; anything is closed or removed, with a way back. An update keeps them, and
+; a silent or passive uninstall has no one to ask: there the log says it.
+Function un.LunaHooksLeft
+  ${If} $UpdateMode = 1
+    Return
+  ${EndIf}
+  Push $0
+  Push $1
+  nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --hooks-left'
+  Pop $0
+  ${If} $0 == ${LUNA_HOOKS_LEFT}
+    Call un.LunaDataIsLocal
+    StrCpy $1 "$INSTDIR\library-hooks"
+    ${If} $LunaLocalData = 1
+      StrCpy $1 "$LOCALAPPDATA\${LOCALDIR}\library-hooks"
+    ${EndIf}
+    StrCpy $1 "Hooks from Luna's Library stay in your accounts and keep running. To stop them, cancel and take them out of your accounts in Library first. If you delete $1 later, they fail."
+    DetailPrint "$1"
+    ${IfNot} ${Silent}
+    ${AndIf} $PassiveMode <> 1
+      MessageBox MB_ICONEXCLAMATION|MB_OKCANCEL|MB_DEFBUTTON2 "$1" IDOK goes_on
+        Abort "Canceled. Nothing was removed."
+      goes_on:
+    ${EndIf}
+  ${ElseIf} $0 != 0
+    DetailPrint "Could not tell whether hooks from Luna's Library are still in your accounts (luna --hooks-left: $0)."
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; Whether the uninstaller knows Luna's window closed (LunaCheckIfRunning, in
 ; installer.nsi) and its core stopped (NSIS_HOOK_PREUNINSTALL): 1 only then.
 ; The NVIDIA undo waits for both.

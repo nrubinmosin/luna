@@ -8,6 +8,7 @@ mod library_hooks;
 #[cfg(debug_assertions)]
 mod library_questions;
 mod library_runs_on;
+mod library_shared;
 #[cfg(debug_assertions)]
 mod settings;
 
@@ -1888,7 +1889,6 @@ fn press(f: &mut Fixture<'_>, selector: &'static str) {
     f.cx.run_until_parked();
 }
 
-#[cfg(debug_assertions)]
 fn press_enter(f: &mut Fixture<'_>) {
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
     f.cx.simulate_event(gpui::KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false });

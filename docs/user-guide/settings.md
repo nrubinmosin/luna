@@ -132,7 +132,9 @@ through updates.
 **Run the hooks of these projects without review** is on to start with, and is
 each place's own. Codex loads the project settings under these folders either
 way; with the switch off, you review a new or changed hook in Codex first
-([chats](chats.md)).
+([chats](chats.md)). On This PC it reads **Run shared hooks and the hooks of
+these projects without review**, as it also covers the library's
+[shared hooks](library.md#shared-hooks) in every folder.
 
 Claude Code has no such list. It trusts one folder at a time, for one account,
 and New chat asks where that is needed.

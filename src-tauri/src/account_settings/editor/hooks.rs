@@ -50,7 +50,9 @@ fn open(root: &Path, provider: Provider, name: &str, account_id: &str, file: Hoo
 }
 
 pub(crate) fn account_hooks(provider: Provider, name: String, account_id: String) -> Result<Vec<FileHooks>, String> {
-    list(&crate::accounts::accounts_root()?, provider, &name, &account_id, &settings_sync_state())
+    let mut files = list(&crate::accounts::accounts_root()?, provider, &name, &account_id, &settings_sync_state())?;
+    crate::library::mark_entries(provider, &name, &mut files);
+    Ok(files)
 }
 
 fn list(root: &Path, provider: Provider, name: &str, account_id: &str, sync: &SyncState) -> Result<Vec<FileHooks>, String> {
@@ -290,6 +292,7 @@ fn blank(at: Place) -> Hook {
         removable: true,
         missing: None,
         review: None,
+        library: None,
     }
 }
 

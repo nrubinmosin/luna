@@ -2002,7 +2002,8 @@ The native design uses the existing desktop folder picker for adding one
 folder at a time. A page scrolls as one, the editor at its end with a height
 of its own. Under 800 units of width the list and the page take turns, and so
 do Review's list and an edit. What to fix, the project folders, New, Rename, a
-hook's form and every question are dialogs over the panel.
+hook's form, a shared hook's approval and every question are dialogs over the
+panel.
 The editor can switch between source, a native Markdown preview, or both. Split
 keeps the panes side by side in short windows. Preview
 links are inert and images use a fixed bundled placeholder. System texts use
@@ -2211,7 +2212,8 @@ terminal), `edit-account <n>` (the nth account's settings editor),
 `config check|format|save|reload|overwrite|yes`, `hooks <n>` (the nth
 account's hooks in Library), `library-hook find <text>|add|edit <n>|remove
 <n>|account <key>|event <name>|matcher <text>|command <text>|timeout
-<text>|save|reload|yes`, `library-check <session>`, `library-rule <environment>|pc
+<text>|save|reload|yes`, `shared-hook <action> [text]` (`drive_shared` in
+`library/view/shared.rs` lists them), `library-check <session>`, `library-rule <environment>|pc
 [folder]`, and `yes` for the library's and the accounts' questions;
 `panels::drive`), so a smoke run drives the background window
 with no global input. `settings-ask <question>` puts a question of Settings' up; no

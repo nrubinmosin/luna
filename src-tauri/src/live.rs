@@ -1021,7 +1021,7 @@ fn codex_a_project_hook_with_a_field_luna_does_not_know_is_not_run_and_is_named(
 /// shell tool in a helper by one matcher, without a review in Codex, and no
 /// longer once its box is cleared. The model only has to call the tool.
 fn check_shared_hook(provider: Provider) {
-    use crate::library::{library_hook_accounts, library_hook_approve, library_hook_delete, library_hook_view};
+    use crate::library::{library_hook_accounts, library_hook_approve, library_hook_delete, library_hook_reach, library_hook_view};
     use luna_window::shared_hooks::{Form, Interpreter, Standing};
     const NAME: &str = "live-guard";
     let Some(live) = live(provider) else { return };
@@ -1034,7 +1034,8 @@ fn check_shared_hook(provider: Provider) {
     struct Cleanup;
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            library_hook_delete(NAME.into()).expect("the live hook taken out again");
+            let covers = library_hook_reach(NAME.into()).expect("where the live hook is");
+            library_hook_delete(NAME.into(), covers).expect("the live hook taken out again");
         }
     }
     let _cleanup = Cleanup;
@@ -1046,11 +1047,11 @@ fn check_shared_hook(provider: Provider) {
         script: "guard.sh".into(),
         text: format!("cat > '{}'\necho 'Refused by the live guard.' >&2\nexit 2\n", marker.display().to_string().replace('\\', "/")),
     };
-    let view = library_hook_view(NAME.into(), form.clone()).unwrap();
     let account = format!("{}/{}", provider.as_str(), live.name);
-    let program = view.program.expect("a bash");
     let ticked = vec![account.clone()];
-    let listing = library_hook_approve(NAME.into(), form, view.digest, program, ticked, None, true).unwrap();
+    let view = library_hook_view(NAME.into(), form.clone(), ticked.clone(), None).unwrap();
+    let program = view.program.expect("a bash");
+    let listing = library_hook_approve(NAME.into(), form, view.digest, program, ticked, None, true, view.covers).unwrap();
     let on = listing.hooks[0].accounts.iter().find(|on| on.account == account).expect("the ticked account");
     assert_eq!(on.standing, Standing::Runs);
 

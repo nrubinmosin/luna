@@ -112,6 +112,7 @@ pub fn run() {
         || coreproc::fingerprint_from_args()
         || coreproc::stop_from_args()
         || desktop::gsync::undo_from_args()
+        || library::hooks_left_from_args()
     {
         return;
     }

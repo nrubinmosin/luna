@@ -19,6 +19,7 @@ mod editor;
 mod gets;
 mod hooks;
 mod placement;
+mod shared;
 pub(crate) mod signal;
 mod view;
 

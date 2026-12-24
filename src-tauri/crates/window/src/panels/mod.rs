@@ -79,6 +79,20 @@ pub mod cmd {
     pub const LIBRARY_RENAME_INSTRUCTIONS: &str = "library_rename_instructions";
     pub const LIBRARY_DELETE_INSTRUCTIONS: &str = "library_delete_instructions";
     pub const LIBRARY_OPEN: &str = "library_open";
+    /// The Library's own hooks (shared_hooks.rs `Listing`). Each command that
+    /// changes one answers with all of them as they stand then.
+    pub const LIBRARY_HOOKS: &str = "library_hooks";
+    pub const LIBRARY_HOOK_VIEW: &str = "library_hook_view";
+    pub const LIBRARY_HOOK_APPROVE: &str = "library_hook_approve";
+    pub const LIBRARY_HOOK_ACCOUNTS: &str = "library_hook_accounts";
+    pub const LIBRARY_HOOK_SETTLE: &str = "library_hook_settle";
+    pub const LIBRARY_HOOK_LOOK: &str = "library_hook_look";
+    pub const LIBRARY_HOOK_PUT_BACK: &str = "library_hook_put_back";
+    pub const LIBRARY_HOOK_RENAME: &str = "library_hook_rename";
+    pub const LIBRARY_HOOK_REACH: &str = "library_hook_reach";
+    pub const LIBRARY_HOOK_DELETE: &str = "library_hook_delete";
+    pub const LIBRARY_HOOK_SCRIPT: &str = "library_hook_script";
+    pub const LIBRARY_HOOK_SHARE: &str = "library_hook_share";
 
     /// `{}`: `Prefs`, the window's own preferences.
     pub const WINDOW_PREFS: &str = "window_prefs";
@@ -213,6 +227,18 @@ pub mod cmd {
         LIBRARY_RENAME_INSTRUCTIONS,
         LIBRARY_DELETE_INSTRUCTIONS,
         LIBRARY_OPEN,
+        LIBRARY_HOOKS,
+        LIBRARY_HOOK_VIEW,
+        LIBRARY_HOOK_APPROVE,
+        LIBRARY_HOOK_ACCOUNTS,
+        LIBRARY_HOOK_SETTLE,
+        LIBRARY_HOOK_LOOK,
+        LIBRARY_HOOK_PUT_BACK,
+        LIBRARY_HOOK_RENAME,
+        LIBRARY_HOOK_REACH,
+        LIBRARY_HOOK_DELETE,
+        LIBRARY_HOOK_SCRIPT,
+        LIBRARY_HOOK_SHARE,
         WINDOW_PREFS,
         IMPORT_WINDOW_PREFS,
         APP_VERSION,
@@ -895,6 +921,7 @@ pub(crate) fn describe(cx: &App) -> String {
 /// [folder]` (a folder's own choice for the skill picked), `library-check
 /// [chat|lead|helper] [<cli>/<account>] [at=<environment>|pc] [in=<folder>]`
 /// (Check a session), `library-hook <action> [text]` (view/hooks.rs),
+/// `shared-hook <action> [text]` (view/shared.rs),
 /// `library-page-end`, `library-confirm-layout`, `library-edit <n>` (Review's nth), `compare <system text>`,
 /// `page <key>`, `settings-ask restart|accounts-root|claude|codex` (a
 /// question of Settings put up), `setting sound on|off`, `setting copy-on-select
@@ -1009,6 +1036,10 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
         ("library-hook", Some(Open::Library(v))) => {
             let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
             v.update(cx, |v, cx| v.drive_hook(action, text, window, cx))
+        }
+        ("shared-hook", Some(Open::Library(v))) => {
+            let (action, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            v.update(cx, |v, cx| v.drive_shared(action, text, window, cx))
         }
         ("library-confirm-layout", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_layout_question(cx)),
         ("library-page-end", Some(Open::Library(v))) => v.update(cx, |v, cx| v.drive_page_end(cx)),

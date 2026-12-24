@@ -613,7 +613,11 @@ the name the release scripts find it by
 (`…/release/bundle/nsis/rm-luna_<version>_x64-setup.exe`). It includes
 `windows/hooks.nsh` unchanged and calls its hooks where Tauri's template does,
 but for the uninstall's order: the install folder's DACL before the first
-file; on uninstall the running check first, which closes the window, then
+file; on uninstall first the question where accounts still have the Library's
+hooks (`un.LunaHooksLeft`: `luna --hooks-left` exits with 3 for it, also where
+the index of them cannot be read or an account runs one kept as its own, and
+writes nothing; **Cancel** is the default; not on an update, and in a silent or
+passive uninstall only in the log), then the running check, which closes the window, then
 the core's stop and the `core\` copies' removal (so no window still open can
 start a core after the stop), then, once the running check knows the window
 closed, the core's stop answered that no core runs and it is no update,

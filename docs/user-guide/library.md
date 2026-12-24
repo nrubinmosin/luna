@@ -5,8 +5,8 @@ number of skills, in a folder of its own (`library` in Luna's data folder) or
 one you choose, such as a repository of your dotfiles. Open **Menu → Library**
 in the title bar. It has three views:
 
-- **Everything** lists your instructions, skills, the hooks of all your
-  accounts and Luna's own texts. Pick one to see its page: a sentence that says
+- **Everything** lists your instructions, skills, hooks (the library's and
+  those your accounts have themselves) and Luna's own texts. Pick one to see its page: a sentence that says
   who gets it, the boxes that change that, and its text.
 - **Check a session** answers what a session gets and why.
 - **Review** holds the edits sessions made, for you to accept or reject.
@@ -639,11 +639,125 @@ at the original path to resume it. You can also move the `.unreadable` file away
 let Luna start a new ledger. The old ledger records which copies Luna
 owned. With a new ledger, Luna can adopt copies that match the library.
 
+## Shared hooks
+
+A hook is a script a CLI runs by itself on an event, such as before it uses a
+tool, outside its sandbox and without asking. A shared hook is kept in the
+library once, with its script, and you tick the accounts of This PC that get
+it. One edit then reaches them all.
+
+**Nothing runs before you let it.** **New → Shared hook…** takes the event, a
+matcher, the timeout, what runs the script (`bash`, `sh`, `pwsh`,
+`powershell`, `python` or `node`) and the script itself, typed or from a file.
+**Look at it…** then shows all that your yes covers: the accounts, the exact
+command each CLI gets, with the full path of the program, and the script to
+its end. **Let it run** opens once you have scrolled there, with the wheel or
+with the arrow keys, Page Down or End. No session can add, change or approve a
+hook.
+
+An edit asks again. The version you approved before goes on until you let the
+new one run. What differs is marked: the old event, matcher, timeout, program or
+command beside the new one, and in the script the lines that went and came. If
+only the line endings changed, a line says so.
+
+The script's lines are numbered. Where a line has no number, the one above goes
+on. Long gaps are counted instead of drawn, such as `[120 spaces]` or
+`13 blank lines`, so that nothing can hide behind them.
+
+If something changes in your accounts while you read, Luna refuses the yes and
+asks you to look again.
+
+What your yes does not cover is what the script calls or reads. Luna runs a
+copy of the script, with nothing beside it, so a script that looks for files
+in its own folder does not find them.
+
+**The page** has a box for each account, and beside it how the hook stands
+there. A click changes that account at once and no other. Accounts you add to
+Luna later start without it.
+
+- **Runs**: Claude Code has it from the next turn, in running sessions too.
+- **Runs in sessions Luna starts**: Codex. Luna answers its review for the
+  version you approved, each time it starts a session. A Codex you start
+  yourself asks once: type `/hooks` there. Codex sessions that already run keep
+  the version they started with.
+- **Codex asks**, with the reason, such as the switch for hooks in **Settings →
+  Trusted folders** being off.
+- **Off in Codex**, **All hooks turned off**, **Codex does not load this
+  file**: as for [an account's own hooks](#hooks-of-your-accounts).
+- **Not there yet**, **Not updated yet**, **Runs the version before**: Luna
+  writes the hook, or its new version, before the next session, once no other
+  one runs on the account. The button does it now.
+- **Still there**, **Still runs there**: Luna takes it out before the next
+  session. The button does it now.
+- **Not here now**: the account's folder is not where your accounts are. A hook
+  in it goes on running there. Luna writes or takes out what is due once the
+  account is back. If it never comes back, **Forget it** drops it from the page.
+- **Changed by hand**: the account's file no longer has the entry as Luna wrote
+  it. Luna leaves the file alone until you choose. **Put back…** writes the
+  entry again and lists what else runs the script there, for you to take out.
+  **Keep as its own** leaves what is there and clears the tick.
+- **Waits for you**: taking it out, or its new version, would change what Codex
+  keeps for other hooks of the account. **Take it out…** and **Update…** name
+  them first. Until then the entry stays and runs.
+- **Keeps its own**: the account has a hook with this script that has more to
+  it than a shared one can hold.
+
+**Events only one CLI has** can be chosen too. The other CLI's boxes are then
+off.
+
+A box cleared for Codex takes the hook out of the account at once, but a Codex
+session that already runs keeps it until it ends.
+
+**If the program is gone**, such as after an update that moved it, the hook runs
+nothing. The page says where Luna found it now and asks for your yes again.
+
+### Share a hook an account has already
+
+**Share…** on the hook's page fills in the form from it and ticks every account
+with an equal hook. Once you let it run, Luna's entry takes the place of theirs,
+also when you changed the event, the matcher or the script in the form. If an
+account has the same script in another hook as well, that one stays, and the
+approval says that both run.
+From then on Luna's own copy of the script runs: later edits to the old file
+change nothing, and Luna leaves that file where it is. Share takes a command that
+is one of the programs above and one script by its full path. For anything else
+it says what stands in the way.
+
+### Rename and delete
+
+**More → Rename…** keeps the accounts and asks for no new yes. **Delete…** takes
+the hook out of every account at once and keeps it in the backups for 30 days.
+It first names each account and what happens there, one that is not here now
+included.
+In a Codex account where that would change other hooks, the entry stays until you
+confirm it on the page.
+
+### The files
+
+The library's folder has each hook in `hooks/<name>/`, as `hook.json` and the
+script, for you to read or keep in a repository. It never runs from there. If
+the files change, by an editor or a `git pull`, the approved version goes on and
+the page says **Changed in the library folder**: **Look at it…** opens the
+approval of what is there, **Put it back** writes the approved version again. A
+hook that came with the folder is listed as **Not approved yet**.
+
+Two hooks cannot be the same, script and all: tick more accounts for the one
+you have.
+
+- **Environments**: shared hooks go to accounts of This PC only for now.
+- **A Claude Code older than 2.1.139**, started outside Luna on an account with
+  a shared hook, runs the program without the script and hands it the event.
+  Such a version has to be updated or kept off those accounts. Luna starts none
+  that old.
+- **Uninstalling Luna** leaves the hooks in your accounts, where they go on
+  running. The uninstaller asks first, also for a hook you kept as an account's
+  own. To stop them, take them out of your accounts before you uninstall.
+
 ## Hooks of your accounts
 
-A hook is a command a CLI runs on an event of its own, such as before it uses a
-tool. **Everything → Hooks** lists the hooks your accounts have, on This PC and
-in each environment that answers. **Hooks** on an account's card in Accounts
+**Everything → Hooks** also lists the hooks your accounts have themselves, on
+This PC and in each environment that answers. What Luna wrote for a shared hook
+is on that hook's page instead. **Hooks** on an account's card in Accounts
 opens Library there: on the first hook the account has, or on a page of its own
 where it has none. **New → Hook…** from there is for that account. Luna gives a
 hook the name of the script it runs.
@@ -832,15 +946,16 @@ The title bar has the three views, **N to fix** and **Library folder**.
 
 - **N to fix** is there when something does not work as you chose: an item no
   session gets because it cannot be read, an account that reads a file of its
-  own, a hook whose script is missing, a file whose hooks cannot be read, a copy
-  Luna could not write. Each has
+  own, a hook whose script or program is missing, a shared hook that was changed
+  in an account or waits for you, a file whose hooks cannot be read, a copy Luna
+  could not write. Each has
   **Open**, which leads to where it is put right.
 - **Library folder** (**Folder** in a narrow window) shows the library's folder and whether every copy is up to date.
   Under it: **Open it**, **Choose another…**, **Use Luna's default** and
   **Project folders…** ([Folders](#folders)).
 - **The list** has one line under each name with who gets it. The row above it
   narrows the list to one kind, **Find** to a name. **New** makes a skill, an
-  instructions file or a hook. A new skill starts with every account ticked, a
+  instructions file, a hook of one account or a [shared hook](#shared-hooks). A new skill starts with every account ticked, a
   new instructions file with none, and you can change that before **Create**.
   The sentence in the form says what the choice will do.
 - **More** on a page has **Rename…**, **Copy name** (a name you can use in a

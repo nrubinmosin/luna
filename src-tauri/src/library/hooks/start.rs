@@ -102,9 +102,7 @@ impl Desk {
             let since = account.and_then(|a| crate::account_use::running_since(&a.path));
             since.is_some_and(|since| since <= UNIX_EPOCH + Duration::from_secs(last))
         };
-        // One whose folder was deleted, and not one on a drive that is away.
-        let deleted = |root: &Path| matches!(root.try_exists(), Ok(false)) && root.parent().is_some_and(Path::is_dir);
-        index.roots.retain(|root| *root == self.accounts_root || !deleted(root));
+        index.roots.retain(|root| *root == self.accounts_root || !gone(root));
         let mut roots = index.roots.clone();
         roots.insert(self.accounts_root.clone());
         // Read only once a version's time is up.
@@ -224,9 +222,14 @@ impl From<&'static str> for Not {
     }
 }
 
+/// An accounts folder that was deleted, and not one on a drive that is away.
+pub(super) fn gone(root: &Path) -> bool {
+    matches!(root.try_exists(), Ok(false)) && root.parent().is_some_and(Path::is_dir)
+}
+
 /// The versions named in the files of every account under these folders. An
 /// error: one of them cannot be read.
-fn digests_in(roots: &BTreeSet<PathBuf>) -> Result<BTreeSet<String>, String> {
+pub(super) fn digests_in(roots: &BTreeSet<PathBuf>) -> Result<BTreeSet<String>, String> {
     let mut found = BTreeSet::new();
     for root in roots {
         std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;

@@ -19,6 +19,8 @@
 //! commands.
 
 use super::*;
+use crate::account_settings::hook_files::HookFiles;
+use luna_window::account_hooks::FileHooks;
 use luna_window::shared_hooks::*;
 
 mod commands;
@@ -52,6 +54,64 @@ pub(super) fn index_reads(dirs: &Dirs) -> Result<(), String> {
 /// A new account has no ticks, whatever one of its name had before.
 pub(crate) fn forget_account(provider: Provider, name: &str) -> Result<(), String> {
     follow_account(&Dirs::current(), provider, name, None).map(drop)
+}
+
+/// `--hooks-left`'s exit code where entries of the Library's hooks are still in
+/// the accounts, or may be (windows/hooks.nsh).
+pub(crate) const HOOKS_LEFT: i32 = 3;
+
+/// `luna --hooks-left`, for the uninstaller before it removes anything: the
+/// accounts run the hooks without Luna, and nothing of Luna's is then left to
+/// take them out.
+pub(crate) fn hooks_left_from_args() -> bool {
+    if std::env::args().nth(1).as_deref() != Some("--hooks-left") {
+        return false;
+    }
+    // The folder may be gone in a moment: a question about it leaves nothing.
+    crate::paths::set_data_dir(crate::paths::data_dir_untouched());
+    if entries_left(&Store { root: crate::paths::data_dir().join(HOOKS_DIR) }) {
+        std::process::exit(HOOKS_LEFT);
+    }
+    true
+}
+
+/// Those that an account kept as its own run from the folder too. Without a
+/// word from the index of what the folder is for, or from an account, some may
+/// be.
+fn entries_left(store: &Store) -> bool {
+    let Ok(index) = store.index() else { return true };
+    let kept = || {
+        let roots = index.roots.iter().filter(|root| !gone(root)).cloned().collect();
+        digests_in(&roots).map_or(true, |named| !named.is_empty())
+    };
+    !index.laid.is_empty() || (store.root.is_dir() && !store.has_index()) || kept()
+}
+
+/// Marks the entries of the Library's hooks in an account's own list: the
+/// window shows each on its hook's page, and only what is left as the
+/// account's own. Without a word from the index none is marked.
+pub(crate) fn mark_entries(provider: Provider, name: &str, files: &mut [FileHooks]) {
+    if crate::core_volume::root().is_some() {
+        return;
+    }
+    if let Ok(root) = crate::accounts::accounts_root() {
+        mark(&Store::of(&Dirs::current()), &root, provider, name, files);
+    }
+}
+
+fn mark(store: &Store, root: &Path, provider: Provider, name: &str, files: &mut [FileHooks]) {
+    let Ok(index) = store.index() else { return };
+    let Some(laid) = index.laid.get(&account_key(provider, name)) else { return };
+    let Ok(read) = HookFiles::read(root, provider, name) else { return };
+    for (hook, laid) in laid {
+        for entry in [&laid.now, &laid.next].into_iter().flatten() {
+            // Twice there it is not told which is Luna's, and both stay listed.
+            let stands = read.find(&entry.own);
+            let [(file, at)] = stands.as_slice() else { continue };
+            let listed = files.iter_mut().filter(|f| f.file == *file).flat_map(|f| &mut f.hooks);
+            listed.filter(|h| h.at == *at).for_each(|h| h.library = Some(hook.clone()));
+        }
+    }
 }
 
 /// The index follows an account renamed (`to`) or deleted (None). What it was

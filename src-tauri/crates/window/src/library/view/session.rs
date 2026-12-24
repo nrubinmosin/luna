@@ -188,6 +188,14 @@ impl LibraryPanel {
             let go = Some(("Change", Next::Select(Sel::Hook(e.key.clone()))));
             out.push(Answer { group: Group::Hooks, name: e.name.clone(), gets, why, go });
         }
+        for hook in self.shared.read(cx).hooks() {
+            let (gets, why) = match &q.env {
+                None => hook.gets(&q.account.key()),
+                Some(_) => (false, "The Library's hooks run on This PC only".into()),
+            };
+            let go = Some(("Change", Next::Select(Sel::Shared(hook.name.clone()))));
+            out.push(Answer { group: Group::Hooks, name: hook.name.clone(), gets, why, go });
+        }
         out.extend(shown_system(&world.pc).filter_map(|s| {
             let Verdict { gets, why, .. } = world.system_verdict(s, q)?;
             let go = Some(("Open", Next::Select(Sel::System(s.name.clone()))));

@@ -94,8 +94,78 @@ pub struct View {
     pub claude: Command,
     pub codex: Command,
     pub notes: Vec<Note>,
-    /// The script that runs now, for the changes to be marked.
-    pub approved: Option<String>,
+    /// The person has Codex ask about hooks in sessions Luna starts too.
+    pub codex_asks: bool,
+    /// What was approved before, for all that changes to be shown beside it.
+    pub approved: Option<Was>,
+    /// Every account that the yes covers, those that are not here now too.
+    pub covers: Vec<Covered>,
+}
+
+/// The version that a yes takes the place of.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Was {
+    pub digest: String,
+    /// None: its copy was changed or cannot be read, so nothing is held to it.
+    pub form: Option<Form>,
+    pub program: String,
+    /// Its program is there.
+    pub there: bool,
+    pub claude: Command,
+    pub codex: Command,
+}
+
+/// An account that a yes or a deletion reaches, and what comes of it there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Covered {
+    pub account: String,
+    /// A CLI of Luna's runs on it now.
+    pub running: bool,
+    /// How the hook would stand there, with nothing written yet. None: nothing
+    /// of it is there or comes there.
+    pub standing: Option<Standing>,
+    /// The account's own hook that this one was made from goes.
+    pub replaces: bool,
+    /// Other hooks of the account that run the same script, and stay.
+    pub beside: Vec<Named>,
+}
+
+impl Covered {
+    /// Whether both say the same of the hook: a session that began or ended
+    /// meanwhile changes nothing of what was agreed to.
+    pub fn agrees(&self, other: &Self) -> bool {
+        Self { running: other.running, ..self.clone() } == *other
+    }
+}
+
+/// An account's own hook that a shared one was made from, as it stood there.
+/// It gives way to Luna's in each account, whatever was changed in the form
+/// since: beside it, a script would run twice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Replaced {
+    pub event: String,
+    #[serde(default)]
+    pub matcher: String,
+    #[serde(default)]
+    pub timeout: Option<u32>,
+    pub interpreter: Interpreter,
+    /// The script's full path.
+    pub source: String,
+}
+
+/// What of Luna's is in an account's file until a change is written there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Now {
+    #[default]
+    Nothing,
+    /// An entry that runs nothing, or of which it cannot be told.
+    Entry,
+    /// An entry that the CLI runs.
+    Runs,
 }
 
 /// What stands between a tick and a hook that runs.
@@ -117,7 +187,13 @@ pub enum Standing {
         why: String,
     },
     /// Written once no CLI runs on the account.
-    Waits,
+    Waits {
+        now: Now,
+        /// Why the approved version may not run there, so that the entry is to
+        /// come out.
+        #[serde(default)]
+        out: Option<String>,
+    },
     /// This CLI does not get it.
     Never {
         why: String,
@@ -131,10 +207,11 @@ pub enum Standing {
     },
     /// Taking it out, or with `update` putting the approved version in its place,
     /// does something to other hooks of the account too, so it waits for the
-    /// person. Until then the entry stays and runs as it is.
+    /// person. Until then the entry stays as it is.
     Moves {
         effects: Effects,
         update: bool,
+        now: Now,
     },
     /// The account's own hook with the same script has more than the form holds.
     Own {
@@ -142,6 +219,10 @@ pub enum Standing {
     },
     Failed {
         why: String,
+    },
+    /// The account is not here now. `there`: Luna wrote an entry there.
+    Away {
+        there: bool,
     },
 }
 
@@ -160,8 +241,6 @@ pub struct On {
     /// Off, with an entry that is still to go.
     pub ticked: bool,
     pub standing: Standing,
-    /// A CLI of Luna's runs on the account now.
-    pub in_use: bool,
 }
 
 /// What the Library folder has beside what is approved.
@@ -203,6 +282,9 @@ pub struct Approved {
     pub digest: String,
     pub program: String,
     pub stands: Program,
+    /// What the yes covers, as `View` has it.
+    pub claude: Command,
+    pub codex: Command,
     /// Its copy in Luna's data was changed and could not be put right, so its
     /// entries came out.
     pub broken: Option<String>,
@@ -216,6 +298,9 @@ pub struct Listing {
     pub hooks: Vec<SharedHook>,
     /// Why the folder of the Library cannot be read.
     pub problem: Option<String>,
+    /// The accounts that a CLI of Luna's runs on now.
+    #[serde(default)]
+    pub running: Vec<String>,
 }
 
 /// A script's file, as the form takes it in.
@@ -230,8 +315,7 @@ pub struct Picked {
 #[serde(rename_all = "camelCase")]
 pub struct Shared {
     pub form: Form,
-    /// The script's full path, which stands for the hook in every account.
-    pub source: String,
+    pub replaces: Replaced,
     /// The accounts with an equal hook.
     pub equal: Vec<String>,
     /// Those with one that only differs in what the form does not hold.
@@ -257,7 +341,8 @@ pub enum Choice {
         #[serde(default)]
         effects: Option<Effects>,
     },
-    /// The account's entry is its own from now on.
+    /// The account's entry is its own from now on. For an account that is not
+    /// here: whatever it has.
     Keep,
     /// Take it out, knowing what that does.
     TakeOut { effects: Effects },

@@ -242,6 +242,22 @@ impl LibraryPanel {
             v.renaming = None;
             cx.notify();
         });
+        let note = "Everyone who gets it keeps it. In a chat, use the new name.";
+        self.rename_box(entry.name(), field, note, None, ready, self.act(cx, |v, window, cx| v.commit_rename(window, cx)), close, p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rename_box(
+        &self,
+        name: &str,
+        field: &Entity<InputState>,
+        note: &'static str,
+        error: Option<Div>,
+        ready: bool,
+        commit: OnClick,
+        close: OnClick,
+        p: &Palette,
+    ) -> Div {
         let body = div()
             .child(
                 div()
@@ -252,15 +268,16 @@ impl LibraryPanel {
                     .child(div().flex_none().font_weight(FontWeight::BOLD).child("New name"))
                     .child(ui::field(p, field, true).flex_1()),
             )
-            .child(ui::note(p, "Everyone who gets it keeps it. In a chat, use the new name.").flex_none());
+            .child(ui::note(p, note).flex_none())
+            .children(error);
         let foot = div().child(self.button("lib-rename-cancel", p, "Cancel", true, close.clone())).child(self.primary(
             "lib-rename-ok",
             p,
             "Rename",
             ready,
-            self.act(cx, |v, window, cx| v.commit_rename(window, cx)),
+            commit,
         ));
-        self.dialog("lib-rename-sheet", &format!("Rename {}", visible(entry.name())), 480., body, foot, close, p)
+        self.dialog("lib-rename-sheet", &format!("Rename {}", visible(name)), 480., body, foot, close, p)
     }
 }
 

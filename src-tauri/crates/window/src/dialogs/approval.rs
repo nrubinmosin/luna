@@ -14,7 +14,7 @@
 use super::{Dialog, DialogLayer, Layer, cmd};
 use crate::{
     host::Attachment,
-    kit::{self as ui, OnClick, Tone},
+    kit::{self as ui, OnClick, Tone, text::show},
     models::Models,
     scale::u,
     theme::Palette,
@@ -46,10 +46,6 @@ const TEXT_MAX: usize = 256 * 1024;
 /// that answered the last request, or a click meant for what was there
 /// before, allows nothing.
 pub(super) const ARM: Duration = Duration::from_millis(500);
-
-/// A run of spaces longer than this is counted instead of drawn: it could push
-/// what follows out of sight, or to where a line of the dialog's own begins.
-const SPACES: usize = 40;
 
 /// The most of a name that is drawn, in characters.
 const NAME: usize = 60;
@@ -408,42 +404,6 @@ impl DialogLayer {
 /// Time left, in minutes and seconds.
 fn clock(left: Duration) -> String {
     format!("{}:{:02}", left.as_secs() / 60, left.as_secs() % 60)
-}
-
-/// `s` on one line as it is, but for line breaks and characters that show as
-/// nothing or turn the text around, which are spelled out.
-fn show(s: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || (c.is_whitespace() && c != ' ')
-            || matches!(c,
-                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
-    };
-    let mut out = String::with_capacity(s.len());
-    let mut spaces = 0;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ' ' {
-            spaces += 1;
-            if chars.peek() == Some(&' ') {
-                continue;
-            }
-            match spaces {
-                n if n > SPACES => out.push_str(&format!("[{n} spaces]")),
-                n => out.extend(std::iter::repeat_n(' ', n)),
-            }
-            spaces = 0;
-        } else if matches!(c, '\n' | '\r' | '\t') {
-            out.extend(c.escape_default());
-        } else if hidden(c) {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 /// `show` for a text of several lines: each break is spelled out and then

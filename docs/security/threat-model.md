@@ -466,13 +466,16 @@ list and in questions. The form's fields hold the text as it is, for editing,
 with the escaped text below a field that has such characters.
 
 The Library's hooks ([ADR-0049](../adr/0049-shared-hooks-run-only-what-the-person-approved.md))
-add eleven calls to that lane, `library_hooks` and `library_hook_*`. A core in an
+add twelve calls to that lane, `library_hooks` and `library_hook_*`. A core in an
 environment refuses all of them, and the window sends none to one
 (`corecmd.rs` `shared_account_command`). `library_hook_approve` carries the
-form, the digest that `library_hook_view` answered and the interpreter's path.
-The core works out both again and refuses the yes where either differs. So the
-yes holds for just the bytes and the program it names, whatever changed since
-the view (test `a_yes_is_to_what_was_shown_and_nothing_else`). That a person saw
+form, the digest that `library_hook_view` answered, the interpreter's path and
+what the view said of each account. The core works out all of it again and
+refuses the yes where any differs. So the yes holds for just the bytes, the
+program and the accounts it names, whatever changed since the view (tests
+`a_yes_is_to_what_was_shown_and_nothing_else`,
+`a_yes_and_a_deletion_name_every_account_they_reach`).
+`library_hook_delete` is held to `library_hook_reach` in the same way. That a person saw
 them is the window's to see to: the core does not know whether a view was asked
 for, and an admitted window can work out the digest itself. An account that is
 not there cannot be ticked. `library_hook_script` and `library_hook_share` read one
@@ -706,7 +709,7 @@ account-folder trust boundary (B5).
 **Residual risk.** A hook an agent writes in a trusted folder can run
 outside Codex's sandbox in the next session without a question. Even the
 next turn of the same helper or a resumed chat can run it. The default-on
-**Trust hooks in trusted Codex folders** switch controls this. With it
+switch in Settings → Trusted folders (`trustCodexHooks`) controls this. With it
 off, Luna grants only under Settings roots and limits each chat or helper
 to its original eligible hashes across resumes and restarts. A new session
 under such a root can still trust a changed declaration.

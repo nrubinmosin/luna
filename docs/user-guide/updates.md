@@ -98,6 +98,14 @@ volumes, including the guest accounts, sign-ins, and Luna settings.
 
 ## Uninstalling Luna on Windows
 
+If accounts still have [shared hooks](library.md#shared-hooks) from Luna's
+library, or ones you kept as an account's own, the uninstaller says so before it
+closes or removes anything. The hooks stay in the accounts and go on running,
+and their scripts stay in Luna's data folder, `library-hooks`. To stop them,
+choose **Cancel**, take them out of your accounts in Library and uninstall
+again. If you delete that folder later, the hooks fail. A
+silent uninstall does not ask.
+
 If a helper left a windowed program running, Luna may keep a copy of its
 core executable open until that work ends. The uninstaller leaves the
 job keeper and the surviving programs running. It removes the core

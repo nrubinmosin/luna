@@ -226,6 +226,7 @@ impl LibraryPanel {
                 Some(hook) => self.hook_page(hook, narrow, p, cx),
                 None => self.no_hook_page(narrow, p, cx),
             },
+            Some(Sel::Shared(name)) => self.shared_page(name, narrow, p, cx),
             Some(Sel::HooksOf(target, account)) => self.hooks_of_page(target, account, shown, narrow, p, cx),
             Some(Sel::System(name)) => match shown.world.pc.system.iter().find(|s| s.name == *name) {
                 Some(s) => self.system_page(s, narrow, busy, p, cx),
@@ -289,9 +290,11 @@ impl LibraryPanel {
     pub(super) fn said_of(&self, shown: &Shown, cx: &App) -> Option<Say> {
         match self.selected.as_ref()? {
             Sel::Hook(key) => Some(shown.hooks.iter().find(|h| h.key == *key)?.sentence()),
+            Sel::Shared(name) => Some(self.shared.read(cx).hook(name)?.sentence()),
             Sel::HooksOf(target, account) => {
                 let source = self.hooks.read(cx).source_at(target, account)?;
-                Some(hooks::hooks_of_said(source, shown.hooks.iter().filter(|h| h.has(&source.owner)).count()))
+                let own = shown.hooks.iter().filter(|h| h.has(&source.owner)).count();
+                Some(hooks::hooks_of_said(source, own + self.shared_of(source, cx).len()))
             }
             Sel::System(name) => Some(gets::system_sentence(shown.world.pc.system.iter().find(|s| s.name == *name)?)),
             sel => Some(shown.world.sentence(&shown.world.item(&sel.entry()?)?)),

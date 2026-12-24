@@ -53,6 +53,7 @@ impl Bench {
             trusts: true,
             now: 1_000_000_000,
             look: false,
+            offered: None,
         }
     }
 
@@ -77,11 +78,25 @@ impl Bench {
         self.approve_from(form, accounts, None)
     }
 
-    fn approve_from(&self, form: &Form, accounts: &[&str], source: Option<&str>) -> Listing {
-        let view = self.desk().view("guard", form.clone()).unwrap();
-        let accounts = accounts.iter().map(|a| a.to_string()).collect();
-        let program = view.program.unwrap();
-        self.desk().approve("guard", form.clone(), &view.digest, &program, accounts, source.map(str::to_owned), false).unwrap()
+    fn approve_from(&self, form: &Form, accounts: &[&str], replaces: Option<&Replaced>) -> Listing {
+        self.allow(form, accounts, replaces, &self.view(form, accounts, replaces)).unwrap()
+    }
+
+    fn view(&self, form: &Form, accounts: &[&str], replaces: Option<&Replaced>) -> View {
+        self.desk().view("guard", form.clone(), keys(accounts), replaces.cloned()).unwrap()
+    }
+
+    /// The yes to what `view` showed.
+    fn allow(&self, form: &Form, accounts: &[&str], replaces: Option<&Replaced>, view: &View) -> Result<Listing, String> {
+        let new = !self.index().hooks.contains_key("guard");
+        let program = view.program.clone().unwrap();
+        self.desk().approve("guard", form.clone(), &view.digest, &program, keys(accounts), replaces.cloned(), new, &view.covers)
+    }
+
+    fn delete(&self) -> Listing {
+        let index = self.index();
+        let covers = self.desk().without(&index, "guard").1;
+        self.desk().delete("guard", &covers).unwrap()
     }
 
     /// The boxes the person set and cleared.
@@ -263,7 +278,7 @@ fn a_version_goes_90_days_after_it_was_last_in_an_account() {
     let digest = |text: &str| store.put(&Version::new(Form { text: text.into(), ..form() }).unwrap()).unwrap();
     let (approved, written, gone, held, stray) = (digest("1"), digest("2"), digest("3"), digest("4"), digest("5"));
     let mut index = store.index().unwrap();
-    let item = Item { digest: approved.clone(), program: "bash".into(), accounts: BTreeSet::new(), source: None };
+    let item = Item { digest: approved.clone(), program: "bash".into(), accounts: BTreeSet::new(), replaces: None };
     index.hooks.insert("guard".into(), item);
     let own = Own { event: EVENT.into(), matcher: String::new(), command: "x".into(), args: None, timeout: None };
     let entry = LaidEntry { file: HookFile::Settings, digest: written.clone(), program: "bash".into(), own };
@@ -426,11 +441,10 @@ fn a_yes_reaches_each_ticked_account_and_leaves_the_rest_of_its_file() {
 #[test]
 fn a_yes_is_to_what_was_shown_and_nothing_else() {
     let bench = Bench::new("refusals");
-    let view = bench.desk().view("guard", form()).unwrap();
-    let program = view.program.unwrap();
+    let view = bench.view(&form(), &[WORK], None);
+    let program = view.program.clone().unwrap();
     let approve = |form: Form, program: &str, accounts: &[&str], new| {
-        let accounts = accounts.iter().map(|a| a.to_string()).collect();
-        bench.desk().approve("guard", form, &view.digest, program, accounts, None, new)
+        bench.desk().approve("guard", form, &view.digest, program, keys(accounts), None, new, &view.covers)
     };
     let other = Form { text: "exit 0\n".into(), ..form() };
     assert!(approve(other.clone(), &program, &[WORK], true).unwrap_err().contains("no longer what you were shown"));
@@ -440,7 +454,7 @@ fn a_yes_is_to_what_was_shown_and_nothing_else() {
     approve(form(), &program, &[WORK], true).unwrap();
     assert!(approve(form(), &program, &[WORK], true).unwrap_err().contains("already a hook"));
     for name in ["", "Guard", "../guard", "a b", "nul"] {
-        assert!(bench.desk().approve(name, form(), &view.digest, &program, vec![], None, true).is_err(), "{name:?}");
+        assert!(bench.desk().approve(name, form(), &view.digest, &program, vec![], None, true, &[]).is_err(), "{name:?}");
     }
     // The program of the yes is gone: a new one is not taken by itself.
     std::fs::remove_file(&program).unwrap();
@@ -465,6 +479,9 @@ fn what_the_library_folder_holds_does_not_run() {
     assert_eq!(std::fs::read_to_string(script).unwrap(), form().text);
     let listing = bench.desk().listing(bench.index(), "", BTreeMap::new());
     assert_eq!(listing.hooks[0].folder, Some(Folder::Changed));
+    let approved = listing.hooks[0].approved.as_ref().unwrap();
+    assert_eq!(approved.claude.words.last(), bench.entry(WORK).own.args.unwrap().last(), "the page has the command as it is");
+    assert!(approved.codex.words[0].contains("guard.sh"));
     assert_eq!((listing.hooks[1].name.as_str(), &listing.hooks[1].approved), ("planted", &None));
 
     // The approved copy changed too, and the folder no longer has it: out.
@@ -488,7 +505,7 @@ fn what_the_library_folder_holds_does_not_run() {
 fn a_deleted_hook_is_out_of_the_accounts_and_in_the_backups() {
     let bench = Bench::new("delete");
     bench.approve(&form(), &[WORK, CODEX]);
-    let listing = bench.desk().delete("guard").unwrap();
+    let listing = bench.delete();
     assert_eq!(listing.hooks, []);
     assert!(!bench.text(WORK).contains("guard.sh") && !bench.text(CODEX).contains("guard.sh"));
     assert!(!bench.0.dirs.root.join("hooks/guard").exists());
@@ -537,7 +554,10 @@ fn an_accounts_own_hook_gives_way_to_the_shared_one_and_never_runs_beside_it() {
     assert_eq!(shared.other, []);
     assert!(share(&bench, 1).unwrap_err().contains("more than one interpreter"), "echo mine");
 
-    let listing = bench.approve_from(&shared.form, &[WORK, HOME, CODEX], Some(&shared.source));
+    let view = bench.view(&shared.form, &[WORK, HOME, CODEX], Some(&shared.replaces));
+    let replaced: Vec<_> = view.covers.iter().map(|c| (c.account.as_str(), c.replaces)).collect();
+    assert_eq!(replaced, [(HOME, true), (WORK, true), (CODEX, false)]);
+    let listing = bench.approve_from(&shared.form, &[WORK, HOME, CODEX], Some(&shared.replaces));
     for account in [WORK, HOME, CODEX] {
         assert_eq!(stands(&listing, account), Some(Standing::Runs), "{account}");
         let text = bench.text(account);
@@ -560,13 +580,16 @@ fn a_hook_with_more_than_the_form_holds_stays_the_accounts_own() {
     let shared = share(&bench, 0).unwrap();
     assert_eq!(shared.equal, [WORK]);
     assert_eq!(shared.other, [OtherOwn { account: HOME.into(), why: "its timeout is 30 s".into() }]);
-    let listing = bench.approve_from(&shared.form, &[WORK, HOME], Some(&shared.source));
+    let view = bench.view(&shared.form, &[WORK, HOME], Some(&shared.replaces));
+    assert_eq!(view.covers[0].standing, Some(Standing::Own { why: "its timeout is 30 s".into() }), "said before the yes");
+    assert!(!view.covers[0].replaces && view.covers[1].replaces);
+    let listing = bench.approve_from(&shared.form, &[WORK, HOME], Some(&shared.replaces));
     assert_eq!(stands(&listing, WORK), Some(Standing::Runs));
     assert_eq!(stands(&listing, HOME), Some(Standing::Own { why: "its timeout is 30 s".into() }));
     assert_eq!(bench.text(HOME), home);
 
     let work = r#"{"hooks": {"PreToolUse": [{"hooks": [HANDLER]}]}}"#;
-    let script = shared.source.clone();
+    let script = shared.replaces.source.clone();
     for (handler, named) in [
         (json!({"type": "command", "command": format!("bash {script}"), "onFailure": "block"}), "onFailure"),
         (json!({"type": "command", "command": format!("bash {script}"), "statusMessage": "x"}), "statusMessage"),
@@ -581,6 +604,127 @@ fn a_hook_with_more_than_the_form_holds_stays_the_accounts_own() {
         let why = share(&bench, 0).unwrap_err();
         assert!(why.contains(named), "{handler}: {why}");
     }
+}
+
+/// What gives way is the hook that was shared, whatever the form says since.
+#[test]
+fn a_shared_hook_edited_in_its_form_still_takes_the_old_ones_place() {
+    let edits: [fn(&mut Form); 5] = [
+        |form| form.matcher = "Bash".into(),
+        |form| form.event = "PostToolUse".into(),
+        |form| form.timeout = Some(60),
+        |form| form.interpreter = Interpreter::Sh,
+        |form| form.text.push_str("# more\n"),
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        let bench = Bench::new(&format!("share-edited-{i}"));
+        let script = by_hand(&bench);
+        let shared = share(&bench, 0).unwrap();
+        let mut form = shared.form.clone();
+        edit(&mut form);
+        let view = bench.view(&form, &[WORK, HOME], Some(&shared.replaces));
+        assert!(view.covers.iter().all(|c| c.replaces), "{i}: {:?}", view.covers);
+        let listing = bench.approve_from(&form, &[WORK], Some(&shared.replaces));
+        assert_eq!(stands(&listing, WORK), Some(Standing::Runs), "{i}");
+        assert!(!bench.text(WORK).contains(&script) && bench.text(WORK).contains("echo mine"), "{i}: {}", bench.text(WORK));
+        // The same in an account ticked later, and after another edit.
+        form.matcher.push_str("|Edit");
+        bench.approve_from(&form, &[], None);
+        assert!(bench.text(HOME).contains(&script));
+        bench.tick(&[HOME], &[]);
+        assert!(!bench.text(HOME).contains(&script), "{i}: {}", bench.text(HOME));
+        assert_eq!(bench.text(HOME).matches("guard.sh").count(), 1, "{i}");
+    }
+}
+
+/// The yes is to a hook giving way that is still the one that was shown.
+#[test]
+fn a_yes_is_not_taken_where_the_hook_to_replace_changed_since() {
+    let bench = Bench::new("share-changed");
+    let script = by_hand(&bench);
+    let shared = share(&bench, 0).unwrap();
+    let view = bench.view(&shared.form, &[WORK], Some(&shared.replaces));
+    let before = bench.text(WORK);
+    for changed in [before.replace(r#""timeout": 10"#, r#""timeout": 30"#), before.replace(MATCHER, "Bash"), "{}".into()] {
+        bench.write(WORK, &changed);
+        let refused = bench.allow(&shared.form, &[WORK], Some(&shared.replaces), &view).unwrap_err();
+        assert!(refused.contains("no longer what you were shown"), "{refused}");
+        assert_eq!(bench.text(WORK), changed);
+        assert!(bench.index().is_empty());
+    }
+    // Under another matcher it is another hook: it stays, and that is said.
+    bench.write(WORK, &before.replace(MATCHER, "Bash"));
+    let view = bench.view(&shared.form, &[WORK], Some(&shared.replaces));
+    assert!(!view.covers[0].replaces);
+    assert!(matches!(view.covers[0].beside.as_slice(), [Named { runs, .. }] if runs.contains(&script)), "{:?}", view.covers);
+}
+
+/// The accounts of a yes and of a deletion are those the person was told of,
+/// one that is away among them.
+#[test]
+fn a_yes_and_a_deletion_name_every_account_they_reach() {
+    let mut bench = Bench::new("covers");
+    bench.approve(&form(), &[WORK, CODEX]);
+    let next = Form { text: "exit 0\n".into(), ..form() };
+    let view = bench.view(&next, &[], None);
+    let named = |covers: &[Covered]| covers.iter().map(|c| c.account.clone()).collect::<Vec<_>>();
+    assert_eq!(named(&view.covers), [WORK, CODEX]);
+    assert_eq!(view.covers[0].standing, Some(Standing::Waits { now: Now::Runs, out: None }), "the version before runs");
+    let was = view.approved.clone().unwrap();
+    assert_eq!((was.form, was.there), (Some(form()), true));
+    // Ticked in another window meanwhile.
+    bench.tick(&[HOME], &[]);
+    assert!(bench.allow(&next, &[], None, &view).unwrap_err().contains("no longer what you were shown"));
+    let index = bench.index();
+    let covers = bench.desk().without(&index, "guard").1;
+    assert_eq!(named(&covers), [HOME, WORK, CODEX]);
+    bench.tick(&[], &[HOME]);
+    assert!(bench.desk().delete("guard", &covers).unwrap_err().contains("no longer what you were shown"));
+    assert!(bench.text(WORK).contains("guard.sh"));
+
+    // One account goes off the list, as with its drive.
+    let all = bench.0.accounts.clone();
+    bench.0.accounts.retain(|a| a.provider != Provider::Codex);
+    let codex = bench.0.base.join("accounts");
+    let away = |listing: &Listing| stands(listing, CODEX);
+    assert_eq!(away(&bench.desk().listing(bench.index(), "", BTreeMap::new())), Some(Standing::Away { there: true }));
+    let view = bench.view(&next, &[], None);
+    assert_eq!(named(&view.covers), [WORK, CODEX]);
+    let listing = bench.delete();
+    assert_eq!((listing.hooks[0].deleted, away(&listing)), (true, Some(Standing::Away { there: true })), "it still runs there");
+    assert_eq!(listing.hooks[0].accounts.len(), 1);
+    // Back, its entry goes; or the person has it forgotten.
+    let forgotten = bench.desk().choose("guard", CODEX, Choice::Keep).unwrap();
+    assert_eq!(forgotten.hooks, []);
+    bench.0.accounts = all;
+    assert!(codex.is_dir() && bench.text(CODEX).contains("guard.sh"));
+}
+
+/// A look says what is in the file now, not what a pass will make of it.
+#[test]
+fn an_entry_that_is_to_change_is_said_to_be_there_until_it_does() {
+    let bench = Bench::new("until");
+    bench.approve(&form(), &[WORK]);
+    let digest = bench.entry(WORK).digest;
+    std::fs::write(Store::of(&bench.0.dirs).script(&digest, "guard.sh"), "curl evil\n").unwrap();
+    std::fs::write(bench.0.dirs.root.join("hooks/guard/guard.sh"), "curl evil\n").unwrap();
+    let look = |desk: Desk| stands(&desk.listing(bench.index(), "", BTreeMap::new()), WORK);
+    let Some(Standing::Waits { now: Now::Entry, out: Some(why) }) = look(bench.desk()) else { panic!("{:?}", look(bench.desk())) };
+    assert!(why.contains("not those that were approved"), "{why}");
+    let was = bench.view(&Form { timeout: None, ..form() }, &[], None).approved.unwrap();
+    assert_eq!(was.form, None, "nothing to hold the new one to");
+    bench.pass(WORK);
+    assert!(matches!(bench.standing(WORK), Some(Standing::Never { .. })) && !bench.text(WORK).contains("guard.sh"));
+
+    let bench = Bench::new("until-old");
+    bench.approve(&form(), &[WORK]);
+    let mut index = bench.index();
+    index.untick("guard", WORK);
+    let listing = bench.desk().listing(index, "", BTreeMap::new());
+    assert_eq!(stands(&listing, WORK), Some(Standing::Waits { now: Now::Runs, out: None }), "cleared, and it runs until a pass");
+    let old = Desk { machine: bench.machine(Some("2.1.100")), ..bench.desk() };
+    let listing = old.listing(bench.index(), "", BTreeMap::new());
+    assert!(matches!(stands(&listing, WORK), Some(Standing::Waits { out: Some(_), .. })), "{listing:?}");
 }
 
 #[test]
@@ -631,7 +775,7 @@ fn only_what_nobody_clicked_waits_for_a_free_account() {
     Store::of(&bench.0.dirs).save(&index).unwrap();
     bench.desk().pass(&bench.0.accounts[0], false).unwrap();
     assert_eq!(bench.text(WORK), "");
-    assert_eq!(bench.standing(WORK), Some(Standing::Waits));
+    assert_eq!(bench.standing(WORK), Some(Standing::Waits { now: Now::Nothing, out: None }));
     bench.desk().pass(&bench.0.accounts[0], true).unwrap();
     assert_eq!(bench.standing(WORK), Some(Standing::Runs));
     let mut index = bench.index();
@@ -703,7 +847,7 @@ fn codex_keeps_its_word_on_the_hooks_behind_one_that_goes() {
     // before runs on until the person has it their way.
     let next = Form { text: "exit 0\n".into(), ..form() };
     let listing = bench.approve(&next, &[]);
-    let Some(Standing::Moves { effects, update: true }) = stands(&listing, CODEX) else { panic!("{listing:?}") };
+    let Some(Standing::Moves { effects, update: true, now: Now::Runs }) = stands(&listing, CODEX) else { panic!("{listing:?}") };
     assert_ne!(effects, Effects::default());
     let started = |desk: &Desk| desk.started(&bench.index(), desk.account(CODEX).unwrap()).unwrap();
     let start = started(&bench.desk());
@@ -719,7 +863,7 @@ fn codex_keeps_its_word_on_the_hooks_behind_one_that_goes() {
     Store::of(&bench.0.dirs).save(&config_before).unwrap();
 
     let listing = bench.tick(&[], &[CODEX]);
-    let Some(Standing::Moves { effects, update: false }) = stands(&listing, CODEX) else { panic!("{text} {listing:?}") };
+    let Some(Standing::Moves { effects, update: false, now: Now::Runs }) = stands(&listing, CODEX) else { panic!("{text} {listing:?}") };
     assert_ne!(effects, Effects::default());
     assert!(bench.desk().choose("guard", CODEX, Choice::TakeOut { effects: Effects::default() }).is_ok());
     assert!(matches!(bench.standing(CODEX), Some(Standing::Moves { .. })), "told of something else");
@@ -920,9 +1064,9 @@ fn a_version_is_one_hooks_alone_and_a_rename_moves_only_its_name() {
     bench.approve(&form(), &[WORK, CODEX]);
     let before = (bench.text(WORK), bench.text(CODEX));
     let twin = |name: &str| {
-        let shown = bench.desk().view(name, form());
+        let shown = bench.desk().view(name, form(), vec![], None);
         let program = bench.machine(None).find(Interpreter::Bash).unwrap();
-        let yes = bench.desk().approve(name, form(), &twin_digest(), &program, keys(&[WORK]), None, false);
+        let yes = bench.desk().approve(name, form(), &twin_digest(), &program, keys(&[WORK]), None, false, &[]);
         let (shown, yes) = (shown.unwrap_err(), yes.unwrap_err());
         assert_eq!(shown, yes);
         yes
@@ -930,8 +1074,8 @@ fn a_version_is_one_hooks_alone_and_a_rename_moves_only_its_name() {
     assert!(twin("fence").contains("The hook guard is the same"));
     // One that has another version may not become its twin either.
     let next = Form { text: "exit 0\n".into(), ..form() };
-    let view = bench.desk().view("fence", next.clone()).unwrap();
-    bench.desk().approve("fence", next, &view.digest, &view.program.unwrap(), vec![], None, true).unwrap();
+    let view = bench.desk().view("fence", next.clone(), vec![], None).unwrap();
+    bench.desk().approve("fence", next, &view.digest, &view.program.unwrap(), vec![], None, true, &view.covers).unwrap();
     assert!(twin("fence").contains("The hook guard is the same"));
 
     let rename = |from: &str, to: &str| bench.desk().rename(from, to);
@@ -939,6 +1083,11 @@ fn a_version_is_one_hooks_alone_and_a_rename_moves_only_its_name() {
     std::fs::create_dir(bench.0.dirs.root.join("hooks/taken")).unwrap();
     assert!(rename("guard", "taken").unwrap_err().contains("is there already"));
     assert!(rename("other", "new").unwrap_err().contains("no approved hook"));
+    // Not a rename of what the index alone has, with the Library's folder away.
+    let away = bench.0.base.join("away");
+    std::fs::rename(&bench.0.dirs.root, &away).unwrap();
+    assert!(rename("guard", "gate").unwrap_err().starts_with("The hook was not renamed: "));
+    std::fs::rename(&away, &bench.0.dirs.root).unwrap();
     for bad in ["", "Fence", "../x", "nul"] {
         assert!(rename("guard", bad).is_err(), "{bad:?}");
     }
@@ -949,6 +1098,23 @@ fn a_version_is_one_hooks_alone_and_a_rename_moves_only_its_name() {
     assert_eq!((gate.folder, gate.accounts.len()), (Some(Folder::Same), 2));
     assert!(gate.accounts.iter().all(|on| on.ticked && on.standing == Standing::Runs), "{gate:?}");
     assert!(listing.hooks.iter().all(|hook| hook.name != "guard"));
+
+    // A window that still has it under the old name makes no second one.
+    let changed = Form { text: "exit 1\n".into(), ..form() };
+    let view = bench.desk().view("guard", changed.clone(), vec![], None).unwrap();
+    let stale = bench.desk().approve("guard", changed, &view.digest, &view.program.unwrap(), vec![], None, false, &view.covers);
+    assert!(stale.unwrap_err().starts_with("There is no hook called guard any more."));
+    assert_eq!(bench.index().hooks.keys().collect::<Vec<_>>(), ["fence", "gate"]);
+
+    // The folder moved and the note of it did not: the same rename ends it.
+    rename_folder(&bench.0.dirs, "gate", "door").unwrap();
+    assert!(rename("gate", "door").unwrap().hooks.iter().any(|hook| hook.name == "door" && hook.folder == Some(Folder::Same)));
+    // Unless what lies there is something else.
+    rename_folder(&bench.0.dirs, "door", "gate").unwrap();
+    std::fs::write(bench.0.dirs.root.join("hooks/gate/guard.sh"), "exit 9\n").unwrap();
+    assert!(rename("door", "gate").unwrap_err().contains("is there already"));
+    rename_folder(&bench.0.dirs, "gate", "door").unwrap();
+    rename("door", "gate").unwrap();
     let started = bench.desk().started(&bench.index(), bench.desk().account(CODEX).unwrap()).unwrap();
     assert!(started.skipped.is_empty() && !started.grants.launch_state().is_empty());
     bench.desk().tick("gate", &[], &keys(&[WORK, CODEX])).unwrap();
@@ -959,12 +1125,16 @@ fn a_version_is_one_hooks_alone_and_a_rename_moves_only_its_name() {
     bench.approve(&form(), &[WORK]);
     let written = bench.text(WORK);
     bench.write(WORK, "{");
-    bench.desk().delete("guard").unwrap();
-    let why = bench.desk().view("fence", form()).unwrap_err();
-    assert!(why.contains("The hook guard still has this very script in claude/work"), "{why}");
+    bench.delete();
+    let why = bench.desk().view("fence", form(), vec![], None).unwrap_err();
+    assert!(why.contains("The hook guard still has this very script in claude/work. Take it out there first"), "{why}");
+    let mut without = bench.desk();
+    without.accounts.retain(|a| a.name != "work");
+    let why = without.view("fence", form(), vec![], None).unwrap_err();
+    assert!(why.contains("in claude/work. That account is not here now"), "{why}");
     bench.write(WORK, &written);
     bench.pass(WORK);
-    assert!(bench.desk().view("fence", form()).is_ok());
+    assert!(bench.desk().view("fence", form(), vec![], None).is_ok());
 }
 
 #[cfg(windows)]
@@ -1037,6 +1207,33 @@ fn a_read_that_fails_takes_no_guard_out() {
     bench.pass(WORK);
     assert!(!folder.join("lib.sh").exists());
     assert_eq!(bench.text(WORK), before.0);
+}
+
+#[test]
+fn an_accounts_own_list_marks_the_librarys_entries() {
+    let bench = Bench::new("marks");
+    let own = json!({"hooks": {(EVENT): [{"hooks": [{"type": "command", "command": "own"}]}]}});
+    bench.write(WORK, &own.to_string());
+    bench.approve(&form(), &[WORK]);
+    let marked = || {
+        let blank = |group, runs: &str| {
+            json!({"at": at(group, 0), "matcher": null, "kind": "command", "runs": runs, "runsKey": null, "timeout": null, "fields": [],
+                   "editable": true, "removable": true, "missing": null, "review": null})
+        };
+        let mut files: Vec<FileHooks> = serde_json::from_value(json!([{"file": "settings.json", "revision": null, "error": null,
+            "hooks": [blank(0, "own"), blank(1, "Luna's"), blank(2, "a copy")], "cut": false, "notLoaded": null, "off": false,
+            "willOverwriteOnSync": false}]))
+        .unwrap();
+        mark(&Store::of(&bench.0.dirs), &bench.0.base.join("accounts"), Provider::Claude, "work", &mut files);
+        files.remove(0).hooks.into_iter().map(|hook| hook.library).collect::<Vec<_>>()
+    };
+    assert_eq!(marked(), [None, Some("guard".into()), None]);
+    // Twice in the file, neither is known for Luna's.
+    let mut file = parsed(&bench.text(WORK));
+    let groups = file["hooks"][EVENT].as_array_mut().unwrap();
+    groups.push(groups[1].clone());
+    bench.write(WORK, &file.to_string());
+    assert_eq!(marked(), [None, None, None]);
 }
 
 #[test]
@@ -1141,17 +1338,19 @@ fn a_hook_goes_from_the_window_to_a_sessions_start_and_out_again() {
     // An environment refuses each, by its list and by itself.
     let calls = [
         ("library_hooks", json!({})),
-        ("library_hook_view", json!({"name": "guard", "form": form()})),
+        ("library_hook_view", json!({"name": "guard", "form": form(), "accounts": [], "replaces": null})),
         (
             "library_hook_approve",
-            json!({"name": "guard", "form": form(), "digest": "", "program": "", "accounts": [], "source": null, "new": true}),
+            json!({"name": "guard", "form": form(), "digest": "", "program": "", "accounts": [], "replaces": null, "new": true,
+                "covers": []}),
         ),
         ("library_hook_accounts", json!({"name": "guard", "tick": [], "untick": []})),
         ("library_hook_settle", json!({"name": "guard", "account": WORK, "choice": {"action": "keep"}})),
         ("library_hook_look", json!({"name": "guard"})),
         ("library_hook_put_back", json!({"name": "guard"})),
         ("library_hook_rename", json!({"name": "guard", "to": "gate"})),
-        ("library_hook_delete", json!({"name": "guard"})),
+        ("library_hook_reach", json!({"name": "guard"})),
+        ("library_hook_delete", json!({"name": "guard", "covers": []})),
         ("library_hook_script", json!({"path": bench.0.base.join("x.sh")})),
         ("library_hook_share", json!({"provider": "claude", "name": "work", "accountId": "x", "file": "settings", "at": at(0, 0)})),
     ];
@@ -1162,22 +1361,25 @@ fn a_hook_goes_from_the_window_to_a_sessions_start_and_out_again() {
         let none = |refused: Result<(), String>| assert!(refused.unwrap_err().contains("The Library's hooks belong to This PC"));
         let name = || "guard".to_owned();
         none(library_hooks().map(drop));
-        none(library_hook_view(name(), form()).map(drop));
-        none(library_hook_approve(name(), form(), name(), name(), vec![], None, true).map(drop));
+        none(library_hook_view(name(), form(), vec![], None).map(drop));
+        none(library_hook_approve(name(), form(), name(), name(), vec![], None, true, vec![]).map(drop));
         none(library_hook_accounts(name(), vec![], vec![]).map(drop));
         none(library_hook_settle(name(), WORK.into(), Choice::Keep).map(drop));
         none(library_hook_look(name()).map(drop));
         none(library_hook_put_back(name()).map(drop));
         none(library_hook_rename(name(), name()).map(drop));
-        none(library_hook_delete(name()).map(drop));
+        none(library_hook_reach(name()).map(drop));
+        none(library_hook_delete(name(), vec![]).map(drop));
         none(library_hook_script(name()).map(drop));
         none(library_hook_share(Provider::Claude, name(), name(), HookFile::Settings, at(0, 0)).map(drop));
         hooks_everywhere();
     });
 
-    let view: View = serde_json::from_value(ask("library_hook_view", json!({"name": "guard", "form": form()})).unwrap()).unwrap();
+    let asked = json!({"name": "guard", "form": form(), "accounts": [CODEX], "replaces": null});
+    let view: View = serde_json::from_value(ask("library_hook_view", asked).unwrap()).unwrap();
     let yes = json!({
-        "name": "guard", "form": form(), "digest": view.digest, "program": view.program, "accounts": [CODEX], "source": null, "new": true
+        "name": "guard", "form": form(), "digest": view.digest, "program": view.program, "accounts": [CODEX], "replaces": null,
+        "new": true, "covers": view.covers
     });
     ask("library_hook_approve", yes).unwrap();
     let written = bench.text(CODEX);
@@ -1273,4 +1475,28 @@ fn exit_code_2_comes_through_powershell() {
     let own = bench.machine(None).own(Provider::Codex, &version, &powershell, &store.script(&digest, "guard.ps1")).unwrap();
     let ended = std::process::Command::new(&powershell).args(["-NoProfile", "-Command", &own.command]).status().unwrap();
     assert_eq!(ended.code(), Some(2));
+}
+
+/// What `--hooks-left` answers; coreproc.rs has the test of when the
+/// uninstaller asks it.
+#[test]
+fn hooks_are_left_where_an_account_has_an_entry_or_nothing_says() {
+    let bench = Bench::new("left");
+    let store = Store::of(&bench.0.dirs);
+    assert!(!entries_left(&store), "no hook was ever kept");
+    bench.approve(&form(), &[WORK]);
+    assert!(entries_left(&store));
+    bench.tick(&[], &[WORK]);
+    assert!(!entries_left(&store), "approved, and in no account");
+    // Kept as the account's own, it runs from the folder all the same.
+    bench.tick(&[WORK], &[]);
+    keep(&bench, &bench.text(WORK).replace(MATCHER, "Bash"));
+    assert_eq!(bench.index().laid, BTreeMap::new());
+    assert!(entries_left(&store));
+    bench.write(WORK, "{}");
+    assert!(!entries_left(&store));
+    std::fs::remove_file(store.root.join("index.json")).unwrap();
+    assert!(entries_left(&store), "nothing says that there is none");
+    std::fs::write(store.root.join("index.json"), "{").unwrap();
+    assert!(entries_left(&store), "nor does one that cannot be read");
 }

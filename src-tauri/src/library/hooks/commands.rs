@@ -20,15 +20,16 @@ pub fn library_hooks() -> Result<Listing, String> {
     Ok(desk.listing(index, "", BTreeMap::new()))
 }
 
-/// What a yes to `form` as the hook `name` would be given to.
-pub fn library_hook_view(name: String, form: Form) -> Result<View, String> {
+/// What a yes to `form` as the hook `name` would be given to, with a tick for
+/// `accounts` besides those that have one. `replaces`: the account's own hook
+/// that it is made from.
+pub fn library_hook_view(name: String, form: Form, accounts: Vec<String>, replaces: Option<Replaced>) -> Result<View, String> {
     here()?;
-    Desk::here(true)?.view(&name, form)
+    Desk::here(true)?.view(&name, form, accounts, replaces)
 }
 
 /// The person's yes to what `library_hook_view` showed: `digest`, run by
-/// `program`, in these accounts besides those ticked already. `source`: the
-/// script of the accounts' own hook that it takes the place of.
+/// `program`, with what `covers` says it does in each account.
 #[allow(clippy::too_many_arguments)]
 pub fn library_hook_approve(
     name: String,
@@ -36,12 +37,13 @@ pub fn library_hook_approve(
     digest: String,
     program: String,
     accounts: Vec<String>,
-    source: Option<String>,
+    replaces: Option<Replaced>,
     new: bool,
+    covers: Vec<Covered>,
 ) -> Result<Listing, String> {
     here()?;
     let _editing = crate::account_settings::editing()?;
-    Desk::here(false)?.approve(&name, form, &digest, &program, accounts, source, new)
+    Desk::here(false)?.approve(&name, form, &digest, &program, accounts, replaces, new, &covers)
 }
 
 /// The accounts whose tick the person set or cleared, and no others: a window
@@ -84,11 +86,20 @@ pub fn library_hook_rename(name: String, to: String) -> Result<Listing, String> 
     Desk::here(false)?.rename(&name, &to)
 }
 
-/// Takes the hook out of every account and into the backups.
-pub fn library_hook_delete(name: String) -> Result<Listing, String> {
+/// What deleting the hook would do in each account that has it. Writes nothing.
+pub fn library_hook_reach(name: String) -> Result<Vec<Covered>, String> {
+    here()?;
+    let mut desk = Desk::here(true)?;
+    let index = desk.store.index()?;
+    Ok(desk.without(&index, &name).1)
+}
+
+/// Takes the hook out of every account and into the backups. `covers`: what
+/// the person was told of it.
+pub fn library_hook_delete(name: String, covers: Vec<Covered>) -> Result<Listing, String> {
     here()?;
     let _editing = crate::account_settings::editing()?;
-    Desk::here(false)?.delete(&name)
+    Desk::here(false)?.delete(&name, &covers)
 }
 
 /// A script that the person picked by its path.
@@ -115,54 +126,106 @@ fn picked(path: &str) -> Result<Picked, String> {
 }
 
 impl Desk {
-    pub(super) fn view(&self, name: &str, form: Form) -> Result<View, String> {
+    pub(super) fn view(&mut self, name: &str, form: Form, accounts: Vec<String>, replaces: Option<Replaced>) -> Result<View, String> {
         check_name(name)?;
+        check_skill_name(name)?;
         let version = Version::new(form)?;
         let digest = version.digest();
         let interpreter = version.form.interpreter;
         let program = self.machine.find(interpreter);
         let command = |provider| match &program {
-            Some(program) => self.machine.command(provider, &version, program, &self.store.script(&digest, &version.form.script)),
+            Some(program) => self.command(provider, &version, &digest, program),
             None => Command { words: Vec::new(), problem: Some(format!("no {} found on this PC", interpreter.name())) },
         };
         let (claude, codex) = (command(Provider::Claude), command(Provider::Codex));
-        let index = self.store.index()?;
-        index.free(&digest, name)?;
-        let approved = index.hooks.get(name).and_then(|item| self.store.version(&item.digest).ok()).map(|v| v.form.text);
-        Ok(View { digest, claude, codex, notes: notes(&version.form, cfg!(windows)), approved, program })
+        let mut index = self.store.index()?;
+        self.free(&index, &digest, name)?;
+        let approved = index.hooks.get(name).map(|item| {
+            let Approved { digest, form, program, stands, claude, codex, .. } = self.approved(item);
+            Was { digest, form, program, there: stands == Program::There, claude, codex }
+        });
+        let notes = notes(&version.form, cfg!(windows));
+        let covers = self.offer(&mut index, name, (version, &digest, program.as_deref()), accounts, replaces);
+        Ok(View { digest, claude, codex, notes, codex_asks: !self.trusts, approved, covers, program })
+    }
+
+    /// The index with a yes to this version in it, and what that comes to.
+    fn offer(
+        &mut self,
+        index: &mut Index,
+        name: &str,
+        (version, digest, program): (Version, &str, Option<&str>),
+        accounts: Vec<String>,
+        replaces: Option<Replaced>,
+    ) -> Vec<Covered> {
+        let was = index.hooks.remove(name);
+        let accounts: BTreeSet<_> = was.iter().flat_map(|item| item.accounts.clone()).chain(accounts).collect();
+        let replaces = replaces.or(was.and_then(|item| item.replaces));
+        let item = Item { digest: digest.into(), program: program.unwrap_or_default().into(), accounts: accounts.clone(), replaces };
+        index.hooks.insert(name.into(), item);
+        self.offered = Some((digest.into(), version));
+        let mut covers = self.covers(index, name, accounts);
+        self.offered = None;
+        if program.is_none() {
+            // No yes can be given, so nothing comes of it anywhere.
+            covers.iter_mut().filter(|c| !matches!(c.standing, Some(Standing::Away { .. }))).for_each(|c| c.standing = None);
+        }
+        covers
+    }
+
+    /// The index without the hook, and what that comes to.
+    pub(super) fn without(&mut self, index: &Index, name: &str) -> (Index, Vec<Covered>) {
+        let accounts = index.accounts_of(name);
+        let mut index = index.clone();
+        index.hooks.remove(name);
+        let covers = self.covers(&index, name, accounts);
+        (index, covers)
+    }
+
+    fn command(&self, provider: Provider, version: &Version, digest: &str, program: &str) -> Command {
+        self.machine.command(provider, version, program, &self.store.script(digest, &version.form.script))
+    }
+
+    fn free(&self, index: &Index, digest: &str, name: &str) -> Result<(), String> {
+        index.free(digest, name, |key| self.account(key).is_ok())
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn approve(
-        self,
+        mut self,
         name: &str,
         form: Form,
         digest: &str,
         program: &str,
         accounts: Vec<String>,
-        source: Option<String>,
+        replaces: Option<Replaced>,
         new: bool,
+        covers: &[Covered],
     ) -> Result<Listing, String> {
         check_name(name)?;
         check_skill_name(name)?;
         let mut index = self.store.index()?;
-        if new && (index.hooks.contains_key(name) || kept_names(&self.dirs)?.iter().any(|kept| kept == name)) {
+        let there = index.hooks.contains_key(name) || kept_names(&self.dirs)?.iter().any(|kept| kept == name);
+        if new && there {
             return Err(format!("There is already a hook called {name}."));
         }
         let version = Version::new(form)?;
         if version.digest() != digest || self.machine.find(version.form.interpreter).as_deref() != Some(program) {
             return Err("This is no longer what you were shown. Look at the hook again.".into());
         }
-        index.free(digest, name)?;
-        let was = index.hooks.get(name).cloned();
+        self.free(&index, digest, name)?;
+        // Under its old name in a window that did not hear of a rename, it
+        // would be a second hook beside the renamed one.
+        if !new && !there {
+            return Err(format!("There is no hook called {name} any more. It may have been renamed: close this and look at the list."));
+        }
         accounts.iter().try_for_each(|key| self.account(key).map(drop))?;
-        let ticked = was.iter().flat_map(|item| item.accounts.clone());
-        let accounts = ticked.chain(accounts).collect();
-        let before = was.as_ref().and_then(|item| self.store.version(&item.digest).ok());
+        let before = index.hooks.get(name).and_then(|item| self.store.version(&item.digest).ok());
+        // An account ticked in another window, or the hook that was to give
+        // way changed since: the yes was to something else.
+        same(&self.offer(&mut index, name, (version.clone(), digest, Some(program)), accounts, replaces), covers)?;
         self.store.put(&version)?;
         write_folder(&self.dirs, name, &version.form, before.as_ref().map(|v| &v.form))?;
-        let source = source.or(was.and_then(|item| item.source));
-        index.hooks.insert(name.into(), Item { digest: digest.into(), program: program.into(), accounts, source });
         self.store.save(&index)?;
         self.settled(index, name)
     }
@@ -190,6 +253,14 @@ impl Desk {
 
     pub(super) fn choose(self, name: &str, key: &str, choice: Choice) -> Result<Listing, String> {
         let mut index = self.store.index()?;
+        let here = self.account(key).is_ok();
+        if !here && choice == Choice::Keep && index.laid(key, name) != Laid::default() {
+            // Nothing there can be looked at, and its record would wait for good.
+            index.set_laid(key, name, Laid::default());
+            index.untick(name, key);
+            self.store.save(&index)?;
+            return Ok(self.listing(index, name, BTreeMap::new()));
+        }
         let account = self.account(key)?;
         let settled = match &choice {
             Choice::PutBack { remove, revision, effects } => {
@@ -238,7 +309,7 @@ impl Desk {
         if index.knows(to) {
             return Err(format!("There is already a hook called {to}."));
         }
-        let moved = rename_folder(&self.dirs, name, to)?;
+        let moved = !self.moved_before(&index, name, to) && rename_folder(&self.dirs, name, to)?;
         index.rename(name, to);
         if let Err(e) = self.store.save(&index) {
             let back = if moved { rename_folder(&self.dirs, to, name).map(drop) } else { Ok(()) };
@@ -248,10 +319,18 @@ impl Desk {
         Ok(self.listing(index, "", BTreeMap::new()))
     }
 
-    pub(super) fn delete(self, name: &str) -> Result<Listing, String> {
+    /// The folder went to the new name, and Luna ended before it noted that.
+    fn moved_before(&self, index: &Index, name: &str, to: &str) -> bool {
+        let approved = || self.store.version(&index.hooks.get(name)?.digest).ok();
+        read_folder(&self.dirs, name).is_ok_and(|old| old.is_none())
+            && read_folder(&self.dirs, to).is_ok_and(|new| new.is_some() && new == approved().map(|version| version.form))
+    }
+
+    pub(super) fn delete(mut self, name: &str, covers: &[Covered]) -> Result<Listing, String> {
         check_name(name)?;
-        let mut index = self.store.index()?;
-        index.hooks.remove(name);
+        let index = self.store.index()?;
+        let (index, now) = self.without(&index, name);
+        same(&now, covers)?;
         self.store.save(&index)?;
         let dirs = self.dirs.clone();
         let listing = self.settled(index, name)?;
@@ -273,22 +352,23 @@ impl Desk {
             return Err("This hook runs a script of the Library's already.".into());
         }
         let Picked { script: script_name, text } = picked(&script.path)?;
-        let form =
-            Form { event: at.event.clone(), matcher, timeout: script.timeout, interpreter: script.interpreter, script: script_name, text };
-        let form = Version::new(form)?.form;
+        let (event, timeout, interpreter) = (at.event.clone(), script.timeout, script.interpreter);
+        let replaces = Replaced { event: event.clone(), matcher: matcher.clone(), timeout, interpreter, source: script.path };
+        let form = Version::new(Form { event, matcher, timeout, interpreter, script: script_name, text })?.form;
         let (mut equal, mut other) = (Vec::new(), Vec::new());
         for account in &self.accounts {
             let key = account_key(account.provider, &account.name);
             let own = match read(account) {
-                Ok(files) => files.running(&form.event, &form.matcher, &script.path),
+                Ok(files) => files.running(&replaces.source),
                 Err(why) => {
                     other.push(OtherOwn { account: key, why });
                     continue;
                 }
             };
-            let why = own.iter().find_map(|(_, _, own)| match own {
+            let own: Vec<_> = own.iter().filter(|run| run.named.at.event == replaces.event && run.matcher == replaces.matcher).collect();
+            let why = own.iter().find_map(|run| match &run.script {
                 Err(why) => Some(why.clone()),
-                Ok(own) => differs(&form, own.interpreter, own.timeout),
+                Ok(own) => differs(&replaces, own.interpreter, own.timeout),
             });
             match why {
                 Some(why) => other.push(OtherOwn { account: key, why }),
@@ -296,7 +376,7 @@ impl Desk {
                 None => {}
             }
         }
-        Ok(Shared { form, source: script.path, equal, other })
+        Ok(Shared { form, replaces, equal, other })
     }
 
     /// Every hook as it stands. `said`: what became of `of` just now on the
@@ -308,9 +388,7 @@ impl Desk {
             Err(why) => (Vec::new(), Some(why)),
         };
         let mut names: BTreeSet<_> = index.hooks.keys().cloned().chain(kept).collect();
-        for account in &desk.accounts {
-            names.extend(index.names_on(&account_key(account.provider, &account.name)));
-        }
+        names.extend(index.laid.values().flat_map(BTreeMap::keys).cloned());
         // What does not fit into a Codex process is asked about there.
         let mut refused = BTreeMap::new();
         for account in desk.accounts.iter().filter(|a| a.provider == Provider::Codex) {
@@ -336,8 +414,12 @@ impl Desk {
                     standing = said.remove(&key).or(standing);
                 }
                 let ticked = item.as_ref().is_some_and(|item| item.accounts.contains(&key));
-                let in_use = crate::account_use::running(&account.path);
-                accounts.extend(standing.map(|standing| On { account: key, ticked, standing, in_use }));
+                accounts.extend(standing.map(|standing| On { account: key, ticked, standing }));
+            }
+            for key in index.accounts_of(&name).into_iter().filter(|key| desk.account(key).is_err()) {
+                let ticked = item.as_ref().is_some_and(|item| item.accounts.contains(&key));
+                let standing = Standing::Away { there: index.laid(&key, &name) != Laid::default() };
+                accounts.push(On { account: key, ticked, standing });
             }
             let folder = approved.as_ref().filter(|_| problem.is_none()).map(|approved| match read_folder(&desk.dirs, &name) {
                 Ok(None) => Folder::Gone,
@@ -347,7 +429,9 @@ impl Desk {
             let deleted = approved.is_none() && !accounts.is_empty();
             hooks.push(SharedHook { name, approved, deleted, folder, accounts });
         }
-        Listing { hooks, problem }
+        let running = desk.accounts.iter().filter(|a| crate::account_use::running(&a.path));
+        let running = running.map(|a| account_key(a.provider, &a.name)).collect();
+        Listing { hooks, problem, running }
     }
 
     fn approved(&self, item: &Item) -> Approved {
@@ -358,15 +442,29 @@ impl Desk {
             true => Program::There,
             false => Program::Gone { found: interpreter.and_then(|i| self.machine.find(i)) },
         };
+        let command = |provider| match &version {
+            Ok(version) => self.command(provider, version, &item.digest, &item.program),
+            Err(bad) => Command { words: Vec::new(), problem: Some(bad.clone().into()) },
+        };
         Approved {
             digest: item.digest.clone(),
             program: item.program.clone(),
             stands,
+            claude: command(Provider::Claude),
+            codex: command(Provider::Codex),
             outdated: version.as_ref().is_ok_and(Version::outdated),
             broken: version.as_ref().err().filter(|bad| matches!(bad, Bad::Wrong(_))).cloned().map(String::from),
             form: version.ok().map(|v| v.form),
         }
     }
+}
+
+/// Whether what is done now is what the person was shown.
+fn same(now: &[Covered], shown: &[Covered]) -> Result<(), String> {
+    if now.len() == shown.len() && now.iter().zip(shown).all(|(now, shown)| now.agrees(shown)) {
+        return Ok(());
+    }
+    Err("What this does in your accounts is no longer what you were shown. Look at the hook again.".into())
 }
 
 fn outcome(account: &AccountInfo, settled: Result<Option<Standing>, String>) -> Option<(String, Standing)> {

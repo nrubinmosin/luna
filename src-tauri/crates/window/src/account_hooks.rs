@@ -142,6 +142,9 @@ pub struct Hook {
     /// The script the command names, where that is known not to exist.
     pub missing: Option<String>,
     pub review: Option<Review>,
+    /// The Library's hook whose entry this is. An environment has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -320,7 +323,10 @@ pub fn valid_listing(value: &serde_json::Value) -> bool {
                     && [&f.error, &f.not_loaded].into_iter().flatten().all(|s| short(s))
                     && f.hooks.iter().all(|h| {
                         [&h.at.event, &h.kind, &h.runs].into_iter().all(|s| short(s))
-                            && [&h.matcher, &h.timeout, &h.missing, &h.runs_key, &h.others].into_iter().flatten().all(|s| short(s))
+                            && [&h.matcher, &h.timeout, &h.missing, &h.runs_key, &h.others, &h.library]
+                                .into_iter()
+                                .flatten()
+                                .all(|s| short(s))
                             && h.fields.len() <= MAX_FIELDS
                             && h.fields.iter().all(|s| short(s))
                     })

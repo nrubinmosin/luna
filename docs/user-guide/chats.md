@@ -342,7 +342,12 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   another turn to a helper starts a new process too.
   **A hook an agent writes in a trusted folder can run outside Codex's
   sandbox in the next session or on resume without asking you.** Luna
-  leaves user and plugin hooks to Codex.
+  leaves plugin hooks, and the account's own, to Codex.
+- The same switch covers the [shared hooks](library.md#shared-hooks) of your
+  library, in every folder: each chat and helper Luna starts on a ticked account
+  has the version you approved, without Codex's review. With the switch off
+  Codex asks about them in a chat. A helper then runs without them, and its
+  spawn result names them as `skippedLibraryHooks`, each with the reason.
 - When you start an isolated chat from a main checkout under a trusted
   root, Luna approves eligible hooks from that checkout. Codex can run
   them in the worktree it creates under the account, even outside the

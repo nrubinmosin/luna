@@ -47,10 +47,9 @@ pub(super) struct Item {
     /// The accounts ticked for it.
     #[serde(default)]
     pub accounts: BTreeSet<String>,
-    /// The script it was shared from. An account's own hook with it gives way
-    /// to Luna's rather than running beside it.
+    /// The account's own hook that it was shared from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
+    pub replaces: Option<Replaced>,
 }
 
 /// An entry as last written into an account's file and, while a write is under
@@ -103,15 +102,21 @@ impl Index {
 
     /// A version is one hook's alone: two hooks would have the same entry in an
     /// account, and neither could take it out without the other's. Refused
-    /// where another hook has it, by its yes or still in an account.
-    pub fn free(&self, digest: &str, hook: &str) -> Result<(), String> {
+    /// where another hook has it, by its yes or still in an account. `here`:
+    /// whether there is such an account now.
+    pub fn free(&self, digest: &str, hook: &str, here: impl Fn(&str) -> bool) -> Result<(), String> {
         if let Some((name, _)) = self.hooks.iter().find(|(name, item)| *name != hook && item.digest == digest) {
             return Err(format!("The hook {name} is the same, script and all. Rename it, or tick more accounts for it."));
         }
         for (account, hooks) in &self.laid {
             let has = |laid: &Laid| [&laid.now, &laid.next].into_iter().flatten().any(|entry| entry.digest == digest);
             if let Some((name, _)) = hooks.iter().find(|(name, laid)| *name != hook && has(laid)) {
-                return Err(format!("The hook {name} still has this very script in {account}. Take it out there first."));
+                let way = match here(account) {
+                    true => "Take it out there first",
+                    // Its record waits for it, and the entry with it.
+                    false => "That account is not here now. Bring it back, or change the script, if only a comment in it",
+                };
+                return Err(format!("The hook {name} still has this very script in {account}. {way}."));
             }
         }
         Ok(())
@@ -127,6 +132,13 @@ impl Index {
                 hooks.insert(to.into(), laid);
             }
         }
+    }
+
+    /// The accounts that the hook is ticked for, or that Luna wrote it into.
+    pub fn accounts_of(&self, hook: &str) -> BTreeSet<String> {
+        let ticked = self.hooks.get(hook).into_iter().flat_map(|item| &item.accounts);
+        let laid = self.laid.iter().filter(|(_, hooks)| hooks.contains_key(hook)).map(|(account, _)| account);
+        ticked.chain(laid).cloned().collect()
     }
 
     /// Whether anything is noted of a hook of this name.
@@ -218,6 +230,10 @@ impl Store {
 
     fn failed(&self, e: impl std::fmt::Display) -> String {
         format!("{}: {e}", self.root.display())
+    }
+
+    pub fn has_index(&self) -> bool {
+        self.root.join(INDEX_FILE).exists()
     }
 
     /// The index. An unreadable one is an error and stays as it is: with an
