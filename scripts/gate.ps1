@@ -90,6 +90,9 @@ $steps = @(
                 @{ Name = 'fake CLI build isolation tests'; File = 'scripts/fake-cli-build.test.ps1' }
                 @{ Name = 'Docker guard native argv fixture'; File = 'scripts/docker-guard-argv.test.ps1' }
                 @{ Name = 'Linux Cargo lock-wait stream test'; File = 'scripts/linux-cargo.test.ps1'; Args = '-Shell', $shell }
+                @{ Name = 'trim-target tests'; File = 'scripts/trim-target.test.sh' }
+                @{ Name = 'stale build image tests'; File = 'scripts/build-images.test.ps1' }
+                @{ Name = 'clean.ps1 tests'; File = 'scripts/clean-lib.test.ps1' }
             )
             # The slowest takes about a minute on a busy machine here, and CI
             # ends the whole job after ten.

@@ -71,6 +71,31 @@ function Get-BaseImages {
     }
 }
 
+# Luna's own build images, one per Dockerfile Build-Image is given: the only
+# ones it ever removes a tag of.
+$LunaBuildImages = 'luna-linuxcheck', 'luna-winbuild', 'luna-linux-core-runtime', 'luna-fuzz'
+
+# Drops the tags older Dockerfiles left behind once no build used them for a
+# week. Every build tags its image anew, so Docker's tag time is when it was
+# last used, and a worktree still on an older Dockerfile keeps that one. Only
+# hash tags of the images above go, never $Keep, and never one a container
+# holds (`docker image rm` refuses without -f).
+function Remove-StaleBuildImages([string]$Keep, [timespan]$Unused = '7.00:00:00') {
+    $pattern = "^($($LunaBuildImages -join '|')):[0-9a-f]{12}$"
+    foreach ($tag in @(docker image ls --format '{{.Repository}}:{{.Tag}}') -cmatch $pattern) {
+        if ($tag -ceq $Keep) { continue }
+        $json = docker image inspect --format '{{json .Metadata.LastTagTime}}' $tag
+        if ($LASTEXITCODE) { continue }
+        $used = [datetimeoffset]::new(($json | ConvertFrom-Json))
+        # Year 1: never tagged here, so nothing says when it was last used.
+        if ($used.Year -lt 2000 -or [datetimeoffset]::UtcNow - $used -lt $Unused) { continue }
+        docker image rm $tag | Out-Null
+        if (-not $LASTEXITCODE) { Write-Host "removed $tag, a build image unused since $($used.ToString('yyyy-MM-dd'))" }
+    }
+    # A tag that would not go fails nothing: callers read this.
+    $global:LASTEXITCODE = 0
+}
+
 # Builds one of the toolchain images in docker/
 # and returns the image to run. The tag is a hash of what the image is built
 # from, the Dockerfile: every checkout on the machine shares Docker, and under a
@@ -85,6 +110,7 @@ function Build-Image([string]$Name, [string]$Dockerfile) {
     Invoke-Checked "docker build of $image" {
         docker build -t $image -f $file (Join-Path $RepoRoot 'docker') | Out-Host
     }
+    Remove-StaleBuildImages $image
     $image
 }
 
@@ -154,6 +180,11 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
     }
 }
 
+# The target volume is held to this size (trim-target.sh): the units used longest
+# ago go after a run, and never one used in the last two days. A warm set of
+# checks and shots is some 14 GB.
+$LinuxTargetMaxMiB = 20 * 1024
+
 # Runs a bash script in src-tauri/ in a Linux toolchain image (linux-check.Dockerfile),
 # with the checkout read-only, so it leaves nothing behind there. Call it inside
 # Use-BuildLock.
@@ -168,7 +199,8 @@ function Invoke-WinBuild([string]$What, [string]$Build, [string]$Image, [string]
 # by file times: a checkout whose sources are older than the last build would pass
 # for up to date. So a script that builds the crate starts with
 # `cargo clean -p luna`; its dependencies stay cached. A volume to each checkout
-# would cost a full build and 6 GB apiece.
+# would cost a full build and 6 GB apiece. That clean takes the incremental
+# folders too, so none would ever be read back: CARGO_INCREMENTAL=0.
 #
 # That rebuild and what it makes are one step, under a lock in the volume itself:
 # with another check's build landing between the two, this one would run that
@@ -190,6 +222,8 @@ function Invoke-LinuxCargo([string]$What, [string]$Build, [string]$Image, [strin
 set -e
 exec 9>/target/.linux-check.lock
 flock -n 9 || { echo 'another Linux check is using these volumes; waiting for it' >&2; flock 9; }
+# After the run, so that what it used counts as used; still under the lock.
+trap 'if [ -f /app/scripts/trim-target.sh ]; then bash /app/scripts/trim-target.sh /target $LinuxTargetMaxMiB >&2 || true; fi' EXIT
 cd /app/src-tauri
 $Script
 "@
@@ -209,6 +243,7 @@ $Script
               -e LUNA_BUILD=$Build `
               -e LUNA_FLAVOR=test `
               -e CARGO_TARGET_DIR=/target `
+              -e CARGO_INCREMENTAL=0 `
               @DockerArgs `
               -v "${source}:/app:ro" `
               -v luna-linux-target:/target `

@@ -156,9 +156,32 @@ if ($Run) {
         $missing = @($packages | Where-Object { $_ -notin @($exes | ForEach-Object { $of[$_.Name] }) })
         if ($missing) { throw "no test executables of $($missing -join ', ') in $Dir - build them with -Build -Package" }
     }
+    # A second run of these executables waits: it would empty the first's temp
+    # folder under it.
+    $key = [Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($Dir, $RepoRoot).ToLowerInvariant())
+    $id = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($key), 0, 4).ToLowerInvariant()
+    $alone = [Threading.Mutex]::new($false, "Global\luna-windows-tests-$id")
+    try {
+        if (-not $alone.WaitOne(0)) {
+            Write-Host "another run of $Dir is in progress; waiting for it"
+            [void]$alone.WaitOne()
+        }
+    } catch [Threading.AbandonedMutexException] {
+        # A run that died holding it: the mutex is ours now.
+    }
+    # A test makes its folders under temp_dir, and one that fails or is cut off
+    # leaves them there. So the tests get a temp folder of this staging folder's
+    # own, emptied before each run: no more than one run's leftovers ever stay.
+    # In the system's temp, not test-build/: many tests need a folder with no git
+    # checkout above it.
+    $temp = Join-Path ([IO.Path]::GetTempPath()) "luna-windows-tests-$id"
+    Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $temp | Out-Null
+    $was = $env:TEMP, $env:TMP
     $passed = 0; $ignored = 0
     Push-Location -LiteralPath $Dir
     try {
+        $env:TEMP = $env:TMP = $temp
         foreach ($exe in $exes) {
             Write-Output "== $($exe.Name)"
             $argsForTest = $filters
@@ -182,8 +205,14 @@ if ($Run) {
                 }
             }
         }
+        # Every test passed and took its folders with it.
+        $env:TEMP, $env:TMP = $was
+        Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
     } finally {
         Pop-Location
+        $env:TEMP, $env:TMP = $was
+        $alone.ReleaseMutex()
+        $alone.Dispose()
     }
     if ($filtered -and $passed -eq 0) { throw "no tests passed for -Filter $($filters -join ',')" }
     Write-Output "Windows unit tests: $passed passed, $ignored ignored, in $($exes.Count) executables"

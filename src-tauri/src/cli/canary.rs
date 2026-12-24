@@ -598,6 +598,11 @@ fn failed(provider: Provider, root: &Path, w: &Watch, why: &str) {
         // to its sha256 (half a gigabyte for Codex) and sweeps, which the
         // reaper or the helper's turn that saw the exit must not wait on.
         Ok(Some(canary)) => {
+            // A test removes its folder as it ends, so nothing may still be
+            // writing there.
+            if cfg!(test) {
+                return tripped(provider, root, &canary);
+            }
             let (at, tripped_one) = (root.to_path_buf(), canary.clone());
             let spawned = std::thread::Builder::new().name("luna-cli-rollback".into()).spawn(move || tripped(provider, &at, &tripped_one));
             if let Err(e) = spawned {

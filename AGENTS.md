@@ -111,6 +111,8 @@ Rules for anyone (person or agent) changing Luna.
     `-Installer` also builds the NSIS setup.
   - `./scripts/test-build.ps1` — builds `test-build/rm-luna-test.exe`. `-Run`
     starts it, and `-Test` builds and runs the Windows tests.
+  - `./scripts/clean.ps1` — once a wave has landed: run it, read the list, run
+    it again with `-Apply` (docs/development.md, "What is kept where").
   - `./scripts/linux-check.ps1` — the crate built for Linux and all its unit tests run
     there, the Unix code included.
   - `./scripts/gpui-shots.ps1` — the native window's demo scenes shot off

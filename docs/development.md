@@ -131,6 +131,7 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/fuzz.ps1` | the fuzz targets over the transcript readers, built and run in `docker/fuzz.Dockerfile`'s image; `-Seconds`, `-Reproduce <file>`, `-Minimize` (see [testing.md](testing.md#fuzzing)) |
 | `./scripts/live-tests.ps1` | the live suite on real CLIs and throwaway accounts (`scripts/test-accounts.ps1`); never run by CI, see [testing.md](testing.md). It runs the test build's managed CLIs, found through their `state.json` record, or else the matching `.exe` on `PATH` (`scripts/live-tests-lib.ps1`, tested on made-up trees by `scripts/live-tests-lib.test.ps1`, a step of the gate) |
 | `./scripts/release.ps1` | bump the version and collect changelog fragments, or tag a release for the workflow (see [releasing.md](releasing.md)) |
+| `./scripts/clean.ps1` | what builds and checks left behind and has not been used for a while ([below](#what-is-kept-where)): it lists each with its size, last use and why, and deletes only with `-Apply`, which waits for a build in progress |
 | `./scripts/supply-chain.ps1` | the supply-chain checks: cargo-deny and gitleaks ([below](#supply-chain)) |
 | `./scripts/third-party-notices.ps1 -Out <file>` | the license texts and source for each crate linked into the Windows exe, the Rust standard library inventory, and the components listed in `third-party-licenses/components.json`. The installer ships the notices and the release publishes them. The script fails when a shipped crate has no license text |
 
@@ -168,6 +169,34 @@ Docker has no ID-conditional volume removal, so it reports and leaves the
 disposable named volumes in place. Its host evidence stays in
 `test-build/provision-*`.
 
+### What is kept where
+
+Nothing temporary grows without end, and what every check reuses is not thrown
+away after each run: it goes by age since it was last used, or past a size.
+
+| What | Kept |
+| --- | --- |
+| `luna-linux-target`, the Docker volume of every Linux check | up to 20 GB. Past that, each run of a check ends by removing the units used longest ago (`scripts/trim-target.sh`), never one used in the last two days; a warm set is some 14 GB. Incremental compilation is off there: every check starts with `cargo clean -p`, which removes what it would read |
+| Checkout copies, `luna-checkout-*` volumes | until the run ends. A run killed outright leaves its own: `clean.ps1` takes it |
+| Build images `luna-linuxcheck`, `luna-winbuild`, `luna-linux-core-runtime`, `luna-fuzz` | the one each checkout's Dockerfile names. The next image build removes another's tag once no build used it for 7 days |
+| Cargo targets of each worktree: `test-build/target`, `test-build/fake-cli-release-target`, `src-tauri/target`, `src-tauri/fuzz/target` | `clean.ps1` takes one not built for 7 days |
+| What a script writes in each worktree's `test-build/`, by its exact name: `*.log`, `provision-*`, `acceptance-artifacts-*`, the staging folders (`windows-tests`, `live-tests`, `notices`, ...), the script tests' folders, and each set under `shots/` holding only pictures as `gpui-shots.ps1` names them (the list is at the top of `scripts/clean-lib.ps1`) | `clean.ps1` takes what was not made or written for 14 days. A `provision-*` whose `acceptance.json` names a volume that still exists stays |
+| The Windows tests' temp folder, `luna-windows-tests-<id>` in the system's temp (one for each staging folder: many tests need a folder outside any checkout) | gone after a run that passed. A failed one's stays until the next run empties it; `clean.ps1` takes it after 14 days |
+| A test's folder in the system's temp, `luna-<name>-<process id>`, by the names the sources under `src-tauri/` give | `clean.ps1` takes one not made or written for 14 days with no process under that id, and names a younger one |
+| `test-build/accounts` (sign-ins), and everything else: notes, `*.txt` and patches, a git checkout or a folder holding one, any other name | until a person removes it |
+| The cargo registry volumes, `luna-xwin-cache` and `luna-fuzz-target` | until a person removes them: a few GB, which every build reads |
+
+`clean.ps1` only names what it does not know as ours, so a new script's
+scratch waits for its pattern: once nothing in it is newer than 14 days, or at
+once past 1 GB. An environment's `luna-env-*` volume that no container has is
+named too. Ages are the newer of creation and write time, and a file moved in,
+or copied with `robocopy`, keeps both: an old log or set of shots brought into
+`test-build/` today counts as old. The script judges each thing again right before removing
+it, goes through no link, leaves what a running process or container names or a
+build holds locked, touches no other volume (an environment's `luna-env-*`
+included) and never runs `docker prune`. Once a wave has landed, run it, read
+the list and run it again with `-Apply`.
+
 ### Linux checks on Windows
 
 A bind mount of a Windows folder answers a name Windows cannot hold, such as
@@ -177,7 +206,8 @@ CI fail. So on Windows `Invoke-LinuxCargo` (gate.ps1, linux-check.ps1,
 the target folders and other worktrees, into a volume of the run's own, which
 the build mounts read-only at `/app`, as CI mounts its checkout, and which the
 run removes. CI and other hosts mount the checkout itself. A run killed outright
-may leave its volume, named `luna-checkout-*`, for `docker volume rm`.
+may leave its volume, named `luna-checkout-*`, which
+`clean.ps1` removes.
 
 cargo reports errors on stderr, which `| Select-Object` does not take:
 `linux-check.ps1` puts both streams of its run into one for that. A formatting
