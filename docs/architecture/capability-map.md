@@ -53,6 +53,17 @@ list: they are the rows with `gap` under **MCP tool**.
   be listed or taken back.
 - `read_text_file`: no file links in an environment chat.
 - `docker_guard_answer`: a dialog no release build opens.
+- `library_hooks`: no page lists the Library's hooks yet.
+- `library_hook_view`: no page shows one to approve.
+- `library_hook_approve`: no page approves one.
+- `library_hook_accounts`: no page has its boxes.
+- `library_hook_settle`: no page asks about a changed one.
+- `library_hook_look`: no page shows the folder's copy.
+- `library_hook_put_back`: no page puts it back.
+- `library_hook_rename`: no page renames one.
+- `library_hook_delete`: no page deletes one.
+- `library_hook_script`: no page picks a script.
+- `library_hook_share`: no page takes over an account's own hook.
 
 ## To be removed
 
@@ -124,6 +135,17 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `library_new_instructions` | Makes an instructions file | Library → **New** → **Instructions…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
 | `library_rename_instructions` | Renames an instructions file | Library → **More** → **Rename…** | gap | both, from This PC |
 | `library_delete_instructions` | Deletes an instructions file | Library → **More** → **Delete…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
+| `library_hooks` | Lists the Library's hooks and how each stands in each account | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_view` | Shows what a yes to a hook would be given to, and the command each CLI gets | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_approve` | Approves one version of a hook, for the accounts ticked | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_accounts` | Sets which accounts a hook goes into | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_settle` | Puts back, leaves, takes out or updates a hook that waits for the person on one account | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_look` | Reads a hook from the Library's folder | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_put_back` | Puts the approved version back into the Library's folder | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_rename` | Gives a hook another name | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_delete` | Takes a hook out of every account and into the backups | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_script` | Reads a script the person picked | gap | none: no session sees or changes them (ADR-0049) | This PC |
+| `library_hook_share` | Reads an account's own hook as one of the Library's, with the accounts that have it too | gap | none: no session sees or changes them (ADR-0049) | This PC |
 | `get_accounts_root` | Reads the folder that holds the account folders | Accounts → **Accounts folder** (This PC; an environment's folder is fixed, `core_volume.rs`) | gap | both |
 | `set_accounts_root` | Changes that folder | Accounts → Accounts folder → **Change...** or **Default** | gap | This PC |
 | `helper_settings` | Reads the helper limits | Settings → Agents → **Helpers** | gap | both, from This PC |
@@ -286,6 +308,8 @@ a start.
 | Project hook trust | Codex | `trustCodexHooks`, passed at each start | **Trust hooks in trusted Codex folders** | gap |
 | Account hooks | Claude Code | `settings.json` | Library → **Hooks** | gap |
 | Account hooks | Codex | `config.toml` and `hooks.json` | Library → **Hooks** | gap |
+| The Library's hooks | Claude Code | an entry in `settings.json`, whose script Luna keeps | gap | none: no session sees or changes them (ADR-0049) |
+| The Library's hooks | Codex | an entry in `config.toml` or `hooks.json`, whose script Luna keeps; its trust is passed at each start, by `trustCodexHooks` | gap | none: no session sees or changes them (ADR-0049) |
 | Account settings | Claude Code | `settings.json` | Accounts → **Edit settings**, **Paste from...**, **Sync now** | gap |
 | Account settings | Codex | `config.toml` (login, trusted projects and hook trust stay each account's) | Accounts → **Edit settings**, **Paste from...**, **Sync now** | gap |
 | Copy on select | Claude Code | `.claude.json`, written before a chat starts | Settings → Chats → **Copy on select** | gap |

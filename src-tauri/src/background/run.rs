@@ -6,13 +6,13 @@ use super::*;
 /// Starts a helper on its opening prompt, in the place promised to the spawn
 /// `promise` it came of (places.rs `promise_place`), which its first turn
 /// takes over in the hold that makes it: counted once, as a helper at work.
-/// Returns any skipped project hooks from that first launch.
+/// Returns the hooks that first launch leaves out.
 pub(crate) fn start_on(
     id: &str,
     mut spec: Spec,
     prompt: &str,
     promise: Option<u64>,
-) -> Result<Vec<crate::codex::project_hooks::SkippedHook>, String> {
+) -> Result<crate::codex::project_hooks::Skipped, String> {
     crate::account_blocks::check(spec.provider, &spec.account_path)?;
     if spec.provider == Provider::Codex {
         let key = crate::codex::trust::override_key(&spec.folder);
@@ -81,7 +81,7 @@ pub(crate) fn start_on(
         r.entries.insert(id.to_string(), e);
     }
     save();
-    let mut skipped = Vec::new();
+    let mut skipped = Default::default();
     if let Err(e) = run_turn_with(id, None, || spawn_turn(id, prompt, Some(&mut skipped))) {
         lock().entries.remove(id);
         save();
@@ -760,7 +760,7 @@ fn stops_background(line: &str) -> bool {
 /// answers (pty/start.rs `MCP_TOOL_TIMEOUT_MS`).
 const FIRST_INSTALL_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::project_hooks::SkippedHook>>) -> Result<(), String> {
+fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut crate::codex::project_hooks::Skipped>) -> Result<(), String> {
     // Refused before anything of the turn is built while the start gate is
     // closed (`crate::starts`); asked again just before the process, below,
     // after the activity stamp a power-off's decision reads.
@@ -800,6 +800,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     // The helper's account counted as in use from here, as a chat's start
     // counts its own (`library::lay_out_for`).
     let (reserved, account_instructions) = crate::library::lay_out_for("before a helper's turn", &account_path)?;
+    let library_hooks = crate::library::hooks_before_start(provider, &account_path, &reserved);
     // Its role's texts, also off the lock: an override is a file of the
     // person's, read from disk.
     let texts = crate::library::role_texts(role);
@@ -844,6 +845,8 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
         )
     };
     applied.extend(account_instructions);
+    applied.extend(library_hooks.applied);
+    let mut left_out = crate::codex::project_hooks::Skipped { library: library_hooks.skipped, ..Default::default() };
     // The top chat hears of a change in the folder-skills failure, off the
     // helpers' lock (the registry's is never taken under it).
     let skills_off = applied.iter().find(|a| a.key == crate::applied::Item::LibrarySkillsOff.key()).map(|a| a.value.as_str());
@@ -855,7 +858,7 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
     if provider == Provider::Codex {
         let key = crate::codex::trust::override_key(&folder);
         let pinned = project_hook_grants.unwrap_or_default();
-        let hooks = crate::codex::project_hooks::for_pinned_run(&account, &dir, Some(&key), &pinned);
+        let mut hooks = crate::codex::project_hooks::for_pinned_run(&account, &dir, Some(&key), &pinned);
         if let (Some(cwd), Some(open)) = (hooks.grants.launch_cwd(), &mut open) {
             dir = cwd.to_owned();
             open.request["params"]["cwd"] = serde_json::json!(dir);
@@ -869,19 +872,16 @@ fn spawn_turn(id: &str, prompt: &str, skipped: Option<&mut Vec<crate::codex::pro
             }
         }
         spec.check_environment_sandbox(&dir, resume.as_deref(), interrupted)?;
-        args.extend(crate::codex::hooks::args_with_guard(
-            None,
-            cfg!(windows),
-            hooks.grants.launch_state(),
-            guard.as_ref().map(|g| g.command.as_str()),
-        ));
+        let hook_state = hooks.launch_state(&library_hooks.grants);
+        args.extend(crate::codex::hooks::args_with_guard(None, cfg!(windows), hook_state, guard.as_ref().map(|g| g.command.as_str())));
         if let Some(guard) = &guard {
             envs.push((URL_ENV, guard.url.clone()));
         }
-        crate::agents::project_hook_skips(id, &hooks.skipped);
-        if let Some(skipped) = skipped {
-            *skipped = hooks.skipped;
-        }
+        left_out.project = hooks.skipped;
+    }
+    crate::agents::hook_skips(id, &left_out);
+    if let Some(skipped) = skipped {
+        *skipped = left_out;
     }
     // Its version directory held until the process has exited (cli.rs `launch`).
     let (exe, on_version, prefix) = crate::cli::for_account(provider, &account, Some(id))?;

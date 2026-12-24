@@ -114,8 +114,10 @@ fn inventory(target: &Target, provider: Provider, inbound: bool, current: Option
     if current.is_some_and(|(_, expected)| revision.as_deref() != expected) {
         return Err(STALE.into());
     }
-    let original = text(provider, &saved)?;
-    let doc = Document::parse(provider == Provider::Claude, original)?;
+    // The Library's hooks are neither offered nor written over: each account
+    // has its own ticks (docs/adr/0049).
+    let original = hook_files::without(provider, text(provider, &saved)?)?;
+    let doc = Document::parse(provider == Provider::Claude, &original)?;
     let view = doc.projection();
     let (entries, mut truncated) = if let Some((keys, _)) = current {
         validate_keys(keys)?;
@@ -173,7 +175,8 @@ fn select(target: &Target, provider: Provider, revision: &str, keys: &BTreeSet<K
     if saved.as_ref().map(paste_revision).as_deref() != Some(revision) {
         return Err(CHANGED.into());
     }
-    let doc = Document::parse(provider == Provider::Claude, text(provider, &saved)?)?;
+    let original = hook_files::without(provider, text(provider, &saved)?)?;
+    let doc = Document::parse(provider == Provider::Claude, &original)?;
     let selected = doc.select(keys, Platform::HERE, to)?;
     if selected.len() > MAX_PATCH {
         return Err(TOO_LARGE.into());
@@ -205,6 +208,7 @@ fn apply_at(
         Err(MergeError::CommentLoss(key)) => return Ok(ConfigWrite::CommentLoss { key }),
         Err(MergeError::Settings(error)) => return Err(error),
     };
+    let updated = hook_files::with_kept(provider, updated, original)?;
     // The Windows snapshot holds the original file open. Release it before replacement.
     let disk_revision = saved.map(|snapshot| snapshot.revision);
     let result = target.save(&updated, disk_revision.as_deref(), warning(&updated))?;
@@ -540,6 +544,28 @@ mod tests {
         let written = apply_at(&target, Provider::Claude, update, transfer.revision.as_deref(), |_| false).unwrap();
         assert!(matches!(written, ConfigWrite::Conflict { .. }));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"keep":true}"#);
+    }
+
+    #[test]
+    fn paste_over_an_events_hooks_leaves_a_kept_one_of_the_librarys() {
+        let root = tempfile::tempdir().unwrap();
+        let run = format!("bash /srv/luna/library-hooks/{}/guard.sh", "a".repeat(64));
+        let handler = json!({"type": "command", "command": run, "statusMessage": "Checking"});
+        let group = json!({"matcher": "Bash", "hooks": [handler]});
+        let mine = json!({"hooks": [{"type": "command", "command": "echo mine"}]});
+        let settings = json!({"hooks": {"PreToolUse": [group, mine]}}).to_string();
+        let (_, target, file) = account(root.path(), Provider::Claude, "target", &settings);
+        let shown = preview(&target, Provider::Claude, false).unwrap().to_string();
+        assert!(shown.contains("echo mine") && !shown.contains("guard.sh"), "neither offered nor shown: {shown}");
+        let revision = paste_revision(&target.read().unwrap().unwrap());
+        let pasted = r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo new"}]}]}}"#;
+        let updates = Document::parse(true, pasted).unwrap();
+        let written = apply_at(&target, Provider::Claude, updates, Some(&revision), |_| false).unwrap();
+        assert!(matches!(written, ConfigWrite::Saved { .. }));
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let groups = saved["hooks"]["PreToolUse"].as_array().unwrap();
+        assert!(groups.contains(&group), "{saved}");
+        assert!(saved.to_string().contains("echo new") && !saved.to_string().contains("echo mine"), "{saved}");
     }
 
     #[test]

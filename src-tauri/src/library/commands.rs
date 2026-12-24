@@ -69,6 +69,8 @@ pub(crate) fn rename_folder_account(lib: &mut LibrarySettings, from: &str, to: &
 
 /// Lays the library out: everything that needs no asking.
 pub fn library_sync(confirmation: Option<String>) -> Result<Overview, String> {
+    // Before the lock: the hooks take the accounts' first.
+    hooks_everywhere();
     let _guard = lock_to_lay_out()?;
     if confirmation.is_some() && crate::core_volume::root().is_some() {
         return Err("Confirm guest inventory on This PC.".into());

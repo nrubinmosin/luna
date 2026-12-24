@@ -52,6 +52,8 @@
 //! - `pass`: one pass over every copy the library wants, laying it out or
 //!   only looking.
 //! - `overview`: what the window is shown of the library and its copies.
+//! - `hooks`: the hooks a person approved, in the accounts' own settings. They
+//!   follow none of the rules above: nothing the library holds runs unasked.
 //! - `commands`: the window's commands.
 //! - `system`: the system skills, text Luna serves at its own trigger and
 //!   never lays out, and the one override of each the library may hold.
@@ -71,6 +73,7 @@ pub(crate) mod exchange;
 mod files;
 mod folder_scope;
 mod folders;
+mod hooks;
 mod overview;
 mod pass;
 mod reach;
@@ -88,6 +91,7 @@ pub(crate) use audience::*;
 pub(crate) use commands::*;
 use files::*;
 pub(crate) use folders::*;
+pub(crate) use hooks::*;
 pub(crate) use overview::*;
 pub(crate) use pass::*;
 pub(crate) use reach::*;
@@ -274,6 +278,7 @@ fn instructions_name(provider: Provider) -> &'static str {
 }
 
 /// The library's own folders and files, and Luna's notes beside it.
+#[derive(Clone)]
 struct Dirs {
     root: PathBuf,
     is_default: bool,

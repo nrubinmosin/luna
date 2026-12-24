@@ -7,8 +7,27 @@ use std::sync::OnceLock;
 pub(crate) const DRIVER_VOLUME: &str = "LUNA_ENVIRONMENT_VOLUME";
 static VOLUME: OnceLock<PathBuf> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    /// What this test's thread has for the volume of an environment.
+    static GUEST_AT: std::cell::Cell<Option<&'static Path>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) fn root() -> Option<&'static Path> {
+    #[cfg(test)]
+    if let Some(volume) = GUEST_AT.get() {
+        return Some(volume);
+    }
     VOLUME.get().map(PathBuf::as_path)
+}
+
+/// `then` as in an environment whose volume is at `volume`.
+#[cfg(test)]
+pub(crate) fn as_guest<T>(volume: &Path, then: impl FnOnce() -> T) -> T {
+    GUEST_AT.set(Some(Box::leak(volume.to_path_buf().into_boxed_path())));
+    let done = then();
+    GUEST_AT.set(None);
+    done
 }
 
 pub(crate) fn init(data: &Path) -> Result<(), String> {

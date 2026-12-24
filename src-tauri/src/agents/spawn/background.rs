@@ -277,7 +277,7 @@ pub(in crate::agents) fn spawn_background(
     params: SpawnParams,
     account_path: String,
     settled: Settled,
-    start: impl FnOnce(&str, crate::background::Spec, &str, Option<u64>) -> Result<Vec<crate::codex::project_hooks::SkippedHook>, String>,
+    start: impl FnOnce(&str, crate::background::Spec, &str, Option<u64>) -> Result<crate::codex::project_hooks::Skipped, String>,
 ) -> Result<Spawned, String> {
     let Settled { in_worktree, request, constraints, unrestricted, by_operator } = settled;
     let provider = if params.provider.as_deref() == Some("codex") { Provider::Codex } else { Provider::Claude };
@@ -355,7 +355,7 @@ pub(in crate::agents) fn spawn_background(
         forget(&id);
         return Err(e);
     }
-    let skipped_project_hooks = start(&id, spec, &params.prompt, Some(request)).inspect_err(|_| forget(&id))?;
+    let skipped = start(&id, spec, &params.prompt, Some(request)).inspect_err(|_| forget(&id))?;
     if let Some(account) = refresh {
         crate::claude::models::refresh_for_launch(&account);
     }
@@ -375,7 +375,7 @@ pub(in crate::agents) fn spawn_background(
     let same_folder = count_neighbors(&run_in, caller, &[caller, &id]);
     shown(caller, &id, 0);
     owe_asked(caller, &id, 0, 0, &Asked { text: &params.prompt, key: params.request_key.as_deref(), reply: true });
-    Ok(Spawned { id, same_folder, mode_from, account_choice: None, skipped_project_hooks })
+    Ok(Spawned { id, same_folder, mode_from, account_choice: None, skipped })
 }
 
 #[cfg(test)]
@@ -450,7 +450,7 @@ mod tests {
                     assert_eq!(spec.unrestricted, Some(false), "a later turn is held to it");
                     assert_eq!((spec.mode.as_str(), prompt, promise), (mode, "review", Some(request)));
                     assert_eq!(reg().lock().unwrap().known[id].settings["modeFrom"], echo);
-                    Ok(Vec::new())
+                    Ok(Default::default())
                 },
             )
             .unwrap();
@@ -489,7 +489,7 @@ mod tests {
             let spawned = spawn_background(caller, params, account.clone(), settled, |_, spec, _, _| {
                 assert_eq!((spec.model.as_deref(), spec.effort.as_str()), (Some("opus"), want));
                 assert!(crate::claude::models::REFRESHED.with_borrow(Vec::is_empty), "asked only once it has started");
-                Ok(Vec::new())
+                Ok(Default::default())
             })
             .unwrap();
             assert_eq!(crate::claude::models::REFRESHED.take(), std::slice::from_ref(&account));

@@ -39,3 +39,7 @@ invalid child file. Claude Code's copy-on-select remains in `.claude.json`.
 Files are replaced atomically. Programs outside Luna's settings lock can
 still write between the final revision check and the replacement. The
 backend lands first, with the editor controls to follow in the window.
+
+[ADR-0049](0049-shared-hooks-run-only-what-the-person-approved.md) amends the
+Save rule for the Library's hooks: what the person clicks there is written at
+once, also while a CLI runs on the account.

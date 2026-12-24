@@ -170,7 +170,7 @@ impl GuestProvider {
 }
 
 /// The account folders in `root`, none where it is not there.
-fn list_in(root: &Path, provider: Provider) -> Result<Vec<AccountInfo>, String> {
+pub(crate) fn list_in(root: &Path, provider: Provider) -> Result<Vec<AccountInfo>, String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -212,6 +212,10 @@ pub fn create_account(provider: Provider, name: String) -> Result<CreatedAccount
         // Its copies come with the next pass: now, not within a minute.
         crate::library::exchange::save_point();
         return Ok(made);
+    }
+    let _editing = crate::account_settings::editing()?;
+    if !root.join(provider.accounts_dir()).join(&name).exists() {
+        crate::library::forget_account(provider, &name)?;
     }
     create_in(&root, provider, name)
 }

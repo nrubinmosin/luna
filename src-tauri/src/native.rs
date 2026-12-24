@@ -1291,6 +1291,10 @@ mod tests {
             "library_set_instructions",
             "library_set_audience",
             "library_set_runs_on",
+            "library_hooks",
+            "library_hook_approve",
+            "library_hook_accounts",
+            "library_hook_script",
             "library_sync",
             "library_set_source",
         ] {

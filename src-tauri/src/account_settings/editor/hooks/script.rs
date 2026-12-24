@@ -89,12 +89,85 @@ fn script_of(program: &str, words: &mut Words<'_>) -> Option<String> {
     (!modules || has_script_extension(&word)).then_some(word)
 }
 
+/// A command that is one program, its options and one file by its full path,
+/// with nothing before, behind or between that a shell would act on.
+pub(super) struct Alone {
+    pub program: String,
+    pub options: Vec<String>,
+    pub script: String,
+}
+
+pub(super) fn alone(command: &str, args: Option<&[&str]>) -> Option<Alone> {
+    let mut words = match args {
+        Some(args) => Words::Given(std::iter::once(command).chain(args.iter().copied()).collect::<Vec<_>>().into_iter()),
+        None => {
+            let command = command.trim_start();
+            let call = command.strip_prefix('&').filter(|rest| rest.starts_with([' ', '\t']));
+            Words::Shell(call.unwrap_or(command))
+        }
+    };
+    let program = words.next()?;
+    let mut options = Vec::new();
+    while !words.over() {
+        options.push(words.next()?);
+    }
+    let script = options.pop().filter(|script| usable(script))?;
+    Some(Alone { program, options, script })
+}
+
+/// Whether `path` in double quotes is that path to every shell.
+pub(super) fn quotable(path: &str) -> bool {
+    !path.contains('"') && !path.contains(char::is_control) && plain(path, Some('"'))
+}
+
+/// The bytes of the script at `path`, at most `max` of them, by the rules of
+/// `missing`: from no share, and on Windows from a local drive and through no
+/// link. The path may have come with settings from elsewhere.
+pub(super) fn read(path: &str, max: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let refused = |why: &str| format!("{path}: {why}");
+    if !usable(path) {
+        return Err(refused("only a script on a drive of this computer can be shared"));
+    }
+    let at = Path::new(path);
+    #[cfg(windows)]
+    {
+        if !crate::desktop::volume::local_drive(at) {
+            return Err(refused("only a script on a drive of this computer can be shared"));
+        }
+        for part in at.ancestors().filter(|part| part.parent().is_some()) {
+            let meta = std::fs::symlink_metadata(part).map_err(|e| refused(&e.to_string()))?;
+            if crate::boundary::is_link(&meta) {
+                return Err(refused("a link or a junction leads to it"));
+            }
+        }
+    }
+    let file = crate::boundary::open_no_follow(at).map_err(|e| refused(&e.to_string()))?;
+    let meta = file.metadata().map_err(|e| refused(&e.to_string()))?;
+    if !meta.is_file() || crate::boundary::is_link(&meta) {
+        return Err(refused("it is not a file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes).map_err(|e| refused(&e.to_string()))?;
+    if bytes.len() > max {
+        return Err(refused(&format!("a script is at most {} KiB", max / 1024)));
+    }
+    Ok(bytes)
+}
+
 enum Words<'a> {
     Given(std::vec::IntoIter<&'a str>),
     Shell(&'a str),
 }
 
 impl Words<'_> {
+    fn over(&self) -> bool {
+        match self {
+            Self::Given(words) => words.len() == 0,
+            Self::Shell(rest) => rest.trim_matches([' ', '\t']).is_empty(),
+        }
+    }
+
     /// The next word, where every shell would read the same one. None at the
     /// command's end and at anything a shell might expand or take for an escape.
     fn next(&mut self) -> Option<String> {

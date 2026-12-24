@@ -104,7 +104,7 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         },
         {
             "name": "luna_session_spawn",
-            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted, and skippedProjectHooks for Codex. Skipped handlers carry {event, command, reason}. Inspection failures carry {reason}. Codex pins the first launch's project hook grants when hook trust is off. Later skips are in luna_session_get with settings included. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
+            "description": "Start a background helper. Returns id, sameFolder count, modeFrom if defaulted, skippedLibraryHooks {hook, reason}, and skippedProjectHooks for Codex: {event, command, reason}, or {reason} if inspection failed. Codex pins the first launch's project hook grants when hook trust is off. Later skips: luna_session_get with settings included. First turn: wait with afterTurn 0 or omit it. See luna_guide_get for spawn rules.",
             "inputSchema": s(json!({
                 "prompt": string,
                 "provider": provider,

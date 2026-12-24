@@ -97,6 +97,17 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("library_new_instructions", Lane::Call),
     ("library_rename_instructions", Lane::Call),
     ("library_delete_instructions", Lane::Call),
+    ("library_hooks", Lane::Call),
+    ("library_hook_view", Lane::Call),
+    ("library_hook_approve", Lane::Call),
+    ("library_hook_accounts", Lane::Call),
+    ("library_hook_settle", Lane::Call),
+    ("library_hook_look", Lane::Call),
+    ("library_hook_put_back", Lane::Call),
+    ("library_hook_rename", Lane::Call),
+    ("library_hook_delete", Lane::Call),
+    ("library_hook_script", Lane::Call),
+    ("library_hook_share", Lane::Call),
     ("settings_unread", Lane::Call),
     ("settings_defaults", Lane::Call),
     ("get_accounts_root", Lane::Call),
@@ -173,6 +184,17 @@ pub(crate) fn shared_account_command(cmd: &str) -> bool {
             | "library_choose_instructions"
             | "library_set_instructions"
             | "library_set_accounts"
+            | "library_hooks"
+            | "library_hook_view"
+            | "library_hook_approve"
+            | "library_hook_accounts"
+            | "library_hook_settle"
+            | "library_hook_look"
+            | "library_hook_put_back"
+            | "library_hook_rename"
+            | "library_hook_delete"
+            | "library_hook_script"
+            | "library_hook_share"
     )
 }
 
@@ -286,7 +308,8 @@ pub fn dispatch_as(
     guest_ui: Option<crate::pty::GuestUi>,
 ) -> Result<Value, String> {
     use crate::{account_settings, accounts, agents, power, pty};
-    use luna_window::account_hooks::{Change, Effects, HookFile};
+    use luna_window::account_hooks::{Change, Effects, HookFile, Place};
+    use luna_window::shared_hooks::{Choice, Form};
     let _maintenance = crate::environments::update::guest_command()?;
     if lane(cmd).is_none() {
         return Err(format!("the core has no command {cmd}"));
@@ -415,6 +438,19 @@ pub fn dispatch_as(
         "library_new_instructions" => call!(library args, lib::library_new_instructions, name: String),
         "library_rename_instructions" => call!(library args, lib::library_rename_instructions, from: String, to: String),
         "library_delete_instructions" => call!(library args, lib::library_delete_instructions, name: String),
+        "library_hooks" => call!(res args, lib::library_hooks),
+        "library_hook_view" => call!(res args, lib::library_hook_view, name: String, form: Form),
+        "library_hook_approve" => call!(res args, lib::library_hook_approve, name: String, form: Form, digest: String,
+            program: String, accounts: Vec<String>, source: Option<String>, new: bool),
+        "library_hook_accounts" => call!(res args, lib::library_hook_accounts, name: String, tick: Vec<String>, untick: Vec<String>),
+        "library_hook_settle" => call!(res args, lib::library_hook_settle, name: String, account: String, choice: Choice),
+        "library_hook_look" => call!(res args, lib::library_hook_look, name: String),
+        "library_hook_put_back" => call!(res args, lib::library_hook_put_back, name: String),
+        "library_hook_rename" => call!(res args, lib::library_hook_rename, name: String, to: String),
+        "library_hook_delete" => call!(res args, lib::library_hook_delete, name: String),
+        "library_hook_script" => call!(res args, lib::library_hook_script, path: AbsPath),
+        "library_hook_share" => call!(res args, lib::library_hook_share, provider: Provider, name: String, account_id: String,
+            file: HookFile, at: Place),
         "settings_unread" => call!(ok args, crate::settings::settings_unread),
         "settings_defaults" => call!(res args, crate::settings::start_with_defaults),
         "get_accounts_root" => call!(res args, crate::settings::get_accounts_root),

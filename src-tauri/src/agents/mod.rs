@@ -96,7 +96,7 @@ pub use registry::{
     register, register_dev_caller, resumes_on_restart, scope_all, session_exited, settings_of, task_of,
 };
 pub(crate) use registry::{
-    carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, project_hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
+    carry_codex_project_hooks, codex_chat_project_hooks, codex_chat_trust_key, hook_skips, CODEX_PROJECT_HOOKS, CODEX_TRUST,
 };
 pub use registry::{helpers_owing, key_generation, ownership_of};
 pub use spawn::account::account_usage;

@@ -110,7 +110,8 @@ fn headed(item: toml_edit::Item) -> toml_edit::Item {
 
 /// Makes the child's file the parent's. Claude Code's `settings.json` holds no
 /// login or state and is copied as is; Codex's `config.toml` keeps the child's
-/// trusted folders. A file already the same is not written.
+/// trusted folders. The Library's hooks stay out of the copy, and the child's
+/// stay in. A file already the same is not written.
 pub(crate) fn sync_one(provider: Provider, parent: &str, child: &str) -> Result<(), String> {
     sync_one_seeing(provider, parent, child, || ())
 }
@@ -119,15 +120,21 @@ pub(crate) fn sync_one(provider: Provider, parent: &str, child: &str) -> Result<
 /// from before that read: a parent read ahead of it could be written over the
 /// child after a change to both had gone through in between.
 fn sync_one_seeing(provider: Provider, parent: &str, child: &str, read: impl FnOnce()) -> Result<(), String> {
+    use editor::hook_files::{with_kept, without};
     let _editing = editing()?;
     let from = parent_text(provider, parent)?;
     read();
+    // The Library's hooks are ticked account by account (docs/adr/0049).
+    let from = without(provider, &from)?;
     let path = config_file(provider, child)?;
     let text = match provider {
         Provider::Claude => from,
         Provider::Codex => codex_copy(&from, &crate::codex::config::read(&path)?)?,
     };
-    if crate::boundary::read_settings_file(&path, crate::boundary::SETTINGS_MAX).ok().flatten().as_deref() == Some(text.as_bytes()) {
+    let before = crate::boundary::read_settings_file(&path, crate::boundary::SETTINGS_MAX).ok().flatten();
+    let had = before.as_deref().and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
+    let text = with_kept(provider, text, had)?;
+    if before.as_deref() == Some(text.as_bytes()) {
         return Ok(());
     }
     write_text(&path, &text)

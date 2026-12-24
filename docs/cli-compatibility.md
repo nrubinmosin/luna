@@ -181,6 +181,37 @@ gave for `hooks/list` on a signed-out account. No hook was run.
   that it can leave out a whole settings file for a value its schema rejects.
   Luna does not have that schema, so its list does not say so.
 
+### What a shared hook's entry relies on
+
+For the entries of the Library's hooks
+([ADR-0049](adr/0049-shared-hooks-run-only-what-the-person-approved.md)).
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| Without a shell | `args`, since 2.1.139; seen on 2.1.325 and 2.1.356 | no such field: one line in the session's shell |
+| The shell on Windows | not used | `pwsh`, then `powershell`, each on `PATH` and at one fixed place, else `cmd` (0.180.0, source of `shell_detect.rs`) |
+| Tool names a matcher meets | its own | `Bash` for the shell tool, `apply_patch` with `Edit` and `Write` for edits, `Agent` for a subagent (0.180.0, source) |
+| How a matcher is read | as its documentation says: names joined by `\|`, else a pattern | empty or `*` is all; letters, digits, `_` and `\|` alone are whole names; anything else is a pattern (0.180.0, source) |
+
+- PowerShell ends with 1 for a line whose last program ended with 2, unless the
+  line ends with `; exit $LASTEXITCODE` (test
+  `exit_code_2_comes_through_powershell`, with Windows PowerShell).
+- `-File` takes only a name that ends in `.ps1`. For `guard.sh` with `exit 2` in
+  it PowerShell 7 ended with 64 and Windows PowerShell with -196608, and neither
+  is a refusal to a CLI.
+- The matcher `Bash|PowerShell|Monitor` stops the shell tool of both in a
+  helper on Windows, by a Bash script that ends with 2 (Claude Code 2.1.356 and
+  Codex 0.180.0, live tests `..._a_hook_of_the_library_stops_the_shell_tool...`
+  against a stand-in for the model). As `tool_name` the hook got `Bash` from
+  Codex, and from Claude Code `Bash` in one run and `PowerShell` in another:
+  which of the two it offers differs with the environment it is started in, so
+  a matcher for its shell names both.
+- Codex offered `gpt-6-sol` one `exec` tool that runs JavaScript, with the shell
+  as `tools.exec_command` in it. The hook is asked about that inner call, under
+  the name `Bash`, and a refusal is thrown in the script.
+- With its hash in `-c hooks.state=...` alone, Codex ran the hook with no review
+  and wrote no approval into the account.
+
 ### What Codex's hook hash holds
 
 Codex approves a hook by `sha256:` and the SHA-256 of a compact JSON object

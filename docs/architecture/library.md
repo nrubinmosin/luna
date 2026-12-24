@@ -41,6 +41,8 @@ are private window files scoped to the target, separate from the source files.
 | `library/pass.rs` | one pass over every copy |
 | `library/overview.rs` | what the window is shown |
 | `library/commands.rs` | the window's commands |
+| `library/hooks/` | the hooks a person approved, in the accounts' own settings ([below](#hooks)) |
+| `account_settings/editor/hooks/own.rs` | the entries of those hooks in an account's files: found, written, taken out, left out of copies |
 | `library/system.rs` | the system texts (the roles' defaults and the note): each resolved, Luna's own or the override in `system/`; the override read, written, compared and sent to the backups; 0.21's overrides of `note-lead` and `note-helper` made `note`'s as a core starts (`merge_old_notes`) |
 | `src-tauri/crates/window/src/library/` | the Library panel ([below](#the-window)) |
 
@@ -657,6 +659,71 @@ tokenless pass for missing or outdated copies or pending removals when no
 confirmation or source problem is present. The window takes the overview
 each command returns.
 
+## Hooks
+
+A hook of the Library runs a command without asking, so nothing the Library's
+folder holds is laid out as skills are. What runs is a version that the person
+approved ([ADR-0049](../adr/0049-shared-hooks-run-only-what-the-person-approved.md)).
+On This PC alone: a core in an environment has no index, writes nothing and
+refuses the commands (`corecmd.rs` `shared_account_command`).
+
+| Where | What |
+| --- | --- |
+| `<library>/hooks/<name>/` | `hook.json` and the script, for reading and for a repository. Compared, never run |
+| `<data>/library-hooks/<digest>/` | an approved version: the script that runs, and a `hook.json` with Luna's flags |
+| `<data>/library-hooks/index.json` | per hook the approved digest, the interpreter's path, the ticks and the script it was shared from; per account what Luna wrote (`Laid`); per version when it was last in an account; the accounts folders that Luna wrote under |
+
+- **Locks:** an account's hold (`account_use::hold`), then
+  `account_settings::editing`, then the Library's. The second alone guards the
+  index. A session's start therefore runs its hooks pass after `lay_out_for`
+  has let the Library's lock go, and waits 2 s at most.
+- **One write** (`settle.rs` `write`): the index notes the entry as `next`,
+  then the file, then the index has it as `now`. After a crash whichever of the
+  two is in the file is Luna's.
+- **An entry is Luna's** if it is found once with just the values written, in a
+  group of its own, in whichever of the account's files. Anything else is
+  `Standing::Changed`, and only `library_hook_settle` goes on from there. So is
+  anything that names a path under `library-hooks` when an entry is to be added
+  (`settle.rs` `strays`), unless it is another hook's.
+- **A version is one hook's alone** (`store.rs` `free`): two would have the same
+  entry in an account. `library_hook_rename` moves the Library folder, the
+  approval and the records to the new name, and writes into no account.
+- **Out only on proof** (`Bad::Wrong`, `Machine::too_old`). What cannot be read
+  (`Bad::Unread`) or found (`Machine::missing`) now changes nothing, nor does a
+  file beside an intact script that cannot be removed. Each
+  removal is logged with its reason.
+- **An update that moves the account's other hooks** in Codex is
+  `Standing::Moves` until `Choice::Update` names those effects. The version
+  before runs on, granted by its own record (`start.rs` `runs`).
+- **Copies between accounts** (`own.rs` `without`, `with_kept`) go by the path
+  under `library-hooks` alone, so they need no index and know kept entries too.
+  The target's go back in with all their fields (`text.rs` `carry`), or the copy
+  is refused.
+- **Who writes when:** a command settles every account of the hook at once. A
+  start settles its own account, `library_sync` all of them. Those two add and
+  change entries only on an account with no other CLI on it, and take out
+  always.
+- **At a start** (`start.rs` `hooks_before_start`) the files are read again
+  after the pass. For Codex each hook that is ticked, approved, unchanged and
+  loaded gets its key and hash in the process's one `hooks.state` table, before
+  the project's (`project_hooks.rs` `launch_state`), at most 8192 bytes. Claude
+  Code needs no grant. Ticked hooks that do not run are
+  `skippedLibraryHooks` in the session's settings and a spawn's result, for
+  both CLIs, each with a fixed `reason`. Paths are only in the log and in the
+  page's listing. "What Luna applied" has them as `library.hooks`.
+- **Sweep:** each pass takes out versions by the rule in the ADR
+  (`store.rs` `sweep`). Once one's time is up, the hook files of all accounts
+  are read for it (`start.rs` `digests_in`).
+
+What the two CLIs get:
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| Entry | `command` and `args`, no shell | one line, for PowerShell with `&` and `; exit $LASTEXITCODE` |
+| Taken up by a running session | at its next turn | when it starts again |
+| Taking out | the group goes | the group stays, empty, where others follow |
+| Trust | none needed | per process, by Luna |
+
 ## Invariants
 
 - A pass goes only by settings as the file has them now
@@ -845,6 +912,10 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | A listed folder, or the session's own, does not answer at a start | its rules go by the path's spelling: exclusions hold, nothing is given; logged once until it answers |
 | Sessions started outside Luna | see the account's copies only, not folder skills |
 | A Claude Code session's plugin will not write, or a link stands in its place | the session starts without its folder skills, said as `library.skills-off`; a link at `session-skills` or the session's folder is left alone, logged, never written or removed through; a leftover of a core that died or a refused launch is swept ten minutes after it was made, once its session is neither running nor a helper |
+
+| The index of the Library's hooks cannot be read | no hook is written, changed or taken out, and the file stays as it is; accounts cannot be made, renamed or deleted, since their ticks could not follow, and the message names the file and what to do. Shared settings and Paste go on. A session starts, and says that the hooks could not be checked |
+| An approved version's files were changed | written again from the Library's folder where that still has the approved bytes; else the entries come out and the hook is listed as `broken` |
+| An approved version's files cannot be read now | the entries stay as they are, the row says why, and a Codex session that starts then gets no grant |
 
 ## The window
 

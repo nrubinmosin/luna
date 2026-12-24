@@ -788,6 +788,8 @@ pub async fn ensure_claude_session(
                 instructions,
             )
         };
+        let library_hooks = reserved.as_ref().map(|r| crate::library::hooks_before_start(Provider::Claude, &account_path, r));
+        let library_hooks = library_hooks.unwrap_or_default();
         // A login session is no chat: no tools, so no notes either.
         let tools = tools.unwrap_or(false) && !login;
         let notes = tools.then(crate::agents::notes_dir).filter(|notes| std::fs::create_dir_all(notes).is_ok());
@@ -855,6 +857,7 @@ pub async fn ensure_claude_session(
             crate::agents::register(&id, Provider::Claude, &folder, &account_path, None, mcp_file.is_some(), settings)
         };
         let mcp = token.zip(mcp_file).map(|(t, file)| (file, t));
+        crate::agents::hook_skips(&id, &crate::codex::project_hooks::Skipped { library: library_hooks.skipped, ..Default::default() });
         // The folders' skills as a plugin of this chat's own
         // (library/session_plugin.rs), made once nothing that can refuse the
         // start is left, so a refused one leaves none behind. A chat whose
@@ -901,6 +904,7 @@ pub async fn ensure_claude_session(
             applied.push(crate::applied::Item::RoleLayersOff.with(why));
         }
         applied.extend(account_instructions);
+        applied.extend(library_hooks.applied);
         applied.extend(crate::library::skills_receipt(&skills, !login && skills_off.is_none()));
         if let Some(why) = skills_off {
             applied.push(crate::applied::Item::LibrarySkillsOff.with(why));
@@ -1055,7 +1059,10 @@ pub async fn ensure_codex_session(
         let saved_cwd = resume.as_deref().map(|thread| crate::codex::session::thread_cwd(&account_path, thread));
         // With automatic trust off, older rollouts have no initial grants.
         let pinned = crate::agents::codex_chat_project_hooks(&id).or_else(|| resume.as_ref().map(|_| Default::default()));
-        let project_hooks = crate::codex::project_hooks::for_chat(
+        // Before the grants are planned: the Library's hooks go first.
+        let (reserved, account_instructions) = crate::library::lay_out_for("before a session starts", &account_path)?;
+        let library_hooks = crate::library::hooks_before_start(Provider::Codex, &account_path, &reserved);
+        let mut project_hooks = crate::codex::project_hooks::for_chat(
             &account_path,
             &folder,
             trust_key,
@@ -1064,7 +1071,9 @@ pub async fn ensure_codex_session(
             pinned.as_ref(),
         );
         settings[crate::agents::CODEX_PROJECT_HOOKS] = serde_json::json!(pinned.as_ref().unwrap_or(&project_hooks.grants));
+        let hook_state = project_hooks.launch_state(&library_hooks.grants);
         let launch_folder = project_hooks.grants.launch_cwd().unwrap_or(&folder);
+        let project_grants = project_hooks.grants.launch_cwd().is_some();
         crate::codex::environment::check(sandbox, &account_path, launch_folder, trust_key, resume.as_deref())?;
         use crate::agents::authority;
         settings[authority::UNRESTRICTED] = (authority::codex_chat(approval, sandbox, &account_path, &folder, trust_key)
@@ -1075,12 +1084,12 @@ pub async fn ensure_codex_session(
         // them by (`delivered`).
         let url = delivered(tools, crate::hub::mcp_url);
         let token = crate::agents::register(&id, Provider::Codex, &folder, &account_path, None, url.is_some(), settings);
-        crate::agents::project_hook_skips(&id, &project_hooks.skipped);
+        let skipped = crate::codex::project_hooks::Skipped { project: project_hooks.skipped, library: library_hooks.skipped };
+        crate::agents::hook_skips(&id, &skipped);
         crate::agents::save_chats();
         let mcp = token.zip(url).map(|(t, url)| (url, t));
         // The skills the library gives sessions in this folder and keeps
         // from them, at every start (library/folders.rs `session_args`).
-        let (reserved, account_instructions) = crate::library::lay_out_for("before a session starts", &account_path)?;
         let skills = crate::library::session_args(Provider::Codex, &account_path, &folder, crate::library::Role::Chat);
         let (hook_url, hook_curl) = (crate::hub::hook_url(&id), codex_hook_curl());
         // Copy on select as Settings has it; a settings.json that does not
@@ -1098,7 +1107,8 @@ pub async fn ensure_codex_session(
                 account_path: &account_path,
                 resume: resume.as_deref(),
                 trust,
-                project_hooks: project_hooks.grants.launch_state(),
+                hooks_state: hook_state,
+                project_hooks: project_grants,
                 own_windows_sandbox: crate::codex::config::windows_sandbox_set(&account_path),
                 worktree: worktree.unwrap_or(false),
                 model: chosen_model,
@@ -1121,6 +1131,7 @@ pub async fn ensure_codex_session(
         );
         applied.extend(crate::library::audience_applied(&skills));
         applied.extend(account_instructions);
+        applied.extend(library_hooks.applied);
         applied.extend(crate::library::skills_receipt(&skills, false));
         if dropped_trust {
             applied

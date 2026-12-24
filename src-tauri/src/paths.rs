@@ -117,6 +117,8 @@ const OWN_NAMES: &[&str] = &[
     // As "library-blobs": 0.20's folder copies, taken out by the library's
     // passes.
     "library-folders",
+    // The Library's hooks as the person approved them (library/hooks/store.rs).
+    crate::library::HOOKS_DIR,
     "library-state.json",
     "library-state.json.kept",
     "library-state.json.unreadable",

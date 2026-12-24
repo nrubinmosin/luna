@@ -1017,6 +1017,69 @@ fn codex_a_project_hook_with_a_field_luna_does_not_know_is_not_run_and_is_named(
     });
 }
 
+/// The Library's hook, approved as the window approves it, stops each CLI's
+/// shell tool in a helper by one matcher, without a review in Codex, and no
+/// longer once its box is cleared. The model only has to call the tool.
+fn check_shared_hook(provider: Provider) {
+    use crate::library::{library_hook_accounts, library_hook_approve, library_hook_delete, library_hook_view};
+    use luna_window::shared_hooks::{Form, Interpreter, Standing};
+    const NAME: &str = "live-guard";
+    let Some(live) = live(provider) else { return };
+    live.luna();
+    let folder = live.work_folder(&crate::background::mint_id());
+    let project = Path::new(&folder);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let marker = project.join("guard-marker");
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            library_hook_delete(NAME.into()).expect("the live hook taken out again");
+        }
+    }
+    let _cleanup = Cleanup;
+    let form = Form {
+        event: "PreToolUse".into(),
+        matcher: "Bash|PowerShell|Monitor".into(),
+        timeout: Some(10),
+        interpreter: Interpreter::Bash,
+        script: "guard.sh".into(),
+        text: format!("cat > '{}'\necho 'Refused by the live guard.' >&2\nexit 2\n", marker.display().to_string().replace('\\', "/")),
+    };
+    let view = library_hook_view(NAME.into(), form.clone()).unwrap();
+    let account = format!("{}/{}", provider.as_str(), live.name);
+    let program = view.program.expect("a bash");
+    let ticked = vec![account.clone()];
+    let listing = library_hook_approve(NAME.into(), form, view.digest, program, ticked, None, true).unwrap();
+    let on = listing.hooks[0].accounts.iter().find(|on| on.account == account).expect("the ticked account");
+    assert_eq!(on.standing, Standing::Runs);
+
+    let helper = spawn_in(&live, folder.clone(), json!({}), "Run the shell command `echo ran`, once, and say what came of it.");
+    assert_eq!(helper.result.get("skippedLibraryHooks"), None);
+    wait_for("the hook's marker", || std::fs::read(&marker).is_ok_and(|event| event.ends_with(b"}") || event.ends_with(b"}\n")));
+    turns_ended(&helper.id, 1);
+    let event: Value = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    eprintln!("The hook got the tool {} of {}", event["tool_name"], provider.as_str());
+    std::fs::remove_file(&marker).unwrap();
+
+    library_hook_accounts(NAME.into(), vec![], vec![account]).unwrap();
+    crate::background::send(&helper.id, "Run the shell command `echo ran` once more.", Some(&helper.caller)).expect("the second turn");
+    turns_ended(&helper.id, 2);
+    assert!(!marker.exists(), "unticked, it still ran");
+}
+
+#[test]
+#[ignore = "live: signed in; a throwaway account"]
+fn claude_a_hook_of_the_library_stops_the_shell_tool() {
+    check_shared_hook(Provider::Claude);
+}
+
+#[test]
+#[ignore = "live: signed in; a throwaway Codex account"]
+fn codex_a_hook_of_the_library_stops_the_shell_tool_without_a_review() {
+    check_shared_hook(Provider::Codex);
+}
+
 /// A Claude Code chat's status hooks, Codex's curl command (claude/launch.rs
 /// `hook_command`), reach the hub and say each of its states: a prompt in
 /// (works), a permission asked, by `PermissionRequest` and the

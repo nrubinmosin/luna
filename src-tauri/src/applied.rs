@@ -155,6 +155,8 @@ items! {
         "The Library entry selected by the layout pass for this account's instructions file.";
     LibraryAudience = "library.audience", UserAction,
         "In the Library window you set these for some roles only: given to this session alone, or kept from it, by its role.";
+    LibraryHooks = "library.hooks", UserAction,
+        "Hooks of the Library that you ticked for this account, each in the version you approved in Luna: the account's own settings have them. For Codex that approval stands for its review of them in this run; nothing of it is written into the account.";
     LibraryInstructions = "library.instructions", UserAction,
         "The session's role layers from a file of Luna's. A chat's instructions are appended to its system prompt. A helper reads its role text, library instructions for its role, and constraints as memory from a folder of Luna's.";
     MemoryNarrowed = "library.memory-narrowed", Runtime,

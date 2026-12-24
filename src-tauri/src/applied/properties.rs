@@ -324,6 +324,7 @@ impl PropertyScrub {
                     Item::LibraryAccount => "Account instructions placed",
                     Item::LibraryAudience => "Library placement recorded",
                     Item::LibrarySkills => "Library skills supplied",
+                    Item::LibraryHooks => "Library hooks checked",
                     Item::LibraryHidden => "Library skills hidden",
                     // A path of the person's: which program is in Settings.
                     Item::Editor => "The editor of Settings, as VISUAL",

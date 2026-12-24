@@ -601,20 +601,25 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// The value, or the tables with a header that make it up.
+    fn ranges(&self, node: &Node) -> Vec<Range<usize>> {
+        if node.form == Form::Inline {
+            return vec![node.span.clone()];
+        }
+        let mut tables = Vec::new();
+        Self::headers(node, &[], true, &mut tables);
+        tables.iter().map(|(_, _, table)| self.line_start(table.span.start)..self.own_end(table)).collect()
+    }
+
     /// The ranges of the file that are the hook's: its own value or tables, and
     /// those of a group that goes with it, but not what else the group's list
     /// of hooks has.
     fn own(&self, found: &Found<'_>) -> Vec<Range<usize>> {
-        let ranges = |node: &Node| {
-            let mut tables = Vec::new();
-            Self::headers(node, &[], true, &mut tables);
-            tables.iter().map(|(_, _, table)| self.line_start(table.span.start)..self.own_end(table)).collect::<Vec<_>>()
-        };
         let inline = found.handler.form == Form::Inline;
-        let mut own = if inline { vec![found.handler.span.clone()] } else { ranges(found.handler) };
+        let mut own = self.ranges(found.handler);
         if found.alone() && found.group.form == Form::Header {
             let list = &found.handlers.span;
-            for table in ranges(found.group) {
+            for table in self.ranges(found.group) {
                 if inline && table.contains(&list.start) {
                     own.extend([table.start..list.start, list.end..table.end]);
                 } else {
@@ -749,13 +754,18 @@ fn find<'n>(doc: &'n Doc<'_>, at: &Place) -> Result<Found<'n>, String> {
 /// `text` with the one change made. What the change does not name stays byte for byte.
 /// `windows` has a command hook's own Windows field stand for its command.
 pub(super) fn change(doc: &Doc<'_>, change: &Change, windows: bool) -> Result<String, String> {
+    change_with(doc, change, windows, None)
+}
+
+/// `change`, of a hook that also has `args`. With None a hook keeps its own.
+pub(super) fn change_with(doc: &Doc<'_>, change: &Change, windows: bool, args: Option<&[String]>) -> Result<String, String> {
     let mut want = plain(doc, &doc.root);
     let (changed, from) = match change {
-        Change::Add { hook } => (add(doc, hook)?, None),
+        Change::Add { hook } => (add(doc, hook, args)?, None),
         Change::Remove { at } => (remove(doc, at)?, Some(at)),
-        Change::Edit { at, hook } => (edit(doc, at, hook, windows)?, Some(at)),
+        Change::Edit { at, hook } => (edit(doc, at, hook, windows, args)?, Some(at)),
     };
-    ask(doc, &mut want, change, windows)?;
+    ask(doc, &mut want, change, windows, args)?;
     let back = read(doc.syntax, &changed).ok_or(LAYOUT)?;
     let from = from.map(|at| at.event.as_str());
     if tidy(plain(&back, &back.root), from) != tidy(want, from) {
@@ -763,6 +773,65 @@ pub(super) fn change(doc: &Doc<'_>, change: &Change, windows: bool) -> Result<St
     }
     let own = if let Change::Remove { at } = change { doc.own(&find(doc, at)?) } else { Vec::new() };
     if !doc.keeps_comments(&changed, own) {
+        return Err(COMMENT.into());
+    }
+    Ok(changed)
+}
+
+/// `to` with the hook at `at` of another text of the same kind, in a group of
+/// its own that has every field of the group it is in there.
+pub(super) fn carry(from: &Doc<'_>, at: &Place, to: &Doc<'_>) -> Result<String, String> {
+    let found = find(from, at)?;
+    let changed = if headed(to, &at.event) {
+        append_tables(to, &at.event, &group_tables(from, &found, &at.event, None))?
+    } else {
+        append_group(to, &at.event, group_inline(from, &found, None))?
+    };
+    let mut group = plain(from, found.group);
+    group.put("hooks", Some(Plain::List(vec![plain(from, found.handler)])))?;
+    let mut want = plain(to, &to.root);
+    want.slot("hooks", Plain::Table(Vec::new()))?.slot(&at.event, Plain::List(Vec::new()))?.list()?.push(group);
+    let back = read(to.syntax, &changed).ok_or(LAYOUT)?;
+    if tidy(plain(&back, &back.root), None) != tidy(want, None) {
+        return Err(LAYOUT.into());
+    }
+    Ok(changed)
+}
+
+/// `text` without the one hook of a group, which stays where it is with none:
+/// the groups behind it keep their numbers.
+pub(super) fn empty(doc: &Doc<'_>, at: &Place) -> Result<String, String> {
+    let found = find(doc, at)?;
+    if !found.alone() {
+        return Err(LAYOUT.into());
+    }
+    let mut cuts = Vec::new();
+    if found.handlers.form == Form::Header {
+        doc.remove_tables(found.handler, &mut cuts);
+    } else {
+        doc.remove_item(found.handlers, at.handler, &mut cuts)?;
+    }
+    let changed = cut(doc.text, cuts)?;
+    let back = read(doc.syntax, &changed).ok_or(LAYOUT)?;
+    // A list of tables goes with its last one.
+    let emptied = |doc: &Doc<'_>| -> Result<Plain, String> {
+        let mut content = plain(doc, &doc.root);
+        let groups = content.slot("hooks", Plain::Table(Vec::new()))?.slot(&at.event, Plain::List(Vec::new()))?.list()?;
+        groups.get_mut(at.group).ok_or(LAYOUT)?.put("hooks", None)?;
+        content.sort();
+        Ok(content)
+    };
+    if emptied(&back)? != emptied(doc)? {
+        return Err(LAYOUT.into());
+    }
+    let handlers = |doc: &Doc<'_>| {
+        let group = doc.root.get("hooks").and_then(|h| h.get(&at.event)).and_then(Node::list).and_then(|g| g.get(at.group));
+        group.and_then(|g| g.get("hooks")).and_then(Node::list).map_or(0, <[Node]>::len)
+    };
+    if handlers(&back) != 0 {
+        return Err(LAYOUT.into());
+    }
+    if !doc.keeps_comments(&changed, doc.ranges(found.handler)) {
         return Err(COMMENT.into());
     }
     Ok(changed)
@@ -779,9 +848,17 @@ fn rematched(found: &Found<'_>, hook: &Draft) -> bool {
     found.group.get("matcher").and_then(Node::text).unwrap_or_default() != hook.matcher
 }
 
-fn add(doc: &Doc<'_>, hook: &Draft) -> Result<String, String> {
+/// `args` as one inline list.
+fn list_of(doc: &Doc<'_>, args: &[String]) -> New {
+    New::Raw(doc.render(&New::List(args.iter().map(|a| New::Raw(doc.string(a))).collect()), None))
+}
+
+fn add(doc: &Doc<'_>, hook: &Draft, args: Option<&[String]>) -> Result<String, String> {
     let raw = |s: &str| New::Raw(s.into());
     let mut handler = vec![(doc.key("type"), raw(&doc.string("command"))), (doc.key("command"), raw(&doc.string(&hook.command)))];
+    if let Some(args) = args {
+        handler.push((doc.key("args"), list_of(doc, args)));
+    }
     if !hook.timeout.is_empty() {
         handler.push((doc.key("timeout"), raw(&hook.timeout)));
     }
@@ -893,7 +970,7 @@ fn remove(doc: &Doc<'_>, at: &Place) -> Result<String, String> {
     Ok(out)
 }
 
-fn edit(doc: &Doc<'_>, at: &Place, hook: &Draft, windows: bool) -> Result<String, String> {
+fn edit(doc: &Doc<'_>, at: &Place, hook: &Draft, windows: bool, args: Option<&[String]>) -> Result<String, String> {
     let found = find(doc, at)?;
     let get = |key: &str| found.handler.get(key).and_then(Node::text);
     if get("type") != Some("command") || get("command").is_none() {
@@ -903,6 +980,16 @@ fn edit(doc: &Doc<'_>, at: &Place, hook: &Draft, windows: bool) -> Result<String
     let key = run_key(found.handler, windows);
     if get(key) != Some(&hook.command) {
         doc.set(found.handler, key, doc.string(&hook.command), &mut cuts)?;
+    }
+    if let Some(args) = args {
+        let same = found
+            .handler
+            .get("args")
+            .and_then(Node::list)
+            .is_some_and(|there| there.len() == args.len() && there.iter().zip(args).all(|(there, arg)| there.text() == Some(arg)));
+        if !same {
+            doc.set(found.handler, "args", doc.render(&list_of(doc, args), None), &mut cuts)?;
+        }
     }
     let timeout = found.handler.get("timeout").map(|n| doc.raw(&n.span)).unwrap_or_default();
     if timeout != hook.timeout {
@@ -928,7 +1015,7 @@ fn edit(doc: &Doc<'_>, at: &Place, hook: &Draft, windows: bool) -> Result<String
     let found = find(&doc, at)?;
     let matcher = rematched.then_some(hook.matcher.as_str());
     let source = if headed(&doc, &hook.event) {
-        Source::Tables(group_tables(&doc, &found, hook, matcher))
+        Source::Tables(group_tables(&doc, &found, &hook.event, matcher))
     } else {
         Source::Group(group_inline(&doc, &found, matcher))
     };
@@ -960,13 +1047,13 @@ fn group_inline(doc: &Doc<'_>, found: &Found<'_>, matcher: Option<&str>) -> New 
     New::Table(new_matcher.into_iter().chain(kept).collect())
 }
 
-fn group_tables(doc: &Doc<'_>, found: &Found<'_>, hook: &Draft, matcher: Option<&str>) -> String {
+fn group_tables(doc: &Doc<'_>, found: &Found<'_>, event: &str, matcher: Option<&str>) -> String {
     if found.alone() && found.group.form == Form::Header {
-        return doc.moved_tables(found.group, &hook.event, &[]);
+        return doc.moved_tables(found.group, event, &[]);
     }
     let nl = doc.newline();
-    let event = doc.key(&hook.event);
-    let mut out = format!("[[hooks.{event}]]{nl}");
+    let key = doc.key(event);
+    let mut out = format!("[[hooks.{key}]]{nl}");
     if let Some(matcher) = matcher.filter(|m| !m.is_empty() && !found.alone()) {
         out += &format!("matcher = {}{nl}", doc.string(matcher));
     }
@@ -977,9 +1064,9 @@ fn group_tables(doc: &Doc<'_>, found: &Found<'_>, hook: &Draft, matcher: Option<
     }
     out += nl;
     if found.handler.form == Form::Header {
-        out += &doc.moved_tables(found.handler, &hook.event, &["hooks"]);
+        out += &doc.moved_tables(found.handler, event, &["hooks"]);
     } else {
-        out += &format!("[[hooks.{event}.hooks]]{nl}");
+        out += &format!("[[hooks.{key}.hooks]]{nl}");
         for m in found.handler.members() {
             out += &format!("{} = {}{nl}", doc.raw(&m.at), doc.source(&m.value));
         }
@@ -1065,7 +1152,8 @@ fn tidy(mut content: Plain, from: Option<&str>) -> Plain {
 }
 
 /// Makes the change in the content alone, which the changed text has to match.
-fn ask(doc: &Doc<'_>, content: &mut Plain, change: &Change, windows: bool) -> Result<(), String> {
+fn ask(doc: &Doc<'_>, content: &mut Plain, change: &Change, windows: bool, args: Option<&[String]>) -> Result<(), String> {
+    let args = args.map(|args| Plain::List(args.iter().cloned().map(Plain::Text).collect()));
     let some = |s: &str| (!s.is_empty()).then(|| Plain::Text(s.into()));
     let number = |s: &str| (!s.is_empty()).then(|| Plain::Other(s.into()));
     let hooks = content.slot("hooks", Plain::Table(Vec::new()))?;
@@ -1073,6 +1161,7 @@ fn ask(doc: &Doc<'_>, content: &mut Plain, change: &Change, windows: bool) -> Re
         Change::Add { hook } => {
             let mut handler = Plain::Table(vec![("type".into(), Plain::Text("command".into()))]);
             handler.put("command", Some(Plain::Text(hook.command.clone())))?;
+            handler.put("args", args)?;
             handler.put("timeout", number(&hook.timeout))?;
             let mut group = Plain::Table(vec![("hooks".into(), Plain::List(vec![handler]))]);
             group.put("matcher", some(&hook.matcher))?;
@@ -1090,6 +1179,9 @@ fn ask(doc: &Doc<'_>, content: &mut Plain, change: &Change, windows: bool) -> Re
     if let Some(hook) = hook {
         let handler = &mut handlers[at.handler];
         handler.put(run_key(found.handler, windows), Some(Plain::Text(hook.command.clone())))?;
+        if args.is_some() {
+            handler.put("args", args)?;
+        }
         handler.put("timeout", number(&hook.timeout))?;
         let handler = handler.clone();
         let rematched = rematched(&found, hook);

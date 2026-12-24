@@ -1,0 +1,267 @@
+//! The Library's hooks as the core hands them to the window, and what the
+//! window asks for (docs/adr/0049). Shared by both.
+use crate::account_hooks::{Effects, HookFile, Place};
+use serde::{Deserialize, Serialize};
+
+/// Bytes of a script.
+pub const MAX_SCRIPT: usize = 64 * 1024;
+
+/// What may run a script. Never anything else, so that a command is always one
+/// program and one file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Interpreter {
+    Bash,
+    Sh,
+    Pwsh,
+    Powershell,
+    Python,
+    Node,
+}
+
+impl Interpreter {
+    pub const ALL: [Self; 6] = [Self::Bash, Self::Sh, Self::Pwsh, Self::Powershell, Self::Python, Self::Node];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Sh => "sh",
+            Self::Pwsh => "pwsh",
+            Self::Powershell => "powershell",
+            Self::Python => "python",
+            Self::Node => "node",
+        }
+    }
+}
+
+/// All that the person decides of a hook, its script's text included. An empty
+/// matcher is none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Form {
+    pub event: String,
+    #[serde(default)]
+    pub matcher: String,
+    /// In seconds; None: the CLI's own.
+    #[serde(default)]
+    pub timeout: Option<u32>,
+    pub interpreter: Interpreter,
+    /// The script's file name.
+    pub script: String,
+    pub text: String,
+}
+
+/// What a hook runs in one CLI, word for word.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Command {
+    /// The program and each of its arguments, where the CLI starts it without a
+    /// shell; else the one line its shell gets.
+    /// None: this CLI never gets the hook.
+    pub words: Vec<String>,
+    /// Why this CLI does not get the hook, now or ever. Once what is missing is
+    /// there, it gets `words` without another yes.
+    pub problem: Option<String>,
+}
+
+/// What to say above the script, besides what every hook has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Note {
+    /// Its `bash` or `sh` is the one that came with Git, not WSL's.
+    GitShell,
+    /// It names its own folder. Luna runs a copy, with nothing beside it.
+    ReadsBesideIt,
+    /// Codex runs the hook on every such event, whatever the matcher.
+    CodexNoMatcher,
+    /// The matcher takes in Codex's shell tool, which goes by `Bash`.
+    CodexShell,
+    /// It takes in Codex's edits, which the script gets as `apply_patch`.
+    CodexEdits,
+    /// It names no tool that Codex has by a name of Claude Code's.
+    CodexNoTool,
+    /// Codex stops it after 3 seconds.
+    CodexShort,
+}
+
+/// What a yes is given to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub digest: String,
+    /// The interpreter by its full path. None: there is none, so no yes.
+    pub program: Option<String>,
+    pub claude: Command,
+    pub codex: Command,
+    pub notes: Vec<Note>,
+    /// The script that runs now, for the changes to be marked.
+    pub approved: Option<String>,
+}
+
+/// What stands between a tick and a hook that runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum Standing {
+    /// In the account's file, and the CLI runs it.
+    Runs,
+    /// Codex asks about it, in sessions Luna starts too.
+    Asks {
+        why: String,
+    },
+    /// Its place in the account's file is switched off in Codex.
+    Off,
+    /// All hooks are off in the account.
+    AllOff,
+    /// Codex drops the whole file.
+    NotLoaded {
+        why: String,
+    },
+    /// Written once no CLI runs on the account.
+    Waits,
+    /// This CLI does not get it.
+    Never {
+        why: String,
+    },
+    /// The account's file no longer has what Luna wrote. `named` are the
+    /// handlers that still run a script of the hook.
+    Changed {
+        file: HookFile,
+        revision: Option<String>,
+        named: Vec<Named>,
+    },
+    /// Taking it out, or with `update` putting the approved version in its place,
+    /// does something to other hooks of the account too, so it waits for the
+    /// person. Until then the entry stays and runs as it is.
+    Moves {
+        effects: Effects,
+        update: bool,
+    },
+    /// The account's own hook with the same script has more than the form holds.
+    Own {
+        why: String,
+    },
+    Failed {
+        why: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub at: Place,
+    pub runs: String,
+}
+
+/// A hook on one account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct On {
+    /// `claude/<name>` or `codex/<name>`.
+    pub account: String,
+    /// Off, with an entry that is still to go.
+    pub ticked: bool,
+    pub standing: Standing,
+    /// A CLI of Luna's runs on the account now.
+    pub in_use: bool,
+}
+
+/// What the Library folder has beside what is approved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Folder {
+    Same,
+    Changed,
+    Gone,
+}
+
+/// Whether the interpreter of the yes is still there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum Program {
+    There,
+    Gone { found: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedHook {
+    pub name: String,
+    /// None: in the Library folder alone, and it runs nowhere.
+    pub approved: Option<Approved>,
+    /// The hook is deleted, and an entry of it is left.
+    #[serde(default)]
+    pub deleted: bool,
+    /// None: not known, or nothing is approved to hold it to.
+    pub folder: Option<Folder>,
+    pub accounts: Vec<On>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Approved {
+    /// None: `broken`, or its copy cannot be read just now.
+    pub form: Option<Form>,
+    pub digest: String,
+    pub program: String,
+    pub stands: Program,
+    /// Its copy in Luna's data was changed and could not be put right, so its
+    /// entries came out.
+    pub broken: Option<String>,
+    /// This Luna would run it with other flags of its own.
+    pub outdated: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listing {
+    pub hooks: Vec<SharedHook>,
+    /// Why the folder of the Library cannot be read.
+    pub problem: Option<String>,
+}
+
+/// A script's file, as the form takes it in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picked {
+    pub script: String,
+    pub text: String,
+}
+
+/// An account's own hook, as the form takes it in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shared {
+    pub form: Form,
+    /// The script's full path, which stands for the hook in every account.
+    pub source: String,
+    /// The accounts with an equal hook.
+    pub equal: Vec<String>,
+    /// Those with one that only differs in what the form does not hold.
+    pub other: Vec<OtherOwn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtherOwn {
+    pub account: String,
+    pub why: String,
+}
+
+/// What the person makes of a hook that waits for them on an account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Choice {
+    /// Luna's entry again, and of the handlers that name its script those that
+    /// go, in the file as it was shown. `effects`: what the person was told
+    /// that this does to other hooks, where it does anything.
+    PutBack {
+        remove: Vec<Place>,
+        revision: Option<String>,
+        #[serde(default)]
+        effects: Option<Effects>,
+    },
+    /// The account's entry is its own from now on.
+    Keep,
+    /// Take it out, knowing what that does.
+    TakeOut { effects: Effects },
+    /// Put the approved version in the place of the one before, knowing what
+    /// that does.
+    Update { effects: Effects },
+}

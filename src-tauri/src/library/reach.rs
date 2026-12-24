@@ -375,6 +375,8 @@ fn carry_rename(
     settings: impl FnOnce(CarryAlong) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let (before, mut ledger) = ledger_as_it_is(dirs)?;
+    // Before the folder moves: said then, nothing has to be moved back.
+    index_reads(dirs)?;
     let dest = move_folder()?;
     let moves = [(from.to_path_buf(), dest.clone())];
     for (a, b) in &moves {
@@ -382,9 +384,14 @@ fn carry_rename(
     }
     let (old_key, new_key) = (format!("{}/{name}", provider.as_str()), format!("{}/{to}", provider.as_str()));
     let carry = |lib: &mut LibrarySettings| rename_account(lib, &old_key, Some(&new_key));
-    match ledger.save(dirs).and_then(|()| settings(&carry)) {
+    let mut hooks = None;
+    let saved = ledger.save(dirs).and_then(|()| {
+        hooks = follow_account(dirs, provider, name, Some(to))?;
+        settings(&carry)
+    });
+    match saved {
         Ok(()) => Ok(dest),
-        Err(e) => Err(match put_back(dirs, before.as_deref(), &moves) {
+        Err(e) => Err(match put_back(dirs, before.as_deref(), &moves).and(hooks.map_or(Ok(()), |hooks| hooks.put_back())) {
             Ok(()) => e,
             Err(left) => format!("{e}. Not all of it could be put back: {left}"),
         }),
@@ -475,9 +482,12 @@ fn carry_delete(
     settings: impl FnOnce(CarryAlong) -> Result<(), String>,
 ) -> Result<(), String> {
     let (_, mut ledger) = ledger_as_it_is(dirs)?;
+    // Unreadable, it would leave the next account of this name the ticks.
+    index_reads(dirs)?;
     remove()?;
     let key = format!("{}/{name}", provider.as_str());
     settings(&|lib| rename_account(lib, &key, None))?;
+    follow_account(dirs, provider, name, None)?;
     if ledger.dropped(dir) {
         ledger.save(dirs)?;
     }

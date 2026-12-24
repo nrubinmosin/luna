@@ -298,12 +298,19 @@ mod tests {
         let current = Manifest::empty();
         let author = Proposal { session: "one".into(), label: "One".into(), why: "test".into() };
         let args = |key, path| json!({"key":key,"action":"write","files":[{"path":path,"text":"hello"}]});
-        for key in ["../secret", "skills/../secret", "skills/NUL.txt", "instructions/a.md:stream", "C:/file", "system/arbitrary"] {
+        for key in
+            ["../secret", "skills/../secret", "skills/NUL.txt", "instructions/a.md:stream", "C:/file", "system/arbitrary", "hooks/guard"]
+        {
             assert!(Change::parse(&args(key, "SKILL.md")).is_err(), "{key}");
         }
         for path in ["../secret", "/top", "C:/file", "\\server\\path", "data/a:stream", "a/.git/x", "a/COM¹.txt"] {
             assert!(Change::parse(&args("skills/demo", path)).is_err(), "{path}");
             assert!(file_name("skills/demo", Some(path)).is_err(), "{path}");
+        }
+        // A hook would run without asking: no session proposes one.
+        for (action, files) in [("write", args("hooks/guard", "guard.sh")["files"].clone()), ("delete", Value::Null)] {
+            let hook = json!({"key":"hooks/guard","action":action,"files":files,"why":"test"});
+            assert!(propose("test", &hook).is_err(), "{action}");
         }
         let collision = json!({"key":"skills/demo","action":"write","files":[
             {"path":"SKILL.md","text":"hello"},{"path":"a/one","text":"one"},{"path":"A/two","text":"two"}

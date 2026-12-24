@@ -604,14 +604,16 @@ pub(crate) fn carry_codex_project_hooks(id: &str, grants: crate::codex::project_
     }
 }
 
-pub(crate) fn project_hook_skips(id: &str, skipped: &[crate::codex::project_hooks::SkippedHook]) {
+/// What this start left out of the session's hooks, in place of the last one's.
+pub(crate) fn hook_skips(id: &str, skipped: &crate::codex::project_hooks::Skipped) {
+    let skipped = serde_json::json!(skipped);
     if let Some(session) = reg().lock().unwrap_or_else(|e| e.into_inner()).known.get_mut(id) {
-        if skipped.is_empty() {
-            if let Some(settings) = session.settings.as_object_mut() {
-                settings.remove("skippedProjectHooks");
+        for key in ["skippedProjectHooks", "skippedLibraryHooks"] {
+            if let Some(list) = skipped.get(key) {
+                session.settings[key] = list.clone();
+            } else if let Some(settings) = session.settings.as_object_mut() {
+                settings.remove(key);
             }
-        } else {
-            session.settings["skippedProjectHooks"] = serde_json::json!(skipped);
         }
     }
 }

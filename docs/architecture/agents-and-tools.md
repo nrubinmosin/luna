@@ -316,6 +316,9 @@ original grants under Settings roots limit later starts. Other reasons are
 `added after the session started` and `changed since the session started`.
 When the initial size omissions exceeded the pin's record, an unknown
 handler gets `not granted at session start (launch state limit reached)`.
+For both CLIs `skippedLibraryHooks` names each hook of the Library that is
+ticked for the account and does not run, with a `reason` that holds no path
+([Hooks](library.md#hooks)).
 Luna makes and removes no worktree
 ([ADR-0030](../adr/0030-scope-of-0-20.md)): a caller that wants isolation
 makes one with `git worktree add` and passes it as `folder`, and `luna_session_spawn`

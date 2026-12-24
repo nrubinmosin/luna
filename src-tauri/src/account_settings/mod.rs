@@ -32,6 +32,7 @@ mod testkit;
 
 // Every file of the module reaches the others' items through `use super::*`,
 // and the rest of the crate keeps its `crate::account_settings::X` paths.
+pub(crate) use editor::hook_files;
 pub(crate) use editor::paste;
 pub(crate) use editor::{
     account_hook_effects, account_hooks, change_account_hook, check_account_config, edit_account_identity, format_account_config,

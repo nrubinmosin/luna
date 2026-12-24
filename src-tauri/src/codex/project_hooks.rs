@@ -25,6 +25,31 @@ pub(crate) enum SkippedHook {
     Diagnostic { reason: String },
 }
 
+/// A hook of the Library ticked for the session's account that does not run in
+/// it as things stand, with either CLI.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct SkippedShared {
+    /// None: none could be checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hook: Option<String>,
+    /// Luna's own words alone, since agents read them.
+    pub(crate) reason: &'static str,
+    /// The rest of it, with paths, for the window and the log.
+    #[serde(skip)]
+    pub(crate) detail: Option<String>,
+}
+
+/// What a session's CLI does not run of its hooks, as a helper's spawn and
+/// `luna_session_get` say it.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Skipped {
+    #[serde(rename = "skippedProjectHooks", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) project: Vec<SkippedHook>,
+    #[serde(rename = "skippedLibraryHooks", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) library: Vec<SkippedShared>,
+}
+
 /// The approval can be kept independently of the launch arguments. The
 /// directory must still be eligible each time a process uses the snapshot.
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -60,16 +85,40 @@ impl GrantSet {
         }
         self.cwd.as_deref()?.to_str()
     }
+
+    /// Takes in one hook, or says that there is no room for it.
+    pub(crate) fn grant(&mut self, key: String, hash: String) -> Result<(), &'static str> {
+        add_entry(self, key, hash).then_some(()).ok_or(BUDGET)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct ProjectHooks {
     pub(crate) grants: GrantSet,
     pub(crate) skipped: Vec<SkippedHook>,
+    /// The event and command of each grant, by its key.
+    granted: BTreeMap<String, (&'static str, String)>,
     withheld: BTreeSet<Cow<'static, str>>,
 }
 
 impl ProjectHooks {
+    /// The table for one process: the Library's hooks (`library`), which the
+    /// person chose for every session of the account, and the project's as far
+    /// as there is room. What is pinned stays as it was planned without them.
+    pub(crate) fn launch_state(&mut self, library: &GrantSet) -> InlineTable {
+        let mut all = GrantSet { entries: library.entries.clone(), ..GrantSet::default() };
+        for (key, hash) in &self.grants.entries {
+            if add_entry(&mut all, key.clone(), hash.clone()) {
+                continue;
+            }
+            crate::log::info("codex", "a project hook is not granted: the Library's hooks leave no room for it");
+            if let Some((event, command)) = self.granted.remove(key).filter(|_| self.skipped.len() < 64) {
+                self.skipped.push(SkippedHook::Hook { event, command, reason: BUDGET.into() });
+            }
+        }
+        all.launch_state()
+    }
+
     fn diagnostic(&mut self, reason: impl std::fmt::Display) {
         if self.skipped.len() < 64 {
             self.skipped.push(SkippedHook::Diagnostic { reason: format!("hooks not inspected: {reason}") });
@@ -305,7 +354,10 @@ fn for_roots(
                         let pin = || pinned.and_then(|pin| pin.refusal(&key, &hash)).map(Cow::from);
                         let reason = match refusal.map(Cow::from).or(unsure.map(Cow::from)).or_else(pin) {
                             Some(reason) => reason,
-                            None if add_entry(&mut result.grants, key, hash) => continue,
+                            None if add_entry(&mut result.grants, key.clone(), hash) => {
+                                result.granted.insert(key, (event, shown(command)));
+                                continue;
+                            }
                             None => BUDGET.into(),
                         };
                         // A reason can hold a name from the project's file.
@@ -313,11 +365,7 @@ fn for_roots(
                             result.withheld.insert(reason.clone());
                         }
                         if report_skipped && result.skipped.len() < 64 {
-                            let command = match command.char_indices().nth(512) {
-                                Some((end, _)) => format!("{}…", &command[..end]),
-                                None => command,
-                            };
-                            result.skipped.push(SkippedHook::Hook { event, command, reason });
+                            result.skipped.push(SkippedHook::Hook { event, command: shown(command), reason });
                         }
                     }
                 }
@@ -325,6 +373,13 @@ fn for_roots(
         }
     }
     result
+}
+
+fn shown(command: String) -> String {
+    match command.char_indices().nth(512) {
+        Some((end, _)) => format!("{}…", &command[..end]),
+        None => command,
+    }
 }
 
 struct HookDirectory {
@@ -505,6 +560,11 @@ pub(crate) fn not_loaded(json: Option<&str>, hooks: &Value) -> Option<String> {
     }
 }
 
+/// Whether Codex loads the hooks of `name` in an account's folder.
+pub(crate) fn loads(account: &crate::held::Dir, name: &str) -> bool {
+    read_events(account, name).is_ok()
+}
+
 fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, Cow<'static, str>> {
     let mut text = String::new();
     let cap = crate::boundary::SETTINGS_MAX;
@@ -590,6 +650,12 @@ fn declaration_hash(label: &str, matcher: Option<&str>, normalized: Value) -> St
 /// The label Codex keys the state of an event's hooks by.
 pub(crate) fn event_label(event: &str) -> Option<&'static str> {
     EVENTS.into_iter().find(|e| e.0 == event).map(|e| e.1)
+}
+
+/// Whether Codex goes by the matcher of a hook of this event. None: it has no
+/// such event.
+pub(crate) fn matcher_applies(event: &str) -> Option<bool> {
+    EVENTS.into_iter().find(|e| e.0 == event).map(|e| e.2)
 }
 
 /// The hash Codex would trust `handler` by, for the window's list of an
@@ -1171,6 +1237,26 @@ mod tests {
             assert_eq!(helper.grants.entries[&entry], "sha256:b43d70a55aec58d5e169c10036d032973c3da92ea5ef5360b8e3a8139984b5e7");
             assert!(helper.skipped.is_empty());
         });
+    }
+
+    #[test]
+    fn the_librarys_hooks_go_first_and_a_pin_does_not_know_of_them() {
+        let mut project = ProjectHooks::default();
+        let key = "/work/site/.codex/hooks.json:stop:0:0".to_string();
+        assert!(add_entry(&mut project.grants, key.clone(), "sha256:mine".into()));
+        project.granted.insert(key.clone(), ("Stop", "echo done".into()));
+        let mut library = GrantSet::default();
+        library.grant("/accounts/a/config.toml:stop:0:0".into(), "sha256:shared".into()).unwrap();
+        assert_eq!(project.launch_state(&library).len(), 2);
+        assert!(project.skipped.is_empty());
+
+        let full = (1..).find_map(|n| library.grant(format!("/accounts/a/config.toml:stop:{n}:0"), "sha256:".repeat(9)).err());
+        assert_eq!(full, Some(BUDGET));
+        let state = project.launch_state(&library);
+        assert!(state.to_string().len() <= 8192 && !state.contains_key(&key));
+        assert_eq!(state.len(), library.entries.len());
+        assert_eq!(json!(project.skipped), json!([{"event": "Stop", "command": "echo done", "reason": BUDGET}]));
+        assert_eq!(project.grants.entries.keys().collect::<Vec<_>>(), [&key], "what is pinned stays as planned");
     }
 
     #[test]

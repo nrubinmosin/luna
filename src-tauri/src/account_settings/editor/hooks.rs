@@ -12,6 +12,7 @@ use luna_window::account_hooks::{
 use std::collections::HashMap;
 use text::{Node, Syntax};
 
+pub(crate) mod own;
 mod script;
 mod text;
 
