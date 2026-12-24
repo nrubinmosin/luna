@@ -619,7 +619,7 @@ impl Parser {
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         s.copy.reset();
         if s.relay != relay {
-            crate::diagnostics::keys::detach(self.route());
+            crate::diagnostics::keys::detach(self.route(), "pane-restarted");
             let _ = self.jobs.send(Job::Boundary);
             s.relay = relay;
         }
@@ -810,7 +810,7 @@ impl Drop for Parser {
     /// The pane is gone: the host lets go of the sink on its next chunk, and
     /// the thread ends once the last sender has.
     fn drop(&mut self) {
-        crate::diagnostics::keys::detach(self.route());
+        crate::diagnostics::keys::detach(self.route(), "pane-gone");
         let mut s = self.sink.state.lock().unwrap_or_else(|e| e.into_inner());
         s.jobs = None;
         s.held = None;

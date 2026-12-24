@@ -299,6 +299,20 @@ pub fn span_moved(mono: std::time::Duration, expected: std::time::Duration, wall
     mono.saturating_sub(expected) > READ_EVERY * 6 || (wall_ms - mono.as_millis() as i64).abs() > CLOCK_SLACK_MS
 }
 
+/// What each tick does before it reads: the diagnostics that need a look now
+/// and then, and whether the clocks moved since the `last` one.
+fn before_read(last: &mut (std::time::Instant, i64)) {
+    crate::diagnostics::cpu_tick();
+    crate::diagnostics::keys::watch();
+    let (mono, wall) = (last.0.elapsed(), now_ms() as i64 - last.1);
+    *last = (std::time::Instant::now(), now_ms() as i64);
+    if clock_moved(mono, wall) {
+        crate::log::warn("activity", &format!("clocks moved ({mono:?} monotonic, {wall} ms wall); quiet stretch reset"));
+        reset_idle();
+        crate::power::woke();
+    }
+}
+
 /// The reader thread: reads, folds, hands the board to power/, with a fresh
 /// read for the moment a power-off is due.
 pub fn start() {
@@ -308,14 +322,7 @@ pub fn start() {
             let mut last = (std::time::Instant::now(), now_ms() as i64);
             loop {
                 std::thread::sleep(READ_EVERY);
-                crate::diagnostics::cpu_tick();
-                let (mono, wall) = (last.0.elapsed(), now_ms() as i64 - last.1);
-                last = (std::time::Instant::now(), now_ms() as i64);
-                if clock_moved(mono, wall) {
-                    crate::log::warn("activity", &format!("clocks moved ({mono:?} monotonic, {wall} ms wall); quiet stretch reset"));
-                    reset_idle();
-                    crate::power::woke();
-                }
+                before_read(&mut last);
                 crate::power::tick(&fresh(), fresh);
             }
         })
@@ -422,6 +429,14 @@ fn deny_reads(path: &std::path::Path) -> Option<Box<dyn std::any::Any>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tick_records_the_keys_no_cli_answered() {
+        let output = crate::diagnostics::keys::unanswered_for_test();
+        assert!(!output.was_recorded());
+        before_read(&mut (std::time::Instant::now(), now_ms() as i64));
+        assert!(output.was_recorded());
+    }
 
     /// Missing evidence is never idle: every such record is active.
     #[test]

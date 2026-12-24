@@ -648,7 +648,7 @@ pub(super) async fn spawn(
     let input_tx = Arc::new(input_tx);
     let replies = Arc::downgrade(&input_tx);
     let size = Arc::new(Mutex::new((INITIAL_ROWS, INITIAL_COLS)));
-    let key_output = Arc::new(crate::diagnostics::keys::Output::default());
+    let key_output = crate::diagnostics::keys::Output::watched();
     {
         let id = id.clone();
         let master = pair.master;
@@ -789,10 +789,10 @@ pub(super) async fn spawn(
             let mut behind = false;
             let mut exit_line = watch_removal.then(super::removal::ExitLine::default);
             'read: loop {
-                match reader.read(&mut chunk) {
+                let (read, mut timing) = key_output.read(|| reader.read(&mut chunk));
+                match read {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let mut timing = key_output.read_stamp();
                         let thread_changed = {
                             let mut modes = modes.lock().unwrap_or_else(|e| e.into_inner());
                             let before = (provider == Provider::Codex).then(|| modes.thread().map(str::to_owned)).flatten();
@@ -1382,6 +1382,7 @@ mod tests {
                     write_to_read_us: 10,
                     read_to_emit_us: 0,
                     raced_write: false,
+                    reader_busy_us: None,
                 }),
                 first: None,
             },

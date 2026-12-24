@@ -29,6 +29,7 @@ struct Incident {
     value: u64,
     timing: Option<luna_window::diagnostics::keys::Latency>,
     tasks: Option<u64>,
+    unanswered: Option<keys::Unanswered>,
 }
 
 pub(crate) fn start(window: bool) {
@@ -52,14 +53,29 @@ pub(crate) fn start(window: bool) {
 
 fn offer(kind: &'static str, detail: &'static str, value: u64, timing: Option<luna_window::diagnostics::keys::Latency>) {
     if let Some(tx) = WRITER.get() {
-        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing, tasks: None });
+        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing, tasks: None, unanswered: None });
     }
 }
 
 pub(crate) fn freeze_record(kind: &'static str, detail: &'static str, value: u64, tasks: Option<u64>) {
     if let Some(tx) = WRITER.get() {
-        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing: None, tasks });
+        enqueue(tx, &LOST, Incident { at: Timestamp::now(), kind, detail, value, timing: None, tasks, unanswered: None });
     }
+}
+
+fn unanswered(run: keys::Unanswered) {
+    if let Some(tx) = WRITER.get() {
+        enqueue(tx, &LOST, no_answer(run));
+    }
+}
+
+fn no_answer(run: keys::Unanswered) -> Incident {
+    let value = run.waited_us / 1000;
+    Incident { at: Timestamp::now(), kind: "key-unanswered", detail: "pty", value, timing: None, tasks: None, unanswered: Some(run) }
+}
+
+fn ms(us: Option<u64>) -> String {
+    us.map_or_else(|| "unknown".into(), |us| format!("{:.3}", us as f64 / 1000.0))
 }
 
 fn enqueue(tx: &SyncSender<Incident>, lost: &AtomicU64, incident: Incident) {
@@ -205,11 +221,26 @@ fn run(rx: Receiver<Incident>, mut write: impl FnMut(Timestamp, String)) {
             }
             if let Some([queue, up, write, output, down, paint]) = incident.timing.and_then(|timing| timing.stages) {
                 use std::fmt::Write as _;
-                let [queue, up, write, output, down, paint] = [queue, up, write, output, down, paint]
-                    .map(|n| n.map_or_else(|| "unknown".into(), |us| format!("{:.3}", us as f64 / 1000.0)));
+                let [queue, up, write, output, down, paint] = [queue, up, write, output, down, paint].map(ms);
                 let (up_label, down_label) =
                     if incident.detail == "this-pc" { ("window_to_core", "output_to_window") } else { ("combined_links", "output_batch") };
                 let _ = write!(line, " window_queue_ms={queue} {up_label}_ms={up} core_to_pty_ms={write} pty_to_output_ms={output} {down_label}_ms={down} window_to_paint_ms={paint}");
+            }
+            if let Some(timing) = incident.timing {
+                use std::fmt::Write as _;
+                if timing.reader_busy_us.is_some() {
+                    let _ = write!(line, " reader_busy_ms={}", ms(timing.reader_busy_us));
+                }
+                if let Some(end) = timing.abandoned {
+                    let (last, queue) = (ms(Some(end.last_key_us)), ms(Some(end.window_queue_us)));
+                    let _ =
+                        write!(line, " ended_by={} waited_for={} last_key_ms={last} window_queue_ms={queue}", end.ended_by, end.waited_for);
+                }
+            }
+            if let Some(run) = incident.unanswered {
+                use std::fmt::Write as _;
+                let (write, busy) = (ms(run.core_to_pty_us), ms(run.reader_busy_us));
+                let _ = write!(line, " keys={} stage={} core_to_pty_ms={write} reader_busy_ms={busy}", run.keys, run.stage);
             }
             write(incident.at, line);
         }
@@ -224,7 +255,16 @@ mod tests {
     fn a_storm_keeps_only_the_first_few_lines() {
         let (tx, rx) = mpsc::sync_channel(10);
         for value in 0..10 {
-            tx.try_send(Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None, tasks: None }).unwrap();
+            tx.try_send(Incident {
+                at: Timestamp::now(),
+                kind: "pty-write",
+                detail: "writer",
+                value,
+                timing: None,
+                tasks: None,
+                unanswered: None,
+            })
+            .unwrap();
         }
         drop(tx);
         let mut lines = Vec::new();
@@ -232,6 +272,64 @@ mod tests {
         assert_eq!(lines.len(), BURST as usize + 1);
         assert_eq!(lines[0], "kind=pty-write activity=writer value=0");
         assert_eq!(lines[3], "kind=pty-write suppressed=7 worst=9 worst_activity=writer");
+    }
+
+    #[test]
+    fn a_pauses_record_names_its_end_and_the_readers_part() {
+        use luna_window::diagnostics::keys::{Abandoned, Latency};
+        let (tx, rx) = mpsc::sync_channel(10);
+        let ended = Latency {
+            kind: "typing-stalled-ended",
+            detail: "this-pc",
+            total_us: 4_300_000,
+            keys: Some(4),
+            stage: Some("abandoned"),
+            stages: None,
+            reader_busy_us: None,
+            abandoned: Some(Abandoned {
+                ended_by: "window-left",
+                waited_for: "awaiting-output",
+                last_key_us: 3_800_000,
+                window_queue_us: 7,
+            }),
+        };
+        let stages = [Some(6), Some(62), Some(30), Some(5_160_096), Some(27_558), Some(8_775)];
+        let painted =
+            Latency { stage: Some("waiting-for-cli-output"), stages: Some(stages), reader_busy_us: Some(12_000), abandoned: None, ..ended };
+        for timing in [ended, painted] {
+            let incident = Incident {
+                at: Timestamp::now(),
+                kind: timing.kind,
+                detail: timing.detail,
+                value: timing.total_us / 1000,
+                timing: Some(timing),
+                tasks: None,
+                unanswered: None,
+            };
+            tx.try_send(incident).unwrap();
+        }
+        let run = keys::Unanswered {
+            waited_us: 3_500_000,
+            keys: 4,
+            stage: "waiting-for-cli-output",
+            core_to_pty_us: Some(30),
+            reader_busy_us: Some(0),
+        };
+        tx.try_send(no_answer(run)).unwrap();
+        drop(tx);
+        let mut lines = Vec::new();
+        super::run(rx, |_, line| lines.push(line));
+        assert_eq!(
+            lines,
+            [
+                "kind=typing-stalled-ended activity=this-pc value=4300 keys=4 stage=abandoned ended_by=window-left \
+                 waited_for=awaiting-output last_key_ms=3800.000 window_queue_ms=0.007",
+                "kind=typing-stalled-ended activity=this-pc value=4300 keys=4 stage=waiting-for-cli-output window_queue_ms=0.006 \
+                 window_to_core_ms=0.062 core_to_pty_ms=0.030 pty_to_output_ms=5160.096 output_to_window_ms=27.558 \
+                 window_to_paint_ms=8.775 reader_busy_ms=12.000",
+                "kind=key-unanswered activity=pty value=3500 keys=4 stage=waiting-for-cli-output core_to_pty_ms=0.030 reader_busy_ms=0.000",
+            ]
+        );
     }
 
     #[test]
@@ -257,7 +355,11 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let lost = AtomicU64::new(0);
         for value in 0..3 {
-            enqueue(&tx, &lost, Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None, tasks: None });
+            enqueue(
+                &tx,
+                &lost,
+                Incident { at: Timestamp::now(), kind: "pty-write", detail: "writer", value, timing: None, tasks: None, unanswered: None },
+            );
         }
         assert_eq!(rx.try_recv().unwrap().value, 0);
         assert!(rx.try_recv().is_err());
@@ -285,6 +387,7 @@ mod tests {
                 value: 1,
                 timing: None,
                 tasks: None,
+                unanswered: None,
             },
         );
         drop(tx);

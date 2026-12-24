@@ -23,11 +23,17 @@ pub struct CoreOutput {
     pub read_to_emit_us: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raced_write: bool,
+    /// How much of `write_to_read_us` the core's own reader was not back at
+    /// the PTY. Only on a wait long enough to be in a record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_busy_us: Option<u64>,
 }
 
 impl CoreOutput {
     pub fn bounded(self) -> Option<Self> {
-        (self.id != 0 && self.receive_to_write_us.checked_add(self.write_to_read_us)?.checked_add(self.read_to_emit_us)? <= SAMPLE_US)
+        (self.id != 0
+            && self.reader_busy_us.is_none_or(|busy| busy <= self.write_to_read_us)
+            && self.receive_to_write_us.checked_add(self.write_to_read_us)?.checked_add(self.read_to_emit_us)? <= SAMPLE_US)
             .then_some(self)
     }
 
@@ -117,6 +123,17 @@ pub struct Latency {
     pub keys: Option<u32>,
     pub stage: Option<&'static str>,
     pub stages: Option<Stages>,
+    pub reader_busy_us: Option<u64>,
+    pub abandoned: Option<Abandoned>,
+}
+
+/// What the window knows of a run that ended with no answer painted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Abandoned {
+    pub ended_by: &'static str,
+    pub waited_for: &'static str,
+    pub last_key_us: u64,
+    pub window_queue_us: u64,
 }
 
 type Report = fn(Latency);
@@ -206,8 +223,9 @@ pub(crate) fn paint(trace: u64) {
     TRACKER.paint(trace);
 }
 
-pub(crate) fn detach(route: u64) {
-    TRACKER.detach(route);
+/// `why`: `left-pane` where the person left it, else what became of the pane.
+pub(crate) fn detach(route: u64, why: &'static str) {
+    TRACKER.detach(route, why);
 }
 
 pub fn unfocused() {
@@ -269,7 +287,20 @@ impl Tracker {
         let run = previous
             .and_then(|s| s.run)
             .filter(|run| at.saturating_sub(run.last) <= RUN_GAP_US && at.saturating_sub(run.first.at) < SAMPLE_US);
-        let abandoned = if run.is_none() { slot.as_ref().and_then(|sample| abandon(sample, sent)) } else { None };
+        let abandoned = if run.is_none() {
+            slot.as_ref().and_then(|sample| {
+                let ended_by = if sample.route != route {
+                    "other-pane"
+                } else if sample.focus_epoch != focus_epoch {
+                    "window-left"
+                } else {
+                    "new-typing"
+                };
+                abandon(sample, sent, ended_by)
+            })
+        } else {
+            None
+        };
         let sequence = (self.next.fetch_add(1, Relaxed) << 1) & u64::from(u32::MAX);
         let id = (u64::from(std::process::id()) << 32) | sequence | if run.is_none() { FIRST_KEY } else { 0 };
         let key = Key { id, at, sent };
@@ -292,7 +323,7 @@ impl Tracker {
         let sent = send();
         WIRE_ID.set(0);
         if !sent && id != 0 && self.current.compare_exchange(id, 0, Relaxed, Relaxed).is_ok() {
-            self.expire();
+            self.retire("send-failed");
         }
         sent
     }
@@ -383,23 +414,23 @@ impl Tracker {
         }
     }
 
-    fn detach(&self, route: u64) {
+    fn detach(&self, route: u64, why: &'static str) {
         let id = self.current.load(Relaxed);
         if id != 0 && self.route.load(Relaxed) == route && self.current.compare_exchange(id, 0, Relaxed, Relaxed).is_ok() {
-            self.expire();
+            self.retire(why);
         }
     }
 
     fn unfocused(&self) {
         self.focus_epoch.fetch_add(1, Relaxed);
         if self.current.swap(0, Relaxed) != 0 {
-            self.expire();
+            self.retire("window-left");
         }
     }
 
     fn finish_window(&self) {
         let mut slot = self.sample.lock().unwrap_or_else(|e| e.into_inner());
-        let line = slot.take().as_ref().and_then(|sample| abandon(sample, self.now_us()));
+        let line = slot.take().as_ref().and_then(|sample| abandon(sample, self.now_us(), "window-closed"));
         self.current.store(0, Relaxed);
         self.has_sample.store(false, Relaxed);
         drop(slot);
@@ -407,20 +438,28 @@ impl Tracker {
     }
 
     fn expire(&self) {
+        // A sample let go of while its lock was held is retired here, and
+        // what let go of it is no longer known.
+        self.retire("unconfirmed");
+    }
+
+    /// `why`: what let go of the sample, where something has.
+    fn retire(&self, why: &'static str) {
         if !self.has_sample.load(Relaxed) {
             return;
         }
         let now = self.now_us();
         let Ok(mut slot) = self.sample.try_lock() else { return };
         let Some(sample) = slot.as_mut() else { return };
-        let line = if !self.awaiting(sample.id) || now.saturating_sub(sample.key.at) >= SAMPLE_US {
-            let line = abandon(sample, now);
+        let awaited = self.awaiting(sample.id);
+        let line = if !awaited || now.saturating_sub(sample.key.at) >= SAMPLE_US {
+            let line = abandon(sample, now, if awaited { "expired" } else { why });
             self.current.store(0, Relaxed);
             *slot = None;
             self.has_sample.store(false, Relaxed);
             line
         } else if sample.run.is_some_and(|run| now.saturating_sub(run.first.at) >= SAMPLE_US) {
-            let line = abandon(sample, now);
+            let line = abandon(sample, now, "expired");
             sample.run = None;
             line
         } else {
@@ -447,6 +486,8 @@ fn completed(sample: &mut Sample, pending: PendingPaint, paint: u64) -> [Option<
             keys: None,
             stage: None,
             stages: Some(stages(sample.remote, sample.key, core, output.at, paint)),
+            reader_busy_us: core.reader_busy_us,
+            abandoned: None,
         })
     });
     let run = sample.run.take_if(|_| pending.closes_run).and_then(|run| {
@@ -456,16 +497,27 @@ fn completed(sample: &mut Sample, pending: PendingPaint, paint: u64) -> [Option<
             detail: path(sample.remote),
             total_us: paint.saturating_sub(run.first.at),
             keys: Some(run.keys),
-            stage: Some(stages.map_or("unconfirmed", |stages| slowest(sample.remote, stages))),
+            stage: Some(
+                stages.map_or("unconfirmed", |stages| slowest(sample.remote, stages, pending.first.and_then(|core| core.reader_busy_us))),
+            ),
             stages,
+            reader_busy_us: pending.first.and_then(|core| core.reader_busy_us),
+            abandoned: None,
         })
     });
     [newest, run]
 }
 
-fn slowest(remote: bool, stages: Stages) -> &'static str {
+/// Whose the time between the PTY's write and the next read was: the core's
+/// reader's where it was away for more than half of it, so that Luna's own part
+/// is not put down to the CLI.
+pub fn pty_stage(wait_us: u64, reader_busy_us: Option<u64>) -> &'static str {
+    if reader_busy_us.is_some_and(|busy| busy > wait_us / 2) { "reader-away" } else { "waiting-for-cli-output" }
+}
+
+fn slowest(remote: bool, stages: Stages, reader_busy_us: Option<u64>) -> &'static str {
     let links = if remote { ["environment-link", "output-batch"] } else { ["window-to-core", "output-to-window"] };
-    ["window-queue", links[0], "core-to-pty", "waiting-for-cli-output", links[1], "window-to-paint"]
+    ["window-queue", links[0], "core-to-pty", pty_stage(stages[3].unwrap_or(0), reader_busy_us), links[1], "window-to-paint"]
         .into_iter()
         .zip(stages)
         .filter_map(|(name, time)| time.map(|time| (name, time)))
@@ -495,24 +547,30 @@ fn stages(remote: bool, key: Key, core: CoreOutput, arrival: u64, paint: u64) ->
     }
 }
 
+fn waited_for(sample: &Sample) -> &'static str {
+    if sample.paint.as_ref().is_some_and(|pending| pending.closes_run) { "awaiting-paint" } else { "awaiting-output" }
+}
+
 fn onset(sample: &mut Sample, now: u64) -> Option<Latency> {
     let run = sample.run.as_mut()?;
     if run.announced || !run.stalled(now) {
         return None;
     }
     run.announced = true;
-    let stage = if sample.paint.as_ref().is_some_and(|pending| pending.closes_run) { "awaiting-paint" } else { "awaiting-output" };
+    let run = *run;
     Some(Latency {
         kind: "typing-stalled-started",
         detail: path(sample.remote),
         total_us: now.saturating_sub(run.first.at),
         keys: Some(run.keys),
-        stage: Some(stage),
+        stage: Some(waited_for(sample)),
         stages: None,
+        reader_busy_us: None,
+        abandoned: None,
     })
 }
 
-fn abandon(sample: &Sample, now: u64) -> Option<Latency> {
+fn abandon(sample: &Sample, now: u64, ended_by: &'static str) -> Option<Latency> {
     let run = sample.run.filter(|run| run.announced)?;
     Some(Latency {
         kind: "typing-stalled-ended",
@@ -521,6 +579,13 @@ fn abandon(sample: &Sample, now: u64) -> Option<Latency> {
         keys: Some(run.keys),
         stage: Some("abandoned"),
         stages: None,
+        reader_busy_us: None,
+        abandoned: Some(Abandoned {
+            ended_by,
+            waited_for: waited_for(sample),
+            last_key_us: now.saturating_sub(run.last),
+            window_queue_us: run.first.sent.saturating_sub(run.first.at),
+        }),
     })
 }
 
@@ -537,6 +602,7 @@ mod tests {
             write_to_read_us: to_read,
             read_to_emit_us: 20_000,
             raced_write: false,
+            reader_busy_us: None,
         };
         Arrival { timing: Timing { newest: Some(newest), first: None }, at }
     }
@@ -556,6 +622,103 @@ mod tests {
         assert_eq!(
             stages(true, Key { id: 1, at: 10_000, sent: 18_000 }, output.timing.newest.unwrap(), output.at, 600_000),
             [Some(8_000), Some(22_000), Some(100_000), Some(400_000), Some(20_000), Some(40_000)]
+        );
+    }
+
+    /// The longest stage is named, and only the one at the PTY is ever the
+    /// reader's: from more than half of it on.
+    #[test]
+    fn a_wait_the_reader_was_away_for_is_not_the_clis() {
+        let stages = |pty| [Some(1), Some(1), Some(1), Some(pty), Some(500), Some(1)];
+        for (busy, stage) in [
+            (None, "waiting-for-cli-output"),
+            (Some(0), "waiting-for-cli-output"),
+            (Some(500), "waiting-for-cli-output"),
+            (Some(501), "reader-away"),
+            (Some(1_000), "reader-away"),
+        ] {
+            assert_eq!(slowest(false, stages(1_000), busy), stage, "{busy:?}");
+        }
+        assert_eq!(slowest(true, stages(400), Some(400)), "output-batch");
+    }
+
+    #[test]
+    fn an_abandoned_run_says_what_ended_it_and_what_it_waited_for() {
+        static TIME: AtomicU64 = AtomicU64::new(1_000_000);
+        static REPORTS: Mutex<Vec<Latency>> = Mutex::new(Vec::new());
+        type End = fn(&Tracker, u64);
+        let cases: [(&str, u64, End); 8] = [
+            ("new-typing", 6_000_000, |keys, _| _ = keys.begin(7, false)),
+            ("other-pane", 1_000_000, |keys, _| _ = keys.begin(8, false)),
+            ("left-pane", 1_000_000, |keys, _| keys.detach(7, "left-pane")),
+            ("pane-restarted", 1_000_000, |keys, _| keys.detach(7, "pane-restarted")),
+            ("window-left", 1_000_000, |keys, _| keys.unfocused()),
+            ("send-failed", 1_000_000, |keys, last| _ = keys.sending(last, || false)),
+            ("expired", SAMPLE_US, |keys, _| keys.expire()),
+            ("window-closed", 1_000_000, |keys, _| keys.finish_window()),
+        ];
+        for painting in [false, true] {
+            // A key more, with an answer about to be painted, is part of the run.
+            for (ended_by, after, end) in cases.into_iter().filter(|case| !painting || case.0 != "new-typing") {
+                let keys = Tracker::new();
+                keys.enable(|| TIME.load(Relaxed), |line| REPORTS.lock().unwrap().push(line));
+                let start = TIME.load(Relaxed);
+                // The first key was handled 20 ms after it was pressed.
+                INPUT_AT.set(start - 20_000);
+                let first = keys.begin(7, false);
+                INPUT_AT.set(0);
+                let mut last = first;
+                for i in 1..3 {
+                    TIME.store(start + i * 150_000, Relaxed);
+                    last = keys.begin(7, false);
+                }
+                if painting {
+                    assert_ne!(keys.arrived(7, echo(first, start + 100, 1_000, 200, start + 310_000)), 0);
+                }
+                TIME.store(start + 600_000, Relaxed);
+                keys.expire();
+                TIME.store(start + 300_000 + after, Relaxed);
+                end(&keys, last);
+                let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
+                assert_eq!(lines.len(), 2, "{ended_by}");
+                assert_eq!((lines[1].stage, lines[1].keys), (Some("abandoned"), Some(3)), "{ended_by}");
+                let waited_for = if painting { "awaiting-paint" } else { "awaiting-output" };
+                assert_eq!(lines[1].abandoned, Some(Abandoned { ended_by, waited_for, last_key_us: after, window_queue_us: 20_000 }));
+                assert_eq!(lines[0].abandoned, None);
+                TIME.fetch_add(10_000_000, Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_completed_run_carries_the_readers_part_of_its_own_first_key() {
+        static TIME: AtomicU64 = AtomicU64::new(1_000_000);
+        static REPORTS: Mutex<Vec<Latency>> = Mutex::new(Vec::new());
+        let keys = &Tracker::new();
+        keys.enable(|| TIME.load(Relaxed), |line| REPORTS.lock().unwrap().push(line));
+        let first = keys.begin(7, false);
+        let mut last = first;
+        for i in 1..3 {
+            TIME.store(1_000_000 + i * 150_000, Relaxed);
+            last = keys.begin(7, false);
+        }
+        let at = 4_000_000;
+        let mut output = echo(last, 1_301_000, 1_000, at - 1_302_000, at);
+        output.timing.first = echo(first, 1_001_000, 1_000, at - 1_002_000, at).timing.newest;
+        output.timing.newest.as_mut().unwrap().reader_busy_us = Some(1);
+        output.timing.first.as_mut().unwrap().reader_busy_us = Some(2_000_000);
+        TIME.store(at, Relaxed);
+        let trace = keys.arrived(7, output);
+        keys.parsed(7, trace);
+        keys.paint(trace);
+        let lines = std::mem::take(&mut *REPORTS.lock().unwrap());
+        let busy: Vec<_> = lines.iter().map(|line| (line.kind, line.reader_busy_us)).collect();
+        assert_eq!(busy, [("key-to-paint", Some(1)), ("typing-stalled-ended", Some(2_000_000))]);
+        assert_eq!(lines[1].stage, Some("reader-away"), "2 s of the 2.998 s the PTY took");
+        let core = output.timing.newest.unwrap();
+        assert!(
+            CoreOutput { reader_busy_us: Some(core.write_to_read_us + 1), ..core }.bounded().is_none(),
+            "no more than the wait it is part of"
         );
     }
 
@@ -715,10 +878,10 @@ mod tests {
         assert_eq!(lines[1].keys, Some(3));
         keys.unfocused();
         let hidden = keys.begin(route, false);
-        keys.detach(route);
+        keys.detach(route, "left-pane");
         assert!(!keys.awaiting(hidden));
         let other = keys.begin(route + 1, false);
-        keys.detach(route);
+        keys.detach(route, "left-pane");
         assert!(keys.awaiting(other));
         keys.unfocused();
         assert!(!keys.awaiting(other));

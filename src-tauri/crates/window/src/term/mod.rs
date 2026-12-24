@@ -926,7 +926,7 @@ impl TermPane {
     pub(crate) fn set_shown(&mut self, on: bool, cx: &mut Context<Self>) {
         if !on {
             self.cancel_osc_copy();
-            crate::diagnostics::keys::detach(self.parser.route());
+            crate::diagnostics::keys::detach(self.parser.route(), "left-pane");
         }
         self.shown = on;
         if !on && self.scope.session_paths().is_guest() {
@@ -1373,7 +1373,7 @@ impl TermPane {
     fn report_focus(&mut self, focused: bool, cx: &mut Context<Self>) {
         if !focused {
             self.cancel_osc_copy();
-            crate::diagnostics::keys::detach(self.parser.route());
+            crate::diagnostics::keys::detach(self.parser.route(), "left-pane");
         }
         if self.mode().contains(TermMode::FOCUS_IN_OUT) {
             self.io.write(if focused { "\x1b[I" } else { "\x1b[O" });
