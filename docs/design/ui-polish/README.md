@@ -34,6 +34,10 @@ the same is meant:
   `--dim`, which steps to `--text2` on a lit row. A tag's ground in the dark
   theme is 3% cream, not 5%. A name an agent chose, in the dialog
   that asks for a yes, stands in a box with a line round it (3:1), not in a tag.
+- **A chat's state has one color**, the chat list's, in the status bar, a pane's
+  title bar and the helpers too: green at work, yellow waiting for you, aqua busy in
+  the background, a hollow ring at rest (ADR-0036). The mockups draw working in aqua
+  and idle in green, which leaves nothing to tell a chat's background work by.
 - **Dots** are at 3:1 on every ground: in the light theme a deeper shade of the
   mockups' bright colors, and on the selection bar in a line of the bar's text,
   which a resting chat's hollow dot is drawn in. A chat whose core is not up has a

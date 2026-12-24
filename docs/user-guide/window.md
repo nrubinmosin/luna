@@ -237,7 +237,9 @@ The **…** menu always offers **Copy Luna ID**, **Copy session ID**,
 **Move to pane N** and **Swap with pane N** to arrange chats on the board.
 **Minimize** takes the chat off the board. As a pane narrows, the helper
 counts shorten and effort, context, Minimize and then model move into **…**.
-Folder and account names can shorten with an ellipsis. The menu offers
+The model, effort, account and context are shown whole while the bar has room
+for them, and shorten with an ellipsis where it has not; a long folder name
+can be cut sooner. The menu offers
 **Open folder** when its chip is hidden. Header **Close** and menu
 **Delete** open the same confirmation as the sidebar's **Delete**.
 Press **Shift+F6** to focus the pane controls, **Tab** to move between them,
@@ -290,6 +292,10 @@ Ctrl+- or Ctrl+0, so the window takes them wherever the keyboard is.
 Claude Code's undo is Ctrl+_ (Ctrl+Shift+-), which goes to it; Ctrl+- is
 the window's, as it is Windows Terminal's.
 
+When Library, Settings, Accounts, a chat's properties or a dialog closes, by
+Esc, its ✕ or a button, the keyboard goes back to the active pane. A dialog
+closed over one of those windows gives it back to that window.
+
 While a target's core is unavailable, its chats show **no core** and
 Ctrl+Shift+W skips them. Chats on other targets keep working.
 
@@ -304,11 +310,15 @@ In a window narrower than 800 px the chat counts say `work`, `wait`, and `bg`.
 Idle and background counts appear there only when positive. The update's
 and the CLIs' chips gather under a **...** button.
 
-- **Working, waiting, idle, and background chats**: the dots are colored when
-  the count is positive. A chat counts as background when its turn has ended
-  and its CLI still has a background job running. The counts follow the core:
+- **Working, waiting, idle, and background chats**: each dot is the one the
+  chat list marks that state with, and gray while the count is zero. A chat
+  counts as background when its turn has ended and its CLI still has a
+  background job running. The counts follow the core:
   a session whose state is unknown (such as a shell with no hooks) counts as
-  working, as it keeps the PC awake. **Waiting** counts chats across all
+  working, as it keeps the PC awake. A chat whose CLI starts with a prompt of
+  its own (folder trust, a review of hooks, a sign-in) counts as waiting, and
+  a Codex chat ready for its first prompt as idle, though it keeps the PC
+  awake. **Waiting** counts chats across all
   connected targets. Click it or press Ctrl+Shift+W to go to the next one,
   even on another target. The other chat counts follow the focused target
   and show zero while it is disconnected.

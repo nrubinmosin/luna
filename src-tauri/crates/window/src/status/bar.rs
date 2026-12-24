@@ -127,7 +127,6 @@ fn cli_text(cli: &CliStatus, compact: bool) -> Option<String> {
 /// The least the accounts' field is left before the CLIs' chips say less.
 const ACCOUNTS_MIN: f32 = 160.;
 const POWER_LABEL_MAX: f32 = 240.;
-const COUNT_DOT: f32 = 7.;
 const COUNT_GAP: f32 = 5.;
 
 /// The chat counts shorten at narrow widths. Helper pills keep their labels.
@@ -171,20 +170,14 @@ impl Render for StatusBar {
         let gap = if narrow { 5. } else { 8. };
 
         let target_w = if grouped { (name.chars().count() as f32 * CELL + 6.).min(if narrow { 60. } else { 110. }) } else { 0. };
-        let count = |n: usize, fill: Hsla, label: String| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(u(COUNT_GAP))
-                .child(kit::dot(&p, if n > 0 { fill } else { p.text_dim }, COUNT_DOT))
-                .child(label)
+        let count = |n: usize, status: Status, label: String| {
+            div().flex().flex_none().items_center().gap(u(COUNT_GAP)).child(kit::count_dot(&p, status, n)).child(label)
         };
         let work_label = format!("{} {work}", counts.working);
         let wait_label = format!("{} {wait}", counts.waiting);
         let idle_label = (!narrow || counts.idle > 0).then(|| format!("{} idle", counts.idle));
         let background_label = (!narrow || counts.background > 0).then(|| format!("{} {background}", counts.background));
-        let working = count(counts.working, p.info, work_label.clone());
+        let working = count(counts.working, Status::Working, work_label.clone());
         let waiting = div()
             .id("status-waiting")
             .selector(|| "status-waiting".into())
@@ -196,11 +189,11 @@ impl Render for StatusBar {
                     .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
             })
             .tip(tips, &p, vec!["Waiting across all connected targets".into()])
-            .child(count(counts.waiting, p.attention, wait_label.clone()));
-        let idle = idle_label.as_ref().map(|label| count(counts.idle, p.ok, label.clone()).selector(|| "status-idle".into()));
-        let background = background_label.as_ref().map(|label| {
-            count(counts.background, kit::status_fill(&p, Status::Background), label.clone()).selector(|| "status-chat-background".into())
-        });
+            .child(count(counts.waiting, Status::Waiting, wait_label.clone()));
+        let idle = idle_label.as_ref().map(|label| count(counts.idle, Status::Resting, label.clone()).selector(|| "status-idle".into()));
+        let background = background_label
+            .as_ref()
+            .map(|label| count(counts.background, Status::Background, label.clone()).selector(|| "status-chat-background".into()));
         let helpers = v.helpers();
         let helper_work_label = helper_work_label(helpers.working);
         let (_, helper_wait_label) = helpers.labels(false);
@@ -248,7 +241,7 @@ impl Render for StatusBar {
                 .child(field(&p, true, None, label.clone()))
         });
         // The narrow bar can budget the dots and their gaps directly.
-        let chat_count_overhead = if narrow { COUNT_DOT + COUNT_GAP } else { 18. };
+        let chat_count_overhead = if narrow { kit::COUNT_DOT + COUNT_GAP } else { 18. };
         let counts_w = [&work_label, &wait_label]
             .into_iter()
             .chain(idle_label.iter())

@@ -331,7 +331,9 @@ fn answer_with(caller: &str, id: &str, given: Given, draining: bool) -> Result<A
             Some(a) if !a.blocking => {
                 let text = answer_message(caller, id, a, answers)?;
                 let before = crate::activity::turn_state(id);
-                type_in(pty, id, &text, before.map(|t| t.turn), baseline, hold)?;
+                if type_in(pty, id, &text, before.map(|t| t.turn), baseline, hold)?.is_none() {
+                    return Err(format!("session {id} is on a prompt its CLI starts with; the answer was not sent"));
+                }
             }
             Some(a) => press(pty, id, &presses_for(known.provider, a, answers)?)?,
             None => {

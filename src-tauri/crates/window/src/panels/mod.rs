@@ -556,6 +556,13 @@ impl PanelLayer {
         cx.notify();
     }
 
+    /// Where the keyboard goes while a panel is up: `before`, what had it, while
+    /// that is still on the panel, else the panel's frame.
+    fn keyboard(&self, before: Option<&FocusHandle>, window: &Window) -> Option<FocusHandle> {
+        self.open.as_ref()?;
+        Some(before.filter(|f| self.focus.contains(f, window)).unwrap_or(&self.focus).clone())
+    }
+
     fn open_properties(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.properties_for(self.models.clone(), id, window, cx);
     }
@@ -572,7 +579,9 @@ impl PanelLayer {
         self.focus.focus(window, cx);
     }
 
-    /// Takes the panel down, at once: what asks first has asked already.
+    /// Takes the panel down, at once: what asks first has asked already. The
+    /// keyboard it had goes back as the window finds it lost (root.rs
+    /// `keyboard_lost`).
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if self.open.take().is_some() {
             cx.notify();
@@ -608,6 +617,12 @@ pub fn open(panel: Panel, window: &mut Window, cx: &mut App) {
     if let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) {
         layer.update(cx, |l, cx| l.open(panel, window, cx));
     }
+}
+
+/// Where the keyboard goes with a panel up and no dialog over it
+/// (`PanelLayer::keyboard`); None while no panel is.
+pub(crate) fn keyboard(before: Option<&FocusHandle>, window: &Window, cx: &App) -> Option<FocusHandle> {
+    cx.try_global::<Layer>()?.0.upgrade()?.read(cx).keyboard(before, window)
 }
 
 pub(crate) fn settings_open(cx: &App) -> bool {

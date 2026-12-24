@@ -485,8 +485,13 @@ configuration writes.
   In a padded composer the cursor must be in column 3 or later.
   A background fill identifies the block across blank input lines.
   With plain padding the first blank row ends the input. An empty
-  padded prompt requires the dim `Ask Codex to do anything` placeholder
-  and the cursor in column 3 on that row. The mode scanner follows the
+  padded prompt requires a dim placeholder (words, no arrow) and the cursor
+  in column 3 on that row.
+  Neither CLI's placeholder is told by its words, which change with the
+  version and with what the chat has just done: Codex's is dim, and Claude
+  Code's dim or a plain gray (`claude_placeholder`), with the caret, where the
+  pane has the focus, on its first letter. Text a person typed is in the
+  default color or a hue. The mode scanner follows the
   same bytes as the emulator so a partial repaint cannot clear a draft.
 
 ## Invariants

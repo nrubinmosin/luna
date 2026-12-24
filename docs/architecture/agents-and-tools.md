@@ -981,7 +981,15 @@ turn, stopped on a prompt (once per stop) or exited.
   history search's next match; `puts_draft_aside`), and a draft cut out of its
   composer by other keys does not come back with its pastes and images: so a
   notice or send is never typed over it. The text is held (`Registry::held`, `deliver_held`, `held: true`), as is
-  a send into a chat typed in within 5 s. For an otherwise idle Codex chat
+  a send into a chat typed in within 5 s, and a send or notice to one whose CLI
+  stands on a prompt it starts with (`at_start_prompt`: folder trust, Codex's
+  review of hooks), until the person has answered it and the composer is up.
+  Until a Claude Code is heard from, only its composer lets text in: its
+  start-up prompts follow each other with nothing in between. Until either CLI
+  is, the composer has to stand for `COMPOSER_STANDS` first, and an Enter is
+  not pressed if such a prompt has come up since the text went in
+  (`enter_would_answer`): the text is then held, or, at the second Enter,
+  reported as not started. For an otherwise idle Codex chat
   with no clear prompt, the notifier counts the lines it would deliver
   without sending them or settling the debt. `sessions_meta` carries `draft`,
   `held` and `promptHidden` for the row tag and the pane balloon.

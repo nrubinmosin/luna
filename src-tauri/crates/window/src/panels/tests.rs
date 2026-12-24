@@ -2215,6 +2215,23 @@ fn exit_of(f: &mut Fixture<'_>, id: &str, code: u32) {
     f.cx.run_until_parked();
 }
 
+/// The sign-in terminal had the keyboard and is gone: the panel under it has
+/// it again, so Esc still closes that.
+#[gpui::test]
+fn a_sign_in_that_ends_gives_the_keyboard_back_to_accounts(cx: &mut TestAppContext) {
+    let mut f = open(cx);
+    let a = f.accounts();
+    let work = account_of(&mut f, &a, 0);
+    a.update_in(f.cx, |v, window, cx| v.sign_in(work, window, cx));
+    f.cx.run_until_parked();
+    assert!(f.cx.update(|window, cx| a.read(cx).login_has_keyboard(window, cx)), "the CLI has it");
+    exit_of(&mut f, "login:claude:work", 0);
+    assert!(a.read_with(f.cx, |v, _| v.login().is_none()));
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(f.open().is_none(), "Esc reached the panel");
+}
+
 #[gpui::test]
 fn signing_in_runs_the_clis_login_in_a_terminal_and_closes_with_it(cx: &mut TestAppContext) {
     let mut f = open(cx);

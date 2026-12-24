@@ -5,9 +5,11 @@
 //! — these records with every helper's (`background::lives`) — goes to power/.
 //!
 //! A read is no measurement: it settles what a hook missed (Claude Code's
-//! registry), and it is the word on a Codex turn's end (its rollout). The one
-//! look at a screen is Codex's approval dialog, while its rollout says a turn
-//! runs, taken only where its status hooks do not deliver.
+//! registry), and it is the word on a Codex turn's end (its rollout). A
+//! screen is looked at only where neither CLI says a word: for Codex's
+//! approval dialog, while its rollout says a turn runs, taken only where its
+//! status hooks do not deliver; and before the first turn, for a prompt the
+//! CLI starts with and for Codex's composer.
 
 use super::*;
 
@@ -18,6 +20,10 @@ pub const READ_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// clock stops in a suspend) or its clock to have been set: either way the
 /// quiet window starts over.
 const CLOCK_SLACK_MS: i64 = 30_000;
+/// How long the composer is found on the screen before it is taken as
+/// reached. Codex paints it for a moment as it starts, before the prompt it
+/// starts with covers it, and a read may fall in between.
+const COMPOSER_STANDS_MS: u64 = 2_000;
 
 /// A Codex session as its rollouts are read.
 pub(super) fn codex_live(p: &crate::pty::ActivityProbe) -> crate::codex::session::Live<'_> {
@@ -53,6 +59,14 @@ struct Read {
     agents: Option<Vec<String>>,
     /// Codex: an approval dialog on its screen while its rollout says a turn runs.
     dialog: bool,
+    /// What its screen shows, looked at only before the CLI has spoken of a
+    /// turn of this process, and when; None too where it cannot tell just now.
+    start: Option<(AtStart, u64)>,
+}
+
+/// The time is the look's own: the reads before it in a pass may take long.
+fn look_at_start(id: &str) -> Option<(AtStart, u64)> {
+    crate::pty::manager().at_start(id).map(|start| (start, now_ms()))
 }
 
 fn read_on(p: &crate::pty::ActivityProbe) -> Read {
@@ -67,14 +81,19 @@ fn read_on(p: &crate::pty::ActivityProbe) -> Read {
             let api_error = registry
                 .filter(|(turn, _, _)| *turn == Turn::Waiting)
                 .and_then(|_| crate::claude::session::last_api_error(p.pid, p.resume.as_deref(), &p.cwd, p.spawned_at_ms, &p.account_path));
-            Read { registry, api_error, ..Default::default() }
+            let start = if registry.is_none() { look_at_start(&p.id) } else { None };
+            Read { registry, api_error, start, ..Default::default() }
         }
         Provider::Codex => {
             let live = codex_live(p);
             let rollout = crate::codex::session::rollout_read(&live);
             let working = rollout.as_ref().is_some_and(|r| r.working && !r.unreadable);
             let dialog = working && crate::pty::manager().screen(&p.id).is_some_and(|s| crate::codex::session::approval_on(&s));
-            Read { rollout, agents: crate::codex::session::children_at_work(&live), dialog, ..Default::default() }
+            // No rollout until the first turn; a resumed thread's holds only
+            // the turns before until then.
+            let begun = rollout.as_ref().is_some_and(|r| r.unreadable || r.working || r.completed > 0);
+            let start = if begun { None } else { look_at_start(&p.id) };
+            Read { rollout, agents: crate::codex::session::children_at_work(&live), dialog, start, ..Default::default() }
         }
     }
 }
@@ -88,9 +107,23 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     if t.spawned_at_ms != 0 && t.spawned_at_ms != p.spawned_at_ms {
         t.agents.clear();
         (t.stop_tasks, t.stop_crons) = (Vec::new(), 0);
-        // Its hooks and shells are the new process's to say.
-        (t.asked, t.prompt_ms, t.end_seen_ms) = (None, 0, 0);
-        (t.shells_gone, t.exited_ms) = (Default::default(), 0);
+        // Its hooks and shells are the new process's to say, and it may have
+        // spoken before this first read of it.
+        let before = |at: u64| u128::from(at) < p.spawned_at_ms;
+        if before(t.hook_at_ms) {
+            (t.hook, t.hook_at_ms, t.failed) = (None, 0, None);
+        }
+        if t.asked.as_ref().is_some_and(|(_, at)| before(*at)) {
+            t.asked = None;
+        }
+        if before(t.prompt_ms) {
+            t.prompt_ms = 0;
+        }
+        if before(t.exited_ms) {
+            t.exited_ms = 0;
+        }
+        (t.end_seen_ms, t.shells_gone) = (0, Default::default());
+        (t.start, t.opened, t.composer_ms) = (AtStart::Neither, false, None);
     }
     let disk = r.registry.map(|(turn, _, _)| turn);
     t.disk_at = r.registry.and_then(|(_, at, _)| at);
@@ -135,6 +168,15 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     let len = r.rollout.as_ref().map_or(0, |r| r.len);
     t.rollout = r.rollout;
     t.dialog = r.dialog;
+    if let Some((start, at)) = r.start {
+        t.composer_ms = (start == AtStart::Prompt).then(|| t.composer_ms.unwrap_or(at));
+        t.opened |= t.composer_ms.is_some_and(|since| at.saturating_sub(since) >= COMPOSER_STANDS_MS);
+        t.start = match start {
+            // A picker over the composer, which stands under it.
+            AtStart::Held if t.opened => AtStart::Prompt,
+            start => start,
+        };
+    }
     if let Some(end) = t.rollout.as_ref().and_then(|r| r.last_end_ms) {
         t.end_seen_ms = t.end_seen_ms.max(end);
     }
@@ -157,7 +199,7 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
     // the registry's busy believed, no hooks at all — counts as its record
     // goes from a turn to none; a busy the registry was left at after a
     // `Stop` began no turn, and ends none.
-    let busy = matches!(t.life.phase, Phase::Running | Phase::Asking);
+    let busy = matches!(t.life.phase, Phase::Running | Phase::Asking) && !t.held();
     if !t.codex {
         if busy && t.hook != Some(Turn::Idle) {
             t.ended_by_hook = false;
@@ -184,7 +226,7 @@ fn take(t: &mut Track, p: &crate::pty::ActivityProbe, r: Read, now: u64) -> bool
         let mut agents: Vec<&String> = t.agents.keys().collect();
         agents.sort();
         agents.hash(&mut h);
-        (t.turns_ended, t.life.phase as u8).hash(&mut h);
+        (t.turns_ended, t.life.phase as u8, t.life.at_prompt).hash(&mut h);
         h.finish()
     };
     let changed = signature != t.signature;
@@ -772,6 +814,132 @@ mod tests {
         assert_eq!(fold(&mut t, &p, on_screen(true), 3_500).phase, Phase::Asking, "the prompt's hook came, the permission's did not");
         let mut t = Track { codex: true, ..Default::default() };
         assert_eq!(fold(&mut t, &p, on_screen(false), 4_000).phase, Phase::Ended, "a dialog's words left after the turn");
+    }
+
+    /// Before its first turn Codex writes no rollout and posts no hook, so
+    /// its screen alone says whether it waits for the person at a prompt it
+    /// starts with or stands at its composer. That is not for the clock or
+    /// for a screen in between to say, and once a turn has begun the screen
+    /// says nothing any more.
+    #[test]
+    fn a_codex_chat_before_its_first_turn_goes_by_its_screen() {
+        let p = probe("rc-codex-start", Provider::Codex);
+        let shows = |start, at| Read { start: Some((start, at)), ..Default::default() };
+        let said = |l: Life| (l.status(), l.turn(), l.active(), l.turn_started_ms);
+        let mut t = Track::default();
+        assert_eq!(
+            said(fold(&mut t, &p, shows(AtStart::Neither, 1_000), 1_000)),
+            ("busy", Turn::Busy, true, None),
+            "not drawn yet: not known"
+        );
+        assert_eq!(said(fold(&mut t, &p, shows(AtStart::Held, 2_000), 2_000)), ("waiting", Turn::Waiting, true, None));
+        assert!(t.held());
+        assert_eq!(fold(&mut t, &p, Read::default(), 2_500).status(), "waiting", "a repaint half drawn changes nothing");
+        assert_eq!(
+            said(fold(&mut t, &p, shows(AtStart::Prompt, 3_000), 3_000)),
+            ("idle", Turn::Idle, true, None),
+            "idle, and holds the PC"
+        );
+        assert_eq!(fold(&mut t, &p, shows(AtStart::Held, 3_500), 3_500).status(), "waiting", "a composer painted on the way to a prompt");
+        fold(&mut t, &p, shows(AtStart::Prompt, 4_000), 4_000);
+        assert_eq!(fold(&mut t, &p, shows(AtStart::Held, 6_500), 6_500).status(), "waiting", "seen once more, and once only");
+        fold(&mut t, &p, shows(AtStart::Prompt, 7_000), 7_000);
+        fold(&mut t, &p, shows(AtStart::Prompt, 12_000), 12_000);
+        assert_eq!(fold(&mut t, &p, shows(AtStart::Held, 17_000), 17_000).status(), "idle", "a picker the person opened");
+        assert_eq!(t.turns_ended, 0);
+        hook(&mut t, HookEvent::Submitted, None, 18_000);
+        assert_eq!(fold(&mut t, &p, shows(AtStart::Prompt, 18_500), 18_500).phase, Phase::Running, "the prompt's hook is the later word");
+        // Two looks close together, in passes further apart: one took long.
+        let mut t = Track::default();
+        fold(&mut t, &p, shows(AtStart::Prompt, 4_500), 1_000);
+        fold(&mut t, &p, shows(AtStart::Prompt, 6_100), 6_000);
+        assert_eq!(fold(&mut t, &p, shows(AtStart::Held, 11_000), 11_000).status(), "waiting", "by the looks' own time");
+        // A turn whose hook never came, by its rollout.
+        let mut t = Track::default();
+        fold(&mut t, &p, shows(AtStart::Prompt, 1_000), 1_000);
+        assert_eq!(fold(&mut t, &p, codex_read(RolloutRead { working: true, ..Default::default() }), 2_000).phase, Phase::Running);
+        // A rollout that will not open is no quiet, whatever the screen shows.
+        let shut = Read { rollout: Some(RolloutRead { unreadable: true, ..Default::default() }), ..shows(AtStart::Prompt, 3_000) };
+        assert_eq!(fold(&mut t, &p, shut, 3_000).status(), "busy");
+    }
+
+    /// A resumed Codex thread's rollout says its last turn is over; a prompt
+    /// this process starts with waits for the person all the same.
+    #[test]
+    fn a_resumed_codex_chat_held_at_its_start_waits() {
+        let p = probe("rc-codex-resumed", Provider::Codex);
+        let read = |start, at| Read { start: Some((start, at)), ..codex_read(RolloutRead::default()) };
+        let mut t = Track::default();
+        assert_eq!(fold(&mut t, &p, read(AtStart::Held, 1_000), 1_000).phase, Phase::Asking);
+        let l = fold(&mut t, &p, read(AtStart::Prompt, 2_000), 2_000);
+        assert_eq!((l.phase, l.active(), l.at_prompt), (Phase::Ended, false, false), "its rollout's word, as before");
+        fold(&mut t, &p, read(AtStart::Prompt, 7_000), 7_000);
+        assert_eq!(fold(&mut t, &p, read(AtStart::Held, 12_000), 12_000).phase, Phase::Ended, "a picker the person opened");
+    }
+
+    /// A chat started again under its id before a read has dropped its track:
+    /// what the CLI before it said is no word of this one's.
+    #[test]
+    fn a_chat_held_at_a_restart_waits_whatever_the_cli_before_it_said() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let before = probe("rc-restarted", provider);
+            let mut t = Track::default();
+            let idle = || match provider {
+                Provider::Claude => Read { registry: Some((Turn::Idle, Some(2_500), 0)), ..Default::default() },
+                Provider::Codex => codex_read(RolloutRead { completed: 1, last_end_ms: Some(3_500), ..Default::default() }),
+            };
+            fold(&mut t, &before, idle(), 1_000);
+            for word in [HookEvent::Failed("rate_limit"), HookEvent::Gone] {
+                hook(&mut t, HookEvent::Submitted, None, 2_000);
+                hook(&mut t, word, None, 3_000);
+            }
+            t.failed = Some("rate_limit");
+            assert_eq!(fold(&mut t, &before, idle(), 4_000).phase, Phase::Ended, "{provider:?}");
+            let ended = t.turns_ended;
+            let after = crate::pty::ActivityProbe { spawned_at_ms: 5_000, ..probe("rc-restarted", provider) };
+            // A resumed Codex thread's rollout says the turns before are over.
+            let rollout = (provider == Provider::Codex).then(RolloutRead::default);
+            let held = Read { start: Some((AtStart::Held, 6_000)), rollout, ..Default::default() };
+            let l = fold(&mut t, &after, held, 6_000);
+            assert_eq!((l.phase, l.active(), t.held(), t.failed), (Phase::Asking, true, true, None), "{provider:?}");
+            assert_eq!(l.turns_ended, ended, "{provider:?}: the count goes on");
+        }
+    }
+
+    /// The new CLI's first hook may come before the first read of it: a turn it
+    /// has begun runs, and a permission it asks for waits.
+    #[test]
+    fn a_restarted_chats_own_hook_outlives_the_first_read_of_it() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let before = probe("rc-spoke", provider);
+            let after = crate::pty::ActivityProbe { spawned_at_ms: 5_000, ..probe("rc-spoke", provider) };
+            for (word, phase) in [(HookEvent::Submitted, Phase::Running), (HookEvent::Waiting, Phase::Asking)] {
+                let mut t = Track::default();
+                let rollout = || (provider == Provider::Codex).then(RolloutRead::default);
+                fold(&mut t, &before, Read { rollout: rollout(), ..Default::default() }, 1_000);
+                hook(&mut t, HookEvent::Submitted, None, 2_000);
+                hook(&mut t, HookEvent::Idle, None, 3_000);
+                hook(&mut t, HookEvent::Submitted, None, 5_100);
+                hook(&mut t, word.clone(), None, 5_200);
+                let read = Read { start: Some((AtStart::Prompt, 6_000)), rollout: rollout(), ..Default::default() };
+                let l = fold(&mut t, &after, read, 6_000);
+                assert_eq!((l.phase, t.hook_at_ms, t.unheard()), (phase, 5_200, false), "{provider:?} {word:?}");
+            }
+        }
+    }
+
+    /// Claude Code has no registry entry until its start-up prompts are
+    /// answered. Its idle then ends no turn: none was on.
+    #[test]
+    fn a_claude_chat_held_at_its_start_waits_and_ends_no_turn() {
+        let p = probe("rc-claude-start", Provider::Claude);
+        let mut t = Track::default();
+        assert_eq!(fold(&mut t, &p, Read { start: Some((AtStart::Neither, 1_000)), ..Default::default() }, 1_000).status(), "busy");
+        let l = fold(&mut t, &p, Read { start: Some((AtStart::Held, 2_000)), ..Default::default() }, 2_000);
+        assert_eq!((l.status(), l.turn_started_ms), ("waiting", None));
+        let idle = Read { registry: Some((Turn::Idle, Some(2_500), 0)), ..Default::default() };
+        let l = fold(&mut t, &p, idle, 3_000);
+        assert_eq!((l.status(), l.active(), l.turns_ended), ("idle", false, 0));
     }
 
     /// The shells Codex's rollout names, by command: each stands until the

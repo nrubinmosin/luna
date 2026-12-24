@@ -592,9 +592,9 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
             row.trim_end().to_string()
         })
         .collect();
-    // The caret at the composer's start with Claude Code's placeholder after
-    // it, drawn gray rather than dim by some themes: nothing typed.
-    let lines = if provider == Provider::Claude && claude_placeholder(screen, top, cols) && cursor == top {
+    // Claude Code's placeholder, its first letter under the caret, and drawn
+    // gray rather than dim by some themes: nothing typed.
+    let lines = if provider == Provider::Claude && claude_placeholder(screen, top, end, cols) && cursor == top {
         lines.iter().map(|_| String::new()).collect()
     } else {
         lines
@@ -631,7 +631,7 @@ fn composer_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider,
 /// has it keeps the terminal's cursor hidden, drawing a caret of its own, as
 /// in a helper no pane has ever shown. So its composer is also the last `❯` on
 /// screen, under a rule and with a rule or the screen's end below it, nothing but
-/// a dim placeholder after it. A dialog's `❯` picks a line with words on it.
+/// a placeholder after it. A dialog's `❯` picks a line with words on it.
 #[cfg(test)]
 pub fn at_empty_prompt(bytes: &[u8], rows: u16, cols: u16, provider: Provider) -> bool {
     let mut modes = Modes::default();
@@ -651,22 +651,127 @@ fn at_empty_prompt_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Pr
     let rule = |r: u16| first(r) == "─";
     let Some(top) = (0..rows).rev().find(|&r| first(r) == "❯") else { return false };
     let nothing = |r: u16, from: u16| (from..cols).filter_map(|c| screen.cell(r, c)).all(|c| c.dim() || c.contents().trim().is_empty());
-    // In a narrow pane its dim placeholder wraps onto the rows under it: up to
+    // In a narrow pane its placeholder wraps onto the rows under it: up to
     // the rule under the composer, or the screen's end where a short pane has
     // no room for one, nothing but that placeholder.
     let below = (top + 1..rows).find(|&r| rule(r)).unwrap_or(rows);
-    let placeholder = claude_placeholder(screen, top, cols);
-    // Its placeholder, wrapped or not, is no text, gray or dim.
-    let nothing = |r: u16, from: u16| nothing(r, from) || placeholder;
     // A pane so short its first row is the composer has no room for the rule
     // over it either: an empty mark there, nothing under it, is the prompt.
     let over = top == 0 || rule(top - 1);
-    nothing(top, 1) && over && (top + 1..below).all(|r| nothing(r, 0))
+    over && (claude_placeholder(screen, top, below, cols) || (nothing(top, 1) && (top + 1..below).all(|r| nothing(r, 0))))
+}
+
+/// What a CLI that has begun no turn yet shows (`at_start_on`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AtStart {
+    /// A prompt of the CLI's own that waits for a key: folder trust, a review
+    /// of hooks, a sign-in, a theme to pick.
+    Held,
+    /// Its composer.
+    Prompt,
+    /// Neither: not drawn yet, or at work.
+    #[default]
+    Neither,
+}
+
+/// How many rows at the end of a start-up prompt may hold the keys it takes:
+/// the longest wraps onto three in a quarter of the board, and one more may
+/// stand under them.
+const KEYS_ROWS: usize = 4;
+
+/// Words of each prompt a CLI starts with, in lower case: of its options as
+/// well as its heading, which a short pane has scrolled away. Those not seen
+/// live are from the CLI's binary (docs/cli-compatibility.md).
+fn start_prompts(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Claude => &[
+            "trust this folder",
+            "choose the text style",
+            "ctrl+t to disable",
+            "select login method",
+            "claude account with subscription",
+            "anthropic console account",
+            "settings error",
+            "fix with claude",
+            "exit and fix manually",
+            "continue without these settings",
+            "new mcp server",
+            "using this mcp server",
+            "select any you wish to enable",
+            "allow external claude.md file imports",
+            "disable external imports",
+            "yes, i accept",
+            "do you want to use this api key",
+            "managed settings require approval",
+            "yes, i trust these settings",
+        ],
+        Provider::Codex => &[
+            "hooks need review",
+            "trust all and continue",
+            "continue without trusting",
+            "trust this folder?",
+            "trust and continue",
+            "choose how you want to use codex",
+            "sign in with chatgpt",
+            "sign in with device code",
+            "try new model",
+            "use existing model",
+            "update now",
+            "skip until next version",
+        ],
+    }
+}
+
+/// Where a CLI stands before its first turn, of which it leaves no other
+/// word. Its composer is found as anywhere (`composer_on`). A prompt it starts
+/// with has words of one Luna knows (`start_prompts`), and names the keys it
+/// takes, Enter or Esc among them, at the end of its screen (`KEYS_ROWS`), or,
+/// as Claude Code's choice of a sign-in does, is a numbered list with the
+/// cursor on a line of it. Any other screen is not known: a composer a new
+/// version draws otherwise has keys in its footer too. None in the middle of a
+/// repaint, which says nothing either way.
+///
+/// The keys are looked for in the last rows that are together, not in the last
+/// alone: in a narrow pane they wrap, and Claude Code's folder trust has a row
+/// of the folder's path under them.
+fn at_start_on(screen: &vt100::Screen, rows: u16, cols: u16, provider: Provider, modes: &Modes) -> Option<AtStart> {
+    if modes.synchronized {
+        return None;
+    }
+    let text = screen_text(screen);
+    // A turn whose hook was lost, its rollout not found yet.
+    if text.contains("esc to interrupt") {
+        return Some(AtStart::Neither);
+    }
+    if at_empty_prompt_on(screen, rows, cols, provider, modes) || composer_on(screen, rows, cols, provider, modes).is_some() {
+        return Some(AtStart::Prompt);
+    }
+    // Claude Code's with text in it and the cursor hidden, as in a pane
+    // without the focus: its mark right under the rule over it. No line of a
+    // prompt it starts with stands there, and what the text says is no prompt.
+    let first = |r: u16| screen.cell(r, 0).map_or("", |c| c.contents());
+    if provider == Provider::Claude && (0..rows).rev().find(|&r| first(r) == "❯").is_some_and(|r| r > 0 && first(r - 1) == "─") {
+        return Some(AtStart::Prompt);
+    }
+    let mut end = text.lines().rev().take_while(|row| !row.trim().is_empty()).take(KEYS_ROWS);
+    let names_key = |row: &str| row.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "enter" | "esc"));
+    let keys = end.any(names_key);
+    let picked = |row: &str| {
+        let option = row.trim_start().strip_prefix('❯').map(str::trim_start).unwrap_or("");
+        option.split_once(". ").is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    let list = provider == Provider::Claude && text.lines().any(picked);
+    // In a narrow pane they wrap.
+    let words = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let known = start_prompts(provider).iter().any(|prompt| words.contains(prompt));
+    Some(if known && (keys || list) { AtStart::Held } else { AtStart::Neither })
 }
 
 /// A dim scroll arrow can stand over a draft that is out of view. Trust
-/// only visible input or the whole dim placeholder with the caret at its
-/// start. Ultra's mark needs evidence on its own row on either screen.
+/// only visible input or a dim placeholder with the caret at its start: any
+/// words and no arrow, as Codex has more than one. A history search leaves the
+/// placeholder in place and has the cursor in the footer.
+/// Ultra's mark needs evidence on its own row on either screen.
 fn codex_padded_input(screen: &vt100::Screen, top: u16, end: u16, cols: u16, ultra: bool) -> bool {
     let input = |r| (2..cols).filter_map(|c| screen.cell(r, c)).any(|cell| !cell.dim() && !cell.contents().trim().is_empty());
     if input(top) || (!ultra && (top + 1..end).any(input)) {
@@ -676,26 +781,37 @@ fn codex_padded_input(screen: &vt100::Screen, top: u16, end: u16, cols: u16, ult
         return false;
     }
     let rest: String = (2..cols).filter_map(|c| screen.cell(top, c)).map(|c| if c.has_contents() { c.contents() } else { " " }).collect();
-    rest.trim_end() == "Ask Codex to do anything"
+    rest.contains(char::is_alphabetic) && !rest.contains(['↑', '↓'])
 }
 
-/// Whether row `top` of `screen` is Claude Code's composer showing its
-/// placeholder: the caret, drawn in reverse, right after the mark, and the
-/// placeholder's `Try "…"` from there on. A theme picked at a first start may
-/// draw the placeholder in a plain gray rather than dim, which the dim look
-/// alone would take for text typed in.
-fn claude_placeholder(screen: &vt100::Screen, top: u16, cols: u16) -> bool {
-    let caret = (2..4).filter_map(|c| screen.cell(top, c)).any(|c| c.inverse());
-    let rest: String = (2..cols).filter_map(|c| screen.cell(top, c)).map(|c| if c.has_contents() { c.contents() } else { " " }).collect();
-    // Its look as well as its words: the CLI draws a placeholder dim or in a
-    // color of its own, and what a person types in the default foreground. A
-    // draft of theirs that reads `Try "…`, the caret moved to its start, is
-    // drawn so and stays text.
-    let drawn_as_placeholder = (2..cols)
-        .filter_map(|c| screen.cell(top, c))
-        .filter(|c| !c.inverse() && c.has_contents() && !c.contents().trim().is_empty())
-        .all(|c| c.dim() || c.fgcolor() != vt100::Color::Default);
-    caret && drawn_as_placeholder && rest.trim_start().starts_with("Try \"")
+/// Dim, or in a plain gray: how Claude Code draws what is not the person's
+/// text. A light theme's placeholder is gray and not dim. What a person types
+/// is in the default color, a command or a word it knows in a hue.
+fn muted(cell: &vt100::Cell) -> bool {
+    use vt100::Color;
+    cell.dim()
+        || match cell.fgcolor() {
+            Color::Rgb(r, g, b) => r.max(g).max(b) - r.min(g).min(b) <= 8,
+            Color::Idx(i) => i == 8 || i >= 232,
+            Color::Default => false,
+        }
+}
+
+/// Whether Claude Code's composer, rows `top` to `end` of `screen`, shows a
+/// placeholder. Told by its look, as its words change with the version and with
+/// what the chat has just done (`Try "…"`, `Once fixed, send a message`): all
+/// of it `muted`, wrapped rows too, but for the letter under the caret, which
+/// is drawn in reverse and stands at the start. A pane without the focus has no
+/// caret. One letter alone under the caret may be a draft.
+fn claude_placeholder(screen: &vt100::Screen, top: u16, end: u16, cols: u16) -> bool {
+    let drawn = || {
+        (top..end)
+            .flat_map(|r| (if r == top { 2 } else { 0 }..cols).map(move |c| (r, c)))
+            .filter_map(|(r, c)| screen.cell(r, c).map(|cell| (r, c, cell)))
+    };
+    let mut words = drawn().filter(|(_, _, cell)| !cell.inverse() && !cell.contents().trim().is_empty()).peekable();
+    let caret_at_start = drawn().filter(|(_, _, cell)| cell.inverse()).all(|(r, c, _)| r == top && c < 4);
+    caret_at_start && words.peek().is_some() && words.all(|(_, _, cell)| muted(cell))
 }
 
 /// The composer's length after a person's keys, roughly: characters add,
@@ -1190,6 +1306,12 @@ impl PtyManager {
         self.with_screen(id, at_empty_prompt_on).unwrap_or(false)
     }
 
+    /// What its CLI shows before its first turn (`at_start_on`); None for a
+    /// session gone too.
+    pub(crate) fn at_start(&self, id: &str) -> Option<AtStart> {
+        self.with_screen(id, at_start_on).flatten()
+    }
+
     /// What the session's terminal shows right now: its output drawn by a
     /// terminal emulator at the pty's size (`drawn_screen`), as plain text,
     /// rows joined by newlines. This is how an agent sees what its helper is
@@ -1545,6 +1667,103 @@ mod tests {
         out.into_bytes()
     }
 
+    /// What each CLI shows before its first turn, as seen live on Codex
+    /// 0.180.0 and Claude Code 2.1.357 (docs/cli-compatibility.md).
+    #[test]
+    fn a_clis_start_up_prompts_are_told_from_its_composer() {
+        let look = |rows: &[&str], provider, hidden: bool| {
+            let parts: Vec<(u16, u16, &str)> = rows.iter().enumerate().map(|(i, row)| (i as u16 + 1, 1, *row)).collect();
+            let mut bytes = drawn(&parts, (rows.len() as u16, 3));
+            bytes.extend_from_slice(if hidden { b"\x1b[?25l" } else { b"" });
+            let mut modes = Modes::default();
+            modes.feed(&bytes);
+            at_start_on(replay(&bytes, 20, 80).screen(), 20, 80, provider, &modes)
+        };
+        for held in [
+            &[
+                "  Hooks need review",
+                "  1 hook is new or changed.",
+                "",
+                "› 1. Review hooks",
+                "  2. Trust all and continue",
+                "",
+                "  enter confirm · esc skip",
+            ][..],
+            &[
+                "  Folder access",
+                "  Trust this folder?",
+                "",
+                "› 1. Trust and continue",
+                "  2. Back to Agent Command Center",
+                "",
+                "  enter continue · esc back · ctrl+c quit",
+            ],
+            &["  Meet GPT-6 Sol", "", "› 1. Try new model", "  2. Use existing model", "", "  enter/esc confirm · ctrl+c quit"],
+            &["  Welcome to Codex", "", "> 1. Sign in with ChatGPT", "  2. Sign in with Device Code", "", "  Press enter to continue"],
+        ] {
+            assert_eq!(look(held, Provider::Codex, true), Some(AtStart::Held), "{held:?}");
+        }
+        for held in [
+            &[
+                " Trust this folder?",
+                " Files here can run code without asking.",
+                " ❯ No, exit",
+                "   Yes, I trust this folder",
+                " enter to confirm · esc to cancel",
+            ][..],
+            &[
+                "  New MCP server found in this project: probe",
+                "  ❯ Continue without using this MCP server",
+                "  enter to confirm · esc to reject",
+            ],
+            &["  Allow external CLAUDE.md file imports?", "  ❯ No, disable external imports", "  enter to confirm · esc to disable"],
+            &[
+                " Choose the text style",
+                " ❯ ✔ Auto (match terminal)",
+                " ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting",
+            ],
+            &[
+                "  Settings Error",
+                "  └ Invalid or malformed JSON (line 1, column 20)",
+                "",
+                "  ❯ 1. Fix with Claude",
+                "    2. Exit and fix manually",
+                "    3. Continue without these settings",
+                "",
+                "  enter to confirm · esc to cancel",
+            ],
+            // In a quarter of the board.
+            &["  ❯ 1. Fix with Claude", "  ↓ 2. Exit and fix manually", "", "  enter to confirm · esc to", "  cancel"],
+            &[" ❯ No, exit", "   Yes, I trust this folder", " enter to confirm · esc to cancel", " Trusting: E:\\w… [+76 chars] …proj"],
+            &["  ↑/↓ to navigate · enter to", "  continue · ctrl+t to disable", "  highlighting"],
+            &[" Select login method:", " ❯ 1. Claude account with subscription", "   2. Anthropic Console account"],
+        ] {
+            assert_eq!(look(held, Provider::Claude, true), Some(AtStart::Held), "{held:?}");
+        }
+        let rule = "─".repeat(80);
+        let codex = ["  >_ OpenAI Codex (v0.180.0)", &rule, "› ", &rule, "  GPT-5.5 default"];
+        let composer = drawn(&[(1, 1, codex[0]), (2, 1, codex[1]), (3, 1, codex[2]), (4, 1, codex[3]), (5, 1, codex[4])], (3, 3));
+        let at = |bytes: &[u8]| {
+            let mut modes = Modes::default();
+            modes.feed(bytes);
+            at_start_on(replay(bytes, 20, 80).screen(), 20, 80, Provider::Codex, &modes)
+        };
+        assert_eq!(at(&composer), Some(AtStart::Prompt));
+        let footer = [&composer[..], b"\x1b[6;1H  enter to send \x1b[3;3H"].concat();
+        assert_eq!(at(&footer), Some(AtStart::Prompt), "the composer's own footer names keys too");
+        let working = [&composer[..], b"\x1b[7;1H  Working (3s \xe2\x80\xa2 esc to interrupt)\x1b[3;3H"].concat();
+        assert_eq!(at(&working), Some(AtStart::Neither), "at work");
+        assert_eq!(at(&[&composer[..], b"\x1b[?2026h"].concat()), None, "mid-repaint");
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(look(&[], provider, false), Some(AtStart::Neither), "blank");
+            assert_eq!(look(&["Entering the folder"], provider, false), Some(AtStart::Neither), "no key named");
+            let unread = ["  * a composer drawn anew", "", "  enter to send · esc to clear"];
+            assert_eq!(look(&unread, provider, false), Some(AtStart::Neither), "keys, but no prompt known");
+            let above = ["  Trust this folder?", "  Press enter for more", "", "  Loading"];
+            assert_eq!(look(&above, provider, false), Some(AtStart::Neither), "keys of what is above, not of the end");
+        }
+    }
+
     #[test]
     fn claude_codes_composer_is_read_between_its_rules() {
         let rule = "─".repeat(40);
@@ -1645,8 +1864,7 @@ mod tests {
         ]
         .concat();
         assert!(at_empty_prompt(&spaced, 9, 24, Provider::Claude));
-        // Gray text with no caret before it is typed text, and a caret after
-        // typed words is a draft.
+        // A caret after typed words is a draft.
         let typed =
             [b"\x1b[?25l".to_vec(), drawn(&[(7, 1, &"\u{2500}".repeat(24)), (8, 1, "\u{276f} Try \"mine\x1b[7m \x1b[27m")], (1, 1))]
                 .concat();
@@ -1679,6 +1897,65 @@ mod tests {
             !at_empty_prompt(&hidden(&[(6, 1, "› "), (8, 1, "? for shortcuts")]), 10, 40, Provider::Codex),
             "not by the cursor, not at all"
         );
+    }
+
+    /// Claude Code 2.1.357 as captured at 100 columns after a "Not logged in"
+    /// error, in a dark, a light and an ANSI theme, with the focus and
+    /// without; and the drafts it draws in colors of their own.
+    #[test]
+    fn claude_codes_placeholder_is_told_by_its_look_not_its_words() {
+        let rule = "─".repeat(60);
+        let shown = |input: &str, hidden: bool| {
+            let mut bytes = drawn(&[(6, 1, &rule), (7, 1, &format!("❯\u{a0}{input}\x1b[m")), (8, 1, &rule)], (7, 3));
+            bytes.extend_from_slice(if hidden { b"\x1b[?25l" } else { b"" });
+            bytes
+        };
+        let empty = |input: &str, hidden| at_empty_prompt(&shown(input, hidden), 10, 60, Provider::Claude);
+        for (theme, focused, unfocused) in [
+            ("dark", "\x1b[7mO\x1b[27m\x1b[2mnce fixed, send a message", "\x1b[2mOnce fixed, send a message"),
+            ("light", "\x1b[7mO\x1b[27m\x1b[38;2;95;95;95mnce fixed, send a message", "\x1b[38;2;95;95;95mOnce fixed, send a message"),
+            ("ansi gray", "\x1b[7mO\x1b[27m\x1b[90mnce fixed, send a message", "\x1b[90mOnce fixed, send a message"),
+        ] {
+            for hidden in [false, true] {
+                assert!(empty(focused, hidden), "{theme}, cursor hidden: {hidden}");
+                assert!(empty(unfocused, hidden), "{theme} without the focus, cursor hidden: {hidden}");
+            }
+        }
+        for (draft, input) in [
+            ("a command, the caret at its start", "\x1b[7m/\x1b[27mcompact"),
+            ("a command", "\x1b[38;2;177;185;249m/compact\x1b[39m\x1b[7m \x1b[27m"),
+            ("a command in a light theme", "\x1b[38;2;76;76;238m/compact"),
+            ("a word drawn in hues", "\x1b[7mu\x1b[27m\x1b[38;2;235;95;87mltra\x1b[38;2;245;139;87mthink\x1b[39m now"),
+            ("only the word in hues", "\x1b[7mu\x1b[27m\x1b[38;2;235;95;87mltra\x1b[38;2;245;139;87mthink"),
+            ("words", "\x1b[7mo\x1b[27mnce fixed, send a message"),
+            ("one letter under the caret", "\x1b[7mo\x1b[27m"),
+            ("a paste, the caret at its start", "\x1b[7m[\x1b[27mPasted text #1 +29 lines]"),
+            ("a command being completed", "/com\x1b[7mp\x1b[27m\x1b[2mact"),
+        ] {
+            for hidden in [false, true] {
+                assert!(!empty(input, hidden), "{draft}, cursor hidden: {hidden}");
+            }
+        }
+        // Wrapped in a narrow pane; and a draft's second row in the default color.
+        let rule16 = "─".repeat(16);
+        let narrow = |second: &str| {
+            let first = "❯\u{a0}\x1b[7mO\x1b[27m\x1b[38;2;95;95;95mnce fixed,\x1b[m";
+            read_composer(&drawn(&[(5, 1, &rule16), (6, 1, first), (7, 1, second), (8, 1, &rule16)], (6, 3)), 10, 16, Provider::Claude)
+        };
+        assert_eq!(narrow("  \x1b[38;2;95;95;95msend a message\x1b[m").map(|c| c.text), Some(String::new()));
+        assert!(narrow("  and my words").is_some_and(|c| c.text.contains("and my words")));
+    }
+
+    /// Text in a composer without the focus is no start-up prompt, whatever it
+    /// says.
+    #[test]
+    fn a_claude_draft_that_quotes_a_start_up_prompt_is_none() {
+        let rule = "─".repeat(60);
+        let draft = "❯ 1. Settings Error: what does Enter do there?";
+        let bytes = [drawn(&[(6, 1, &rule), (7, 1, draft), (8, 1, &rule), (9, 3, "esc to clear")], (7, 3)), b"\x1b[?25l".to_vec()].concat();
+        let mut modes = Modes::default();
+        modes.feed(&bytes);
+        assert_eq!(at_start_on(replay(&bytes, 10, 60).screen(), 10, 60, Provider::Claude, &modes), Some(AtStart::Prompt));
     }
 
     #[test]
@@ -1801,8 +2078,14 @@ mod tests {
     }
 
     #[test]
-    fn codex_0178_dim_text_at_the_caret_must_be_the_placeholder() {
-        assert_eq!(padded_codex("reverse-i-search: ", 3), None);
+    fn codex_dim_words_at_the_caret_are_a_placeholder_whatever_they_say() {
+        // The second is in the 0.180.0 binary beside the first.
+        for words in ["Ask Codex to do anything", "Ask a follow-up question"] {
+            assert_eq!(padded_codex(words, 3).map(|c| c.text), Some(String::new()), "{words}");
+        }
+        for not in ["↑ more", "↓", ""] {
+            assert_eq!(padded_codex(not, 3), None, "{not:?}");
+        }
     }
 
     #[test]

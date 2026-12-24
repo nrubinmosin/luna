@@ -13,7 +13,8 @@ use gpui::{Div, FontWeight, Hsla, IntoElement, ParentElement, Styled, div, px, r
 
 /// A chat's status as a fill: working, waiting for the person, background;
 /// resting is the plain face, and a chat the core is not up to tell of the
-/// well.
+/// well. The one place a status gets its color: the chat list, the status
+/// bar, a pane's title bar and the helpers draw it through here.
 pub fn status_fill(p: &Palette, status: Status) -> Hsla {
     match status {
         Status::Working => p.ok,
@@ -44,6 +45,9 @@ pub fn helper_pills(p: &Palette, working: impl IntoElement, waiting: Option<impl
     (capsule_raised(p, Some(p.info), working), waiting.map(|label| capsule_raised(p, Some(p.attention), label)))
 }
 
+/// A capsule's room at each end of what it says.
+pub const PILL_PAD: f32 = 9.;
+
 /// A capsule in the gel `g`, `raised` where a click does something.
 pub fn capsule_gel(g: Gel, raised: bool, content: impl IntoElement) -> Div {
     let face = gel(g, px(999.)).gloss_radius(px(999.));
@@ -53,7 +57,7 @@ pub fn capsule_gel(g: Gel, raised: bool, content: impl IntoElement) -> Div {
         .flex()
         .items_center()
         .h(u(H_PILL))
-        .px(u(9.))
+        .px(u(PILL_PAD))
         .rounded_full()
         .text_color(g.text)
         .font_weight(FontWeight::BOLD)
@@ -70,6 +74,8 @@ pub fn capsule_soft(p: &Palette, content: impl IntoElement) -> Div {
 
 /// A chat's status as a capsule with its word.
 pub fn status_chip(p: &Palette, status: Status) -> Div {
+    #[cfg(test)]
+    drawn_status::note("chip", status);
     capsule(p, Some(status_fill(p, status)), status.word().to_uppercase())
 }
 
@@ -146,15 +152,34 @@ pub fn dot_on_gel(fill: Hsla, size: f32) -> Div {
 /// A chat's status as a dot, where a word does not fit: a hollow ring while
 /// the chat rests, a smaller one while the core is not up to tell.
 pub fn status_dot(p: &Palette, status: Status) -> Div {
+    #[cfg(test)]
+    drawn_status::note("dot", status);
     match status {
         Status::Resting | Status::NoCore => ring_dot(status, p.muted()),
         _ => dot(p, status_fill(p, status), 8.),
     }
 }
 
+/// The dot before how many chats have a status: the status's own while any
+/// does, a quiet gray bead for none.
+pub fn count_dot(p: &Palette, status: Status, n: usize) -> Div {
+    #[cfg(test)]
+    drawn_status::note("count", status);
+    match status {
+        _ if n == 0 => dot(p, p.text_dim, COUNT_DOT),
+        Status::Resting | Status::NoCore => hollow_dot(p.muted(), COUNT_DOT),
+        _ => dot(p, status_fill(p, status), COUNT_DOT),
+    }
+}
+
+/// How wide `count_dot` is.
+pub const COUNT_DOT: f32 = 7.;
+
 /// The same dot in a list's row: on the selection bar, whose blue and gray
 /// its colors are lost on, it is drawn in a line of the bar's text.
 pub fn row_dot(p: &Palette, status: Status, selected: bool) -> Div {
+    #[cfg(test)]
+    drawn_status::note("row", status);
     match status {
         _ if !selected => status_dot(p, status),
         Status::Resting | Status::NoCore => ring_dot(status, selected_text(p)),
@@ -170,6 +195,27 @@ fn ring_dot(status: Status, color: Hsla) -> Div {
 
 pub fn hollow_dot(color: Hsla, size: f32) -> Div {
     bead(Look::Hollow(color), size)
+}
+
+/// What drew a status through this module, for the tests: no selector reads
+/// a color, so one drawn elsewhere shows as a part missing here.
+#[cfg(test)]
+pub(crate) mod drawn_status {
+    use super::Status;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static DRAWN: RefCell<Vec<(&'static str, Status)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(part: &'static str, status: Status) {
+        DRAWN.with(|d| d.borrow_mut().push((part, status)));
+    }
+
+    /// What was drawn since the last call.
+    pub(crate) fn take() -> Vec<(&'static str, Status)> {
+        DRAWN.with(RefCell::take)
+    }
 }
 
 #[cfg(test)]

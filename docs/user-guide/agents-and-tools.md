@@ -327,7 +327,9 @@ can type into it and answer its model's questions with `scope: "all"`
   draft wears a **draft** tag with the count of messages held, and a balloon says
   how many wait. If Luna cannot see the Codex prompt, **2 · no prompt**
   means two messages are waiting. Close the overlay or press Esc to return
-  to the prompt. Luna checks again automatically.
+  to the prompt. Luna checks again automatically. While a chat's CLI starts by
+  asking you something (folder trust, a review of hooks), messages for it wait
+  until you have answered.
 - `luna_session_send` to a background Claude Code helper mid-turn joins that turn at its
   next tool boundary (a long tool or subagent delays it: the result's
   `behindTool` names the tool the turn is in, since when it has run, and that

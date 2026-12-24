@@ -43,7 +43,8 @@ A session is active while any of these holds, as its CLI itself says:
   or an unused server keeps it active until you stop it. The power panel names
   it.
 - **Luna cannot tell**: a session just started; a Codex chat before its first
-  turn (Codex writes nothing Luna reads until then), or one whose conversation
+  turn (Codex writes nothing Luna reads until then; the chat list shows it as
+  idle once it is ready for a prompt), or one whose conversation
   file cannot be found or read; a Claude Code chat whose session file cannot
   be told from another chat's in the same folder, or one that calls itself busy
   after its turn ended; a background helper whose turn may have outlived a

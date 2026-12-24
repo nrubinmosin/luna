@@ -557,7 +557,10 @@ share (`board/header.rs`). Helper labels shorten at 760 logical pixels.
 Effort and context move into **…** at 700, Minimize at 520, and model at
 420. Below the mockup's 380 px example, the status becomes a dot under 340,
 the draft indicator moves at 300, and folder and account move at 260 to
-keep the remaining controls reachable. The title and pills sit together
+keep the remaining controls reachable. Each of model, effort, account and
+context has a share of the bar it is given first (`Detail::cap`, its flex
+basis) and grows to its measured text where the bar has room left, so a
+label is cut only where it has not. The title and pills sit together
 in a gradient capsule above the inset terminal well. The inline rename
 editor borrows the space the metadata uses. The header keeps **Close**.
 **Copy Luna ID**, **Copy session ID**, **Rename**, and **Delete** live in
@@ -567,7 +570,13 @@ separator below the mockup's menu items. Close and Delete both open the
 confirmation through `seams.delete_chat`, the path used by the sidebar's
 Delete. On cancel, the dialog returns focus to the opener's pane or peek.
 The working and waiting pills open the corresponding tabs in the helpers
-popover. **Shift+F6** takes focus to the pane controls, **Tab** cycles through
+popover. What had the keyboard may go with what closed it (a panel, the
+sign-in terminal in one): gpui then sends keys from the window's root, above
+its key context, where none of its keys work. The root view hears of it
+(`LunaWindow::keyboard_lost`) and gives the keyboard to the dialog or the
+panel still up, else to the active pane's terminal, so no closer has to. A
+dialog closed over a panel gives it back to that panel (`panels::keyboard`).
+**Shift+F6** takes focus to the pane controls, **Tab** cycles through
 them, and **Enter** or **Space** activates a focused button or menu action.
 
 Folder labels use a window-owned `pane_repository` lookup cached for
@@ -1079,7 +1088,7 @@ black text; a count with nothing in it is a plain sunken reading.
 | Surface | From the host | Does |
 | --- | --- | --- |
 | Target and limits | Focused models and each target's `Vitals` | The bar names the focused target when several are present. Account tooltips include the target. |
-| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
+| Chat counts | `Workspace::shown_status`, using the core's session lifecycle where available | Dots count working, waiting, idle, and background chats, each drawn by `kit::count_dot` in the color `kit::status_fill` gives that status everywhere. Waiting and Ctrl+Shift+W use the same list of waiting chats across connected targets in sidebar order, including when the focused target is offline. |
 | Helper pills | `Workspace::helper_counts` over the core's helper list | The working pill opens the helpers popover for every chat. The waiting pill appears for pending questions and permissions and opens the Waiting tab. `kit::helper_pills` draws the two faces for the status bar and pane headers. |
 | Accounts | `list_accounts`, `account_limits` and `codex_limits`, and the Accounts window's refreshes (`Vitals::took_limits`). `agent_blocked_accounts` is read each round. The Accounts switch supplies its answer immediately and supersedes a pending poll. | Each provider gel holds the name, status dot and fullest reported limit. The bounded name uses an ellipsis. GPUI tooltips show every reported window as text lines. A width budget keeps whole pills in the bar and puts the remainder in a scrollable **+N** popover. |
 | Luna update | `update_check` once at start, `update://progress`, `update_download`, `update_install { generation, reason, anyway, core }`, `stop_all_sessions { core, confirmed }`, `update_called_off` | the chip and its confirmation, the bar's own panel, which the Settings' Update... opens too |

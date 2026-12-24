@@ -3,20 +3,21 @@
 use super::{Board, DIVIDER, MenuAt, Splits};
 use crate::chat_ids::ChatId;
 use crate::dialogs::rows::HelperCounts;
+use crate::font::FAMILY;
 use crate::host::cmd;
 use crate::kit::{
-    Button, Gel, H, H_PILL, Line, MenuItem, PANE_MENU_ROW_H, R, Tipped, capsule_gel, capsule_soft, field, flat_key_target, head,
+    Button, Gel, H, H_PILL, Line, MenuItem, PANE_MENU_ROW_H, PILL_PAD, R, Tipped, capsule_gel, capsule_soft, field, flat_key_target, head,
     helper_pills, key_target, menu_with_scroll, status_chip, status_dot, tab_controls,
 };
 use crate::scale::{self, u};
 use crate::selector::Selector;
-use crate::state::{Status, WindowState};
+use crate::state::WindowState;
 use crate::theme::Palette;
 use crate::workspace::Live;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px,
+    AnyElement, App, AppContext, Bounds, Context, Div, Font, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, deferred, div, font, px,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -25,6 +26,8 @@ use std::rc::Rc;
 const BAR_H: f32 = 30.;
 const MENU_MARGIN: f32 = 4.;
 pub(crate) const FOLDER_MAX: f32 = 180.;
+/// A helpers' pill's share of the bar (`Detail::cap`).
+const HELPERS_CAP: f32 = 128.;
 
 #[derive(Deserialize)]
 struct Repository {
@@ -90,6 +93,15 @@ impl BarLook {
         pill.when(self.narrow(), |d| d.px(u(6.)))
     }
 
+    /// How wide a pill with all of `label` is, a pixel over: laid out again at
+    /// its own width, the text must not be cut.
+    fn pill_width(self, label: &str, cx: &App) -> Pixels {
+        let ts = cx.text_system();
+        let font = ts.resolve_font(&Font { weight: FontWeight::BOLD, ..font(FAMILY) });
+        let words: Pixels = label.chars().map(|c| ts.layout_width(font, scale::text(), c)).sum();
+        words + u(if self.narrow() { 12. } else { 2. * PILL_PAD }) + px(1.)
+    }
+
     fn shows(self, key: &str, renaming: bool) -> bool {
         if renaming {
             return false;
@@ -105,6 +117,9 @@ impl BarLook {
     }
 }
 
+/// One reading on the bar. `cap` is the share it is given before the others:
+/// what the bar has left over goes to those longer than theirs, so that one
+/// is cut only where the bar has no room for it.
 struct Detail<'a> {
     key: &'static str,
     title: &'static str,
@@ -245,27 +260,32 @@ impl Board {
     fn helpers(
         &self,
         p: &Palette,
-        key: &str,
+        bar: (&str, BarLook),
         source: (&super::Place, &crate::Models),
-        look: BarLook,
         counts: HelperCounts,
         tab_stops: bool,
+        cx: &App,
     ) -> Vec<AnyElement> {
+        let (key, look) = bar;
         let (place, owner) = source;
         let (working, waiting) = counts.labels(look.compact());
         let (working_tip, waiting_tip) = counts.labels(false);
+        let whole = [Some(&working), waiting.as_ref()].map(|label| label.map_or(px(0.), |label| look.pill_width(label, cx)));
         let (working, waiting) = helper_pills(p, text(&working), waiting.as_deref().map(text));
         [("helpers", (counts.working > 0).then_some((working, working_tip))), ("helpers-waiting", waiting.zip(waiting_tip))]
             .into_iter()
-            .filter_map(|(suffix, pill)| pill.map(|(face, tip)| (suffix, face, tip)))
-            .map(|(suffix, face, tip)| {
+            .zip(whole)
+            .filter_map(|((suffix, pill), whole)| pill.map(|(face, tip)| (suffix, face, tip, whole)))
+            .map(|(suffix, face, tip, whole)| {
                 let selector = format!("{key}-{suffix}");
                 let anchor = if suffix == "helpers" { key.to_owned() } else { format!("{key}-waiting") };
                 let opener = crate::dialogs::pane_opener(&anchor, place);
                 let place = place.clone();
                 let owner = owner.clone();
                 look.trim(face)
-                    .max_w(u(128.))
+                    .flex_grow(1.)
+                    .flex_basis(whole.min(u(HELPERS_CAP)))
+                    .max_w(whole)
                     .id(SharedString::from(selector.clone()))
                     .selector(move || selector.clone())
                     .cursor_pointer()
@@ -379,10 +399,13 @@ impl Board {
         ];
         let detail_pills = details.iter().filter(|d| !d.label.is_empty() && look.shows(d.key, renaming)).map(|d| {
             let selector = format!("{key}-{}", d.key);
+            let whole = look.pill_width(d.label, cx);
             look.trim(if d.key == "ctx" { capsule_soft(p, text(d.label)) } else { capsule_gel(d.gel, false, text(d.label)) })
+                .flex_grow(1.)
                 .flex_shrink(1.)
+                .flex_basis(whole.min(u(d.cap)))
                 .min_w(u(30.))
-                .max_w(u(d.cap))
+                .max_w(whole)
                 .id(SharedString::from(selector.clone()))
                 .debug_selector(|| selector.clone())
                 .tip(self.tips, p, d.tip.clone())
@@ -455,8 +478,6 @@ impl Board {
                     .id(SharedString::from(format!("{key}-status")))
                     .tip(self.tips, p, vec![status.word().into()])
                     .into_any_element()
-            } else if status == Status::Working {
-                look.trim(capsule_gel(Gel::info(p), false, "WORKING")).into_any_element()
             } else {
                 look.trim(status_chip(p, status)).into_any_element()
             })
@@ -470,7 +491,7 @@ impl Board {
                     .tip(self.tips, p, live.draft_tip())
             }))
             .child(name)
-            .children(self.helpers(p, &key, (place, &owner), pills_look, counts, tab_stops))
+            .children(self.helpers(p, (&key, pills_look), (place, &owner), counts, tab_stops, cx))
             .children(folder_pill)
             .children(detail_pills)
             .child(

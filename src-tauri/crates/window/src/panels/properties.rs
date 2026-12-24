@@ -327,7 +327,7 @@ impl PropertiesPanel {
             .gap(u(4.))
             .child(div().min_w_0().flex_1().child(view.value(key, &title)))
             .children(target.status.as_deref().map(|status| {
-                let fill = if status == "working" { p.ok } else { p.attention };
+                let fill = ui::status_fill(p, Status::of(Some(status)));
                 view.pill(&format!("{key}-status"), status, ui::Gel::of_fill(p, fill))
             }))
             .child(

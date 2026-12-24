@@ -3400,6 +3400,162 @@ mod clicks {
         assert!(w.cx.debug_bounds("tip").is_some(), "offered again back in");
     }
 
+    /// Ctrl+N and Ctrl+- do what they do anywhere in the window.
+    fn window_keys_work(w: &mut W<'_>, after: &str) {
+        let dialogs = w.view.read_with(w.cx, |v, _| v.dialogs.clone());
+        let scale = w.state().ui_scale;
+        w.keys("ctrl--");
+        assert!(w.state().ui_scale < scale, "Ctrl+-: {after}");
+        w.keys("ctrl-0");
+        w.keys("ctrl-n");
+        assert_eq!(dialogs.read_with(w.cx, |d, _| d.shown()), Some("new-chat"), "Ctrl+N: {after}");
+        w.keys("escape");
+        assert!(dialogs.read_with(w.cx, |d, _| d.shown()).is_none(), "Esc closes New chat: {after}");
+    }
+
+    /// Every panel, closed by Esc, by its X and by what closes it from
+    /// outside, gives the keyboard back: to the active pane's terminal, or
+    /// with no pane open to the window.
+    #[gpui::test]
+    fn a_closed_panel_gives_the_keyboard_back(cx: &mut TestAppContext) {
+        use crate::panels::{self, Panel};
+        for panes in [true, false] {
+            let mut state = demo::chats_state(2, true);
+            if !panes {
+                state.clear_board(0);
+                state.active = None;
+            }
+            let mut w = open_as(cx, demo::kept(&state), up(), json!([]), |host| {
+                panels::demo::answer_all(host);
+                crate::dialogs::demo::answer_all(host);
+            });
+            let home = panes.then(|| "c-parser".to_owned());
+            if panes {
+                w.focus("c-parser");
+            }
+            for (panel, close) in [
+                (Panel::Library, "library-close"),
+                (Panel::Settings, "settings-close"),
+                (Panel::Accounts, "accounts-close"),
+                (Panel::Properties, "session-properties-close"),
+            ] {
+                if panel == Panel::Properties && !panes {
+                    continue;
+                }
+                for how in ["escape", "x", "outside"] {
+                    let after = format!("{panel:?} by {how}, panes: {panes}");
+                    let layer = w.view.read_with(w.cx, |v, _| v.panels.clone());
+                    w.cx.update(|window, cx| layer.update(cx, |l, cx| l.open(panel, window, cx)));
+                    w.cx.run_until_parked();
+                    assert_eq!(layer.read_with(w.cx, |l, _| l.shown()), Some(panel));
+                    assert!(w.focused_terminal().is_none(), "the panel has the keyboard: {after}");
+                    match how {
+                        "escape" => w.keys("escape"),
+                        "x" => click(&mut w, close),
+                        _ => layer.update(w.cx, |l, cx| l.close(cx)),
+                    }
+                    w.cx.run_until_parked();
+                    assert!(layer.read_with(w.cx, |l, _| l.shown()).is_none(), "{after}");
+                    assert_eq!(w.focused_terminal(), home, "{after}");
+                    window_keys_work(&mut w, &after);
+                    assert_eq!(w.focused_terminal(), home, "New chat closed: {after}");
+                }
+            }
+        }
+    }
+
+    /// A dialog over a panel gives the keyboard back to the panel, not to a
+    /// terminal under it: Esc then closes the panel.
+    #[gpui::test]
+    fn a_dialog_over_a_panel_gives_the_keyboard_back_to_it(cx: &mut TestAppContext) {
+        use crate::panels::{self, Panel};
+        let mut w = open_as(cx, demo::kept(&demo::chats_state(2, true)), up(), json!([]), |host| {
+            panels::demo::answer_all(host);
+            crate::dialogs::demo::answer_all(host);
+        });
+        w.focus("c-parser");
+        let (panels, dialogs) = w.view.read_with(w.cx, |v, _| (v.panels.clone(), v.dialogs.clone()));
+        w.cx.update(|window, cx| panels.update(cx, |l, cx| l.open(Panel::Settings, window, cx)));
+        w.cx.run_until_parked();
+        w.keys("ctrl-n");
+        assert_eq!(dialogs.read_with(w.cx, |d, _| d.shown()), Some("new-chat"));
+        w.keys("escape");
+        assert!(dialogs.read_with(w.cx, |d, _| d.shown()).is_none());
+        assert_eq!(panels.read_with(w.cx, |l, _| l.shown()), Some(Panel::Settings));
+        assert!(w.focused_terminal().is_none(), "the panel has it, not a terminal under it");
+        w.keys("escape");
+        assert!(panels.read_with(w.cx, |l, _| l.shown()).is_none(), "Esc is the panel's");
+        assert_eq!(w.focused_terminal().as_deref(), Some("c-parser"));
+        assert!(w.typed("c-parser").iter().all(|t| t != "\x1b"), "no Esc reached the CLI under them");
+    }
+
+    /// The list, the status bar and a pane's title bar take a status's color
+    /// from one place (kit/badge.rs), wide and narrow.
+    #[gpui::test]
+    fn every_status_is_drawn_from_one_place(cx: &mut TestAppContext) {
+        use crate::kit::drawn_status::take;
+        let ids = ["c-parser", "c-codex", "c-notes", "c-old"];
+        let of = [Status::Working, Status::Waiting, Status::Background, Status::Resting];
+        let w = open(cx, demo::kept(&demo::chats_state(4, true)));
+        let lives = ["running", "asking", "ended", "ended"]
+            .iter()
+            .zip(ids)
+            .map(|(phase, id)| json!({ "id": id, "life": { "phase": phase, "background": { "shells": u32::from(id == "c-notes") } } }));
+        w.mailbox.event(crate::status::event::POWER_STATE, json!({ "revision": 1, "summary": { "sessions": lives.collect::<Vec<_>>() } }));
+        w.cx.run_until_parked();
+        for (span, pane) in [(1600., "chip"), (700., "dot")] {
+            take();
+            w.cx.simulate_resize(gpui::size(gpui::px(span), gpui::px(800.)));
+            w.cx.update(|window, _| window.refresh());
+            w.cx.run_until_parked();
+            let drawn = take();
+            for status in of {
+                assert!(drawn.contains(&("count", status)), "the bar's {status:?} at {span}");
+                assert!(drawn.contains(&("row", status)), "the list's {status:?} at {span}");
+                assert!(drawn.contains(&(pane, status)), "a pane's {status:?} at {span}");
+            }
+        }
+    }
+
+    /// A pill is cut only where the bar has no room for it: on a wide pane
+    /// "Claude Code default" and "1 waiting for you" are whole, past the share
+    /// each is given when short.
+    #[gpui::test]
+    fn a_panes_pills_are_whole_where_the_bar_has_room(cx: &mut TestAppContext) {
+        let mut state = demo::chats_state(1, true);
+        let chat = state.find_mut("c-parser").unwrap();
+        (chat.model, chat.account) = (None, "an-account-with-a-long-name".into());
+        assert_eq!(chat.pane_model(), "Claude Code default");
+        let mut w = open_as(cx, demo::kept(&state), up(), demo::looks(), |host| {
+            host.answer(crate::dialogs::cmd::BACKGROUND_HELPERS, crate::dialogs::demo::helpers());
+        });
+        let resize = |w: &mut W<'_>, span| {
+            w.cx.simulate_resize(gpui::size(gpui::px(span), gpui::px(800.)));
+            w.cx.run_until_parked();
+        };
+        let words = |w: &mut W<'_>, text: &str| {
+            w.cx.update(|window, _| {
+                let font = gpui::font(crate::font::FAMILY);
+                let font = window.text_system().resolve_font(&font);
+                text.chars().map(|c| window.text_system().layout_width(font, crate::scale::text(), c)).sum::<gpui::Pixels>()
+            })
+        };
+        resize(&mut w, 1900.);
+        for (pill, text) in [
+            ("pane-1-helpers-waiting", "1 waiting for you"),
+            ("pane-1-model", "Claude Code default"),
+            ("pane-1-account", "an-account-with-a-long-name"),
+        ] {
+            let (whole, drawn) = (words(&mut w, text), width(&mut w, pill));
+            assert!(drawn >= whole + crate::scale::u(18.), "{pill}: {drawn:?} for {whole:?} of text");
+        }
+        assert!(w.cx.debug_bounds("pane-1-menu").unwrap().right() <= gpui::px(1900.));
+        // Short of room, what is over its share goes first.
+        resize(&mut w, 800.);
+        assert!(width(&mut w, "pane-1-model") <= crate::scale::u(110.));
+        assert!(width(&mut w, "pane-1-name") >= crate::scale::u(20.));
+    }
+
     #[gpui::test]
     fn a_panes_folder_holds_while_the_name_gives_way(cx: &mut TestAppContext) {
         let mut state = demo::term_state();

@@ -267,6 +267,11 @@ impl DialogLayer {
         self.models = models;
     }
 
+    /// The dialog's frame, for the keyboard, while one is up.
+    pub(crate) fn keyboard(&self) -> Option<FocusHandle> {
+        self.open.as_ref().map(|_| self.focus.clone())
+    }
+
     pub fn shown(&self) -> Option<&'static str> {
         self.open.as_ref().map(Dialog::name)
     }
@@ -410,9 +415,9 @@ impl DialogLayer {
     }
 
     /// Takes the dialog down, at once: what asks first has asked already. The
-    /// keyboard goes back to the terminal it belongs in; from a Delete whose
-    /// chat is still listed (Esc, Cancel), back where it was before, while
-    /// that is still there.
+    /// keyboard goes back to the panel under it, else to the terminal it
+    /// belongs in; from a Delete whose chat is still listed (Esc, Cancel),
+    /// back where it was before, while that is still there.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Dialog::Held(v)) = &self.open {
             v.update(cx, |v, cx| v.answer(false, cx));
@@ -432,7 +437,11 @@ impl DialogLayer {
         // Read here, not from the dialog: its own Cancel and Delete close it
         // while it is being updated.
         let kept = self.deleting.take().is_some_and(|(workspace, id)| workspace.read(cx).state.find(&id).is_some());
-        match before.filter(|_| kept) {
+        let back = match &before {
+            Some(before) if kept => Some(before.clone()),
+            before => crate::panels::keyboard(before.as_ref(), window, cx),
+        };
+        match back {
             Some(before) => window.focus(&before, cx),
             None => {
                 window.focus(&self.models.home, cx);

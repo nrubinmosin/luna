@@ -42,7 +42,7 @@ pub(crate) use probe::{
     complete_lines, complete_lines_in, lines_from, lossy_lines, prune_session_files_periodically, read_lossy_lines, saved_title,
     sessions_meta, tail, ActivityProbe, MetaAsk,
 };
-pub(crate) use screen::{sane_title, session_modes, title_from_prompt, CliTitle, Composer, SessionMeta};
+pub(crate) use screen::{sane_title, session_modes, title_from_prompt, AtStart, CliTitle, Composer, SessionMeta};
 #[cfg(test)]
 pub(crate) use spawn::observe_claude_exit;
 pub(crate) use spawn::{clean_env, finish_spec};

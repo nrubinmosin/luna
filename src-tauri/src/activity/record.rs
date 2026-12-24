@@ -131,6 +131,10 @@ pub struct Life {
     /// Turns ended, across respawns and resumes: what a `wait` counts. It only
     /// grows, apart from whether anything is alive.
     pub turns_ended: u32,
+    /// Codex, before this process's first turn, which is all that writes a
+    /// rollout: its composer is on the screen. The phase stays not known, and
+    /// so active (ADR-0031), while what is shown of it is idle.
+    pub at_prompt: bool,
 }
 
 impl Life {
@@ -142,9 +146,11 @@ impl Life {
         self.phase != Phase::Ended || self.background.any()
     }
 
-    /// The turn as the agents' layer has always counted it: not known is not over.
+    /// The turn as the agents' layer has always counted it: not known is not
+    /// over, but where the CLI stands at its prompt with no turn begun.
     pub fn turn(&self) -> Turn {
         match self.phase {
+            Phase::Unknown if self.at_prompt => Turn::Idle,
             Phase::Running | Phase::Unknown => Turn::Busy,
             Phase::Asking => Turn::Waiting,
             Phase::Ended => Turn::Idle,
@@ -155,6 +161,7 @@ impl Life {
     /// `background` (turn over, work beside it), `idle`.
     pub fn status(&self) -> &'static str {
         match self.phase {
+            Phase::Unknown if self.at_prompt => "idle",
             Phase::Running | Phase::Unknown => "busy",
             Phase::Asking => "waiting",
             Phase::Ended if self.background.any() => "background",
@@ -168,6 +175,7 @@ impl Life {
         match self.phase {
             Phase::Running => parts.push("mid-turn".to_string()),
             Phase::Asking => parts.push("waiting for an answer".to_string()),
+            Phase::Unknown if self.at_prompt => parts.push("at its prompt, no turn yet".to_string()),
             Phase::Unknown => parts.push("state not known yet".to_string()),
             Phase::Ended => {}
         }
@@ -286,6 +294,8 @@ mod tests {
         }
         assert_eq!(life(Phase::Unknown, Background::default()).turn(), Turn::Busy, "not known is not over");
         assert_eq!(Life::default().phase, Phase::Unknown, "a record begins not known");
+        let fresh = Life { at_prompt: true, ..Default::default() };
+        assert_eq!((fresh.status(), fresh.turn(), fresh.active()), ("idle", Turn::Idle, true), "shown idle, and still holds the PC");
     }
 
     #[test]

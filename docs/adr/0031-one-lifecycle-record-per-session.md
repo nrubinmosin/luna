@@ -188,3 +188,13 @@ lifecycle record still decides when the rule fires; it no longer decides
 whether the PC stays up for it. A sleep the OS forces anyway (a lid, a button)
 fires nothing on the wake: the countdown is dropped and the window starts over
 (`power::woke`, `reset_idle`).
+
+## Note, 2026-12-24: before the first turn the screen says what is shown
+
+A chat held on a prompt its CLI starts with (folder trust, a review of hooks, a
+sign-in) read `unknown`, and so was shown as working while it waited for the
+person; a Codex chat at its composer was shown as working too. Until a CLI has
+said anything of a process, its screen is now read: such a prompt is `asking`,
+and a Codex composer sets `atPrompt`, which shows the chat as idle. The
+phase stays `unknown` there, so what this record decided about power stands: a
+Codex chat opened and never used still holds the PC awake.
