@@ -211,12 +211,17 @@ fn run(line: &str, window: AnyWindowHandle, view: &Entity<LunaWindow>, cx: &mut 
                     ("dump", []) => {
                         let s = &w.state;
                         let seats: Vec<Option<&str>> = (0..s.layout()).map(|i| s.seat(i).map(|p| p.id())).collect();
+                        // A target's empty sheet has no chat, but takes the
+                        // keyboard from the panes as any peek does.
+                        let peek = match &s.peek {
+                            Some(crate::state::Peek::Vacant(target)) => format!("Vacant({target:?})"),
+                            _ => format!("{:?}", s.peeked_chat().map(|p| p.id())),
+                        };
                         log::warn!(
-                            "drive: board {} layout {} seats {:?} peek {:?} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?} rows {rows:?}",
+                            "drive: board {} layout {} seats {:?} peek {peek} keyboard {keyboard} active pane {} chats {} folders {} statuses {:?} rows {rows:?}",
                             s.board + 1,
                             s.layout(),
                             seats,
-                            s.peeked_chat().map(|p| p.id()),
                             s.active_pane + 1,
                             chats,
                             folders,

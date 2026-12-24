@@ -252,10 +252,13 @@ are checked, with the daemon identity, Docker kernel/backend and fixture
 resource IDs. Cleanup only addresses that run's receipts, verifies the
 labels again, and leaves any remaining named volumes in place. A failure
 before Compose starts skips only the Compose cleanup. The test does not prune.
-Inspect the cleanup record if a workload or core was left running. A run
-with the fakes proves Luna and the Docker integration, not real provider
-permissions or login. Signing uses fixtures only, not the production key
-or a GHCR publication.
+Inspect the cleanup record if a workload was left running. The test window
+and the Windows core of a run are ended with it, by pid, when they do not end
+by themselves. A script that is killed cleans up nothing: look then for a
+test window and a core left running from that run's `test-build/provision-*`
+folder, and for its containers. A run with the fakes proves Luna and the Docker integration,
+not real provider permissions or login. Signing uses fixtures only, not the
+production key or a GHCR publication.
 
 #### Operator probe with real providers
 

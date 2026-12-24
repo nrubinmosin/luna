@@ -542,8 +542,13 @@ fn guest_rebind_retries_an_unfinished_mode_read(cx: &mut TestAppContext) {
 }
 
 fn attach_catalog(w: &mut W<'_>, catalog: &WindowState, core: Value) -> (Models, Arc<FakeHost>) {
+    attach_nth(w, 1, "b", catalog, core)
+}
+
+/// The `n`th environment attached, its id `digit` over and over.
+fn attach_nth(w: &mut W<'_>, n: usize, digit: &str, catalog: &WindowState, core: Value) -> (Models, Arc<FakeHost>) {
     let guest = FakeHost::new();
-    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from("b".repeat(32)).unwrap());
+    let target = crate::identity::Target::Docker(crate::identity::EnvironmentId::try_from(digit.repeat(32)).unwrap());
     guest.session_paths_as(crate::SessionPaths::GuestLinux(1));
     *guest.target.lock().unwrap() = target.clone();
     guest.answer(cmd::CORE_STATE, core);
@@ -552,9 +557,58 @@ fn attach_catalog(w: &mut W<'_>, catalog: &WindowState, core: Value) -> (Models,
     guest.answer(cmd::SESSIONS_META, json!([]));
     guest.answer(cmd::ENSURE_CLAUDE_SESSION, demo::attached("", 1));
     guest.answer(cmd::ENSURE_CODEX_SESSION, demo::attached("", 1));
-    assert!(w.mailbox.attachment(1, "guest".into(), guest.clone()));
+    let name = if n == 1 { "guest".to_owned() } else { format!("guest {n}") };
+    assert!(w.mailbox.attachment(n, name, guest.clone()));
     w.cx.run_until_parked();
     (w.cx.update(|_, cx| crate::target_models(&target, cx).unwrap()), guest)
+}
+
+/// A target's header, picked with none of its chats on the board, puts its
+/// empty sheet up; a chat of it put in a pane then closes the sheet and has
+/// the keyboard, and what is typed goes to that chat of that target alone.
+#[gpui::test]
+fn a_chat_put_under_its_targets_empty_sheet_takes_the_keyboard(cx: &mut TestAppContext) {
+    use crate::state::Place;
+    let mut w = chats(cx, 2);
+    let (one, one_host) = attach_nth(&mut w, 1, "a", &demo::chats_state(2, true), up());
+    let (two, two_host) = attach_nth(&mut w, 2, "b", &demo::chats_state(2, true), up());
+    let targets = [(w.models.clone(), w.host.clone()), (one, one_host), (two, two_host)];
+    let typed = |i: usize| {
+        let sends = targets[i].1.sends_of(cmd::WRITE_SESSION);
+        sends.iter().map(|a| (a["id"].as_str().unwrap().to_owned(), a["data"].as_str().unwrap().to_owned())).collect::<Vec<_>>()
+    };
+    w.ws(|w, cx| {
+        w.state.auto_tile = false;
+        w.set_layout(2, cx);
+    });
+    for (from, to) in [(1, 0), (0, 1), (1, 2), (2, 1)] {
+        for chat in ["c-parser", "c-codex"] {
+            let target = targets[to].0.host.binding().target;
+            let other = Place::new(&targets[from].0.host.binding().target, chat);
+            w.ws(|w, cx| {
+                w.unseat(0, cx);
+                w.unseat(1, cx);
+                w.put(0, other, cx);
+            });
+            w.cx.run_until_parked();
+            w.cx.update(|window, cx| crate::focus_target(targets[to].0.clone(), None, window, cx));
+            w.cx.run_until_parked();
+            assert_eq!(w.state().peek, Some(Peek::Vacant(target.clone())));
+            let before = [0, 1, 2].map(typed);
+            w.keys("x");
+            assert_eq!([0, 1, 2].map(typed), before, "the sheet takes no text");
+            let place = Place::new(&target, chat);
+            w.ws(|w, cx| w.put(0, place.clone(), cx));
+            w.cx.run_until_parked();
+            assert_eq!((w.state().peek.clone(), w.state().home_chat()), (None, Some(&place)));
+            w.keys("y enter");
+            for (i, before) in before.iter().enumerate() {
+                let new: Vec<_> = typed(i)[before.len()..].iter().map(|(id, data)| format!("{id} {data:?}")).collect();
+                let expected = if i == to { vec![format!("{chat} \"y\""), format!("{chat} \"\\r\"")] } else { vec![] };
+                assert_eq!(new, expected, "{chat} from {from} to {to}, target {i}");
+            }
+        }
+    }
 }
 
 #[gpui::test]

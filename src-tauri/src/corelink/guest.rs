@@ -302,7 +302,7 @@ impl GuestLink {
                     crate::diagnostics::record("link-reattached", "environment", conn.serial);
                 }
                 #[cfg(all(luna_test, windows))]
-                if delay.is_zero() && std::env::var_os("LUNA_TEST_ENVIRONMENT_FAULT").is_some() {
+                if std::env::var_os("LUNA_TEST_ENVIRONMENT_FAULT").is_some() {
                     let stop = relay.stop();
                     std::thread::spawn(move || {
                         let deadline = Instant::now() + Duration::from_secs(600);

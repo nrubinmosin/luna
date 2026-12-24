@@ -11,6 +11,66 @@ function Must-Refuse([scriptblock]$Run, [string]$Message) {
     throw "Expected refusal matching $Message"
 }
 
+# Real processes under the core's name: the run's own ends, another run's
+# lives, and what the run starts never holds the output of the run's caller,
+# who still gets its errors.
+if ($IsWindows) {
+    & {
+        $test = Join-Path (Split-Path $PSScriptRoot) "test-build/cleanup-test-$([guid]::NewGuid().ToString('n'))"
+        $folders = 'own/core/build', 'other/core/build' | ForEach-Object { (New-Item -ItemType Directory -Path (Join-Path $test $_)).FullName }
+        $processes = @()
+        $caller = $null
+        try {
+            foreach ($folder in $folders) {
+                $copy = Join-Path $folder 'rm-luna-test-core.exe'
+                Copy-Item -LiteralPath "$env:SystemRoot\System32\ping.exe" -Destination $copy
+                $processes += Start-Process $copy '-n 120 127.0.0.1' -PassThru -WindowStyle Hidden
+            }
+            $stage = (Resolve-Path (Join-Path $test 'own')).Path
+            Stop-FailedNativeFixture
+            if (!$processes[0].WaitForExit(5000)) { throw 'The core of a failed run was left running' }
+            if ($processes[1].HasExited) { throw 'The core of another run was ended' }
+
+            $run = Join-Path $test 'run.ps1'
+            [IO.File]::WriteAllText($run, @'
+param($Cleanup, $Exe)
+. $Cleanup
+$start = [Diagnostics.ProcessStartInfo]::new($Exe, '-n 120 127.0.0.1')
+$start.UseShellExecute = $false
+$start.CreateNoWindow = $true
+$p = Start-WithoutOurOutput $start
+# The same start again, as after a Quit.
+$again = Start-WithoutOurOutput $start
+$again.Kill()
+$failing = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/c echo early failure 1>&2')
+$failing.UseShellExecute = $false
+(Start-WithoutOurOutput $failing).WaitForExit()
+[Console]::Out.WriteLine("started $($p.Id)")
+'@)
+            $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
+            foreach ($arg in '-NoProfile', '-File', $run, "$PSScriptRoot/environment-cleanup.ps1", (Join-Path $folders[0] 'rm-luna-test-core.exe')) {
+                $start.ArgumentList.Add($arg)
+            }
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+            $caller = [Diagnostics.Process]::Start($start)
+            $said = $caller.StandardOutput.ReadToEndAsync()
+            $errors = $caller.StandardError.ReadToEndAsync()
+            if (![Threading.Tasks.Task]::WaitAll(@($said, $errors), 30000)) { throw 'The output of the caller stayed open' }
+            if ($errors.Result -notmatch 'early failure') { throw "What a start says on stderr was lost: $($errors.Result)" }
+            if ($said.Result -notmatch 'started \d+' -or @(Native-FixtureCores).Count -ne 1) { throw "Nothing was left running to check: $($said.Result)" }
+        } finally {
+            if ($caller) { $caller.Dispose() }
+            foreach ($own in 'own', 'other') {
+                $stage = Join-Path (Resolve-Path $test).Path $own
+                Stop-FailedNativeFixture
+            }
+            $processes | ForEach-Object Dispose
+            Remove-Item -LiteralPath $test -Recurse
+        }
+    }
+}
+
 function Driver($Command) {
     if ($Command -cne 'stop-native-idle') { throw 'Cleanup asked for an unsealed stop' }
     if ($nativeReply -is [string]) { throw $nativeReply }

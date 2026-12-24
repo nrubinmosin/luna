@@ -147,5 +147,7 @@ jobs:
           name: windows-tests
           path: ${{ runner.temp }}/windows-tests
       - run: ./scripts/windows-tests.ps1 -Run -Dir "$env:RUNNER_TEMP/windows-tests"
+      # Its Windows half: the scripts job runs the rest on Linux.
+      - run: ./scripts/environment-cleanup.test.ps1
       # The runner workspace and runner.temp can be on the ReFS work drive.
       - run: ./scripts/repair-windows-data.test.ps1 -TestBuild "$env:SystemDrive\test-build"

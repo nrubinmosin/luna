@@ -1122,8 +1122,9 @@ impl WindowState {
         }
         // A peek of the chat moved (by itself, or by the pane it leaves
         // empty), or of the pane it goes to, has nothing of its own left
-        // to hold up: it closes.
-        let held = self.peeked_chat() == Some(chat) || self.peek == Some(Peek::Pane(pane));
+        // to hold up: it closes. So does a target's empty sheet, as in
+        // `auto_place`: under it the chat would take no key.
+        let held = self.peeked_chat() == Some(chat) || matches!(&self.peek, Some(Peek::Vacant(_))) || self.peek == Some(Peek::Pane(pane));
         let slots = self.current_mut().live_mut();
         for s in slots.iter_mut() {
             if s.as_ref() == Some(chat) {

@@ -93,7 +93,9 @@ if ($Case -in 'Switch', 'Update', 'EndToEnd', 'ProviderProbe') {
     $probe.ArgumentList.Add($windowsFingerprintFile)
     $p = [Diagnostics.Process]::Start($probe)
     try {
-        if (-not $p.WaitForExit(5000)) { $p.Kill(); throw 'The Windows fingerprint probe timed out' }
+        # A second's work, but the first start of a new exe: a scan of it on a
+        # busy machine takes several times that.
+        if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'The Windows fingerprint probe timed out' }
         if ($p.ExitCode) { throw 'The Windows test executable did not report its core fingerprint' }
         $windowsFingerprint = (Get-Content -LiteralPath $windowsFingerprintFile -Raw).Trim()
         if ($windowsFingerprint -cne $linuxFingerprint) {
@@ -238,7 +240,8 @@ function Invoke-Switch {
         [IO.File]::WriteAllLines((Join-Path $fixtureSkill 'SKILL.md'), [string[]]@('---', 'name: acceptance-review', 'description: Test fixture', '---', 'Original skill'))
         $null = Driver @('seed-settings', '7')
     }
-    $window = [Diagnostics.Process]::Start($start)
+    $window = Start-WithoutOurOutput $start
+    $failed = $false
     function Drive([string[]]$Lines) {
         foreach ($line in $Lines) {
             if ($window.HasExited) { throw "The background test window exited ($($window.ExitCode))" }
@@ -285,7 +288,8 @@ function Invoke-Switch {
     # The fake CLI in the list's nth chat, told to exit from the first pane.
     function End-Fake([int]$Chat) {
         Drive @("put 1 $Chat", 'focus 1')
-        Expect-Drive 'dump' 'seats \[Some.* keyboard terminal active pane 1 '
+        # Up over the board, a peek has the keys whatever has the focus.
+        Expect-Drive 'dump' 'seats \[Some.* peek None keyboard terminal active pane 1 '
         Drive @('terms', 'text exit', 'keys enter')
     }
     function Native-Fakes {
@@ -601,7 +605,7 @@ function Invoke-Switch {
                 Record-Acceptance 'quitEndedBothTargets'
                 $window.Dispose()
                 [IO.File]::WriteAllText($drive, '')
-                $window = [Diagnostics.Process]::Start($start)
+                $window = Start-WithoutOurOutput $start
                 Expect-Drive 'links' 'This PC Up' 60
                 Drive @('board-target this-pc')
                 Start-Sleep -Seconds 10
@@ -746,6 +750,7 @@ function Invoke-Switch {
         if (-not $window.WaitForExit(15000)) { throw 'The test window did not finish quitting' }
         Write-Host "Switch passed on $id (evidence in $stage)"
     } catch {
+        $failed = $true
         Write-Warning "$($Case) failed: $_"
         if ($Case -ceq 'EndToEnd') {
             $failure = $_.Exception.Message
@@ -783,10 +788,17 @@ function Invoke-Switch {
         }
         $window.Dispose()
         # Address only this fixture's core. The core seals starts and checks
-        # idleness again before accepting the stop. There is no forced stop.
+        # idleness again before accepting the stop. One that refuses is ended
+        # all the same: it would outlive the run with nobody to stop it.
         try {
             Stop-NativeFixture
-        } catch { $cleanup.Add("Native fixture core under ${stage}: $_ (left running if present)") }
+        } catch {
+            $refused = "Native fixture core under ${stage}: $_"
+            try {
+                Stop-FailedNativeFixture
+                if ($failed) { Write-Warning "$refused (ended)" } else { $cleanup.Add("$refused (ended)") }
+            } catch { $cleanup.Add("$refused ($_)") }
+        }
     }
 }
 

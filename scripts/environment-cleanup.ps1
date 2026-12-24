@@ -12,6 +12,62 @@ function Stop-NativeFixture {
     }
 }
 
+# For a run that did not end well: its core cannot prove itself idle with a
+# fake CLI still in it. Ends what runs from this run's own core folder, by
+# pid. Each process is held open while its path is looked at again, so a pid
+# that Windows gave to another program meanwhile is never ended.
+function Stop-FailedNativeFixture([int]$Seconds = 15) {
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $left = @(Native-FixtureCores)
+        if (!$left.Count) { return }
+        if ($wait.Elapsed.TotalSeconds -ge $Seconds) { throw "still running: $($left.ProcessId -join ', ')" }
+        foreach ($found in $left) {
+            try { $p = [Diagnostics.Process]::GetProcessById($found.ProcessId) } catch { continue }
+            try {
+                $null = $p.SafeHandle
+                if ($p.MainModule.FileName.StartsWith("$stage\core\", [StringComparison]::OrdinalIgnoreCase)) { $p.Kill() }
+            } catch {
+                # It ended by itself, or the next look says it did not.
+            } finally { $p.Dispose() }
+        }
+        Start-Sleep -Milliseconds 200
+    }
+}
+
+# The core outlives the window and has every handle the window could hand on.
+# With this script's own output among them, whoever reads that output waits
+# for as long as the core runs. So the window gets pipes of its own, and the
+# script's three handles stay behind. What it says on stderr, all there is of
+# a failure before its log starts, is said again on the script's.
+function Start-WithoutOurOutput([Diagnostics.ProcessStartInfo]$Start) {
+    if (!('LunaTest.StdHandles' -as [type])) {
+        Add-Type -Namespace LunaTest -Name StdHandles -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int which);
+[DllImport("kernel32.dll")] public static extern bool GetHandleInformation(IntPtr handle, out uint flags);
+[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+public static void PassErrors(System.Diagnostics.Process p) { p.ErrorDataReceived += (_, e) => { if (e.Data != null) Console.Error.WriteLine(e.Data); }; }
+'@
+    }
+    $inherited = @(foreach ($which in -10, -11, -12) {
+            $handle = [LunaTest.StdHandles]::GetStdHandle($which)
+            $flags = [uint32]0
+            if ([LunaTest.StdHandles]::GetHandleInformation($handle, [ref]$flags) -and ($flags -band 1)) { $handle }
+        })
+    $Start.RedirectStandardInput = $Start.RedirectStandardOutput = $Start.RedirectStandardError = $true
+    try {
+        foreach ($handle in $inherited) { $null = [LunaTest.StdHandles]::SetHandleInformation($handle, 1, 0) }
+        $p = [Diagnostics.Process]::Start($Start)
+    } finally {
+        foreach ($handle in $inherited) { $null = [LunaTest.StdHandles]::SetHandleInformation($handle, 1, 1) }
+    }
+    $p.StandardInput.Close()
+    $p.BeginOutputReadLine()
+    [LunaTest.StdHandles]::PassErrors($p)
+    $p.BeginErrorReadLine()
+    $p
+}
+
 function Remove-FixtureImage([string]$Id, [string]$Tag) {
     Assert-Engine
     if ($Id -cnotmatch '^sha256:[0-9a-f]{64}$') {
