@@ -247,6 +247,21 @@ pub(crate) fn unheard(chat_id: &str, spawned_at_ms: u128) -> Option<bool> {
     }
 }
 
+/// Whether nothing but the screen speaks for the process a chat's CLI was
+/// started as at `spawned_at_ms`, its composer having stood or not: a track
+/// still of the process before it says nothing of this one but by a hook come
+/// since.
+pub(crate) fn nothing_heard(chat_id: &str, spawned_at_ms: u128) -> bool {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    st.tracks.get(chat_id).is_none_or(|t| {
+        if t.spawned_at_ms == 0 || t.spawned_at_ms == spawned_at_ms {
+            t.unheard()
+        } else {
+            u128::from(t.hook_at_ms.max(t.prompt_ms)) < spawned_at_ms
+        }
+    })
+}
+
 /// A session's record: a helper's from its own (background/), else a
 /// terminal's as last folded.
 pub fn life(chat_id: &str) -> Option<Life> {

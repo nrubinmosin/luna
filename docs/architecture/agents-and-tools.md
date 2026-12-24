@@ -959,7 +959,9 @@ turn, stopped on a prompt (once per stop) or exited.
   own threads, held sends on `luna-held`, `send` and `answer` in the call's
   thread (waiting up to 25 s for their turn; a send not let in is held, an
   answer refused). A second Enter for one the CLI missed never goes over keys
-  typed since. `type_text` holds a person's keys back (`hold_keys`) from its
+  typed since. A CLI at its composer that has said nothing yet is in no turn
+  (`turn_on`), though its record reads as working: its Enter is looked into
+  like an idle chat's. `type_text` holds a person's keys back (`hold_keys`) from its
   look at the draft to the Enter; they go on after, into an empty composer.
 - **Drafts.** `write_session` counts a likely draft from keystrokes
   (`pty::draft_after`), never from a write marked `reply` (the native
