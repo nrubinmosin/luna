@@ -379,6 +379,11 @@ The new-chat dialog selects the directory on that reply. The launched
 chat keeps the full Linux path, while the window presents it under
 `~/projects`.
 
+The file viewer reads an environment's files through its core, over the
+same Call lane ([native window](native-window.md)). A folder of This PC
+that Docker Desktop shares into the container is on a network or FUSE
+filesystem there, and the reader refuses those.
+
 The guest runs as `agent` with all capabilities dropped and
 no-new-privileges. It joins its own bridge and mounts the filtered socket
 volume read-only at `/run`. The image resolves `/var/run` there.

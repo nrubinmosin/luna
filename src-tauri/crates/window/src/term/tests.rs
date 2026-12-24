@@ -638,6 +638,31 @@ fn terminal_file_links_read_only_on_a_completed_modified_click(cx: &mut TestAppC
     viewer.read_with(p.cx, |viewer, _| assert_eq!(viewer.opened(), Some((path.to_str().unwrap(), Some(77), Some("file does not exist")))));
 }
 
+#[gpui::test]
+fn a_guest_panes_file_links_are_read_by_the_guest(cx: &mut TestAppContext) {
+    let host = FakeHost::new();
+    host.session_paths_as(crate::SessionPaths::GuestLinux(1));
+    host.reconnect(1);
+    let mut p = open_on(cx, host, Provider::Codex, LinkState::Up, demo::attached("", 1));
+    p.cx.update(|_, cx| p.view.update(cx, |pane, _| pane.link_start_folder = "/home/agent/projects/parser".into()));
+    p.host.answer(cmd::READ_GUEST_TEXT_FILE, json!({"text": "notes"}));
+    p.output(b"src/main.rs:7\r\n\x1b]8;;file:///home/agent/a%20b.txt\x07notes\x1b]8;;\x07\r\n");
+    let modifiers = link_modifier();
+    for (row, path) in [(0., "/home/agent/projects/parser/src/main.rs"), (1., "/home/agent/a b.txt")] {
+        let position = p.at(2., row);
+        let target = p.view.read_with(p.cx, |view, _| view.file_at(position, modifiers).unwrap());
+        assert_eq!(target.path, path);
+        p.cx.simulate_event(gpui::MouseMoveEvent { position, modifiers, pressed_button: None });
+        p.cx.run_until_parked();
+        assert!(crate::selector::clips::hitbox("terminal-link-target").is_some(), "the target is shown");
+        p.cx.simulate_mouse_down(position, MouseButton::Left, modifiers);
+        p.cx.simulate_mouse_up(position, MouseButton::Left, modifiers);
+        p.cx.run_until_parked();
+        assert_eq!(p.host.calls_of(cmd::READ_GUEST_TEXT_FILE).last(), Some(&json!({ "path": path })));
+    }
+    assert!(p.host.calls_of(cmd::READ_TEXT_FILE).is_empty());
+}
+
 fn link_modifier() -> Modifiers {
     if cfg!(target_os = "macos") {
         Modifiers { platform: true, ..Modifiers::none() }

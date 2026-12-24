@@ -47,7 +47,6 @@ list: they are the rows with `gap` under **MCP tool**.
 
 - `claude_trust_folder`: the trust a Claude Code account gives a folder cannot
   be listed or taken back.
-- `read_text_file`: no file links in an environment chat.
 - `docker_guard_answer`: a dialog no release build opens.
 - `library_hooks`: no page lists the Library's hooks yet.
 - `library_hook_view`: no page shows one to approve.
@@ -188,6 +187,8 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `list_accounts` | Lists the accounts | **Accounts** and every account picker (automatic) | `luna_account_list` (only accounts agents may use) | both |
 | `folder_children` | Lists an environment's folders | New chat → **Browse…** in an environment; Trusted folders → **Add folder...** for an environment | none: the folder browser's own read (window crate `dialogs/`) | environments |
 | `project_folder_create` | Makes a project folder in an environment | the folder browser's **New folder** → **Create folder** | none: it has no MCP entry (threat model B2) | environments |
+| `read_guest_text_file` | Reads an environment's file for the viewer | **Ctrl**+click (**Cmd** on macOS) on a file path in an environment chat; the viewer's **Reload** | none: the window's own viewer, and a session there reads its files itself | environments |
+| `guest_text_file_modified` | Says whether the viewed file changed | none: automatic while the viewer is open (window crate `viewer.rs`) | none: the window's own viewer | environments |
 | `saved_title` | Reads the title of a chat that is not running | none: automatic (window crate `workspace.rs`) | none: it titles the window's own rows; `luna_session_list` gives names | both |
 | `sync_settings_now` | Copies shared settings now | **Sync now** | gap | both |
 | `save_account_config` | Saves an account's settings file | Edit settings → **Save** or **Overwrite** | gap: review first, a save can add a command the CLI runs (threat model B2) | both |
@@ -205,7 +206,7 @@ The commands the window's host answers itself (`native.rs` and `native/`).
 | `window_state` | Reads the saved panes and boards | none: automatic at start (window crate) | none: the window's own layout (`native.rs`) | both |
 | `flush_window_state` | Writes them out before the window goes | none: automatic (window crate) | none: the window's own layout (`native.rs`) | both |
 | `save_window_state` | Saves them as they change | none: automatic (window crate) | none: the window's own layout (`native.rs`) | both |
-| `read_text_file` | Reads a file for the viewer | **Ctrl**+click (**Cmd** on macOS) on a file path in a chat; the viewer's **Reload**; gap: an environment chat has no file links (user guide, chats) | none: the window's own viewer (`native/target.rs` `owns_desktop`) | This PC |
+| `read_text_file` | Reads a file for the viewer | **Ctrl**+click (**Cmd** on macOS) on a file path in a chat; the viewer's **Reload** | none: the window's own viewer (`native/target.rs` `owns_desktop`) | This PC |
 | `open_session_folder` | Opens a session's folder in the file manager | Properties → **Open** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
 | `open_text_file_folder` | Opens the viewed file's folder | the viewer's **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
 | `open_text_file_editor` | Opens the viewed file in the editor | the viewer's **Open in editor**; the core banner's **Open the file** (Luna's settings file) | none: desktop launchers are not endpoint commands (threat model B2) | This PC |

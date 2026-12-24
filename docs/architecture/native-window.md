@@ -214,9 +214,10 @@ luna_lib is the host (`src/native.rs`):
 | Account settings editor and sync, Library data and layout | Core Call | Core-local files. Settings editor text has a bounded wire encoding |
 | `folder_children` | Core Call | Starts in guest `~/projects` if no path is given. Returns a bounded page, its directory identity, parent and continuation cursor. Typed absolute paths go through normal core validation |
 | `project_folder_create` | Guest UI Core Call | Creates one named folder beneath a browsed parent in `~/projects` after checking the parent identity. The matching guest UI attachment can select it on success |
+| `read_guest_text_file`, `guest_text_file_modified` | Guest UI Core Call | The file viewer's text and its change check for a file in the environment, read by the environment's core. Refused by the core of This PC |
 | Account and Library drafts | Window Call and Send | Keyed by stable target identity. Window clears matching account drafts only after a successful core mutation |
 | Theme, preferences, tray, chrome and window recovery | Window Call and Send, or desktop service | Regular chrome stays local. Guest power and updater events cannot invoke it |
-| File viewer, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |
+| The file viewer's reader of This PC, editor, Open folder, Library Open folder, and system file and folder pickers | Window Call or desktop service | Unavailable. No guest path reaches a native opener |
 | Clipboard and drops | Desktop service, with `guest_attachment` on the guest Call lane | Explicit paste or drop sends selected file or PNG bytes to the captured guest chat |
 | App update and machine power | Window and This PC core, no guest lane | Only available through This PC |
 | Turn off NVIDIA sync from a recovery offer | Window Call, This PC only | A guest cannot invoke this action |
@@ -1420,7 +1421,11 @@ and include a line and column. Once the grid reaches its history limit,
 the oldest retained row is treated as potentially clipped even after a
 resize. The pane captures the launch folder or the worktree
 already known when it asks for the session. That folder anchors relative
-paths regardless of a later `cd`. Parent traversal is refused.
+paths regardless of a later `cd`. Parent traversal is refused. Paths follow
+the rules of the machine that holds the file: `links.rs` takes them apart
+itself, since `std::path` knows only the rules of the machine that runs the
+window. In an environment's pane `C:\a.txt` is a file name and `/a.txt` a
+path, on Windows too.
 
 Hover reads only the terminal grid. A modified click has to reach the same
 target on press and release. The terminal opens the window's single
@@ -1430,9 +1435,9 @@ the overlay. Escape and the close button dismiss it. Closing it restores
 the focus the viewer took, or the window's focus if the previous control
 has since left the board.
 
-The viewer's `read_text_file` call is local to the window process.
-It reads from the checked file handle, up to 2 MiB, and returns text, line
-count, byte size, UTC modification time and encoding. It strips a
+For a file on This PC the viewer's `read_text_file` call is local to the
+window process. It reads from the checked file handle, up to 2 MiB, and
+returns text, line count, byte size, UTC modification time and encoding. It strips a
 UTF-8 BOM, decodes UTF-16 LE or BE when marked with a BOM, and uses
 Windows-1252 for other bytes that fail UTF-8. Each new click replaces the
 outstanding request. A refusal goes into the panel's body. The
@@ -1451,8 +1456,35 @@ receive an in-panel message. Hover shows the resolved path or refusal.
 While it shows a successful read, the viewer checks the admitted file name
 in the parent handle retained by that read every two seconds. A changed or
 unavailable file gets a Reload prompt while the viewer keeps its snapshot.
-Reload repeats the path admission on the explicit click. The Open
-folder button checks the named file's parent with the held directory walk
+Reload repeats the path admission on the explicit click. The snapshot stays
+until there is text to show in its place: a Reload that fails says why under
+it and is offered again.
+
+The check belongs to the link the file was read on. Once that is gone (the
+core restarted, an environment's link dropped or its environment stopped),
+the check ends and the same prompt says that later changes do not show.
+Reload, links in the text, Copy path and the open actions take the link the
+same target has at the click (`host.rs` `Attachment::present`), never
+another target's.
+
+For a file of an environment, `NativeHost::read_text_file` asks that
+environment's core instead (`read_guest_text_file`,
+`corecmd/guest_file.rs`), on the link it has at the click. The core uses
+the same reader with the same limits and holds nothing open between
+questions: the check every two seconds is `guest_text_file_modified`, which
+walks to the file again and answers its modification time, or null once the
+viewer could not read it. A check that fails for another reason (a slow or
+busy core) says nothing about the file and is asked again, after twice as
+long each time up to about a minute. The core answers four of these calls at
+once, one for a file's text and one for its time among them, and refuses
+more: a file on a filesystem that stopped answering keeps its thread, and
+asking again must not add to it. The window waits 15 seconds
+for a file and 5 for a check, and checks the answer's fields and sizes
+(`viewer.rs` `valid_guest_file`) before it shows any of it. A link in
+rendered Markdown opens in the same environment. Open folder and Open in
+editor are left out, and the host refuses both.
+
+The Open folder button checks the named file's parent with the held directory walk
 before passing that parent pathname to the desktop file manager.
 The header shows Open in editor even when the file cannot be previewed.
 On Windows a blank General editor command uses System32's Notepad for

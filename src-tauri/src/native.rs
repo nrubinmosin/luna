@@ -30,7 +30,7 @@
 mod desktop;
 mod dialogs;
 mod environments;
-mod files;
+pub(crate) mod files;
 mod import;
 mod pane_folder;
 mod panels;
@@ -175,11 +175,21 @@ impl Host for NativeHost {
     }
 
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<luna_window::FileRead> {
+        if self.guest.is_some() {
+            // The environment's own core reads it, and answers the check too,
+            // over the link the file was asked on. Neither ever turns to this
+            // PC's reader: the path names nothing here.
+            let binding = self.binding();
+            let read = self.call_on(binding.clone(), true, luna_window::cmd::READ_GUEST_TEXT_FILE, json!({ "path": path }));
+            return Box::pin(async move {
+                let contents = read.await.map_err(guest_file_error)?;
+                let modified =
+                    move || self.call_on(binding.clone(), true, luna_window::cmd::GUEST_TEXT_FILE_MODIFIED, json!({ "path": path }));
+                Ok(luna_window::FileRead { contents, modified: Some(Box::new(modified)) })
+            });
+        }
         off_thread(luna_window::cmd::READ_TEXT_FILE, move || {
             self.check_current()?;
-            if self.guest.is_some() {
-                target::guard(luna_window::cmd::READ_TEXT_FILE)?;
-            }
             let mut read = files::read_watched(&path)?;
             if let Some(modified) = read.modified.take() {
                 read.modified = Some(Box::new(move || {
@@ -251,6 +261,20 @@ impl Host for NativeHost {
 
     fn offers_environments(&self) -> bool {
         environments::enabled()
+    }
+}
+
+/// What the viewer says of the link's own refusals. The rest is the
+/// environment's word on the file.
+fn guest_file_error(error: String) -> String {
+    if error.starts_with(crate::corelink::NO_ANSWER) {
+        "The environment did not answer in time.".into()
+    } else if error.starts_with(crate::corelink::INVALID_REPLY) {
+        "The environment's answer is not one Luna can show.".into()
+    } else if error == GUEST_NOT_CONNECTED {
+        "The environment is not connected.".into()
+    } else {
+        error
     }
 }
 
@@ -1256,6 +1280,77 @@ mod tests {
         assert!(is_teardown_noise(resize) && is_teardown_noise(moved));
         assert!(!is_teardown_noise(other) && !is_teardown_noise("app was released"));
         QUITTING.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn guest_files_are_read_only_over_the_bound_relay_and_not_for_ever() {
+        let binding = Binding { revision: Some(5), ..Default::default() };
+        let expected = binding.clone();
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 1,
+            binding: Arc::new(|| Binding { revision: Some(5), ..Default::default() }),
+            request: Arc::new(move |origin, command, args, within| {
+                assert_eq!(origin, &expected);
+                assert_eq!(args, json!({"path":"/home/agent/projects/site/README.md"}));
+                assert!(within.is_some_and(|wait| wait <= Duration::from_secs(15)), "{command} waits for good");
+                Err(format!("{command} did not answer"))
+            }),
+            send: Arc::new(|_, _, _| panic!("a file is asked for on the call lane")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        for cmd in [luna_window::cmd::READ_GUEST_TEXT_FILE, luna_window::cmd::GUEST_TEXT_FILE_MODIFIED] {
+            let answer = guest.call(&binding, cmd, json!({"path":"/home/agent/projects/site/README.md"}), |_, _| {
+                panic!("a guest's file was looked for on This PC")
+            });
+            assert_eq!(answer, Err(format!("{cmd} did not answer")), "its failure is the answer");
+        }
+    }
+
+    #[test]
+    fn the_viewer_of_an_environment_reads_and_checks_over_its_own_link() {
+        let path = "/home/agent/projects/site/README.md";
+        // An address without a workspace belongs to This PC's window, whose
+        // attachment counts as current here.
+        let binding = || Binding { revision: Some(5), incarnation: Some("a".repeat(32)), ..Default::default() };
+        let answers = Arc::new(Mutex::new(Vec::<Result<Value, String>>::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (from, to) = (answers.clone(), asked.clone());
+        let guest = target::Guest {
+            id: "guest".into(),
+            generation: 0,
+            binding: Arc::new(binding),
+            request: Arc::new(move |origin, command, args, _| {
+                assert_eq!((origin, args), (&binding(), json!({ "path": path })));
+                to.lock().unwrap().push(command);
+                from.lock().unwrap().remove(0)
+            }),
+            send: Arc::new(|_, _, _| panic!("a file is asked for on the call lane")),
+            outputs: Arc::new(Outputs::default()),
+        };
+        let host = Arc::new(NativeHost { guest: Some(guest) });
+        let read = |answer| {
+            answers.lock().unwrap().push(answer);
+            futures::executor::block_on(host.clone().read_text_file(path.into()))
+        };
+        let file = read(Ok(json!({"text":"# Site"}))).unwrap();
+        assert_eq!(file.contents["text"], "# Site");
+        answers.lock().unwrap().push(Ok(json!("2026-01-02T03:04:05Z")));
+        assert_eq!(futures::executor::block_on(file.modified.unwrap()()), Ok(json!("2026-01-02T03:04:05Z")));
+        assert_eq!(*asked.lock().unwrap(), [luna_window::cmd::READ_GUEST_TEXT_FILE, luna_window::cmd::GUEST_TEXT_FILE_MODIFIED]);
+
+        // The link's own refusals are said in words, the environment's as they are.
+        for (error, said) in [
+            (format!("{} 15000 ms", crate::corelink::NO_ANSWER), "The environment did not answer in time."),
+            (
+                format!("{} read_guest_text_file from the environment core", crate::corelink::INVALID_REPLY),
+                "The environment's answer is not one Luna can show.",
+            ),
+            (GUEST_NOT_CONNECTED.into(), "The environment is not connected."),
+            ("not a text file".into(), "not a text file"),
+        ] {
+            assert_eq!(read(Err(error)).err().as_deref(), Some(said));
+        }
     }
 
     #[test]

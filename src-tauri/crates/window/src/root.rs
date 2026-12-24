@@ -203,8 +203,8 @@ impl LunaWindow {
     }
 
     #[cfg(any(test, feature = "shots"))]
-    pub(crate) fn demo_viewer_changed(&self, cx: &mut Context<Self>) {
-        self.models.viewer.update(cx, |viewer, cx| viewer.demo_changed(cx));
+    pub(crate) fn demo_viewer_changed(&self, link_lost: bool, cx: &mut Context<Self>) {
+        self.models.viewer.update(cx, |viewer, cx| viewer.demo_changed(link_lost, cx));
     }
 
     fn layout(&mut self, n: usize, cx: &mut Context<Self>) {

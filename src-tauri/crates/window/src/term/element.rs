@@ -344,7 +344,7 @@ impl gpui::Element for TermElement {
         let focused = self.focus.is_focused(window);
         let mut geom = Geom { origin: bounds.origin, cell_w: m.cell_w, line_h: m.line_h, cols, rows, cursor: None, scale };
         let pane = self.view.read(cx);
-        let links = pane.links_open() && super::links::modifier(window.modifiers());
+        let links = super::links::modifier(window.modifiers());
         let cell = links.then(|| geom.link_cell(window.mouse_position())).flatten();
         let (snap_, link, trace) = self.snapshot(cols, rows, m, focused, cx.background_executor().now(), (pane, cell));
         let preview_offset = link.as_ref().map_or(0, |link| pane.link_preview_offset(link));

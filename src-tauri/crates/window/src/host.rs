@@ -117,6 +117,14 @@ impl Attachment {
         if self.same_reader(&now) { now } else { self.clone() }
     }
 
+    /// The link the same target has now, for a new action of the person's on
+    /// something an earlier link showed. Another target is never taken: the
+    /// old scope then refuses the action itself.
+    pub(crate) fn present(&self) -> Self {
+        let now = Self::capture(&self.host);
+        if self.binding.same_target(&now.binding) && self.paths == now.paths { now } else { self.clone() }
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.host, &other.host) && self.binding == other.binding && self.paths == other.paths
     }
@@ -129,6 +137,9 @@ impl Attachment {
         self.paths
     }
 }
+
+/// The largest file the viewer shows, in bytes on the disk.
+pub const FILE_MAX: u64 = 2 << 20;
 
 /// A viewer snapshot and a check tied to its admitted folder and file name.
 pub struct FileRead {
@@ -409,6 +420,11 @@ pub mod cmd {
     pub const WORKTREE_REMOVALS: &str = "worktree_removals";
     /// `{ path }`, answered with `{ text, lineCount, modified, encodingNote }`.
     pub const READ_TEXT_FILE: &str = "read_text_file";
+    /// `{ path }`: the same of a file in the environment, read by its core.
+    pub const READ_GUEST_TEXT_FILE: &str = "read_guest_text_file";
+    /// `{ path }`: when that file was last modified, or null once the viewer
+    /// could not read it any more.
+    pub const GUEST_TEXT_FILE_MODIFIED: &str = "guest_text_file_modified";
     pub const OPEN_TEXT_FILE_FOLDER: &str = "open_text_file_folder";
     pub const OPEN_TEXT_FILE_EDITOR: &str = "open_text_file_editor";
     /// `{ id }`: the saved chat's checked launch path, display name and
@@ -441,6 +457,8 @@ pub mod cmd {
         SAVED_TITLE,
         WORKTREE_REMOVALS,
         READ_TEXT_FILE,
+        READ_GUEST_TEXT_FILE,
+        GUEST_TEXT_FILE_MODIFIED,
         OPEN_TEXT_FILE_FOLDER,
         OPEN_TEXT_FILE_EDITOR,
         PANE_REPOSITORY,

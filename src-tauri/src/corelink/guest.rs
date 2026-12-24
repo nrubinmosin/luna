@@ -19,6 +19,8 @@ use std::io::Read;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+/// What an answer of the wrong shape is refused with, before its command.
+pub(crate) const INVALID_REPLY: &str = "invalid reply to";
 const HELLO_WAIT: Duration = Duration::from_secs(22);
 const MAX_EVENT: usize = 512 * 1024;
 const MAX_OUTPUT: usize = luna_window::guest_wire::PTY_PIECE_MAX;
@@ -497,7 +499,7 @@ impl GuestLink {
             None => luna_window::guest_wire::valid_reply(&cmd, &value),
         };
         if !valid {
-            return Err(format!("invalid reply to {cmd} from the environment core"));
+            return Err(format!("{INVALID_REPLY} {cmd} from the environment core"));
         }
         Ok(value)
     }

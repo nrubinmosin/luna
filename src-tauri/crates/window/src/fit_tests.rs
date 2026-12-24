@@ -276,6 +276,7 @@ const OPENS: &[Opens] = &[
     popup("viewer-markdown-source", "viewer-mode-1", "viewer"),
     popup("viewer-narrow-board", "viewer-mode-1", "viewer"),
     popup("viewer-changed", "viewer-reload", "viewer"),
+    popup("viewer-link-lost", "viewer-reload", "viewer"),
     popup("viewer-source", "viewer-folder", "viewer"),
     popup("viewer-binary", "viewer-close", "viewer"),
     popup("viewer-binary-editor", "viewer-error-editor", "viewer"),

@@ -539,8 +539,8 @@ Relative paths use the session's start folder, including a worktree known at lau
 regardless of a later `cd`.
 A token counts as a path if it contains a slash or backslash, has a file
 name extension, is a dotfile like `.env`, or is a local `file://` URI.
-Plain words and dotted version numbers are not links. Docker chats offer
-no file links yet: the viewer reads only files on This PC.
+Plain words and dotted version numbers are not links. In a Docker chat the
+paths are the environment's own, and its files open from there.
 Quotes can enclose a path with spaces. Luna recognizes
 `path:line:column` and terminal hyperlinks to local files.
 
@@ -565,6 +565,16 @@ This PC when the setting is blank.
 If the editor can't start or the file fails the local-file check, the
 viewer shows a message.
 If the file changes on disk, **Reload** refreshes the displayed snapshot.
+If Luna's core restarts or the connection to an environment is interrupted,
+the text stays, and the viewer says that later changes don't show. Use
+**Reload** then too. When a reload fails, the viewer says why and keeps the
+text it has.
+
+For a file in a Docker environment there is no **Open folder** or **Open in
+editor**: programs on This PC can't reach it. **Copy path** copies its path
+in the environment. Links in its Markdown open files in the same
+environment. If the environment is stopped or doesn't answer when you open
+or reload a file, the viewer says so.
 
 The terminal keeps the keyboard when the panel opens. Click inside the
 panel to focus it, or use Escape or the close button to dismiss it.

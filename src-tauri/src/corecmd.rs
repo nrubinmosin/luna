@@ -21,6 +21,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 mod folders;
+mod guest_file;
 
 pub(crate) const ATTACHMENT_NEEDS_GUEST_UI: &str = "Attachments require a guest UI connection.";
 
@@ -156,6 +157,8 @@ pub const COMMANDS: &[(&str, Lane)] = &[
     ("list_accounts", Lane::Call),
     ("folder_children", Lane::Call),
     ("project_folder_create", Lane::Call),
+    ("read_guest_text_file", Lane::Call),
+    ("guest_text_file_modified", Lane::Call),
     ("saved_title", Lane::Call),
     ("sync_settings_now", Lane::Call),
     ("save_account_config", Lane::Call),
@@ -631,6 +634,9 @@ pub fn dispatch_as(
         "folder_children" => folders::children(args),
         "project_folder_create" if guest_ui.is_some() => folders::create(args),
         "project_folder_create" => Err("Creating project folders requires an environment window connection".into()),
+        "read_guest_text_file" if guest_ui.is_some() => guest_file::read(args),
+        "guest_text_file_modified" if guest_ui.is_some() => guest_file::modified(args),
+        "read_guest_text_file" | "guest_text_file_modified" => Err(guest_file::NEEDS_GUEST_UI.into()),
         "saved_title" => saved_title(args),
         "sync_settings_now" => call!(res args, account_settings::sync_settings_now, provider: Provider),
         "save_account_config" => call!(
@@ -963,7 +969,8 @@ mod tests {
         // Arguments of the wrong shape must be refused. An attachment has
         // a connection-specific dispatcher and refuses this entry point.
         for (cmd, _) in COMMANDS {
-            let guest_ui = (*cmd == "project_folder_create").then(crate::pty::GuestUi::default);
+            let guest_only = matches!(*cmd, "project_folder_create" | "read_guest_text_file" | "guest_text_file_modified");
+            let guest_ui = guest_only.then(crate::pty::GuestUi::default);
             let err = dispatch_as(cmd, json!("not an object"), None, crate::agents::update_call_offs(), guest_ui).unwrap_err();
             if *cmd == luna_window::guest_attachment::COMMAND {
                 assert_eq!(err, ATTACHMENT_NEEDS_GUEST_UI);

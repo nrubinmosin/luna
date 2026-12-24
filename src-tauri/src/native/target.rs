@@ -95,6 +95,8 @@ impl Guest {
                     luna_window::cmd::SESSIONS_META => Some(luna_window::workspace::POLL_TIMEOUT),
                     luna_window::status::cmd::ORPHAN_SESSIONS => Some(luna_window::status::SCAN_TIMEOUT),
                     luna_window::cmd::FOLDER_CHILDREN | luna_window::cmd::PROJECT_FOLDER_CREATE => Some(std::time::Duration::from_secs(5)),
+                    luna_window::cmd::READ_GUEST_TEXT_FILE => Some(std::time::Duration::from_secs(15)),
+                    luna_window::cmd::GUEST_TEXT_FILE_MODIFIED => Some(std::time::Duration::from_secs(5)),
                     luna_window::panels::cmd::LIBRARY_FOLDER_OVERVIEW => Some(std::time::Duration::from_secs(5)),
                     _ => None,
                 };

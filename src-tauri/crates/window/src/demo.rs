@@ -184,7 +184,8 @@ impl Host for FakeHost {
         *self.session_paths.lock().unwrap()
     }
     fn read_text_file(self: Arc<Self>, path: String) -> Answer<crate::FileRead> {
-        let answer = self.call(cmd::READ_TEXT_FILE, json!({ "path": path }));
+        let read = if self.session_paths().is_guest() { cmd::READ_GUEST_TEXT_FILE } else { cmd::READ_TEXT_FILE };
+        let answer = self.call(read, json!({ "path": path }));
         Box::pin(async move {
             let contents = answer.await?;
             let modified = contents

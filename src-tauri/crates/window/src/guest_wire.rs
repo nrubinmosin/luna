@@ -171,6 +171,8 @@ fn reply_shape(name: &str, value: &Value) -> Option<bool> {
         "list_accounts" => typed::<Vec<workspace::Account>>(value),
         "folder_children" => typed::<crate::guest_folders::Page>(value),
         "project_folder_create" => value.is_null(),
+        "read_guest_text_file" => crate::viewer::valid_guest_file(value),
+        "guest_text_file_modified" => value.is_null() || value.as_str().is_some_and(crate::viewer::valid_modified),
         "library_folder_overview" | "library_set_folder" | "library_set_folder_skill" => library_folder_overview(value),
         "library_move_folder_rules" => value.is_null(),
         "library_widen_folder" => crate::library::Widened::deserialize(value).is_ok_and(|w| {
@@ -390,6 +392,54 @@ mod tests {
         ] {
             assert!(!valid_reply(command, &serde_json::json!({})), "{command}");
             assert!(!valid_reply(command, &serde_json::json!([])), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_guest_file_has_the_shape_and_size_the_viewer_reads() {
+        use serde_json::json;
+        let file = |text: &str, size: u64| {
+            json!({"text":text,"lineCount":text.lines().count(),"modified":"2026-01-02T03:04:05Z","size":size,
+                "encoding":"UTF-8","encodingNote":null})
+        };
+        let good = file("one\ntwo\n", 8);
+        assert!(valid_reply("read_guest_text_file", &good));
+        assert!(valid_reply("read_guest_text_file", &file("", 0)));
+        for (field, value) in [
+            ("text", json!(7)),
+            ("text", json!("one\0\ntwo")),
+            ("text", json!("x\n".repeat(16))),
+            ("lineCount", json!(3)),
+            ("size", json!(crate::FILE_MAX + 1)),
+            ("size", json!(-1)),
+            ("modified", json!("soon")),
+            ("modified", json!(null)),
+            ("encoding", json!("a\u{202e}b")),
+            ("encodingNote", json!("n".repeat(257))),
+            ("path", json!("/etc/hosts")),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert!(!valid_reply("read_guest_text_file", &bad), "{field}");
+        }
+        for bad in [Value::Null, json!("text"), json!([]), json!({}), json!({"text":"only"})] {
+            assert!(!valid_reply("read_guest_text_file", &bad), "{bad}");
+        }
+        let largest = "x".repeat(crate::FILE_MAX as usize);
+        assert!(valid_reply("read_guest_text_file", &file(&largest, crate::FILE_MAX)));
+        // No longer than so many bytes can decode to.
+        for (encoding, longest) in [("UTF-8", 8), ("UTF-16 LE", 12), ("UTF-16 BE", 12), ("Windows-1252", 24)] {
+            for (length, valid) in [(longest, true), (longest + 1, false)] {
+                let mut reply = file(&"x".repeat(length), 8);
+                reply["encoding"] = json!(encoding);
+                assert_eq!(valid_reply("read_guest_text_file", &reply), valid, "{length} of {encoding}");
+            }
+        }
+
+        assert!(valid_reply("guest_text_file_modified", &json!("2026-01-02T03:04:05.123456789Z")));
+        assert!(valid_reply("guest_text_file_modified", &Value::Null));
+        for bad in [json!("soon"), json!("2".repeat(65)), json!(1), good] {
+            assert!(!valid_reply("guest_text_file_modified", &bad));
         }
     }
 

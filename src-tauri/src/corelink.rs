@@ -19,7 +19,7 @@
 mod guest;
 pub(crate) mod transport;
 mod v1;
-pub(crate) use guest::{Attachment, GuestLink};
+pub(crate) use guest::{Attachment, GuestLink, INVALID_REPLY};
 
 use crate::backlog::Backlog;
 use crate::corecmd;
@@ -1304,6 +1304,9 @@ fn forget(conn: &Conn, id: u64) {
     }
 }
 
+/// What a request given up on says, before for how long it waited.
+pub(crate) const NO_ANSWER: &str = "no answer from the core within";
+
 /// The answer to a request `submit` queued on `conn` (`ask`'s second half).
 fn answer_to(conn: &Conn, (id, name, rx): Asked, within: Option<Duration>) -> Result<Value, String> {
     let Some(within) = within else { return rx.recv().unwrap_or_else(|_| Err("the core stopped".into())) };
@@ -1314,7 +1317,7 @@ fn answer_to(conn: &Conn, (id, name, rx): Asked, within: Option<Duration>) -> Re
             // An answer that came as the entry went is still the answer.
             rx.try_recv().unwrap_or_else(|_| {
                 crate::diagnostics::record("command-timeout", name, within.as_millis() as u64);
-                Err(format!("no answer from the core within {} ms", within.as_millis()))
+                Err(format!("{NO_ANSWER} {} ms", within.as_millis()))
             })
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the core stopped".into()),

@@ -1805,9 +1805,7 @@ impl TermPane {
     }
 
     pub(crate) fn link_pointer_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let cell = (self.links_open() && links::modifier(window.modifiers()))
-            .then(|| self.geom.get().link_cell(window.mouse_position()))
-            .flatten();
+        let cell = links::modifier(window.modifiers()).then(|| self.geom.get().link_cell(window.mouse_position())).flatten();
         if self.link_cell != cell {
             self.link_cell = cell;
             self.link_preview_scroll = None;
@@ -1815,14 +1813,8 @@ impl TermPane {
         }
     }
 
-    /// The file viewer reads only This PC's files, so a pane of a Docker
-    /// environment offers no file links until it can read the guest's.
-    pub(super) fn links_open(&self) -> bool {
-        !self.models.host.session_paths().is_guest()
-    }
-
     fn file_at(&self, pos: Point<Pixels>, mods: gpui::Modifiers) -> Option<links::Link> {
-        if !self.links_open() || !links::modifier(mods) {
+        if !links::modifier(mods) {
             return None;
         }
         let (col, row) = self.geom.get().link_cell(pos)?;
@@ -1831,7 +1823,7 @@ impl TermPane {
 
     fn file_in_grid(&self, term: &alacritty_terminal::term::Term<parser::Listener>, col: usize, row: usize) -> Option<links::Link> {
         let truncated = self.parser.history_truncated.load(std::sync::atomic::Ordering::Relaxed);
-        links::at(term, col, row, &self.link_start_folder, truncated)
+        links::at(term, col, row, &self.link_start_folder, truncated, self.models.host.session_paths().windows())
     }
 
     fn link_preview_offset(&self, link: &links::Link) -> usize {
