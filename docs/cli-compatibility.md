@@ -175,10 +175,56 @@ gave for `hooks/list` on a signed-out account. No hook was run.
 - Claude Code skips an unknown event with a warning. Its documentation says
   that it can leave out a whole settings file for a value its schema rejects.
   Luna does not have that schema, so its list does not say so.
-- Codex 0.179.0 has the handler fields `onFailure` and
-  `includeWorkspaceRoots`, and `additionalContextLimit` on `mcp_tool`. They are
-  part of the hash. Luna does not hash them, so its list says nothing of the
-  approval of a hook that has one.
+
+### What Codex's hook hash holds
+
+Codex approves a hook by `sha256:` and the SHA-256 of a compact JSON object
+with sorted keys: `event_name` (the event's label), `matcher` where the event
+uses one, and `hooks` with the one handler. Codex 0.179.0 and 0.180.0 take the
+same fields of a handler:
+
+| Field | In the hash |
+| --- | --- |
+| `type`, `command`; `server`, `tool`, `input` | Always. On Windows `commandWindows` stands in as `command`. `input` is `{}` when absent, and a number in it is `{"$serde_json::private::Number":"<its text>"}`. |
+| `timeout` | Always, 600 when absent and at least 1. On `SessionEnd` and `Interrupt` 1 when absent, and held to 1–3. |
+| `async` | Always for a command, `false` when absent. |
+| `statusMessage` | When set. |
+| `onFailure` (since 0.173.0) | When set, `"continue"` too, although it is the default. `null` counts as absent. |
+| `includeWorkspaceRoots` (since 0.178.0) | Only `true`. |
+| `additionalContextLimit` (on `mcp_tool` since 0.174.0) | Unless it is 2500, and only on `PreToolUse`, `PostToolUse`, `SessionStart`, `UserPromptSubmit` and `SubagentStart`. On `mcp_tool`, 0 and anything above 10000 count as 10000. |
+
+- A field Codex does not know, of a handler or its group, is passed over with
+  no warning and is not in the hash. The hook runs on an approval that says
+  nothing of the field. `async` on an `mcp_tool` is such a field. Luna grants
+  no hook that has a field outside this table.
+- The form of a number in `input` comes of serde_json's `arbitrary_precision`,
+  which Codex's own manifest does not ask for, so another build may hash it
+  differently. The text is the one in `hooks.json` (`1.50` stays, `1e5` becomes
+  `1e+5`), and in `config.toml` that of the parsed number. Luna approves whole
+  numbers of up to 64 bits and leaves the others, and `-0`, to the person.
+- An unquoted date in the `input` of a `config.toml` is hashed as its text, with
+  a `T` before the time and no zeros at the end of a fraction.
+- A group or a handler can be a list of its fields' values, such as
+  `["command", "node check.js"]`. Codex runs it. Luna does not read one and says
+  so, which leaves the whole file's hooks to the person.
+- One known field that is there twice (`commandWindows` and `command_windows`
+  count as one) or has a value of another type drops the whole file. An unknown
+  field can be there twice.
+- `onFailure: "block"` on `SessionEnd`, `PreModelRequest`, `PostModelRequest` or
+  an `async` command makes Codex leave out that hook, with the warning
+  "onFailure:block requires a synchronous hook that supports blocking".
+- A Codex older than a field leaves it out of the hash, so Luna's grant for a
+  hook that has it does not match there and Codex asks for a review.
+- Seen on Windows on 2026-12-24 on throwaway accounts, with app-server
+  `hooks/list`: both versions gave the same `currentHash` for each field, default
+  and limit above. With those hashes in `-c hooks.state`, `codex exec` against a
+  loopback model ran all 22 `UserPromptSubmit` hooks, 11 commands and 11 MCP
+  tools. Without them it ran none. A test-build chat and helper on each version
+  ran a project hook with all three fields under Luna's own grant, also after an
+  edit and a resume. A helper left out a hook with an invented field, `onTimeout`,
+  and named it. The versions before 0.179.0 were read in the source.
+- Claude Code keeps no approval per hook and no hash of one, so it has no such
+  question.
 
 ## Chat exit cleanup
 

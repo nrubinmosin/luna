@@ -319,7 +319,12 @@ last fetched, and fetches itself only once a day: Luna does not fetch first.
   in a folder inside a trusted root, including when you create a worktree
   for it. For `.codex directory outside codexTrustedRoots`, check the main
   checkout's location too. Other reasons include `project layer not trusted
-  by Codex` and `hook launch state exceeds 8192 bytes`. If the list of
+  by Codex` and `hook launch state exceeds 8192 bytes`. A hook with a field
+  that Luna does not know is never approved for you. The reason names the
+  field, and you can review the hook in Codex with `/hooks`. The same goes for
+  an MCP tool hook whose `input` has a number with a fraction or an exponent,
+  one beyond 64 bits or a negative zero.
+  If the list of
   size omissions was truncated, a later skip can say `not granted at
   session start (launch state limit reached)`. A reason alone means
   Luna could not inspect a path, file or declaration. Later skips appear

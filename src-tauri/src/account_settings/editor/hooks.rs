@@ -235,7 +235,9 @@ fn read_file(
         let odd = |group: usize, handler: usize, node: &Node| {
             let at = Place { event: clip(&event.key, MAX_TEXT), group, handler };
             let others = Some(text::digest_of(doc, node));
-            (Hook { runs: clip(&doc.source(node), FIELD), others, removable: false, ..blank(at) }, Vec::new())
+            // Codex runs one that is a list, which Luna does not read.
+            let review = judge.filter(|_| node.list().is_some()).and_then(|(approved, paths)| approved.review_unread(paths, &at));
+            (Hook { runs: clip(&doc.source(node), FIELD), others, removable: false, review, ..blank(at) }, Vec::new())
         };
         let Some(groups) = event.value.list() else {
             if !left.add(&mut out, |_| odd(0, 0, &event.value)) {
@@ -464,12 +466,19 @@ impl Approved {
         states.iter().rev().find(|(file, _)| of_file(file)).map(|(_, state)| state.clone()).unwrap_or_default()
     }
 
+    fn review_unread(&self, paths: &[String], at: &Place) -> Option<Review> {
+        let label = crate::codex::project_hooks::event_label(&at.event)?;
+        Some(if self.state(paths, label, at.group, at.handler).off { Review::Off } else { Review::Needed })
+    }
+
     fn review(&self, paths: &[String], at: &Place, group: &Value, left: &mut usize) -> Option<Review> {
         let label = crate::codex::project_hooks::event_label(&at.event)?;
         let state = self.state(paths, label, at.group, at.handler);
         let hash = identity(&at.event, group, at.handler, left)?;
         match state.off {
             true => Some(Review::Off),
+            // Luna's own grants leave such a hook to the person too.
+            false if crate::codex::project_hooks::is_unsure(group, at.handler) => Some(Review::Needed),
             false => (state.trusted != Some(hash?)).then_some(Review::Needed),
         }
     }
@@ -1049,30 +1058,67 @@ mod tests {
     fn codex_hooks_of_both_files_say_whether_codex_has_approved_them() {
         let account = Account::new("hooks-review", Provider::Codex);
         let handler = json!({"type":"command","command":"a","timeout":5});
-        let hash = crate::codex::project_hooks::trust_identity("Stop", None, &handler).unwrap().unwrap();
+        let identity = |handler: &Value| crate::codex::project_hooks::trust_identity("Stop", None, handler).unwrap().unwrap();
+        let hash = identity(&handler);
+        let blocks = identity(&json!({"type":"command","command":"a","onFailure":"block"}));
         let key = |file: &str, place: &str| toml_edit::Value::from(format!("{}:{place}", account.path.join(file).display())).to_string();
         let block =
             |command: &str| format!("[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"{command}\"\ntimeout = 5\n");
         let config = format!(
-            "{}{}{}{}[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"a\"\nonFailure = \"block\"\n\n[hooks.state]\n\
-             {} = {{ trusted_hash = \"{hash}\" }}\n{} = {{ trusted_hash = \"{hash}\" }}\n{} = {{ enabled = false }}\n{} = {{ trusted_hash = \"{hash}\" }}\n",
+            "{}{}{}{}[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = \"command\"\ncommand = \"a\"\nonFailure = \"block\"\n\
+             {}onTimeout = \"block\"\n\n[hooks.state]\n\
+             {} = {{ trusted_hash = \"{hash}\" }}\n{} = {{ trusted_hash = \"{hash}\" }}\n{} = {{ enabled = false }}\n\
+             {} = {{ trusted_hash = \"{blocks}\" }}\n{} = {{ trusted_hash = \"{hash}\" }}\n{} = {{ trusted_hash = \"{hash}\" }}\n",
             block("a"),
             block("edited"),
+            block("a"),
             block("a"),
             block("a"),
             key("config.toml", "stop:0:0"),
             key("config.toml", "stop:1:0"),
             key("config.toml", "stop:2:0"),
+            key("config.toml", "stop:4:0"),
+            key("config.toml", "stop:5:0"),
             key("hooks.json", "stop:0:0"),
         );
         fs::write(account.path.join("config.toml"), config).unwrap();
         fs::write(account.path.join("hooks.json"), json!({"hooks":{"Stop":[{"hooks":[handler]}]}}).to_string()).unwrap();
         let listed = account.list();
         let reviews = |file: usize| listed[file].hooks.iter().map(|h| h.review).collect::<Vec<_>>();
-        // The last has a field whose part in Codex's hash Luna does not know.
-        assert_eq!(reviews(0), [None, Some(Review::Needed), Some(Review::Off), Some(Review::Needed), None]);
+        // The last has a field Luna does not know, which its approval says nothing of.
+        assert_eq!(reviews(0), [None, Some(Review::Needed), Some(Review::Off), Some(Review::Needed), None, Some(Review::Needed)]);
         assert_eq!(reviews(1), [None]);
         assert!(listed[0].hooks.iter().all(|h| h.at.event == "Stop"), "hooks.state is no event");
+    }
+
+    /// Codex hashes a number as the file spells it, which Luna does not see, so
+    /// the approval of 1.5 must not pass for one of 1.50.
+    #[test]
+    fn a_hook_that_luna_would_not_approve_itself_is_never_listed_as_approved() {
+        let account = Account::new("hooks-unsure", Provider::Codex);
+        let hooks = account.path.join("hooks.json");
+        // `currentHash` of Codex 0.179.0 and 0.180.0 for each input.
+        let approvals = [
+            ("1", "893fc3569f86f5ff70bc89dc43cca0ee72b868e49479ae60ad02935a6896f528"),
+            ("1.5", "bcc30a02b2f4e7bf38cca4474ec25f881c331a763ad70eff2d65fad478016c41"),
+            ("1.50", "2bb05f91259d7ae75f4549ebe3af5dd0921b2945b3d9976f55ee14c84503cf52"),
+        ];
+        for (approved, hash) in approvals {
+            let key = toml_edit::Value::from(format!("{}:stop:0:0", hooks.display())).to_string();
+            fs::write(account.path.join("config.toml"), format!("[hooks.state]\n{key} = {{ trusted_hash = \"sha256:{hash}\" }}\n"))
+                .unwrap();
+            for (input, _) in approvals {
+                let hook = format!(r#"{{"type":"mcp_tool","server":"notes","tool":"add","input":{{"b":{input}}}}}"#);
+                fs::write(&hooks, format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{hook}]}}]}}}}"#)).unwrap();
+                let review = account.list()[1].hooks[0].review;
+                assert_eq!(review.is_none(), (approved, input) == ("1", "1"), "{input} after {approved}");
+            }
+        }
+        // Codex reads and runs these, with nothing wrong in the file.
+        fs::write(&hooks, r#"{"hooks":{"Stop":[["x",[{"type":"command","command":"a"}]],{"hooks":[["command","b"]]}]}}"#).unwrap();
+        let listed = account.list().remove(1);
+        assert_eq!(listed.not_loaded, None);
+        assert_eq!(listed.hooks.iter().map(|h| h.review).collect::<Vec<_>>(), [Some(Review::Needed); 2]);
     }
 
     fn hash_of(matcher: Option<&str>, handler: &Value) -> String {

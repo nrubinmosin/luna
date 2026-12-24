@@ -5,6 +5,7 @@ use super::{config, hooks, trust};
 use luna_window::dto::ProjectTrust;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -14,12 +15,13 @@ const OUTSIDE: &str = "folder outside codexTrustedRoots";
 const SOURCE_OUTSIDE: &str = ".codex directory outside codexTrustedRoots";
 const UNTRUSTED: &str = "project layer not trusted by Codex";
 const BUDGET: &str = "hook launch state exceeds 8192 bytes";
+const LISTED: &str = "a group or hook is written as a list, which Luna does not read";
 const INCOMPLETE: &str = "not granted at session start (launch state limit reached)";
 
 #[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum SkippedHook {
-    Hook { event: &'static str, command: String, reason: &'static str },
+    Hook { event: &'static str, command: String, reason: Cow<'static, str> },
     Diagnostic { reason: String },
 }
 
@@ -64,7 +66,7 @@ impl GrantSet {
 pub(crate) struct ProjectHooks {
     pub(crate) grants: GrantSet,
     pub(crate) skipped: Vec<SkippedHook>,
-    withheld: BTreeSet<&'static str>,
+    withheld: BTreeSet<Cow<'static, str>>,
 }
 
 impl ProjectHooks {
@@ -281,6 +283,7 @@ fn for_roots(
                 for (g, group) in groups.into_iter().enumerate() {
                     let matcher = group.matcher.filter(|_| matcher_applies);
                     for (h, handler) in group.hooks.into_iter().enumerate() {
+                        let unsure = unsure(group.unknown.keys().next(), &handler);
                         let (command, normalized) = match handler.normalize(event, context_applies) {
                             Ok(hook) => hook,
                             Err(reason) => {
@@ -299,12 +302,16 @@ fn for_roots(
                         if loaded && saved.and_then(|s| s.get("trusted_hash")).and_then(Item::as_str) == Some(hash.as_str()) {
                             continue;
                         }
-                        let reason = match refusal.or_else(|| pinned.and_then(|pin| pin.refusal(&key, &hash))) {
+                        let pin = || pinned.and_then(|pin| pin.refusal(&key, &hash)).map(Cow::from);
+                        let reason = match refusal.map(Cow::from).or(unsure.map(Cow::from)).or_else(pin) {
                             Some(reason) => reason,
                             None if add_entry(&mut result.grants, key, hash) => continue,
-                            None => BUDGET,
+                            None => BUDGET.into(),
                         };
-                        result.withheld.insert(reason);
+                        // A reason can hold a name from the project's file.
+                        if result.withheld.len() < 64 {
+                            result.withheld.insert(reason.clone());
+                        }
                         if report_skipped && result.skipped.len() < 64 {
                             let command = match command.char_indices().nth(512) {
                                 Some((end, _)) => format!("{}…", &command[..end]),
@@ -386,7 +393,7 @@ impl<'de> Deserialize<'de> for HookEvents {
                 while let Some(name) = map.next_key::<String>()? {
                     if let Some(index) = EVENTS.iter().position(|event| event.0 == name) {
                         if groups.insert(index, map.next_value::<Vec<Group>>()?).is_some() {
-                            return Err(serde::de::Error::custom("duplicate hook event"));
+                            return Err(serde::de::Error::duplicate_field(EVENTS[index].0));
                         }
                     } else {
                         map.next_value::<serde::de::IgnoredAny>()?;
@@ -401,7 +408,7 @@ impl<'de> Deserialize<'de> for HookEvents {
 
 /// The events of a `hooks.json`. Codex deserializes all known ones as one
 /// object before discovering any handler.
-fn json_events(text: &str) -> Option<Events> {
+fn json_events(text: &str) -> serde_json::Result<Events> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct File {
@@ -410,7 +417,70 @@ fn json_events(text: &str) -> Option<Events> {
         #[serde(default)]
         hooks: HookEvents,
     }
-    serde_json::from_str::<File>(text).ok().map(|file| file.hooks.0)
+    serde_json::from_str::<File>(text).map(|file| file.hooks.0)
+}
+
+/// The known field that a file has twice, where that is the error.
+fn twice(error: &serde_json::Error) -> Option<String> {
+    let text = error.to_string();
+    let (field, _) = text.strip_prefix("duplicate field `")?.split_once('`')?;
+    Some(format!("`{field}` is there twice"))
+}
+
+/// A group or a handler as a list of its fields' values. Codex takes one, and
+/// Luna reads only those with names.
+fn any_listed(events: &Value) -> bool {
+    let mut groups = EVENTS.iter().filter_map(|event| events[event.0].as_array()).flatten();
+    groups.any(|group| group.is_array() || group["hooks"].as_array().is_some_and(|handlers| handlers.iter().any(Value::is_array)))
+}
+
+/// What in a file's events Codex does not take, and so loads none of them.
+/// Nothing is said of a group or handler that is a list.
+fn fault(events: &Value) -> Option<String> {
+    let named = |groups: &Value| {
+        let mut groups = groups.clone();
+        if let Some(groups) = groups.as_array_mut() {
+            groups.retain(|group| !group.is_array());
+            for handlers in groups.iter_mut().filter_map(|group| group.get_mut("hooks")?.as_array_mut()) {
+                handlers.retain(|handler| !handler.is_array());
+            }
+        }
+        groups
+    };
+    EVENTS.iter().find_map(|(event, ..)| {
+        let groups = named(events.get(event)?);
+        let error = Vec::<Group>::deserialize(&groups).err()?;
+        let mut all = groups.as_array().into_iter().flatten();
+        Some(match all.find_map(wrong_field) {
+            Some(field) => format!("`{field}` under `{event}` has a value Codex does not take"),
+            None => match twice(&error) {
+                Some(twice) => format!("under `{event}`, {twice}"),
+                None => format!("something under `{event}` is not in a form Codex knows"),
+            },
+        })
+    })
+}
+
+/// The first known field of a group whose value is of another type than Codex
+/// takes, found by reading each by itself in a hook that has nothing else.
+fn wrong_field(group: &Value) -> Option<String> {
+    let odd = |field: &str| group.get(field).is_some_and(|value| Group::deserialize(&json!({field: value})).is_err());
+    if odd("matcher") {
+        return Some("matcher".into());
+    }
+    group["hooks"].as_array().into_iter().flatten().filter_map(Value::as_object).find_map(|handler| {
+        let kind = handler.get("type")?;
+        let least = json!({"type": kind, "command": "a", "server": "a", "tool": "a"});
+        if Handler::deserialize(&least).is_err() {
+            return Some("type".into());
+        }
+        let wrong = |field: &String, value: &Value| {
+            let mut one = least.clone();
+            one[field] = value.clone();
+            Handler::deserialize(&one).is_err()
+        };
+        handler.iter().find(|(field, value)| wrong(field, value)).map(|(field, _)| field.clone())
+    })
 }
 
 /// What makes Codex load none of the hooks of one of an account's files, named
@@ -418,47 +488,48 @@ fn json_events(text: &str) -> Option<Events> {
 /// those of `config.toml`.
 pub(crate) fn not_loaded(json: Option<&str>, hooks: &Value) -> Option<String> {
     let top = json.map(|text| serde_json::from_str::<Value>(text).unwrap_or_default());
-    let none = serde_json::Map::new();
     let there = top.as_ref().map_or(!hooks.is_null(), |top| top.get("hooks").is_some());
-    let events = if there { hooks.as_object() } else { Some(&none) };
-    let Some(events) = events else { return Some("`hooks` is not a table of events".into()) };
-    // Fields Codex reads that `Handler` does not have.
-    let typed = |handler: &Value| {
-        let limit = &handler["additionalContextLimit"];
-        (handler["onFailure"].is_null() || matches!(handler["onFailure"].as_str(), Some("continue" | "block")))
-            && handler.get("includeWorkspaceRoots").is_none_or(Value::is_boolean)
-            && (limit.is_null() || limit.is_u64())
-    };
-    let sound = |groups: &Value| {
-        Vec::<Group>::deserialize(groups).is_ok()
-            && groups.as_array().into_iter().flatten().filter_map(|g| g["hooks"].as_array()).flatten().all(typed)
-    };
-    if let Some((event, ..)) = EVENTS.into_iter().find(|(event, ..)| events.get(*event).is_some_and(|groups| !sound(groups))) {
-        return Some(format!("something under `{event}` is not in a form Codex knows"));
+    if there && !hooks.is_object() {
+        return Some("`hooks` is not a table of events".into());
+    }
+    if let Some(fault) = fault(hooks) {
+        return Some(fault);
     }
     let (text, top) = (json?, top?);
     if let Some(key) = top.as_object().and_then(|top| top.keys().find(|k| !matches!(k.as_str(), "description" | "hooks"))) {
         return Some(format!("it has `{key}` at the top, where Codex takes only `description` and `hooks`"));
     }
-    json_events(text).is_none().then(|| "Codex cannot read it, for example for a key that is there twice".into())
+    match json_events(text) {
+        Err(error) => twice(&error).or_else(|| (!any_listed(hooks)).then(|| "Codex cannot read it".into())),
+        Ok(_) => None,
+    }
 }
 
-fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, &'static str> {
+fn read_events(dir: &crate::held::Dir, name: &str) -> Result<Events, Cow<'static, str>> {
     let mut text = String::new();
     let cap = crate::boundary::SETTINGS_MAX;
     let Some(file) = dir.open_file(name).map_err(|_| "the file is linked, inaccessible or not a plain file")? else { return Ok(vec![]) };
     if file.take(cap + 1).read_to_string(&mut text).map_err(|_| "the file could not be read as UTF-8")? as u64 > cap {
-        return Err("the file is over the inspection size limit");
+        return Err("the file is over the inspection size limit".into());
     }
     if name == "hooks.json" {
-        return json_events(&text).ok_or("invalid hooks JSON, an unknown top-level field or a malformed event");
+        return json_events(&text).map_err(|error| {
+            let hooks =
+                serde_json::from_str::<Value>(&text).ok().and_then(|mut file| Some(file.get_mut("hooks")?.take())).unwrap_or_default();
+            let why = twice(&error).or_else(|| fault(&hooks)).map(Cow::from).or_else(|| any_listed(&hooks).then_some(LISTED.into()));
+            why.unwrap_or("invalid hooks JSON, an unknown top-level field or a malformed event".into())
+        });
     }
     let doc = text.parse::<toml_edit::DocumentMut>().map_err(|_| "invalid project TOML")?;
     let Some(hooks) = doc.get("hooks") else { return Ok(vec![]) };
     let table = hooks.as_table_like().ok_or("the hooks value is not a table")?;
     let events: serde_json::Map<String, Value> =
         EVENTS.into_iter().filter_map(|(event, ..)| Some((event.to_owned(), toml_json(table.get(event)?)))).collect();
-    HookEvents::deserialize(Value::Object(events)).map(|events| events.0).map_err(|_| "a malformed event invalidates the whole hook file")
+    let events = Value::Object(events);
+    HookEvents::deserialize(&events).map(|events| events.0).map_err(|_| {
+        let why = fault(&events).map(Cow::from).or_else(|| any_listed(&events).then_some(LISTED.into()));
+        why.unwrap_or("a malformed event invalidates the whole hook file".into())
+    })
 }
 
 fn toml_json(item: &Item) -> Value {
@@ -523,20 +594,26 @@ pub(crate) fn event_label(event: &str) -> Option<&'static str> {
 
 /// The hash Codex would trust `handler` by, for the window's list of an
 /// account's own hooks. None where Codex would not run it, and None within
-/// where it has a field that Codex may hash and `Handler` does not know.
+/// where that hash says nothing of an approval (`Handler::unsure`).
 pub(crate) fn trust_identity(event: &str, matcher: Option<&str>, handler: &Value) -> Option<Option<String>> {
     let (event, label, matcher_applies, context_applies) = EVENTS.into_iter().find(|e| e.0 == event)?;
-    let hashed = |field: &str| match handler["type"].as_str() {
-        Some("command") => matches!(
-            field,
-            "type" | "command" | "commandWindows" | "command_windows" | "timeout" | "async" | "statusMessage" | "additionalContextLimit"
-        ),
-        Some("mcp_tool") => matches!(field, "type" | "server" | "tool" | "input" | "timeout" | "statusMessage"),
-        _ => false,
-    };
-    let (_, normalized) = Handler::deserialize(handler).ok()?.normalize(event, context_applies).ok()?;
-    let known = handler.as_object()?.keys().all(|field| hashed(field));
-    Some(known.then(|| declaration_hash(label, matcher.filter(|_| matcher_applies), normalized)))
+    let handler = Handler::deserialize(handler).ok()?;
+    let sure = handler.unsure().is_none();
+    let (_, normalized) = handler.normalize(event, context_applies).ok()?;
+    Some(sure.then(|| declaration_hash(label, matcher.filter(|_| matcher_applies), normalized)))
+}
+
+/// Whether one of a group's hooks is one that no grant is given for, whatever
+/// the saved approval: the list then has it wait for a review.
+pub(crate) fn is_unsure(group: &Value, handler: usize) -> bool {
+    let of_group = || group.as_object()?.keys().find(|key| !matches!(key.as_str(), "matcher" | "hooks"));
+    Handler::deserialize(&group["hooks"][handler]).is_ok_and(|handler| unsure(of_group(), &handler).is_some())
+}
+
+/// Why the hash of `Handler::normalize` is not one to approve a hook by, with
+/// the field of its group that Luna does not know.
+fn unsure(of_group: Option<&String>, handler: &Handler) -> Option<String> {
+    handler.unsure().or_else(|| of_group.map(|field| unknown_reason(field)))
 }
 
 /// The `hooks` table of a Codex config as JSON.
@@ -549,6 +626,61 @@ struct Group {
     matcher: Option<String>,
     #[serde(default)]
     hooks: Vec<Handler>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+/// The fields of a declaration that are not among those Codex 0.180.0 reads.
+type Unknown = BTreeMap<String, serde::de::IgnoredAny>;
+
+/// Codex passes over a field it does not know and leaves it out of the hash, so
+/// an approval would say nothing of it. The project's file has the name: it is
+/// cut, with nothing left in it that a terminal or a log would act on.
+fn unknown_reason(field: &str) -> String {
+    let field: String = field.chars().take(64).flat_map(char::escape_debug).collect();
+    format!("Luna does not know its field `{field}`; review it in Codex")
+}
+
+/// `value` as Codex hashes it in a tool's input: a number is a table of its
+/// text, which is how serde_json hands one over with `arbitrary_precision`.
+fn hashed(value: Value) -> Value {
+    match value {
+        Value::Number(n) => json!({"$serde_json::private::Number": n.to_string()}),
+        Value::Array(values) => values.into_iter().map(hashed).collect(),
+        Value::Object(values) => values.into_iter().map(|(key, value)| (key, hashed(value))).collect(),
+        other => other,
+    }
+}
+
+/// A number that Luna has as a float. Codex hashes the digits as a hooks.json
+/// spells them, such as 1.50, and those are gone by then.
+fn respelled(value: &Value) -> Option<&'static str> {
+    match value {
+        Value::Number(n) => n.as_f64().filter(|_| n.is_f64()).map(|n| match n {
+            0.0 if n.is_sign_negative() => "a negative zero",
+            _ if n.abs() >= 2f64.powi(63) => "a number beyond 64 bits",
+            _ => "a fraction or an exponent",
+        }),
+        Value::Array(values) => values.iter().find_map(respelled),
+        Value::Object(values) => values.values().find_map(respelled),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum OnFailure {
+    Continue,
+    Block,
+}
+
+/// What both kinds of handler that Codex runs have, as its hash takes them in:
+/// a default that is written out counts for `onFailure` alone.
+struct Shared {
+    status_message: Option<String>,
+    on_failure: Option<OnFailure>,
+    include_workspace_roots: bool,
+    additional_context_limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -562,7 +694,12 @@ enum Handler {
         #[serde(default)]
         r#async: bool,
         status_message: Option<String>,
+        on_failure: Option<OnFailure>,
+        #[serde(default)]
+        include_workspace_roots: bool,
         additional_context_limit: Option<usize>,
+        #[serde(flatten)]
+        unknown: Unknown,
     },
     McpTool {
         server: String,
@@ -571,6 +708,12 @@ enum Handler {
         input: BTreeMap<String, Value>,
         timeout: Option<u64>,
         status_message: Option<String>,
+        on_failure: Option<OnFailure>,
+        #[serde(default)]
+        include_workspace_roots: bool,
+        additional_context_limit: Option<usize>,
+        #[serde(flatten)]
+        unknown: Unknown,
     },
     Prompt {},
     Agent {},
@@ -594,36 +737,87 @@ fn mcp_input<'de, D: serde::Deserializer<'de>>(input: D) -> Result<BTreeMap<Stri
 }
 
 impl Handler {
+    /// Why the hash of `normalize` is not one to approve the hook by.
+    fn unsure(&self) -> Option<String> {
+        let (unknown, input) = match self {
+            Self::Command { unknown, .. } => (unknown, None),
+            Self::McpTool { unknown, input, .. } => (unknown, Some(input)),
+            Self::Prompt {} | Self::Agent {} => return None,
+        };
+        unknown.keys().next().map(|field| unknown_reason(field)).or_else(|| {
+            let number = input?.values().find_map(respelled)?;
+            Some(format!("Luna cannot approve a tool input with {number}; review it in Codex"))
+        })
+    }
+
     fn normalize(self, event: &str, context_applies: bool) -> Result<(String, Value), &'static str> {
         let timeout_sec = |timeout: Option<u64>| match event {
             "SessionEnd" | "Interrupt" => timeout.unwrap_or(1).clamp(1, 3),
             _ => timeout.unwrap_or(600).max(1),
         };
-        let (command, mut normalized, status) = match self {
-            Self::Command { command, command_windows, timeout, r#async, status_message, additional_context_limit } => {
+        let mut cannot_block = matches!(event, "SessionEnd" | "PreModelRequest" | "PostModelRequest");
+        let (command, mut normalized, shared) = match self {
+            Self::Command {
+                command,
+                command_windows,
+                timeout,
+                r#async,
+                status_message,
+                on_failure,
+                include_workspace_roots,
+                additional_context_limit,
+                unknown: _,
+            } => {
                 let command = if cfg!(windows) { command_windows.unwrap_or(command) } else { command };
                 if command.trim().is_empty() {
                     return Err("empty command");
                 }
-                let mut value = json!({"type": "command", "command": &command, "timeout": timeout_sec(timeout), "async": r#async});
-                if let Some(limit) = additional_context_limit.filter(|limit| context_applies && *limit != 2500) {
-                    value["additionalContextLimit"] = json!(limit);
-                }
-                (command, value, status_message)
-            }
-            Self::McpTool { server, tool, input, timeout, status_message }
-                if event != "SessionEnd" && !server.trim().is_empty() && !tool.trim().is_empty() =>
-            {
-                let value = json!({"type": "mcp_tool", "server": &server, "tool": &tool, "input": input, "timeout": timeout_sec(timeout)});
-                (format!("{server}/{tool}"), value, status_message)
+                cannot_block |= r#async;
+                let value = json!({"type": "command", "command": &command, "timeout": timeout_sec(timeout), "async": r#async});
+                (command, value, Shared { status_message, on_failure, include_workspace_roots, additional_context_limit })
             }
             Self::McpTool { .. } if event == "SessionEnd" => return Err("Codex does not support an MCP tool hook on SessionEnd"),
-            Self::McpTool { .. } => return Err("empty MCP server or tool name"),
+            Self::McpTool {
+                server,
+                tool,
+                input,
+                timeout,
+                status_message,
+                on_failure,
+                include_workspace_roots,
+                additional_context_limit,
+                unknown: _,
+            } => {
+                if server.trim().is_empty() || tool.trim().is_empty() {
+                    return Err("empty MCP server or tool name");
+                }
+                let input: Value = input.into_iter().map(|(key, value)| (key, hashed(value))).collect();
+                let value = json!({"type": "mcp_tool", "server": &server, "tool": &tool, "input": input, "timeout": timeout_sec(timeout)});
+                // Codex takes 0, and anything above this, as this.
+                let additional_context_limit = additional_context_limit.map(|limit| if limit == 0 { 10_000 } else { limit.min(10_000) });
+                (
+                    format!("{server}/{tool}"),
+                    value,
+                    Shared { status_message, on_failure, include_workspace_roots, additional_context_limit },
+                )
+            }
             Self::Prompt {} => return Err("Codex does not support prompt hooks"),
             Self::Agent {} => return Err("Codex does not support agent hooks"),
         };
-        if let Some(status) = status {
+        if cannot_block && shared.on_failure == Some(OnFailure::Block) {
+            return Err("Codex takes `onFailure: block` only from a synchronous hook of an event that can be blocked");
+        }
+        if let Some(status) = shared.status_message {
             normalized["statusMessage"] = json!(status);
+        }
+        if let Some(on_failure) = shared.on_failure {
+            normalized["onFailure"] = json!(on_failure);
+        }
+        if shared.include_workspace_roots {
+            normalized["includeWorkspaceRoots"] = json!(true);
+        }
+        if let Some(limit) = shared.additional_context_limit.filter(|limit| context_applies && *limit != 2500) {
+            normalized["additionalContextLimit"] = json!(limit);
         }
         Ok((command, normalized))
     }
@@ -720,16 +914,196 @@ mod tests {
             assert_eq!(event_label(event), Some(label));
             assert_eq!(trust_identity(event, matcher, &handler), Some(Some(format!("sha256:{hash}"))), "{event}");
         }
-        for handler in [
-            json!({"type": "command", "command": "a", "onFailure": "block"}),
-            json!({"type": "mcp_tool", "server": "s", "tool": "t", "additionalContextLimit": 1}),
-        ] {
-            assert_eq!(trust_identity("Stop", None, &handler), Some(None), "{handler}");
-        }
         for handler in [json!({"type": "prompt"}), json!({"type": "command", "command": " "}), Value::Null] {
             assert_eq!(trust_identity("Stop", None, &handler), None, "{handler}");
         }
         assert_eq!(trust_identity("Someday", None, &json!({"type": "command", "command": "a"})), None);
+    }
+
+    /// `currentHash` of app-server `hooks/list` for a project's hooks, the same
+    /// from Codex 0.179.0 and 0.180.0, on a throwaway account.
+    #[test]
+    fn the_fields_that_change_what_a_hook_does_are_in_its_hash() {
+        let with = |mut handler: Value, more: Value| {
+            handler.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            handler
+        };
+        let command = |more| with(json!({"type": "command", "command": "node check.js"}), more);
+        let tool = |more| with(json!({"type": "mcp_tool", "server": "notes", "tool": "add"}), more);
+        let all = json!({"onFailure": "block", "includeWorkspaceRoots": true, "additionalContextLimit": 400, "timeout": 5});
+        for (event, handler, hash) in [
+            ("UserPromptSubmit", command(json!({})), "8b93f528a95b16a0"),
+            ("UserPromptSubmit", command(json!({"onFailure": "block"})), "8e31dbda15737d93"),
+            ("UserPromptSubmit", command(json!({"onFailure": "continue"})), "32ad4964f0364087"),
+            ("UserPromptSubmit", command(json!({"onFailure": null})), "8b93f528a95b16a0"),
+            ("UserPromptSubmit", command(json!({"includeWorkspaceRoots": true})), "c18691087f54143f"),
+            ("UserPromptSubmit", command(json!({"includeWorkspaceRoots": false})), "8b93f528a95b16a0"),
+            ("UserPromptSubmit", command(json!({"additionalContextLimit": 0})), "137bbb0be3f0eba1"),
+            ("UserPromptSubmit", command(json!({"additionalContextLimit": 2500})), "8b93f528a95b16a0"),
+            ("UserPromptSubmit", command(json!({"additionalContextLimit": 20000})), "c2f6b791c6677ec6"),
+            ("UserPromptSubmit", command(json!({"onFailure": "continue", "async": true})), "fc3d93c0c5d1b1ac"),
+            ("UserPromptSubmit", command(with(all.clone(), json!({"statusMessage": "Checking"}))), "1dd25089d8097258"),
+            ("UserPromptSubmit", tool(json!({})), "790d1803cdf4d600"),
+            ("UserPromptSubmit", tool(json!({"onFailure": "block"})), "67c73309b2f53b26"),
+            ("UserPromptSubmit", tool(json!({"onFailure": "continue"})), "48d3118ca2b4e196"),
+            ("UserPromptSubmit", tool(json!({"includeWorkspaceRoots": true})), "6bb67e4168bedb5b"),
+            ("UserPromptSubmit", tool(json!({"includeWorkspaceRoots": false})), "790d1803cdf4d600"),
+            ("UserPromptSubmit", tool(json!({"additionalContextLimit": 0})), "04479ad34300fbb4"),
+            ("UserPromptSubmit", tool(json!({"additionalContextLimit": 1})), "d48cd261b649603f"),
+            ("UserPromptSubmit", tool(json!({"additionalContextLimit": 2500})), "790d1803cdf4d600"),
+            ("UserPromptSubmit", tool(json!({"additionalContextLimit": 10000})), "04479ad34300fbb4"),
+            ("UserPromptSubmit", tool(json!({"additionalContextLimit": 10001})), "04479ad34300fbb4"),
+            ("UserPromptSubmit", tool(with(all, json!({"statusMessage": "Noting", "input": {"b": 1, "a": "x"}}))), "f2f67759dd270b66"),
+            ("UserPromptSubmit", tool(json!({"input": {"b": [1, 2.5]}})), "97cef80206b44844"),
+            ("UserPromptSubmit", tool(json!({"input": {"b": {"c": 1, "d": [true, "x"]}}})), "e947abe7bd3fcc06"),
+            ("UserPromptSubmit", tool(json!({"input": {"b": -1}})), "b50a38943f2a7a9a"),
+            ("UserPromptSubmit", tool(json!({"input": {"b": 1e300}})), "09e3a68df22cf42f"),
+            ("UserPromptSubmit", tool(json!({"input": {"b": 1e16}})), "e2f720a1a91be14f"),
+            ("UserPromptSubmit", tool(json!({"input": {"b": 1e-7}})), "147dd12b82c0fe48"),
+            ("Stop", command(json!({"additionalContextLimit": 400})), "2b804d9a182c60e3"),
+            ("Stop", command(json!({"onFailure": "block", "includeWorkspaceRoots": true})), "77ad9fadda25c988"),
+            ("Stop", tool(json!({"additionalContextLimit": 400})), "1879e2cc31a990df"),
+            ("SessionEnd", command(json!({"onFailure": "continue", "includeWorkspaceRoots": true})), "0e0f1d831f08edee"),
+            ("PreModelRequest", command(json!({"onFailure": "continue"})), "b398b02c4b6ca5be"),
+            ("Interrupt", command(json!({"onFailure": "block"})), "33cc7bd2cf426fd8"),
+        ] {
+            let (_, label, _, context) = EVENTS.into_iter().find(|e| e.0 == event).unwrap();
+            let read = Handler::deserialize(&handler).unwrap();
+            let sure = read.unsure().is_none();
+            let found = declaration_hash(label, None, read.normalize(event, context).unwrap().1);
+            assert_eq!(trust_identity(event, None, &handler), Some(sure.then(|| found.clone())));
+            assert!(found.starts_with(&format!("sha256:{hash}")), "{event} {handler}: {found}");
+        }
+        // Codex lists none of these, and hashes a field it does not know as if
+        // it were not there.
+        for (event, more) in [
+            ("SessionEnd", json!({"onFailure": "block"})),
+            ("PreModelRequest", json!({"onFailure": "block"})),
+            ("PostModelRequest", json!({"onFailure": "block"})),
+            ("Stop", json!({"onFailure": "block", "async": true})),
+        ] {
+            assert_eq!(trust_identity(event, None, &command(more.clone())), None, "{event} {more}");
+        }
+        for handler in [command(json!({"onTimeout": "block"})), command(json!({"onfailure": "block"})), tool(json!({"async": true}))] {
+            assert_eq!(trust_identity("Stop", None, &handler), Some(None), "{handler}");
+            assert!(is_unsure(&json!({"hooks": [handler]}), 0));
+        }
+        let known = json!({"matcher": "x", "hooks": [command(json!({"onFailure": "block"}))]});
+        assert!(!is_unsure(&known, 0) && is_unsure(&with(known, json!({"onlyIf": "x"})), 0));
+    }
+
+    /// The text Codex 0.179.0 and 0.180.0 hash for a date in a `config.toml`.
+    #[test]
+    fn a_date_in_a_tools_input_is_hashed_as_its_text() {
+        for (written, text) in [
+            ("2020-01-02", "2020-01-02"),
+            ("1979-05-27T07:32:00Z", "1979-05-27T07:32:00Z"),
+            ("1979-05-27 07:32:00.50-07:00", "1979-05-27T07:32:00.5-07:00"),
+            ("1979-05-27T07:32:00", "1979-05-27T07:32:00"),
+            ("07:32:00.999999", "07:32:00.999999"),
+        ] {
+            let read = toml_hooks(&format!("[[hooks.Stop]]\nhooks = [{{ type = \"mcp_tool\", input = {{ b = {written} }} }}]\n"));
+            assert_eq!(read["Stop"][0]["hooks"][0]["input"]["b"], text);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_read_says_what_is_in_the_way() {
+        let fixture = Fixture::new();
+        let dot = fixture.0.join(".codex");
+        fs::create_dir(&dot).unwrap();
+        let roots = [fixture.0.to_str().unwrap().to_owned()];
+        let ok = r#"{"type":"command","command":"ok"}"#;
+        let command = |more: &str| format!(r#"{{"hooks":[{ok},{{"type":"command","command":"a",{more}}}]}}"#);
+        // The last is of Codex: None where it reads and runs these.
+        for (group, why, codex) in [
+            (command(r#""timeout":"5""#), "`timeout` under `Stop` has a value", true),
+            (command(r#""onFailure":"maybe""#), "`onFailure` under `Stop` has a value", true),
+            (command(r#""onFailure":"block","onFailure":"block""#), "`onFailure` is there twice", true),
+            (command(r#""commandWindows":"b","command_windows":"c""#), "`commandWindows` is there twice", true),
+            (format!(r#"{{"matcher":3,"hooks":[{ok}]}}"#), "`matcher` under `Stop` has a value", true),
+            (r#"{"hooks":[{"type":"sonar"}]}"#.into(), "`type` under `Stop` has a value", true),
+            (r#"{"hooks":[{"type":"mcp_tool","server":"s","tool":"t","input":{"a":9223372036854775808}}]}"#.into(), "`input` under", true),
+            (r#"{"hooks":[{"type":"command"}]}"#.into(), "something under `Stop`", true),
+            (format!(r#"["x",[{ok}]]"#), LISTED, false),
+            (format!(r#"{{"hooks":[{ok},["command","a"]]}}"#), LISTED, false),
+        ] {
+            let text = format!(r#"{{"hooks":{{"Stop":[{group}]}}}}"#);
+            fs::write(dot.join("hooks.json"), &text).unwrap();
+            let plan = fixture.plan(&fixture.0, &roots);
+            assert!(plan.grants.entries.is_empty(), "{group}");
+            let said = serde_json::to_value(&plan.skipped).unwrap()[0]["reason"].as_str().unwrap().to_owned();
+            assert!(said.contains(why), "{group}: {said}");
+            let hooks = serde_json::from_str::<Value>(&text).unwrap()["hooks"].take();
+            let listed = not_loaded(Some(&text), &hooks);
+            assert_eq!(listed.is_some_and(|said| said.contains(why)), codex, "{group}");
+        }
+        for text in ["[]", "3", r#"{"hooks":3}"#] {
+            fs::write(dot.join("hooks.json"), text).unwrap();
+            assert!(fixture.plan(&fixture.0, &roots).grants.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_field_luna_does_not_know_is_never_granted_and_is_named() {
+        let fixture = Fixture::new();
+        let dot = fixture.0.join(".codex");
+        fs::create_dir(&dot).unwrap();
+        let roots = [fixture.0.to_str().unwrap().to_owned()];
+        let write = |more: &str, group: &str| {
+            let new = r#""onFailure":"block","includeWorkspaceRoots":true"#;
+            let text = format!(
+                r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"command","command":"known",{new}}},{{"type":"command","command":"odd"{more}}}]{group}}}]}}}}"#
+            );
+            fs::write(dot.join("hooks.json"), text).unwrap();
+        };
+        let skipped = |plan: &ProjectHooks| serde_json::to_value(&plan.skipped).unwrap();
+        let said = |command: &str, field: &str| {
+            let reason = format!("Luna does not know its field `{field}`; review it in Codex");
+            json!({"event": "Stop", "command": command, "reason": reason})
+        };
+        write("", "");
+        let before = fixture.plan(&fixture.0, &roots);
+        assert_eq!((before.grants.entries.len(), skipped(&before)), (2, json!([])));
+        // Codex's hash is the same with the field, so neither a new grant nor
+        // the session's first ones may be given.
+        write(r#","onTimeout":"block""#, "");
+        for plan in [fixture.plan(&fixture.0, &roots), fixture.with_pin(&fixture.0, &roots, Some(&before.grants))] {
+            assert!(plan.grants.entries.keys().all(|key| key.ends_with(":stop:0:0")) && plan.grants.entries.len() == 1);
+            assert_eq!(skipped(&plan), json!([said("odd", "onTimeout")]));
+            assert!(plan.withheld.iter().any(|reason| reason.contains("`onTimeout`")));
+        }
+        write("", r#","onlyIf":"x""#);
+        let plan = fixture.plan(&fixture.0, &roots);
+        assert_eq!((plan.grants.entries.len(), skipped(&plan)), (0, json!([said("known", "onlyIf"), said("odd", "onlyIf")])));
+        let tool = |input: &str| {
+            let text = format!(r#"{{"hooks":{{"Stop":[{{"hooks":[{{"type":"mcp_tool","server":"s","tool":"t","input":{input}}}]}}]}}}}"#);
+            fs::write(dot.join("hooks.json"), text).unwrap();
+            fixture.plan(&fixture.0, &roots)
+        };
+        assert_eq!(tool(r#"{"a":[1]}"#).grants.entries.len(), 1);
+        for (number, why) in [
+            ("1.50", "a fraction or an exponent"),
+            ("1e5", "a fraction or an exponent"),
+            ("-0", "a negative zero"),
+            ("18446744073709551616", "a number beyond 64 bits"),
+            ("-9223372036854775809", "a number beyond 64 bits"),
+        ] {
+            let plan = tool(&format!(r#"{{"a":[{number}]}}"#));
+            let reason = format!("Luna cannot approve a tool input with {why}; review it in Codex");
+            assert_eq!((plan.grants.entries.len(), skipped(&plan)[0]["reason"].as_str()), (0, Some(reason.as_str())), "{number}");
+        }
+        // The project writes the name.
+        write(&format!(r#","\u001b[2J\u202e{}":1"#, "x".repeat(100)), "");
+        let name = format!("\\u{{1b}}[2J\\u{{202e}}{}", "x".repeat(59));
+        assert_eq!(skipped(&fixture.plan(&fixture.0, &roots)), json!([said("odd", &name)]));
+        // What the person approved in Codex itself is Codex's to run.
+        write(r#","onTimeout":"block""#, "");
+        let entry = |(key, hash): (&String, &String)| format!("[hooks.state.'{key}']\ntrusted_hash = '{hash}'\n");
+        let state: String = before.grants.entries.iter().map(entry).collect();
+        fs::write(fixture.0.join("account/config.toml"), state).unwrap();
+        let plan = fixture.plan(&fixture.0, &roots);
+        assert_eq!((plan.grants.entries.len(), skipped(&plan)), (0, json!([])));
     }
 
     #[test]

@@ -781,7 +781,8 @@ fn check_project_hooks(trust: HookTrust) {
             .iter()
             .map(|marker| {
                 let command = if cfg!(windows) { format!(r#"cmd.exe /d /c "echo hook>{marker}""#) } else { format!("touch {marker}") };
-                json!({"type":"command","command":command})
+                // With all the fields that Codex's hash takes in (0.178.0 and later).
+                json!({"type":"command","command":command,"onFailure":"block","includeWorkspaceRoots":true,"additionalContextLimit":400})
             })
             .collect();
         std::fs::write(main.join(".codex/hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":hooks}]}}).to_string()).unwrap();
@@ -977,6 +978,39 @@ fn codex_project_hooks_report_a_linked_directory_in_the_mcp_spawn_result() {
             {"reason":"hooks not inspected: the .codex directory is linked, inaccessible or not a directory"}
         ])
     );
+}
+
+#[test]
+#[ignore = "live: needs LUNA_LIVE=1 and a throwaway Codex account"]
+fn codex_a_project_hook_with_a_field_luna_does_not_know_is_not_run_and_is_named() {
+    let Some(live) = live(Provider::Codex) else { return };
+    live.luna();
+    let folder = live.work_folder(&crate::background::mint_id());
+    let project = Path::new(&folder);
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir(project.join(".codex")).unwrap();
+    let command = |marker: &str| if cfg!(windows) { format!(r#"cmd.exe /d /c "echo hook>{marker}""#) } else { format!("touch {marker}") };
+    let hooks = json!([
+        {"type":"command","command":command("odd-marker"),"onTimeout":"block"},
+        {"type":"command","command":command("known-marker"),"onFailure":"continue"},
+    ]);
+    std::fs::write(project.join(".codex/hooks.json"), json!({"hooks":{"UserPromptSubmit":[{"hooks":hooks}]}}).to_string()).unwrap();
+    crate::codex::project_hooks::with_test_root(&folder, || {
+        let helper = spawn_in(&live, folder.clone(), json!({"approval":"never"}), "Say hello.");
+        assert_eq!(
+            helper.result["skippedProjectHooks"],
+            json!([{
+                "event": "UserPromptSubmit",
+                "command": command("odd-marker"),
+                "reason": "Luna does not know its field `onTimeout`; review it in Codex"
+            }])
+        );
+        wait_for("the known hook's marker", || project.join("known-marker").is_file());
+        crate::agents::kill(&helper.caller, &helper.id).expect("finish the turn after its marker");
+        turns_ended(&helper.id, 1);
+        assert!(!project.join("odd-marker").exists());
+    });
 }
 
 /// A Claude Code chat's status hooks, Codex's curl command (claude/launch.rs

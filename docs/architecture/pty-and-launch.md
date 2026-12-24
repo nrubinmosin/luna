@@ -366,7 +366,12 @@ count for a new worktree and reasons for withholding grants.
 Held directory handles and relative opens refuse links and junctions while
 reading the source. Each grant binds Codex's effective source key, event and
 handler position to a hash of its normalized declaration. Codex opens the
-configuration independently when it loads. The chat combines project and status
+configuration independently when it loads. The hash takes in the fields that
+Codex hashes ([the list](../cli-compatibility.md#what-codexs-hook-hash-holds)).
+Codex leaves a field it does not know out of its hash and still runs the hook,
+so `for_roots` grants none that has a field Luna does not know, on the handler
+or its group. It names the field as the reason instead. `unsure` decides this
+for the grants and for the account's list alike. The chat combines project and status
 trust in a single `-c hooks.state` table. The helper puts project trust on
 the app-server command line for each turn and returns the skipped hooks from
 its first launch plan. Luna pins the first set of keys and hashes in the

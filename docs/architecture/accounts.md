@@ -444,11 +444,18 @@ mount from the path, so the time limit alone covers it. Lookups run on threads o
 listing waits one second for all of them.
 
 For Codex the list compares each hook with the account's `hooks.state` using
-the hash of `codex/project_hooks.rs`, by file, event label and place. A
-handler with a field that code does not hash gets no verdict, and neither do
-the hooks of a file that Codex drops whole (`not_loaded`, by the same types
-that read project hooks) or while the feature is off. Nothing here writes
-`hooks.state`.
+the hash of `codex/project_hooks.rs`, by file, event label and place. A hook
+that Luna's own grants leave to the person always needs a review (`is_unsure`,
+the question `for_roots` asks too). That is one with a field Luna does not know,
+on the handler or its group: Codex leaves such a field out of the hash, so an
+approval that fits says nothing of it. It is also one whose tool `input` has a
+number with a fraction, an exponent or more than 64 bits, or a negative zero.
+Codex hashes the digits as `hooks.json` spells them and Luna does not see them,
+so the approval of `1.5` would pass for one of `1.50`. A group or handler
+written as a list needs a review as well (`review_unread`), since Codex runs it
+and Luna does not read it. The hooks of a file that Codex drops
+whole (`not_loaded`, by the same types that read project hooks) get no verdict,
+and neither do any while the feature is off. Nothing here writes `hooks.state`.
 
 Since that state goes by place, a removal or a move hands it to other hooks.
 A command too long to be told whole keeps its start, its end and its script's

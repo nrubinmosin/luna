@@ -702,8 +702,12 @@ mean that the script exists. Luna never runs the command.
 
 Codex runs a hook only after you approve it there, with `/hooks`. The page
 says **Needs review in Codex** for one that is new or was changed since, and
-**Turned off in Codex** for one you turned off. Where Luna cannot work out
-Codex's answer it says nothing. Luna does not approve hooks here.
+**Turned off in Codex** for one you turned off. Some hooks always say that they
+need a review, even after you approved them, because Luna cannot tell what the
+approval covers: one with a field that Luna does not know, one that calls an
+MCP tool with a number such as `1.5` or `1e5` in its `input`, and one written as
+a list. Where Luna cannot work out Codex's answer otherwise, it says nothing.
+Luna does not approve hooks here.
 
 Codex keeps what you approved or turned off by a hook's place in the file, not
 by the hook. Take one out, and the next one of that event takes its place and
