@@ -1,7 +1,7 @@
 //! What a session said since a point in its transcript (`Said`), and how a
 //! tool result or a notice puts it: its report first, a long one in a file.
 
-use crate::agents::delivery::notes_dir;
+use crate::agents::delivery::{make_notes_of, notes_dir, notes_of, Reader};
 use crate::agents::read::{transcript_seen, Message};
 use crate::provider::Provider;
 
@@ -354,9 +354,9 @@ pub(super) fn said_of(messages: Vec<Message>) -> Said {
 /// (`answer_text`). The notice itself quotes no more than the report's first
 /// line (`begins`) — a caller that had a long answer cut read the whole of it
 /// back anyway, and a long notice reaches the CLI as a paste.
-pub(super) fn answer_file(id: &str, replies: &Said) -> String {
+pub(super) fn answer_file(reader: Reader, id: &str, replies: &Said) -> String {
     let text = answer_text(replies);
-    answer_where(note_file(id, &text).as_deref(), report_span(replies))
+    answer_where(note_file(reader, id, &text).as_deref(), report_span(replies))
 }
 
 /// Where the answer is and which lines hold the report.
@@ -447,13 +447,15 @@ pub(super) fn fresh_status(said: &Said) -> Option<Status> {
     }
 }
 
-/// `text` in a file for a notice to name, under `notes_dir`. Named by what it
-/// holds: a notice a draft keeps back is worked out again at every look, and the
-/// same answer is the same file. Two answers are two files however close together
-/// they come, as a name of 128 bits of their contents cannot land one on the other.
-pub(crate) fn note_file(id: &str, text: &str) -> Option<std::path::PathBuf> {
+/// `text` in a file for `reader` to be told of, in its own folder (`notes_of`):
+/// what several are told of is a file to each. Named for `id`, the session or the
+/// thing it is about, and by what it holds: a notice a draft keeps back is worked
+/// out again at every look, and the same answer is the same file. Two answers are
+/// two files however close together they come, as a name of 128 bits of their
+/// contents cannot land one on the other.
+pub(crate) fn note_file(reader: Reader, id: &str, text: &str) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
-    let dir = notes_dir();
+    let dir = notes_of(reader.0);
     let digest: String = Sha256::digest(text.as_bytes()).iter().take(16).map(|b| format!("{b:02x}")).collect();
     let path = dir.join(format!("{}-{digest}.md", crate::paths::id_file_name(id)));
     if path.is_file() {
@@ -462,7 +464,9 @@ pub(crate) fn note_file(id: &str, text: &str) -> Option<std::path::PathBuf> {
         let _ = std::fs::File::options().write(true).open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now()));
         return Some(path);
     }
-    super::make_notes_dir().and_then(|_| crate::secret::write_private(&path, text.as_bytes())).ok().map(|()| path)
+    let write = || make_notes_of(&notes_dir(), reader).and_then(|_| crate::secret::write_private(&path, text.as_bytes()));
+    // Again should the sweep have taken the folder, empty, in between.
+    write().or_else(|_| write()).ok().map(|()| path)
 }
 
 /// A helper's messages as one answer: the report (`report_of`), ahead of the
@@ -785,7 +789,7 @@ mod tests {
             format!("REPORT: line one\nline two\nline three {}", "x".repeat(400)),
             "Nothing else changed.".to_string(),
         ]);
-        let line = answer_file("span", &replies);
+        let line = answer_file(Reader("said-reader"), "span", &replies);
         assert!(line.ends_with(":1–3"), "{line}");
         let file = line.trim_start_matches("Report ").rsplit_once(":1–").unwrap().0.to_string();
         let whole = std::fs::read_to_string(&file).unwrap();
@@ -796,7 +800,7 @@ mod tests {
         assert_eq!(whole.lines().count(), 15);
         assert_eq!(report_text(&replies).unwrap().lines().count(), 3);
         // Even a file consisting of just the report gives its line range.
-        let one = answer_file("span", &Said::one_turn(vec!["Done.".into()]));
+        let one = answer_file(Reader("said-reader"), "span", &Said::one_turn(vec!["Done.".into()]));
         assert!(one.ends_with(":1–1"), "{one}");
         let _ = std::fs::remove_file(one.trim_start_matches("Report ").trim_end_matches(":1–1"));
         assert_eq!(report_text(&Said::default()), None);
@@ -810,14 +814,14 @@ mod tests {
             let _ = std::fs::remove_file(&file);
             whole
         };
-        assert_eq!(read(answer_file("q", &Said::one_turn(vec!["Done.".into()]))), "Done.");
+        assert_eq!(read(answer_file(Reader("said-reader"), "q", &Said::one_turn(vec!["Done.".into()]))), "Done.");
         let replies = vec![
             "Let me look.".to_string(),
             format!("REPORT: the long one, with what was done. {}", "Details. ".repeat(50)),
             "Now the tests.".to_string(),
             "Nothing else changed.".to_string(),
         ];
-        let whole = read(answer_file("q", &Said::one_turn(replies)));
+        let whole = read(answer_file(Reader("said-reader"), "q", &Said::one_turn(replies)));
         assert!(whole.starts_with("REPORT: the long one"), "the report leads: {whole}");
         let last = whole.find("Nothing else changed.").unwrap();
         assert!(last < whole.find("Let me look.").unwrap(), "the last word before the progress lines");
@@ -1013,7 +1017,10 @@ mod tests {
     #[test]
     fn the_same_answer_is_the_same_file() {
         let path = |replies: &[String]| {
-            answer_file("same", &Said::one_turn(replies.to_vec())).trim_start_matches("Report ").trim_end_matches(":1–1").to_string()
+            answer_file(Reader("said-reader"), "same", &Said::one_turn(replies.to_vec()))
+                .trim_start_matches("Report ")
+                .trim_end_matches(":1–1")
+                .to_string()
         };
         let replies = vec!["The report.".to_string()];
         let (first, again) = (path(&replies), path(&replies));
@@ -1033,6 +1040,18 @@ mod tests {
         assert!(std::path::Path::new(&first).is_file());
         let _ = std::fs::remove_file(&first);
         let _ = std::fs::remove_file(&other);
+    }
+
+    #[test]
+    fn what_two_are_told_of_is_a_file_to_each_in_its_own_folder() {
+        let [one, two] = ["reader-one", "reader-two"].map(|reader| (reader, note_file(Reader(reader), "helper", "The report.").unwrap()));
+        assert_ne!(one.1, two.1);
+        assert!(crate::secret::is_private_for_test(&notes_of("reader-one")));
+        for (reader, file) in [one, two] {
+            assert_eq!(file.parent(), Some(notes_of(reader).as_path()));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "The report.");
+            std::fs::remove_file(file).unwrap();
+        }
     }
 
     #[test]
@@ -1068,7 +1087,7 @@ mod tests {
 
     #[test]
     fn answer_files_never_share_a_name() {
-        let line = |text: &str| answer_file("same-ms", &Said::one_turn(vec![text.to_string()]));
+        let line = |text: &str| answer_file(Reader("said-reader"), "same-ms", &Said::one_turn(vec![text.to_string()]));
         let lines: Vec<String> = (0..20).map(|i| line(&format!("answer {i}"))).collect();
         for (i, l) in lines.iter().enumerate() {
             let file = l.trim_start_matches("Report ").trim_end_matches(":1–1");

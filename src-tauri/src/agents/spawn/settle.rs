@@ -1,6 +1,7 @@
 //! Spawns that never completed: what their caller is told, and those started
 //! afresh under a later core.
 
+use crate::agents::delivery::Reader;
 use crate::agents::notifier::CALLER_RETURN_MS;
 use crate::agents::registry::{is_dev, label, reg, Registry};
 use crate::agents::said::note_file;
@@ -20,7 +21,7 @@ fn spawn_called(s: &SpawnTaken) -> String {
 /// The notice of a spawn nothing came of. It says why the call itself failed: the
 /// caller's CLI went with the same core, and all it has of that call is an error.
 fn never_completed(s: &SpawnTaken, why: Option<&str>) -> String {
-    let prompt = match note_file(&format!("spawn-{}", s.request), &s.params.prompt) {
+    let prompt = match note_file(Reader(&s.caller), &format!("spawn-{}", s.request), &s.params.prompt) {
         Some(path) => format!("Its prompt is in {}", path.display()),
         None => "Its prompt was not kept".to_string(),
     };

@@ -135,8 +135,8 @@ pub(super) fn call(caller: &str, params: &Value, this: &Call) -> Value {
     out
 }
 
-fn failure(text: String) -> Value {
-    json!({ "content": [{ "type": "text", "text": size::error(text) }], "isError": true })
+fn failure(caller: &str, text: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": size::error(agents::Reader(caller), text) }], "isError": true })
 }
 
 /// A call of a tool there is not, with the tools the caller is offered.
@@ -152,16 +152,19 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
     let name = params["name"].as_str().unwrap_or("");
     let a = &params["arguments"];
     if !agents::has_tools(caller) {
-        return failure(format!("{name} is not one of this session's tools"));
+        return failure(caller, format!("{name} is not one of this session's tools"));
     }
     if !super::tools::available(name, guest) {
-        return failure("unknown tool".into());
+        return failure(caller, "unknown tool".into());
     }
     if REMOVED.contains(&name) {
-        return failure(format!(
-            "{name} is gone since Luna 0.11; the tools now: {}. luna_guide_get says which does what.",
-            names_as(agents::is_persons_chat(caller)).join(", ")
-        ));
+        return failure(
+            caller,
+            format!(
+                "{name} is gone since Luna 0.11; the tools now: {}. luna_guide_get says which does what.",
+                names_as(agents::is_persons_chat(caller)).join(", ")
+            ),
+        );
     }
     // Old callers can still send these retired spawn options. Drop them
     // before validation and request-key matching.
@@ -177,15 +180,15 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
         a
     };
     if let Err(e) = arguments_fit(name, a, agents::is_persons_chat(caller)) {
-        return failure(e);
+        return failure(caller, e);
     }
     let key = a["requestKey"].as_str().filter(|k| !k.is_empty() && KEYED.contains(&name));
     let Some(key) = key else { return act(caller, name, a, this) };
     if key.chars().count() > KEY_CHARS {
-        return failure(format!("a requestKey is at most {KEY_CHARS} characters"));
+        return failure(caller, format!("a requestKey is at most {KEY_CHARS} characters"));
     }
     let Some(owner) = key_owner(caller) else {
-        return failure("this session's token is no longer valid: it was handed over or started again".into());
+        return failure(caller, "this session's token is no longer valid: it was handed over or started again".into());
     };
     let slot = (owner, name.to_string(), key.to_string());
     let status = keyed(&slot, fingerprint(a));
@@ -199,12 +202,12 @@ fn run_on(caller: &str, params: &Value, this: &Call, guest: bool) -> Value {
             let done = json!({ "replayed": true, "id": made, "note": "the first call's result was too large to keep" });
             json!({ "content": content(done) })
         }
-        Keyed::Done(Kept::Outcome(None), _) => failure(format!(
+        Keyed::Done(Kept::Outcome(None), _) => failure(caller, format!(
             "the {name} with requestKey {key:?} was made and succeeded; its result was too large to keep, so it is not given again (nor made again)"
         )),
-        Keyed::Running => failure(format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
-        Keyed::Full => failure(format!("{KEYS_PER_CALLER} keyed calls of yours are under way; retry once one has its result")),
-        Keyed::Other => failure(format!(
+        Keyed::Running => failure(caller, format!("a {name} with requestKey {key:?} is still under way; its result comes to that call")),
+        Keyed::Full => failure(caller, format!("{KEYS_PER_CALLER} keyed calls of yours are under way; retry once one has its result")),
+        Keyed::Other => failure(caller, format!(
             "requestKey {key:?} was given to a {name} with other arguments; a key stands for one call, so a new call takes a new key"
         )),
         Keyed::New => {
@@ -369,7 +372,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
                 }
                 resolved
             }
-            Err(e) => return failure(e),
+            Err(e) => return failure(caller, e),
         },
         None => id.to_owned(),
     };
@@ -459,7 +462,7 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
             // Plain text, not a JSON value spelled out.
             return match guide_text_as(a["topic"].as_str(), agents::is_persons_chat(caller)) {
                 Ok(text) => json!({ "content": [{ "type": "text", "text": text }] }),
-                Err(e) => failure(e),
+                Err(e) => failure(caller, e),
             };
         }
         "luna_library_list" => crate::library::exchange::list(),
@@ -484,8 +487,8 @@ fn act(caller: &str, name: &str, a: &Value, this: &Call) -> Value {
         _ => Err(unknown_tool(caller, name)),
     };
     match out {
-        Ok(v) => json!({ "content": size::answered(if id.is_empty() { "answer" } else { &id }, v) }),
-        Err(e) => failure(e),
+        Ok(v) => json!({ "content": size::answered(agents::Reader(caller), if id.is_empty() { "answer" } else { &id }, v) }),
+        Err(e) => failure(caller, e),
     }
 }
 

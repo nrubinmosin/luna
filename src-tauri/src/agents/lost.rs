@@ -1,6 +1,7 @@
 //! What never reached a helper: text queued for it that it went without, or a
 //! first turn a core's going cut off before it got anywhere.
 
+use crate::agents::delivery::Reader;
 use crate::agents::registry::{label, parent_of, reg};
 use crate::agents::said::note_file;
 use crate::mcp::size;
@@ -119,7 +120,7 @@ pub(super) fn undelivered_note(caller: &str, id: &str) -> (Option<String>, Vec<S
     }
     let text = undelivered_text(&lost);
     let whole = lost_whole(caller, id);
-    let note = match note_file(id, &text) {
+    let note = match note_file(Reader(caller), id, &text) {
         Some(path) if whole => {
             format!(
                 "It never got started: Luna's core restarted before its first turn got anywhere; {}. Send again what still matters.",
@@ -144,14 +145,14 @@ pub(super) fn never_started_what(lost: &[String], file: Option<&std::path::Path>
 }
 
 /// A helper leaves with text that never reached it and nobody told: somebody's
-/// words all the same, so to a file the log names.
+/// words all the same, so to a file the log names, in no session's folder.
 pub fn undelivered_left(id: &str, lost: &[crate::background::Queued]) {
     if lost.is_empty() {
         return;
     }
     let lost: Vec<String> = lost.iter().map(|q| q.text.clone()).collect();
     let lost = lost.as_slice();
-    let file = note_file(id, &undelivered_text(lost));
+    let file = note_file(Reader::NOBODY, id, &undelivered_text(lost));
     crate::log::warn(
         "agents",
         &format!(
@@ -166,6 +167,7 @@ pub fn undelivered_left(id: &str, lost: &[crate::background::Queued]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agents::delivery::notes_of;
     use crate::agents::owed::{hand_over, owe_from};
     use crate::agents::registry::{reg, register};
     use crate::agents::teardown::forget;
@@ -183,6 +185,7 @@ mod tests {
         assert!(line.contains("Not delivered: 1 message"), "{line}");
         let file = line.split(", in ").nth(1).and_then(|l| l.split(';').next()).unwrap();
         let held = std::fs::read_to_string(file).unwrap();
+        assert!(std::path::Path::new(file).starts_with(notes_of("qs-b")), "in its sender's folder, not its parent's: {file}");
         let _ = std::fs::remove_file(file);
         assert!(held.contains("b's words") && !held.contains("a's private"), "{held}");
         assert!(undelivered_note("qs-nobody", "qs-child").0.is_none(), "another reader hears nothing of it");

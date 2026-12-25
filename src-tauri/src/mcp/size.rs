@@ -13,6 +13,7 @@
 //! answer says how much that is and names the file. None is cut unsaid.
 
 use super::content;
+use crate::agents::Reader;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
@@ -89,31 +90,31 @@ pub(crate) fn cut(text: &str, room: usize, rest: &str) -> String {
 
 const NO_FILE: &str = "no file could be written for them";
 
-/// `text` whole in a file its reader can open, by its path.
-pub(crate) fn kept(name: &str, text: &str) -> Option<String> {
-    crate::agents::note_file(name, text).map(|path| path.to_string_lossy().into_owned())
+/// `text` whole in a file the session `reader` can open, by its path.
+pub(crate) fn kept(reader: Reader, name: &str, text: &str) -> Option<String> {
+    crate::agents::note_file(reader, name, text).map(|path| path.to_string_lossy().into_owned())
 }
 
 /// `cut`, with the whole of it in a file, or `without` one where it says.
-fn cut_to_file(name: &str, text: &str, room: usize, without: &str) -> String {
-    cut(text, room, &kept(name, text).map_or(without.into(), |path| format!("whole: {path}")))
+fn cut_to_file(reader: Reader, name: &str, text: &str, room: usize, without: &str) -> String {
+    cut(text, room, &kept(reader, name, text).map_or(without.into(), |path| format!("whole: {path}")))
 }
 
-/// An error's text, held to what is kept of one.
-pub(super) fn error(text: String) -> String {
+/// An error's text for `reader`, held to what is kept of one.
+pub(super) fn error(reader: Reader, text: String) -> String {
     if of_text(&text) <= ERROR {
         text
     } else {
-        cut_to_file("error", &text, ERROR, NO_FILE)
+        cut_to_file(reader, "error", &text, ERROR, NO_FILE)
     }
 }
 
-/// A tool's answer as its blocks, held to `ANSWER`; `name` is for the files.
-pub(super) fn answered(name: &str, mut answer: Value) -> Vec<Value> {
+/// A tool's answer to `reader` as its blocks, held to `ANSWER`; `name` is for the files.
+pub(super) fn answered(reader: Reader, name: &str, mut answer: Value) -> Vec<Value> {
     if of_answer(&answer) > ANSWER {
-        screens(name, &mut answer);
-        replies(name, &mut answer);
-        fields(name, &mut answer);
+        screens(reader, name, &mut answer);
+        replies(reader, name, &mut answer);
+        fields(reader, name, &mut answer);
     }
     content(answer)
 }
@@ -160,12 +161,12 @@ fn shares(sizes: &[usize], room: usize) -> Vec<usize> {
 }
 
 /// The terminals: no more than a quarter of the answer, their last lines.
-fn screens(name: &str, answer: &mut Value) {
+fn screens(reader: Reader, name: &str, answer: &mut Value) {
     let mut texts = taken(answer, "screen");
     let sizes: Vec<usize> = texts.iter().map(|text| text.as_ref().map_or(0, String::len)).collect();
     for ((text, size), share) in texts.iter_mut().zip(&sizes).zip(shares(&sizes, ANSWER / 4)) {
         if let Some(text) = text.as_mut().filter(|_| *size > share) {
-            let all = kept(name, text).map_or("no file could be written for it".into(), |path| format!("whole: {path}"));
+            let all = kept(reader, name, text).map_or("no file could be written for it".into(), |path| format!("whole: {path}"));
             let mark = |more: usize| format!("[cut: {more} characters above; {all}]\n");
             let count = text.chars().count();
             let shown = tail(text, share.saturating_sub(mark(count).len()));
@@ -178,17 +179,17 @@ fn screens(name: &str, answer: &mut Value) {
 /// What sessions said: all of it that the rest of the answer leaves room for,
 /// shared among them. In an answer on several, the rest makes that room first
 /// (`rows`).
-fn replies(name: &str, answer: &mut Value) {
+fn replies(reader: Reader, name: &str, answer: &mut Value) {
     let mut texts = taken(answer, "reply");
     let sizes: Vec<usize> = texts.iter().map(|text| text.as_deref().map_or(0, of_text)).collect();
     put_back(answer, "reply", texts.iter().map(|text| text.as_ref().map(|_| String::new())).collect());
-    rows(name, answer, ANSWER - sizes.iter().sum::<usize>().min(ANSWER / 4));
+    rows(reader, name, answer, ANSWER - sizes.iter().sum::<usize>().min(ANSWER / 4));
     let room = ANSWER.saturating_sub(of_answer(answer)).max(ANSWER / 4);
     let ids: Vec<String> = sessions(answer).iter().map(|of| of.get("id").and_then(Value::as_str).unwrap_or(name).to_owned()).collect();
     for (((text, size), share), id) in texts.iter_mut().zip(&sizes).zip(shares(&sizes, room)).zip(ids) {
         if let Some(text) = text.as_mut().filter(|_| *size > share) {
             // Collected by now, so no notice brings it again.
-            *text = cut_to_file(&id, text, share, &format!("{NO_FILE}: read luna_message_list with id {id}"));
+            *text = cut_to_file(reader, &id, text, share, &format!("{NO_FILE}: read luna_message_list with id {id}"));
         }
     }
     put_back(answer, "reply", texts);
@@ -201,7 +202,7 @@ const WORTH: usize = 400;
 /// Holds an answer on several sessions to `room` by what is long inside its
 /// rows, so that each session is still in it with how it went and the id of
 /// what it asks: short rows stay as they are, the others share what is left.
-fn rows(name: &str, answer: &mut Value, room: usize) {
+fn rows(reader: Reader, name: &str, answer: &mut Value, room: usize) {
     let over = of_answer(answer).saturating_sub(room);
     if over == 0 || !answer["results"].is_array() {
         return;
@@ -215,7 +216,7 @@ fn rows(name: &str, answer: &mut Value, room: usize) {
         let name = row.get("id").and_then(Value::as_str).unwrap_or(name).to_owned();
         while of_value(row) > share {
             let Some(field) = longest(row).filter(|field| of_value(&row[field]) > WORTH) else { break };
-            take_out(&name, row, &field);
+            take_out(reader, &name, row, &field);
         }
     }
     put_back(answer, "screen", shown);
@@ -231,7 +232,7 @@ fn longest(fields: &Map<String, Value>) -> Option<String> {
 
 /// Takes `field` out of `fields` into a file that has it whole, a list a row a
 /// line, a text as it is. `leftOut` says how much that is and names the file.
-fn take_out(name: &str, fields: &mut Map<String, Value>, field: &str) -> Value {
+fn take_out(reader: Reader, name: &str, fields: &mut Map<String, Value>, field: &str) -> Value {
     let value = fields.remove(field).unwrap_or_default();
     let whole = match &value {
         Value::String(text) => text.clone(),
@@ -246,7 +247,7 @@ fn take_out(name: &str, fields: &mut Map<String, Value>, field: &str) -> Value {
         Value::Array(rows) => json!({ "rows": rows.len() }),
         _ => json!({ "bytes": whole.len() }),
     };
-    match kept(name, &whole) {
+    match kept(reader, name, &whole) {
         Some(path) => said["file"] = path.into(),
         None if field == "ask" => said["why"] = format!("{NO_FILE}: luna_session_get has it").into(),
         None => said["why"] = NO_FILE.into(),
@@ -269,7 +270,7 @@ const IN_ORDER: [&str; 3] = ["messages", "runs", "sessions"];
 /// Then field by field, the longest first, until the answer fits. A list keeps
 /// rows there is room for; anything else goes out whole, as a text that ends
 /// early could be taken for all of it and written back (`take_out`).
-fn fields(name: &str, answer: &mut Value) {
+fn fields(reader: Reader, name: &str, answer: &mut Value) {
     let mut held: Vec<String> = Vec::new();
     while of_answer(answer) > ANSWER {
         let Some(fields) = answer.as_object_mut() else { return };
@@ -282,7 +283,7 @@ fn fields(name: &str, answer: &mut Value) {
             *said = (said.as_u64().unwrap_or(0) + rows as u64).into();
             continue;
         }
-        let Value::Array(rows) = take_out(name, fields, &field) else { continue };
+        let Value::Array(rows) = take_out(reader, name, fields, &field) else { continue };
         answer[&field] = json!([]);
         let mut room = ANSWER.saturating_sub(of_answer(answer)).max(ANSWER / 4);
         let all = rows.len();
@@ -315,20 +316,23 @@ mod tests {
     }
 
     fn held(answer: Value) -> Value {
-        let (told, size) = told(&answered("size-test", answer));
+        let (told, size) = told(&answered(Reader("size-reader"), "size-test", answer));
         assert!(size <= ANSWER, "{size}");
         told
     }
 
+    /// What is in the file at `path`, which is its reader's own.
     fn file(path: &Value) -> String {
-        std::fs::read_to_string(path.as_str().unwrap()).unwrap()
+        let path = std::path::Path::new(path.as_str().unwrap());
+        assert_eq!(path.parent(), Some(crate::agents::notes_of("size-reader").as_path()));
+        std::fs::read_to_string(path).unwrap()
     }
 
     /// What a cut text says it left out, and the file it names.
     fn cut_of(text: &str) -> (&str, usize, String) {
         let (kept, mark) = text.rsplit_once("\n\n[cut: ").unwrap();
         let (more, path) = mark.split_once(" more characters; whole: ").unwrap();
-        (kept, more.parse().unwrap(), std::fs::read_to_string(path.trim_end_matches(']')).unwrap())
+        (kept, more.parse().unwrap(), file(&path.trim_end_matches(']').into()))
     }
 
     #[test]
@@ -430,7 +434,7 @@ mod tests {
                 one["reply"].clone(),
                 ask["leftOut"]["ask"]["why"].clone(),
                 text["leftOut"]["text"]["why"].clone(),
-                error(HARD.repeat(3000)).into(),
+                error(Reader("size-reader"), HARD.repeat(3000)).into(),
             ]
         });
         let ends = |at: usize, with: &str| assert!(told[at].as_str().unwrap().ends_with(with), "{}", told[at]);
@@ -444,7 +448,7 @@ mod tests {
     #[test]
     fn a_long_terminal_keeps_its_last_lines() {
         let screen = (0..4000).map(|n| format!("{n} {HARD}")).collect::<String>();
-        let blocks = answered("size-test", json!({ "reply": HARD.repeat(3000), "screen": screen }));
+        let blocks = answered(Reader("size-reader"), "size-test", json!({ "reply": HARD.repeat(3000), "screen": screen }));
         let (told, size) = told(&blocks);
         assert!(size <= ANSWER, "{size}");
         assert!(cut_of(told["reply"].as_str().unwrap()).0.len() > ANSWER / 3);
@@ -497,9 +501,9 @@ mod tests {
 
     #[test]
     fn a_long_error_is_shorter_than_an_answer_and_names_its_file() {
-        assert_eq!(error("No.".into()), "No.");
+        assert_eq!(error(Reader("size-reader"), "No.".into()), "No.");
         let text = HARD.repeat(3000);
-        let cut = error(text.clone());
+        let cut = error(Reader("size-reader"), text.clone());
         assert!(of_text(&cut) <= ERROR, "{}", of_text(&cut));
         assert_eq!(cut_of(&cut).2, text);
     }

@@ -2,7 +2,7 @@
 //! it exits or the time is up, with the answer handed over on the way out.
 
 use crate::agents::ask::{ask_of, live, state_of, Ask};
-use crate::agents::delivery::{screen_of, POLL};
+use crate::agents::delivery::{screen_of, Reader, POLL};
 use crate::agents::escalate;
 use crate::agents::held::is_held;
 use crate::agents::lost::undelivered_note;
@@ -446,7 +446,7 @@ fn wait_for(
             // Taken over while its words were read: none of them go out.
             reach()?;
             let failed = failed.or_else(failure);
-            let reply = reply_with_report(id, &words);
+            let reply = reply_with_report(Reader(caller), id, &words);
             let transcript_missing = says && reply.is_none() && !transcript_found(pty, id);
             let bare = outcome == "turn_done" && (reply.is_none() || failed.is_some() || halted.is_some());
             let screen = (outcome == "waiting" || bare).then(|| screen_of(pty, id)).flatten();
@@ -806,11 +806,11 @@ pub fn report_reply(w: &mut Waited) {
 }
 
 /// `reply_text` and its `ReportPart`; None for no messages.
-fn reply_with_report(id: &str, replies: &Said) -> Option<(String, ReportPart)> {
+fn reply_with_report(caller: Reader, id: &str, replies: &Said) -> Option<(String, ReportPart)> {
     let text = reply_text(replies)?;
     let report = crate::agents::said::report_text(replies)?;
     let rest = replies.len().saturating_sub(1);
-    let file = (rest > 0).then(|| crate::agents::said::note_file(id, &answer_text(replies))).flatten();
+    let file = (rest > 0).then(|| crate::agents::said::note_file(caller, id, &answer_text(replies))).flatten();
     let guessed = rest > 0 && crate::agents::said::report_guessed(replies);
     Some((text, ReportPart { text: report, rest, guessed, file: file.map(|p| p.to_string_lossy().into_owned()) }))
 }

@@ -6,7 +6,11 @@
   was built. Why: saving model tokens outranks less or simpler code, and
   this would make every resumed helper turn 27-39% more expensive (the
   prompt cache broken across resumes) to save code. The context and
-  evidence are kept so the question is not measured again from nothing.
+  evidence are kept so the question is not measured again from nothing. One
+  point of it holds since, apart from the role layers (2026-12-25): a lead's
+  notes are open to it by a `Read` allow rule, as a chat's are, not by an
+  `--add-dir`, and the rule names that session's own folder
+  (`<data>/agents/<session>/`, `claude/launch.rs` `notes_rules`).
 - **Date:** 2026-11-23
 
 ## Context

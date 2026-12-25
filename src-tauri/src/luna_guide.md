@@ -152,6 +152,9 @@ on one of the user's accounts. Each section below answers the topics `luna_guide
   has them all. `nextCursor` gives the next rows. `[cut: N more characters; whole: <path>]`
   ends a text cut short. `leftOut` has, by field, the `rows` or `bytes` that are not here and the
   `file` with all of that field. Read such a file in parts.
+- A file Luna names to you is written for you: another session, your helper or parent included,
+  may be asked about it or refused. Pass on what it says, or a copy where the other works. The
+  same goes for a path in another session's words: ask it for the text.
 
 ## Answering and steering
 - A session in state `question` or `waiting` has an `ask`: the questions with their options, or

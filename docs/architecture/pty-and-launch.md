@@ -100,7 +100,7 @@ claude [--model <id|alias>] [--effort <a level of the model's, or ultracode>]
 A chat is given no `--add-dir` of Luna's: since 2.1.326 an interactive
 session asks at every start whether to trust each added folder, "No, exit"
 focused, and keeps no answer. Its notes folder is readable by a `Read` allow
-rule in the settings file (`claude/launch.rs` `notes_allow`), and its role
+rule in the settings file (`claude/launch.rs` `notes_rules`), and its role
 layers are appended to its system prompt. A chat with role layers, Luna
 tools, library plugins, or a named agent passes `--system-prompt-snapshot off`
 (`FRESH_PROMPT`) so its prompt can reflect changes between starts. Resuming
@@ -321,13 +321,20 @@ carries the library's `skillOverrides` and `claudeMdExcludes`
 (`claude_settings_file`), since only one `--settings` flag is taken. With the
 library's instructions, a helper's `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`
 would have Claude Code read the memory of every added folder, so
-`claudeMdExcludes` also names the memory files of the others: the notes
-folder, the library's skills folders, the user's
+`claudeMdExcludes` also names the memory files of the others: the user's
 `permissions.additionalDirectories` (`claude/launch.rs` `memory_excludes`),
 each unless it lies above or below the folder worked in. A chat, its role
 layers in its system prompt, is given neither the variable nor these
-patterns. A chat with tools gets one more rule there: `permissions.allow`
-`Read(//<data>/agents/**)`, its notes folder (`notes_allow`).
+patterns. A chat or helper with tools gets one more rule there:
+`permissions.allow` `Read(//<data>/agents/<session>/**)`, the folder of what Luna
+writes for it (`notes_rules`). One that resumes a conversation begun before the
+last of the files straight in that folder was written, when sessions had no
+folders of their own, also gets `Read(//<data>/agents/*.md)` while any is left:
+`*.md` and not `*`, which would open the folders too. A chat's began at the first
+time in its transcript (`began_ms`), a helper's when it was spawned. Each of
+these rules, the `core/` deny too, comes twice where the data folder is reached by a link,
+as it is spelled and as it resolves, and has `*`, `[` and `]` of its path escaped
+(`read_rules`).
 
 Luna gets a helper's status from its stream. A Codex chat gets Luna's status hooks as
 `-c hooks.<Event>` overrides, each trusted for that run alone by a `-c

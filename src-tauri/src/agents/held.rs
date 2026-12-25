@@ -4,7 +4,7 @@
 //! in what the chat was told (`reconcile_held`).
 
 use crate::agents::ask::{ask_of, live};
-use crate::agents::delivery::{at_start_prompt, put_in, spill_sent, still_starting, TypingInto, SEND_TYPING_MS};
+use crate::agents::delivery::{at_start_prompt, put_in, spill_sent, still_starting, Reader, TypingInto, SEND_TYPING_MS};
 use crate::agents::notifier::NOTIFY_EVERY;
 use crate::agents::owed::{owe_asked, seen, Asked};
 use crate::agents::persist::{core_up_ms, returning};
@@ -166,7 +166,7 @@ pub(super) fn deliver_held(pty: &crate::pty::PtyManager) {
             let who = label(&id);
             let saved = !is_dev(&caller);
             let line = saved.then(|| {
-                let file = crate::agents::said::note_file(&id, &text);
+                let file = crate::agents::said::note_file(Reader(&caller), &id, &text);
                 let where_or_text = file.map_or_else(|| format!("Undelivered text: {text}"), |path| format!("File {}", path.display()));
                 format!("{who} exited before your held send went in. {where_or_text}")
             });

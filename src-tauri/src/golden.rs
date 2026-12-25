@@ -33,11 +33,9 @@ impl Redact {
             .with(path(data.join("hooks").join(&name).join("CLAUDE.md")), "<instructions-file>")
             .with(path(data.join("hooks").join(&name)), "<instructions-dir>")
             .with(path(data.join("session-skills").join(&name)), "<plugin-dir>")
-            .with(path(crate::agents::notes_dir()), "<notes-dir>")
-            // As `claudeMdExcludes` names it, on every OS.
-            .with(path(crate::agents::notes_dir()).replace('\\', "/"), "<notes-dir>")
-            .with(crate::claude::launch::claude_read_deny(&core, cfg!(windows)), "Read(//<core-dir>/**)")
-            .with(crate::claude::launch::read_rule(&path(crate::agents::notes_dir()), cfg!(windows)), "Read(//<notes-dir>/**)")
+            .with(path(crate::agents::notes_of(id)), "<notes-dir>")
+            .with(crate::claude::launch::read_rule(&core, "**", cfg!(windows)), "Read(//<core-dir>/**)")
+            .with(crate::claude::launch::read_rule(&path(crate::agents::notes_of(id)), "**", cfg!(windows)), "Read(//<notes-dir>/**)")
             .with(core, "<core-dir>")
             .with(project(), PROJECT)
     }

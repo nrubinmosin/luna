@@ -62,19 +62,28 @@ fn prune_session_files(live: &std::collections::HashSet<String>) -> usize {
             }
         }
     }
-    // Long messages handed over as files (agents/delivery.rs `spill`): read at once,
-    // kept a week for whoever wants to see what was sent.
-    if let Ok(entries) = std::fs::read_dir(crate::agents::notes_dir()) {
-        for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600));
-            if old && std::fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-            }
+    removed + prune_notes(&crate::agents::notes_dir())
+}
+
+/// Removes what Luna wrote for its sessions (agents/said.rs `note_file`): read at
+/// once, kept a week for whoever wants to see what was sent. A reader's folder
+/// goes with the last file in it.
+fn prune_notes(notes: &std::path::Path) -> usize {
+    let old = |entry: &std::fs::DirEntry| {
+        let written = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        written.is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600))
+    };
+    let prune = |entry: std::fs::DirEntry| old(&entry) && std::fs::remove_file(entry.path()).is_ok();
+    let mut removed = 0;
+    for entry in std::fs::read_dir(notes).into_iter().flatten().flatten() {
+        // A real folder, never a link to one.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let files = std::fs::read_dir(entry.path()).into_iter().flatten().flatten();
+            removed += files.map(prune).filter(|gone| *gone).count();
+            // Only an empty one goes.
+            let _ = std::fs::remove_dir(entry.path());
+        } else {
+            removed += usize::from(prune(entry));
         }
     }
     removed
@@ -189,8 +198,36 @@ mod prune_tests {
         assert!(live_one.join("CLAUDE.md").exists(), "never through a link");
     }
 
+    /// What Luna wrote for its sessions goes after a week, in each one's folder
+    /// and straight beside them, a folder with its last file, and nothing a link
+    /// leads to.
+    #[test]
+    fn the_sweep_takes_a_weeks_old_notes_and_the_folders_they_leave_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (notes, outside) = (tmp.path().join("agents"), tmp.path().join("outside"));
+        let make = |dir: &std::path::Path, name: &str, days: u64| {
+            std::fs::create_dir_all(dir).unwrap();
+            let file = dir.join(name);
+            std::fs::write(&file, "said").unwrap();
+            age_by(&file, days * 24 * 3600);
+            file
+        };
+        let (gone, kept) = (notes.join("gone"), notes.join("kept"));
+        let old = [make(&notes, "flat.md", 8), make(&gone, "a.md", 8), make(&gone, "b.md", 9), make(&kept, "a.md", 8)];
+        let stay = [make(&notes, "new.md", 6), make(&kept, "b.md", 6), make(&outside, "a.md", 8)];
+        crate::checkout::link_dir(&notes.join("link"), &outside);
+        assert_eq!(prune_notes(&notes), old.len());
+        assert!(old.iter().all(|file| !file.exists()) && stay.iter().all(|file| file.exists()));
+        assert!(!gone.exists() && kept.exists());
+        assert_eq!(prune_notes(&tmp.path().join("none")), 0);
+    }
+
     fn age(path: &std::path::Path) {
-        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        age_by(path, 3600);
+    }
+
+    fn age_by(path: &std::path::Path, secs: u64) {
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
         let mut open = std::fs::File::options();
         #[cfg(windows)]
         {

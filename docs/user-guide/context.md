@@ -187,7 +187,7 @@ included. Checked by `context_page.rs`.
 | `guide-sessions` | 5,487 | 1,372 |
 | `guide-accounts` | 1,392 | 348 |
 | `guide-spawning` | 2,914 | 729 |
-| `guide-getting` | 2,172 | 543 |
+| `guide-getting` | 2,435 | 609 |
 | `guide-answering` | 2,998 | 750 |
 | `guide-restart` | 1,013 | 253 |
 | `guide-working` | 2,215 | 554 |

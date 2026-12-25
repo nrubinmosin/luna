@@ -288,62 +288,110 @@ pub(super) fn await_start(pty: &crate::pty::PtyManager, id: &str, text: &str, af
 const LONG_TEXT: usize = 8000;
 
 /// Where long messages are put for the sessions they are for, and the answers
-/// and notes Luna writes for its callers.
+/// and notes Luna writes for its callers: a folder to each of them (`notes_of`).
+/// Files straight in it are from a Luna that kept them all together (`old_notes_ms`).
 pub fn notes_dir() -> std::path::PathBuf {
     #[cfg(test)]
-    if NO_NOTES.get() {
-        // Below a file, where no folder can be made.
-        return std::env::current_exe().unwrap().join("agents");
+    if let Some(dir) = NOTES_AT.take() {
+        NOTES_AT.set(Some(dir.clone()));
+        return dir;
     }
     crate::paths::data_dir().join("agents")
 }
 
-/// `notes_dir`, made where it is not there yet.
-pub fn make_notes_dir() -> std::io::Result<std::path::PathBuf> {
-    make_notes_at(notes_dir())
+/// The folder of what Luna writes for `reader`, a session by its id, which alone
+/// is let read there without asking (claude/launch.rs `notes_rules`).
+pub fn notes_of(reader: &str) -> std::path::PathBuf {
+    notes_dir().join(crate::paths::id_file_name(reader))
 }
 
-fn make_notes_at(dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
-    crate::secret::own_dir(&dir).map(|()| dir)
+/// `notes_of` a reader in `notes`, made where it is not there yet, `notes` too:
+/// each private from the moment it is there.
+pub(super) fn make_notes_of(notes: &std::path::Path, reader: Reader) -> std::io::Result<std::path::PathBuf> {
+    let dir = notes.join(crate::paths::id_file_name(reader.0));
+    crate::secret::own_dir(notes).and_then(|()| crate::secret::own_dir(&dir)).map(|()| dir)
+}
+
+/// The session a file is written for, by its id: a type of its own, so that it is
+/// not taken for the session the file is about.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader<'a>(pub(crate) &'a str);
+
+impl Reader<'_> {
+    /// Of what no session is to hear of: the log names the file, for the
+    /// person. No session's id is empty.
+    pub(super) const NOBODY: Reader<'static> = Reader("");
+}
+
+/// When the last of the files straight in `notes` was written, from before each
+/// reader had a folder: the week's sweep (pty/probe.rs) takes the last of them.
+pub fn old_notes_ms(notes: &std::path::Path) -> Option<u64> {
+    let files = std::fs::read_dir(notes).into_iter().flatten().flatten();
+    let old = files.filter(|e| e.path().extension().is_some_and(|x| x == "md") && e.file_type().is_ok_and(|t| t.is_file()));
+    let written = old.filter_map(|e| e.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok());
+    written.map(|at| at.as_millis() as u64).max()
 }
 
 #[cfg(test)]
 thread_local! {
-    static NO_NOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NOTES_AT: std::cell::Cell<Option<std::path::PathBuf>> = const { std::cell::Cell::new(None) };
 }
 
-/// `then` with a notes folder nothing can be written in, for this thread.
+/// `then` with `dir` for the notes folder, for this thread.
 #[cfg(test)]
-pub(crate) fn with_no_notes<T>(then: impl FnOnce() -> T) -> T {
-    NO_NOTES.set(true);
+pub(crate) fn with_notes_at<T>(dir: &std::path::Path, then: impl FnOnce() -> T) -> T {
+    NOTES_AT.set(Some(dir.to_path_buf()));
     let done = then();
-    NO_NOTES.set(false);
+    NOTES_AT.set(None);
     done
 }
 
-/// `text` as it is to be typed or passed: itself, or past LONG_TEXT a line
-/// that points at a file holding it.
-pub(super) fn spill(text: &str) -> String {
+/// `then` with a notes folder nothing can be written in, for this thread:
+/// below a file, where no folder can be made.
+#[cfg(test)]
+pub(crate) fn with_no_notes<T>(then: impl FnOnce() -> T) -> T {
+    with_notes_at(&std::env::current_exe().unwrap().join("agents"), then)
+}
+
+/// What `spill`'s line opens on once it has said how long the message is, and
+/// what it ends on: `spilled` finds the file between them.
+const SPILLED: &str = "so Luna put it in a file: ";
+const READ_IT: &str = ". Read the whole file first and take it as this message.";
+
+/// What the files of `spill` are named for (`note_file`).
+const MESSAGE: &str = "message";
+
+/// `text` as it is to be typed or passed to `reader`: itself, or past LONG_TEXT
+/// a line that points at a file holding it.
+fn spill(reader: Reader, text: &str) -> String {
     let n = text.chars().count();
     if n <= LONG_TEXT {
         return text.to_string();
     }
-    let dir = notes_dir();
-    let path = dir.join(format!("{}.md", crate::background::mint_id()));
-    if make_notes_dir().and_then(|_| crate::secret::write_private(&path, text.as_bytes())).is_err() {
-        return text.to_string();
+    let Some(path) = super::said::note_file(reader, MESSAGE, text) else { return text.to_string() };
+    format!("This message is {n} characters long, {SPILLED}{}{READ_IT}", path.display())
+}
+
+/// The words of a message `id` was sent as a file (`spill`), for whoever reads
+/// what `id` was told: the file is in `id`'s own folder, where its reader may not
+/// look. Only one `spill` wrote for `id`, whatever path the text names. None for
+/// any other text, or once the file is gone.
+pub(super) fn spilled(id: &str, text: &str) -> Option<String> {
+    const MOST: u64 = 16 * 1024 * 1024;
+    let path = std::path::Path::new(text.split_once(SPILLED)?.1.trim_end().strip_suffix(READ_IT)?);
+    let name = path.file_name()?.to_str().filter(|name| name.starts_with(&format!("{MESSAGE}-")))?;
+    let own = notes_of(id).join(name);
+    if own != path {
+        return None;
     }
-    format!(
-        "This message is {n} characters long, so Luna put it in a file: {}. Read the whole file first and take it as this message.",
-        path.display()
-    )
+    String::from_utf8(crate::secret::read_private(&own, MOST).ok()??).ok()
 }
 
 /// `spill` of text the caller sends `id`, already `as_sent`: past LONG_TEXT the
 /// line pointing at the file is what the session reads first, and it says
 /// whose the message is as the text would have (`as_sent`).
 pub(super) fn spill_sent(caller: &str, id: &str, sent: &str) -> String {
-    let typed = spill(sent);
+    let typed = spill(Reader(id), sent);
     if typed == sent {
         return typed;
     }
@@ -1468,10 +1516,21 @@ mod tests {
         assert!(theirs.starts_with("[From session sp-me via Luna] This message is"), "{theirs}");
         let file = file_of(&theirs);
         assert!(std::fs::read_to_string(&file).unwrap().starts_with("[From session sp-me via Luna] word"));
+        assert_eq!(std::path::Path::new(&file).parent(), Some(notes_of("sp-chat").as_path()), "for who it is sent to alone");
+        // Who reads what the chat was told gets the words, and no other file's.
+        assert_eq!(spilled("sp-chat", &theirs), std::fs::read_to_string(&file).ok());
+        assert_eq!(spilled("sp-kid", &theirs), None, "a file that is another session's");
+        let answer = super::super::said::note_file(Reader("sp-chat"), "sp-kid", "an answer to it").unwrap();
+        for path in [&answer, &notes_of("sp-chat").join("..").join("sp-chat").join(answer.file_name().unwrap())] {
+            assert_eq!(spilled("sp-chat", &theirs.replace(&file, &path.to_string_lossy())), None, "no message: {}", path.display());
+        }
+        std::fs::remove_file(answer).unwrap();
         let _ = std::fs::remove_file(&file);
+        assert_eq!(spilled("sp-chat", &theirs), None);
         // To its own helper, as before; a short one as it is.
         let mine = spill_sent("sp-me", "sp-kid", &as_sent("sp-me", "sp-kid", &long));
         assert!(mine.starts_with("This message is"), "{mine}");
+        assert_eq!(std::path::Path::new(&file_of(&mine)).parent(), Some(notes_of("sp-kid").as_path()));
         let _ = std::fs::remove_file(file_of(&mine));
         assert_eq!(spill_sent("sp-me", "sp-chat", "[From session sp-me via Luna] hi"), "[From session sp-me via Luna] hi");
         for id in ["sp-kid", "sp-chat", "sp-me"] {
@@ -1500,10 +1559,17 @@ mod tests {
     }
 
     #[test]
-    fn the_notes_folder_is_private_from_the_moment_it_is_made() {
+    fn a_readers_folder_is_private_from_the_moment_it_is_made() {
         let data = crate::secret::open_dir_for_test("agents");
-        let dir = make_notes_at(data.join("agents")).unwrap();
-        assert!(crate::secret::is_private_for_test(&dir));
+        let notes = data.join("agents");
+        let dir = make_notes_of(&notes, Reader("s-1")).unwrap();
+        assert_eq!(dir, notes.join("s-1"));
+        assert!(crate::secret::is_private_for_test(&notes) && crate::secret::is_private_for_test(&dir));
+        // In one an earlier Luna left open, its own is private all the same.
+        let old = data.join("old");
+        std::fs::create_dir(&old).unwrap();
+        assert!(!crate::secret::is_private_for_test(&old));
+        assert!(crate::secret::is_private_for_test(&make_notes_of(&old, Reader("s-1")).unwrap()));
         std::fs::remove_dir_all(data).unwrap();
     }
 }

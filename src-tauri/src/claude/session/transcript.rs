@@ -56,6 +56,21 @@ pub(crate) fn last_permission_mode(path: &Path) -> Option<String> {
     within(MODE_WAIT, move || permission_mode_in(&tail(&path)?.0))
 }
 
+/// When the conversation of the transcript at `path` began (ms), by the first
+/// time in it. None as `last_permission_mode` has none.
+pub(crate) fn began_ms(path: &Path) -> Option<u64> {
+    use std::io::{BufRead, Read};
+    let path = path.to_owned();
+    within(MODE_WAIT, move || {
+        let head = std::io::BufReader::new(std::fs::File::open(path).ok()?.take(TAIL_SCAN));
+        head.lines().map_while(Result::ok).filter(|line| line.contains("\"timestamp\"")).find_map(|line| {
+            let row: serde_json::Value = serde_json::from_str(&line).ok()?;
+            let at = row["timestamp"].as_str()?.parse::<jiff::Timestamp>().ok()?;
+            at.as_millisecond().try_into().ok()
+        })
+    })
+}
+
 fn permission_mode_in(lines: &str) -> Option<String> {
     lines.lines().rev().filter(|line| line.contains("\"permission-mode\"")).find_map(|line| {
         let row: serde_json::Value = serde_json::from_str(line).ok()?;

@@ -614,8 +614,8 @@ person's. `send` into a session on a blocking dialog refuses.
   row and takes what is long out of it (`rows`); then the longest field goes, a
   list down to the rows that fit and anything else entirely, since a Library text
   that ends early could be written back as the whole. `leftOut` counts what is
-  missing by field. The whole is in a private file beside the notices' answers
-  (`said::note_file`), which the answer names; where none can be written, a cut
+  missing by field. The whole is in a private file beside the notices' answers to
+  the caller (`said::note_file`), which the answer names; where none can be written, a cut
   reply names `luna_message_list`. An error is held to 8,000 bytes,
   as Claude Code keeps 5,000 characters of each end of one over some 11,000.
   `luna_settings_get` counts what it leaves out and writes no file (ADR-0050).
@@ -739,7 +739,8 @@ looks in a row (idle, not starting, not typed into for 20 s) it types one line
 turn, stopped on a prompt (once per stop) or exited.
 
 - The answer is everything said past the debt's offset (`replies_since`),
-  written to `<data>/agents/<id>-<sha256, 128 bits>.md` (named by content),
+  written to `<data>/agents/<reader>/<id>-<sha256, 128 bits>.md` (the caller's
+  folder, `notes_of`; the helper's id; named by content),
   report first (`report_of`: the longest message of the last turn, or with every
   one under 400 characters the last; when that short turn is one the CLI started
   by itself (`Said::by_cli`, a background job's end), the longest message of the
@@ -1030,11 +1031,11 @@ turn, stopped on a prompt (once per stop) or exited.
   cleared, and its turn is asked to stop, killed where the CLI cannot be
   asked; the answer may be `queued` while the old turn is still ending
   ([background helpers](background-helpers.md)).
-- A message past 8,000 characters reaches a chat as a file
-  under `<data>/agents/` (a `Read` allow rule in a Claude Code chat's
-  `--settings` when it has tools, an `--add-dir` for a Claude Code helper with
-  tools or an agent above; Codex sandboxes read anywhere, but `read-only`, with its
-  network or without, is off Windows denied `core/` (F3) — `workspace-write` and
+- A message past 8,000 characters reaches a chat as a file in its own folder
+  under `<data>/agents/` (open to it by a `Read` allow rule in the `--settings`
+  of a Claude Code chat or helper with tools; who reads that session's messages
+  with `luna_message_list` gets the words, `delivery::spilled`; Codex sandboxes read anywhere, but
+  `read-only`, with its network or without, is off Windows denied `core/` (F3) — `workspace-write` and
   every Windows sandbox still read it, the latter through the data folder's
   private DACL), swept after a week.
 

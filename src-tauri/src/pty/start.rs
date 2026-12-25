@@ -28,8 +28,8 @@ use std::time::{Instant, SystemTime};
 /// `SessionSkills`) — skills off in `skillOverrides`, which settings of this
 /// source beat whatever the account's or the project's say, and the
 /// account's instructions and the other memory in `claudeMdExcludes`.
-/// `notes`: a chat's notes folder, readable without a prompt (claude/launch.rs
-/// `notes_allow`). `follows_theme`: Luna's own theme named, which the account
+/// `notes`: the rules that let it read its notes without a prompt
+/// (claude/launch.rs `notes_rules`). `follows_theme`: Luna's own theme named, which the account
 /// has a file for (claude/theme.rs). Always: Luna's `core/` denied to its file tools (`claude_read_deny`), so
 /// there is always a file to write. Written to a file under the data dir
 /// (`hooks/`, named for what it first held, the chat's id spelled as a file
@@ -44,17 +44,16 @@ pub(crate) fn claude_settings_file(
     hooks: bool,
     library: &crate::library::SessionSkills,
     helper: Option<HelperSettings>,
-    notes: Option<&std::path::Path>,
+    notes: &[String],
     follows_theme: bool,
 ) -> Result<(std::path::PathBuf, Vec<crate::applied::Applied>, Option<String>), String> {
     let core = crate::ipc::core_dir().to_string_lossy().into_owned();
     let hook = hooks.then(|| crate::hub::hook_url(chat_id).zip(codex_hook_curl())).flatten();
-    let notes = notes.map(|n| n.to_string_lossy().into_owned());
     let mut settings = claude_settings(hook.as_ref().map(|(_, curl)| curl.as_str()), library, &core, helper);
     if follows_theme {
         settings.insert("theme".into(), crate::claude::theme::THEME.into());
     }
-    if let Some(notes) = &notes {
+    if !notes.is_empty() {
         claude_launch::notes_allow(&mut settings, notes);
     }
     // Owner-only, though no secret is in it: the hooks read it from the
@@ -64,7 +63,7 @@ pub(crate) fn claude_settings_file(
     let path = dir.join(format!("{}.json", crate::paths::id_file_name(chat_id)));
     let json = serde_json::to_string_pretty(&settings).map_err(|e| format!("the settings do not serialize: {e}"))?;
     crate::secret::write_private(&path, json.as_bytes()).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    let mut applied = claude_launch::settings_applied(&path.to_string_lossy(), hook.is_some(), library, &core, notes.as_deref());
+    let mut applied = claude_launch::settings_applied(&path.to_string_lossy(), hook.is_some(), library, &core, notes);
     applied.extend(helper.map(|h| claude_launch::helper_settings_applied(h, &path.to_string_lossy())).unwrap_or_default());
     Ok((path, applied, hook.map(|(url, _)| url)))
 }
@@ -82,7 +81,7 @@ fn claude_login_settings() -> (String, Vec<crate::applied::Applied>) {
     let none = crate::library::SessionSkills::default();
     let settings = claude_settings(None, &none, &core, None);
     let json = serde_json::Value::Object(settings).to_string();
-    let applied = claude_launch::settings_applied(&json, false, &none, &core, None);
+    let applied = claude_launch::settings_applied(&json, false, &none, &core, &[]);
     (json, applied)
 }
 
@@ -110,28 +109,20 @@ pub(crate) fn claude_settings_dirs(account_path: &str, folder: &str) -> Vec<Stri
 
 /// What `memory_excludes` leaves out of a Claude Code session in `folder`
 /// given the library's instructions (in `instructions`): every other folder
-/// it is added, by Luna (`luna_dirs`) or by the user's settings. Fail-safe:
+/// it is added by the user's settings (Luna adds none but that one). Fail-safe:
 /// a pattern that could also match one of this session's own instruction
 /// files (`keep_own_memory`) is dropped, and said in the second list.
-pub(crate) fn claude_memory_off(
-    luna_dirs: &[String],
-    account_path: &str,
-    folder: &str,
-    instructions: Option<&str>,
-) -> (Vec<String>, Vec<String>) {
-    let added = claude_added_dirs(luna_dirs, account_path, folder);
+pub(crate) fn claude_memory_off(account_path: &str, folder: &str, instructions: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let added = claude_added_dirs(account_path, folder);
     let patterns = claude_launch::memory_excludes(&added, &resolved_path(folder));
     let own = own_memory(folder, &added, &patterns, instructions);
     claude_launch::keep_own_memory(patterns, &own)
 }
 
-/// Every folder a Claude Code session is added beside the one it works in:
-/// Luna's (`luna_dirs`) and the user's settings', as `memory_excludes` takes
-/// them.
-fn claude_added_dirs(luna_dirs: &[String], account_path: &str, folder: &str) -> Vec<claude_launch::AddedDir> {
-    let mut added = luna_dirs.to_vec();
-    added.extend(claude_settings_dirs(account_path, folder));
-    added.iter().map(|d| added_dir(d)).collect()
+/// Every folder the user's settings add to a Claude Code session beside the one
+/// it works in, as `memory_excludes` takes them.
+fn claude_added_dirs(account_path: &str, folder: &str) -> Vec<claude_launch::AddedDir> {
+    claude_settings_dirs(account_path, folder).iter().map(|d| added_dir(d)).collect()
 }
 
 /// The session's own instruction folders, each by every spelling it may be met
@@ -182,7 +173,7 @@ fn added_dir(dir: &str) -> claude_launch::AddedDir {
 /// case — as far as it is there, the rest as written with `.` and `..` worked
 /// out; without Windows' `\\?\` prefix, which no path Claude Code reports
 /// carries.
-fn resolved_path(path: &str) -> String {
+pub(crate) fn resolved_path(path: &str) -> String {
     let lexical = std::path::PathBuf::from(lexical_path(path));
     let mut base = lexical.as_path();
     let mut rest = Vec::new();
@@ -777,7 +768,8 @@ pub async fn ensure_claude_session(
         let library_hooks = library_hooks.unwrap_or_default();
         // A login session is no chat: no tools, so no notes either.
         let tools = tools.unwrap_or(false) && !login;
-        let notes = tools.then(crate::agents::make_notes_dir).and_then(Result::ok);
+        let notes =
+            if tools { claude_launch::notes_rules(&id, || crate::claude::session::began_ms(transcript.as_deref()?)) } else { Vec::new() };
         // The guest environment layer and the library's instructions for its
         // folder or for chats. A chat has no role default or constraints.
         let role = (!login).then(|| crate::library::role_texts(crate::library::Role::Chat));
@@ -809,7 +801,7 @@ pub async fn ensure_claude_session(
             let (json, applied) = claude_login_settings();
             (json, applied, None)
         } else {
-            let (file, applied, hook_url) = claude_settings_file(&id, true, &skills, None, notes.as_deref(), follows_theme)?;
+            let (file, applied, hook_url) = claude_settings_file(&id, true, &skills, None, &notes, follows_theme)?;
             (file.to_string_lossy().into_owned(), applied, hook_url)
         };
         let read_only = read_only.unwrap_or(false);
@@ -1932,6 +1924,20 @@ mod tests {
         assert!(s.args.windows(2).any(|pair| pair == ["--resume", SID]));
         assert!(s.args.windows(2).any(|pair| pair == claude_launch::FRESH_PROMPT));
         assert_eq!(s.mcp, None, "the fresh prompt removes the recorded Luna tools");
+
+        // What Luna wrote before each session had a folder is open to a
+        // conversation begun before the last of it, not to a later one.
+        let notes = account.join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        std::fs::write(notes.join("old.md"), "an answer").unwrap();
+        let written = crate::agents::old_notes_ms(&notes).unwrap();
+        for (at, old) in [(written - 1000, true), (written + 1000, false)] {
+            let at = jiff::Timestamp::from_millisecond(at as i64).unwrap();
+            std::fs::write(&transcript, format!("{{\"type\":\"mode\"}}\n{{\"type\":\"user\",\"timestamp\":\"{at}\"}}\n")).unwrap();
+            let ask = ClaudeAsk { account: acc.clone(), resume: Some(SID.into()), tools: Some(true), ..ClaudeAsk::chat() };
+            let s = crate::agents::with_notes_at(&notes, || ask.start(ID, &r));
+            assert_eq!(s.value("notes-dir").unwrap().contains("/*.md)"), old, "{:?}", s.value("notes-dir"));
+        }
 
         // No transcript: `--resume` would fail, and it starts afresh.
         let s = ClaudeAsk { account: acc, resume: Some("0a1b2c3d-0000-4000-8000-00000000dead".into()), ..ClaudeAsk::chat() }.start(ID, &r);
@@ -3169,7 +3175,7 @@ mod tests {
             memory_kept: vec!["could not exclude E:/w/[ab]: its name collides with this project's instruction path E:/w/[[]ab[]]".into()],
             ..Default::default()
         };
-        let applied = crate::claude::launch::settings_applied("/s.json", false, &library, "/d/core", None);
+        let applied = crate::claude::launch::settings_applied("/s.json", false, &library, "/d/core", &[]);
         let item = applied.iter().find(|a| a.key == "library.memory-not-narrowed").expect("said");
         assert_eq!(item.class, crate::applied::Class::Workaround);
         assert!(item.value.starts_with("could not exclude E:/w/[ab]"), "{}", item.value);
@@ -3185,14 +3191,14 @@ mod tests {
         std::fs::create_dir_all(&account).unwrap();
         let settings = serde_json::json!({ "permissions": { "additionalDirectories": [added.to_string_lossy()] } });
         std::fs::write(project.join(".claude").join("settings.json"), settings.to_string()).unwrap();
-        let (off, kept) = claude_memory_off(&[], &account.to_string_lossy(), &project.to_string_lossy(), None);
+        let (off, kept) = claude_memory_off(&account.to_string_lossy(), &project.to_string_lossy(), None);
         assert!(off.is_empty(), "no pattern that is also this project's CLAUDE.md: {off:?}");
         assert!(!kept.is_empty() && kept.iter().all(|k| k.contains("collides with this project's instruction path")), "{kept:?}");
         // Another project beside them: [ab] is left out as usual.
         let other = root.join("plain");
         std::fs::create_dir_all(other.join(".claude")).unwrap();
         std::fs::write(other.join(".claude").join("settings.json"), settings.to_string()).unwrap();
-        let (off, kept) = claude_memory_off(&[], &account.to_string_lossy(), &other.to_string_lossy(), None);
+        let (off, kept) = claude_memory_off(&account.to_string_lossy(), &other.to_string_lossy(), None);
         // Four memory files for each spelling of [ab].
         assert!(!off.is_empty() && off.len() % 4 == 0 && kept.is_empty(), "{off:?} {kept:?}");
         let _ = std::fs::remove_dir_all(&root);
@@ -3208,14 +3214,14 @@ mod tests {
         std::fs::create_dir_all(&account).unwrap();
         std::fs::write(project.join(".claude").join("settings.json"), r#"{"permissions":{"additionalDirectories":["../shared"]}}"#)
             .unwrap();
-        let (off, _) = claude_memory_off(&[], &account.to_string_lossy(), &project.to_string_lossy(), None);
+        let (off, _) = claude_memory_off(&account.to_string_lossy(), &project.to_string_lossy(), None);
         let shared = resolved_path(&shared.to_string_lossy()).replace('\\', "/");
         assert!(off.contains(&format!("{}/CLAUDE.md", crate::claude::launch::glob_literal(&shared))), "{off:?}");
         assert!(off.iter().all(|p| !p.contains("..")), "resolved, not `<project>/../shared`: {off:?}");
         // Nested in the project instead: read as ever.
         std::fs::write(project.join(".claude").join("settings.json"), r#"{"permissions":{"additionalDirectories":["./docs/../sub"]}}"#)
             .unwrap();
-        assert!(claude_memory_off(&[], &account.to_string_lossy(), &project.to_string_lossy(), None).0.is_empty());
+        assert!(claude_memory_off(&account.to_string_lossy(), &project.to_string_lossy(), None).0.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

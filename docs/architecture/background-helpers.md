@@ -749,7 +749,7 @@ Luna does not mirror a CLI's transcript, but it does keep text of its own:
 | `<data>/helpers.json` (`background/persist.rs`) | a helper's opening prompt (while no turn has named its conversation), and text queued, in flight or undelivered, word for word with its sender | the text is delivered or handed back |
 | `<data>/chat-ties.json` (`agents/persist.rs`) | sends Luna holds for a draft (`Held`), a spawn under way with its request and prompt (`SpawnTaken`), lines still to be told (`news`) | the send goes in / the spawn settles / the line is told |
 | `<data>/agents.jsonl` (`agentlog.rs`) | the first 300 characters of each spawn's prompt; on its end the last message, up to 3,000 (`luna_run_list` shows 240) | at 2,000 lines, cut to the newest 1,000 before the next line |
-| `<data>/agents/<id>-<hash>.md` (`agents/said.rs`, `agents/delivery.rs`) | a notice's or cut `wait`'s full answer (every message since the question), long prompts and messages sent as files, undelivered text named to its sender | swept after a week |
+| `<data>/agents/<reader>/<id>-<hash>.md` (`agents/said.rs`, `agents/delivery.rs`) | a notice's or cut `wait`'s full answer (every message since the question), long prompts and messages sent as files, undelivered text named to its sender: a folder to each session they are for (`notes_of`) | swept after a week, a folder with its last file |
 
 What is never kept: the CLIs' own transcripts and rollouts (Luna reads them in
 place), and chat text in `luna.log`, which names sessions. A helper's turn that

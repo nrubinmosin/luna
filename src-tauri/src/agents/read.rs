@@ -2,7 +2,7 @@
 //! `luna_message_list`, which hands them over from a cursor on.
 
 use crate::agents::ask::{state_of, Ask};
-use crate::agents::delivery::screen_of;
+use crate::agents::delivery::{screen_of, spilled, Reader};
 use crate::agents::lost::{lost_count, lost_whole, undelivered_note};
 use crate::agents::owed::{background_stopped_note, hand_over_scope, looked, queue_settled, seen, AnswerScope};
 use crate::agents::registry::{authorize_view, label, reg};
@@ -335,6 +335,12 @@ pub fn read(
             messages.drain(..front);
         }
     }
+    // One it was sent as a file: the words, as the file is its own to read.
+    for m in messages.iter_mut().filter(|m| m.role == "user") {
+        if let Some(words) = spilled(id, &m.text) {
+            m.text = words;
+        }
+    }
     let turns_ended = ts.map(|t| t.turns_ended).unwrap_or(0);
     let (state, ask) = state_of(id);
     // Ahead of the hand-over, which takes it off. With an answer still to come
@@ -393,7 +399,7 @@ pub fn read(
         }
         // Only one taken whatever its size is over it, and is alone then.
         for m in messages.iter_mut().filter(|m| size::of_value(m) > room) {
-            let file = size::kept(id, &m.text);
+            let file = size::kept(Reader(caller), id, &m.text);
             reading.cut |= file.is_none();
             cut_to(m, room, file.as_deref());
         }
@@ -469,7 +475,7 @@ fn report_read(caller: &str, id: &str, provider: Provider, since: Option<u64>) -
     let replies = crate::agents::said::said_of(found).asked_after(crate::agents::owed::requests_of(caller, id), previous);
     let report_guessed = crate::agents::said::report_guessed(&replies);
     // The rest it said is a file away, report first, for a caller that wants it.
-    let whole = || size::kept(id, &crate::agents::said::answer_text(&replies));
+    let whole = || size::kept(Reader(caller), id, &crate::agents::said::answer_text(&replies));
     let text = crate::agents::said::report_text(&replies);
     let (state, ask) = state_of(id);
     let mut reading = Reading {
@@ -851,6 +857,31 @@ mod tests {
         assert_eq!(older[..rest], said[30..30 + rest]);
         // What fits says nothing of a rest.
         assert_eq!(read(None, Some(2)).2, 0);
+
+        transcripts().lock().unwrap().remove(id);
+        let _ = std::fs::remove_file(&path);
+        forget(id);
+        forget(caller);
+    }
+
+    /// A long message a session was sent as a file reads as its words: the file is
+    /// in that session's folder, which its reader is not let read.
+    #[test]
+    fn a_message_sent_as_a_file_is_read_as_its_words() {
+        let (caller, id) = ("sf-caller", "sf-session");
+        register(caller, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", None, true, serde_json::json!({}));
+        register(id, Provider::Claude, "C:\\p", "C:\\acc\\anthropic\\one", Some(caller), false, serde_json::json!({}));
+        let words = "word ".repeat(2000);
+        let typed = crate::agents::delivery::spill_sent("sf-other", id, &words);
+        let own = crate::agents::notes_of(id);
+        assert!(typed.contains(&*own.to_string_lossy()), "{typed}");
+        let path = std::env::temp_dir().join(format!("luna-spilled-{}.jsonl", std::process::id()));
+        transcripts().lock().unwrap().insert(id.to_string(), path.clone());
+        std::fs::write(&path, format!("{}\n", serde_json::json!({ "type": "user", "message": { "content": typed } }))).unwrap();
+        let read = || read(caller, id, None, None, false, false, &crate::mcp::Call::new()).unwrap().messages.remove(0).text;
+        assert_eq!(read(), words);
+        std::fs::remove_dir_all(&own).unwrap();
+        assert_eq!(read(), typed, "swept, there is only the line");
 
         transcripts().lock().unwrap().remove(id);
         let _ = std::fs::remove_file(&path);
