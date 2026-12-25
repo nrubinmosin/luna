@@ -24,7 +24,7 @@ Use-BuildLock {
     # behind: both go out as one stream.
     Invoke-LinuxCargo 'linux check' $build $image @"
 exec 2>&1
-cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
+$CargoClean
 cargo test --locked --workspace --lib --bins --tests $Filter
 "@
 }

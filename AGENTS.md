@@ -107,8 +107,7 @@ Rules for anyone (person or agent) changing Luna.
   - `./scripts/windows-tests.ps1 -Build -Run` — the unit tests built as
     Windows executables and run on this machine, as CI's Windows job does.
     Before pushing a change to tests, run it with `-Check`: it type-checks
-    them in release, as CI builds them, where what `debug_assertions` gates
-    does not exist.
+    them without what `debug_assertions` gates, as CI builds them.
   - `./scripts/build-windows.ps1` — builds the release exe with `cargo xwin build`.
     `-Installer` also builds the NSIS setup.
   - `./scripts/test-build.ps1` — builds `test-build/rm-luna-test.exe`. `-Run`

@@ -9,6 +9,9 @@
 #   ./scripts/test-build.ps1 -Run -NoBuild   start the last build
 #   ./scripts/test-build.ps1 -Test           also build the Rust unit tests in Docker and
 #                                            run them here (windows-tests.ps1)
+#   ./scripts/test-build.ps1 -Full           on a PC, build with the release's profile
+#                                            (lib.ps1 Get-TestProfile), to measure speed
+#                                            or load; -Test's tests too
 #   ./scripts/test-build.ps1 -Run -DevCaller -DevFolder C:\src\x -DevAccount test-build\accounts\anthropic\dev
 #       also registers a scripted MCP caller (agents/registry.rs register_dev_caller);
 #       the token is printed and the MCP url is in test-build\luna.log
@@ -35,6 +38,7 @@ param(
     [switch]$Run,
     [switch]$Test,
     [switch]$NoBuild,
+    [switch]$Full,
     [switch]$DevCaller,
     [switch]$Background,
     [switch]$Foreground,
@@ -45,6 +49,7 @@ param(
 . "$PSScriptRoot/lib.ps1"
 
 if ($Notifications -and -not $Run) { throw '-Notifications goes with -Run: the shortcut lasts as long as the build it starts' }
+if ($Full -and $NoBuild) { throw '-NoBuild takes what was built last: build with -Full first, then -NoBuild without it' }
 
 $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Luna Test.lnk'
 Remove-LeftShortcut $lnk
@@ -74,21 +79,22 @@ if ($DevFolder) {
 if (-not $NoBuild) {
     $build = Get-BuildStamp
     Write-Host "test build stamp: $build"
+    $cargoProfile = Get-TestProfile -Full:$Full
 
     Use-BuildLock {
         $image = Build-Image luna-winbuild windows-build.Dockerfile
-        Invoke-WinBuild 'test build' $build $image @'
+        Invoke-WinBuild 'test build' $build $image @"
 cd src-tauri
-cargo xwin build --locked --release --target x86_64-pc-windows-msvc
-'@ $TestBuildEnv
-        Copy-Item -Force (Join-Path $out 'target/x86_64-pc-windows-msvc/release/luna.exe') (Join-Path $out 'rm-luna-test.exe')
+cargo xwin build --locked --profile $cargoProfile --target x86_64-pc-windows-msvc
+"@ $TestBuildEnv
+        Copy-Item -Force (Join-Path $out "target/x86_64-pc-windows-msvc/$cargoProfile/luna.exe") (Join-Path $out 'rm-luna-test.exe')
     }
 
     Write-Host "built $out\rm-luna-test.exe"
 }
 
 if ($Test) {
-    & "$PSScriptRoot/windows-tests.ps1" -Build:(-not $NoBuild) -Run
+    & "$PSScriptRoot/windows-tests.ps1" -Build:(-not $NoBuild) -Run -Full:$Full
 }
 
 if ($Run) {

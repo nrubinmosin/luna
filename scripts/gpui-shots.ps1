@@ -78,14 +78,14 @@ if (-not $NoBuild) {
     $build = Get-BuildStamp
     Use-BuildLock {
         $image = Build-Image luna-winbuild windows-build.Dockerfile
-        # The test build's target dir, already warm with gpui; the `shots`
+        # The test build's target dir, already warm with gpui; the `quick`
         # profile is release without its slow link-time optimization.
         Invoke-WinBuild 'shots build' $build $image @'
 cd src-tauri
-cargo xwin build --locked --profile shots -p luna-window --features shots --bin luna-window-shots --target x86_64-pc-windows-msvc
+cargo xwin build --locked --profile quick -p luna-window --features shots --bin luna-window-shots --target x86_64-pc-windows-msvc
 '@ ($TestBuildEnv + $cpuArgs)
     }
-    Copy-Item -Force (Join-Path $RepoRoot 'test-build/target/x86_64-pc-windows-msvc/shots/luna-window-shots.exe') $exe
+    Copy-Item -Force (Join-Path $RepoRoot 'test-build/target/x86_64-pc-windows-msvc/quick/luna-window-shots.exe') $exe
 }
 if (-not (Test-Path $exe)) { throw "no $exe yet - run without -NoBuild first" }
 

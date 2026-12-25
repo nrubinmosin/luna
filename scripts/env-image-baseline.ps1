@@ -28,7 +28,7 @@ try {
         # The target volume is every checkout's (lib.ps1 Invoke-LinuxCargo): the
         # crates are built anew from this one's sources.
         Invoke-LinuxCargo 'prepare environment image baseline' $stamp $image @"
-cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
+$CargoClean
 cargo run --locked --example prepare-environment-image -- env-v$version /app/$stage/descriptor.json /app/$stage/key.txt
 "@
     }

@@ -46,8 +46,13 @@ try {
     Assert-Same 'an image build without the flag' (Get-ImageCpuArgs) ''
     $help = '      --resource stringArray   Resource limits'
 
+    # The builds for tests: quick on a PC, a release's on a runner and with -Full.
+    Assert-Same 'the profile on a PC' (Get-TestProfile) 'quick'
+    Assert-Same 'the profile with -Full' (Get-TestProfile -Full) 'release'
+
     # GitHub's runners have no limit, and nobody asks Docker there.
     $env:GITHUB_ACTIONS = 'true'
+    Assert-Same 'the profile in CI' (Get-TestProfile) 'release'
     $calls.Clear()
     Assert-Same 'CI' (Get-BuildCpuArgs) ''
     Assert-Same 'an image build in CI' (Get-ImageCpuArgs) ''

@@ -44,7 +44,7 @@ Run them:
 ./scripts/gate.ps1 -Group rust             # the Rust half only (Linux)
 ./scripts/gate.ps1 -Windows                # and CI's Windows lints and release-flavor check
 ./scripts/windows-tests.ps1 -Build -Run    # the Rust tests as Windows executables, run here
-./scripts/windows-tests.ps1 -Check          # only type-check them, in release as CI builds them
+./scripts/windows-tests.ps1 -Check          # only type-check them, debug_assertions off as CI builds them
 ```
 
 ## 2. Integration
@@ -61,10 +61,12 @@ Run them:
 - **Test-build smoke**: `./scripts/test-build.ps1 -Run -Background` builds and
   starts the test flavor (`test-build/rm-luna-test.exe`), which keeps its log,
   settings and downloaded CLIs in `test-build/` and runs beside the Luna in use
-  without touching it. `-DevCaller` also registers a scripted MCP caller, so
-  Luna's tools can be exercised over HTTP (`agents/registry.rs`
-  `register_dev_caller`). `./scripts/gpui-shots.ps1` renders the native
-  window's demo scenes off screen.
+  without touching it. On a PC it is built without the release's link-time
+  optimization: to measure speed or load, build it with `-Full`
+  ([development](development.md#toolchains)). `-DevCaller` also registers a
+  scripted MCP caller, so Luna's tools can be exercised over HTTP
+  (`agents/registry.rs` `register_dev_caller`). `./scripts/gpui-shots.ps1`
+  renders the native window's demo scenes off screen.
 - **Fit on small screens**: the window crate's `fit_tests.rs` opens every demo
   scene and popup at small screen sizes and fails on a control off the window,
   squeezed to nothing, or cut off inside a frame with no scrolling to it, and on

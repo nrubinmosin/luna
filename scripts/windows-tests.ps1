@@ -7,8 +7,11 @@
 #   ./scripts/windows-tests.ps1 -Run        run what is there
 #   ./scripts/windows-tests.ps1 -Build -Run
 #   ./scripts/windows-tests.ps1 -Check      type-check them as -Build compiles them,
-#                                           without building: the release profile
+#                                           without building: -Build's profile
 #                                           lacks what debug_assertions gates
+#   -Full                                    on a PC, -Build and -Check with the
+#                                            release's profile (lib.ps1
+#                                            Get-TestProfile), as GitHub's runners do
 #   -Dir <path>                             another folder (relative to the repo root)
 #   -Filter <name>,<name>                    run tests whose names contain any filter;
 #                                            one that no test's name contains fails
@@ -34,6 +37,7 @@ param(
     [switch]$Check,
     [switch]$Build,
     [switch]$Run,
+    [switch]$Full,
     [string]$Dir = 'test-build/windows-tests',
     [string[]]$Filter = @(),
     # Strings split at commas: `pwsh -File` hands a list over whole.
@@ -42,6 +46,7 @@ param(
 . "$PSScriptRoot/lib.ps1"
 
 if (-not ($Check -or $Build -or $Run)) { throw 'say -Check, -Build or -Run' }
+if ($Full -and -not ($Check -or $Build)) { throw '-Run runs what was built last: build with -Full first, then -Run without it' }
 $packages = @($Package -split ',' | ForEach-Object { $_.Trim() })
 if ($PSBoundParameters.ContainsKey('Package')) {
     # The names go into the build's shell script as they are.
@@ -80,7 +85,7 @@ function Assert-StagingDir([string]$Path) {
 $gpui = 'gpui-pre-windows'
 $members = if ($packages) { @($packages -ne $gpui | ForEach-Object { "-p $_" }) -join ' ' } else { '--workspace' }
 $withGpui = -not $packages -or $gpui -in $packages
-$profileFlags = '--locked --release --target x86_64-pc-windows-msvc'
+$profileFlags = "--locked --profile $(Get-TestProfile -Full:$Full) --target x86_64-pc-windows-msvc"
 
 if ($Check) {
     Use-BuildLock {

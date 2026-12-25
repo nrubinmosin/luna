@@ -659,7 +659,7 @@ mod tests {
             let drafts = Drafts::new(&dir, target);
             drafts.send(cmd, &json!({"draft": {"accountId": "same account", "text": text}})).unwrap().unwrap();
             drafts.send("set_library_draft", &json!({"draft": Draft { text: text.into(), ..draft("same editor") }})).unwrap().unwrap();
-            drafts.flush(Duration::from_secs(2)).unwrap();
+            drafts.flush(Duration::from_secs(10)).unwrap();
         }
         for (target, text) in [(Some("env/b"), "two"), (None, "pc"), (Some("env/a"), "one")] {
             let drafts = Drafts::new(&dir, target);

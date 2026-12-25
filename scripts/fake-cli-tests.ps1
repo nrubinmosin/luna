@@ -13,7 +13,7 @@ if ($Platform -eq 'Linux') {
     Use-BuildLock {
         $image = Build-Image luna-linuxcheck linux-check.Dockerfile
         Invoke-LinuxCargo 'Linux fake CLI smoke' $build $image @'
-cargo clean --locked -p luna
+CARGO_CLEAN
 timeout 1800 cargo build --locked --bin luna
 stage=$(mktemp -d /tmp/fake-cli-XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
@@ -25,12 +25,12 @@ chown -R nobody:nogroup "$stage"
 timeout -k 5 180 runuser -u nobody -- env LUNA_FAKE_CLI=1 "$stage/test-build/luna" fake-cli-check
 test ! -L /target/fake-cli-release
 export LUNA_FLAVOR=release CARGO_TARGET_DIR=/target/fake-cli-release
-cargo clean --locked -p luna
+CARGO_CLEAN
 timeout 1800 cargo build --locked --bin luna
 cmp "$stage/test-build/luna" /target/debug/luna
 sh /app/scripts/fake-cli-exclusion.sh "$stage/test-build/luna" /target/fake-cli-release/debug/luna
 echo 'Linux non-test binary excludes the fake dispatcher and selector'
-'@
+'@.Replace('CARGO_CLEAN', $CargoClean)
     }
     return
 }
@@ -48,12 +48,15 @@ New-Item -ItemType Directory (Split-Path $exe) -Force | Out-Null
 try {
     New-Item -ItemType Directory (Join-Path $stage 'test-build/accounts') | Out-Null
     [IO.File]::WriteAllText((Join-Path $stage 'test-build/luna-test-fake-root'), "luna disposable fake accounts v1`r`n")
+    # The smoke runs a test build. The exclusion check after it is about the
+    # exe a release ships, so that one is always built as a release is.
+    $testProfile = Get-TestProfile
     Use-BuildLock {
         $image = Build-Image luna-winbuild windows-build.Dockerfile
         Invoke-WinBuild 'Windows fake CLI smoke build' $build $image @"
 cd src-tauri
-timeout 1800 cargo xwin build --locked --release --bin luna --target x86_64-pc-windows-msvc
-cp /app/test-build/target/x86_64-pc-windows-msvc/release/luna.exe /app/test-build/$name/test-build/luna.exe
+timeout 1800 cargo xwin build --locked --profile $testProfile --bin luna --target x86_64-pc-windows-msvc
+cp /app/test-build/target/x86_64-pc-windows-msvc/$testProfile/luna.exe /app/test-build/$name/test-build/luna.exe
 "@ $TestBuildEnv
     }
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
@@ -83,13 +86,13 @@ cp /app/test-build/target/x86_64-pc-windows-msvc/release/luna.exe /app/test-buil
         }
         $releaseBuild = @'
 cd src-tauri
-test_exe=/app/test-build/target/x86_64-pc-windows-msvc/release/luna.exe
+test_exe=/app/test-build/target/x86_64-pc-windows-msvc/TEST_PROFILE/luna.exe
 before=$(sha256sum "$test_exe")
 timeout 1800 cargo xwin build --locked --release --bin luna --target x86_64-pc-windows-msvc
 test "$before" = "$(sha256sum "$test_exe")"
 cp /app/test-build/fake-cli-release-target/x86_64-pc-windows-msvc/release/luna.exe /app/test-build/STAGE/release.exe
 '@
-        Invoke-WinBuild 'Windows release fake exclusion check' $build $image ($releaseBuild.Replace('STAGE', $name)) @(
+        Invoke-WinBuild 'Windows release fake exclusion check' $build $image ($releaseBuild.Replace('STAGE', $name).Replace('TEST_PROFILE', $testProfile)) @(
             '-e', 'LUNA_FLAVOR=release', '-e', 'CARGO_TARGET_DIR=/app/test-build/fake-cli-release-target'
         )
     }

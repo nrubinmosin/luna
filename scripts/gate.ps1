@@ -95,9 +95,9 @@ $steps = @(
                 @{ Name = 'build processor limit tests'; File = 'scripts/build-cpus.test.ps1' }
                 @{ Name = 'clean.ps1 tests'; File = 'scripts/clean-lib.test.ps1' }
             )
-            # The slowest takes about a minute on a busy machine here, and CI
-            # ends the whole job after ten.
-            $limit = [timespan]::FromMinutes(5)
+            # The slowest takes about a minute on a runner. A PC building
+            # besides gets twice the time; CI ends the whole job after ten.
+            $limit = [timespan]::FromMinutes($(if (Test-GitHubRunner) { 5 } else { 10 }))
             Write-Host "side by side: $($tests.Name -join ', ')"
             $broken = [Collections.Generic.List[string]]::new()
             $tests | ForEach-Object -ThrottleLimit ([Environment]::ProcessorCount) -Parallel {
@@ -210,21 +210,21 @@ $steps = @(
         Group = 'rust'
         Run   = {
             # The screenshot harness's code only builds with its feature.
-            Invoke-LinuxCargo 'cargo clippy' $build $images.linux @'
-cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
+            Invoke-LinuxCargo 'cargo clippy' $build $images.linux @"
+$CargoClean
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p luna-window --features shots --all-targets -- -D warnings
-'@
+"@
         }
     }
     @{
         Name  = 'cargo test (Linux)'
         Group = 'rust'
         Run   = {
-            Invoke-LinuxCargo 'cargo test' $build $images.linux @'
-cargo clean --locked -p luna -p luna-window -p luna-docker-proxy
+            Invoke-LinuxCargo 'cargo test' $build $images.linux @"
+$CargoClean
 cargo test --locked --workspace --lib --bins --tests
-'@
+"@
         }
     }
     @{

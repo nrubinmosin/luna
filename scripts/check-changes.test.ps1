@@ -94,7 +94,7 @@ debug = true
 [profile.test]
 debug = true
 
-[profile.shots]
+[profile.quick]
 inherits = "release"
 "@
         Set-FixtureFile $manifest $metadata

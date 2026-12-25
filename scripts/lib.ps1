@@ -96,6 +96,18 @@ function Remove-StaleBuildImages([string]$Keep, [timespan]$Unused = '7.00:00:00'
     $global:LASTEXITCODE = 0
 }
 
+# Whether this is one of GitHub's runners rather than a person's PC.
+function Test-GitHubRunner { $env:GITHUB_ACTIONS -ceq 'true' }
+
+# The cargo profile the builds for tests use, which is also the name of the
+# folder it builds into. On a PC, where a build holds everyone's build lock, the
+# `quick` one (Cargo.toml). GitHub's runners build as the release does, and so
+# does a script's -Full, for measuring speed or load. debug_assertions are off
+# in both.
+function Get-TestProfile([switch]$Full) {
+    if ($Full -or (Test-GitHubRunner)) { 'release' } else { 'quick' }
+}
+
 # How many of Docker's processors a container that compiles may use, 0 for all:
 # half of them, so that a build leaves room for the other work on a person's
 # PC. GitHub's runners do nothing else and give all. LUNA_BUILD_CPUS overrides
@@ -108,7 +120,7 @@ function Get-BuildCpus {
         if ($set -match '^\d{1,4}(\.\d{1,2})?$' -and [double]$set) { return [double]$set }
         throw "LUNA_BUILD_CPUS takes a number of processors above 0, or none, not '$set'"
     }
-    if ($env:GITHUB_ACTIONS -ceq 'true') { return 0 }
+    if (Test-GitHubRunner) { return 0 }
     # Docker's own count: Docker Desktop's machine may have fewer than the PC.
     $count = "$(docker info --format '{{.NCPU}}')"
     if ($LASTEXITCODE -or $count -notmatch '^[1-9]\d*$') { throw "docker info did not say how many processors Docker has (exit $LASTEXITCODE)" }
@@ -168,7 +180,11 @@ function Get-WinBuildVolumes {
 
 # The workspace members, by name: a plain `cargo fmt` would take the root
 # package alone, and `--all` the vendored crates too (fmt.ps1, gate.ps1).
-$CargoFmt = 'cargo fmt -p luna -p luna-window -p luna-docker-proxy'
+$CargoMembers = '-p luna -p luna-window -p luna-docker-proxy'
+$CargoFmt = "cargo fmt $CargoMembers"
+# What a build in the target volume every checkout shares starts with, so that
+# it takes no member as another checkout left it (Invoke-LinuxCargo).
+$CargoClean = "cargo clean --locked $CargoMembers"
 
 # The test flavor's build environment (test-build.ps1, windows-tests.ps1), with
 # a cargo target dir of its own in test-build/, so a test build never overwrites
@@ -234,10 +250,10 @@ $LinuxTargetMaxMiB = 20 * 1024
 #
 # Every checkout shares the target volume under the same /app path, and cargo goes
 # by file times: a checkout whose sources are older than the last build would pass
-# for up to date. So a script that builds the crate starts with
-# `cargo clean -p luna`; its dependencies stay cached. A volume to each checkout
-# would cost a full build and 6 GB apiece. That clean takes the incremental
-# folders too, so none would ever be read back: CARGO_INCREMENTAL=0.
+# for up to date. So a script that builds the crates starts with $CargoClean,
+# which takes every member; their dependencies stay cached. A volume to each
+# checkout would cost a full build and 6 GB apiece. That clean takes the
+# incremental folders too, so none would ever be read back: CARGO_INCREMENTAL=0.
 #
 # That rebuild and what it makes are one step, under a lock in the volume itself:
 # with another check's build landing between the two, this one would run that

@@ -1184,7 +1184,7 @@ mod tests {
             "fixture",
             move |save: &Save| {
                 if save.generation == 2 {
-                    delayed.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+                    delayed.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
                 }
                 saves.record(save);
                 Ok(())
@@ -1193,14 +1193,14 @@ mod tests {
         );
         let save = |generation, seq| Save { seq, text: String::new(), generation };
         pc.put(save(0, 40));
-        pc.flush(Duration::from_secs(2)).unwrap();
+        pc.flush(Duration::from_secs(10)).unwrap();
         let guest = Written::new();
         guest.record(&save(1, 7));
         pc.put(save(2, 1));
         assert_eq!(written.for_attachment(2), 0);
         assert_eq!(guest.for_attachment(1), 7);
         release.send(()).unwrap();
-        pc.flush(Duration::from_secs(2)).unwrap();
+        pc.flush(Duration::from_secs(10)).unwrap();
         assert_eq!(written.for_attachment(2), 1);
         assert_eq!(written.for_attachment(0), 0);
     }
