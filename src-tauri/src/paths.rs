@@ -158,6 +158,7 @@ const OWN_NAMES: &[&str] = &[
     // What the sessions were stopped for an update with (agents/persist.rs).
     "update-stop.json",
     "updates",
+    USED_BY,
     "webview",
     "window",
     "window-state.json",
@@ -165,6 +166,81 @@ const OWN_NAMES: &[&str] = &[
 ];
 
 const TEMPLATE_MARKER: &str = "template-marker.key";
+
+/// In `local_dir`: the folders whose Luna keeps its data there, UTF-16 with a
+/// line each. Every copy that cannot write its own folder shares that one, so
+/// the uninstaller takes it for its own only where this names its folder and
+/// no other (windows/hooks.nsh `un.LunaLocalDataIsOurs`).
+const USED_BY: &str = "used-by.txt";
+
+/// Notes this copy in `USED_BY` where its data is in `local_dir`. By the
+/// window, as each copy has its own where several may share one core, and once
+/// it holds the data folder's single instance, so that no two write at once.
+#[cfg(windows)]
+pub fn note_local_data_use() {
+    let dir = data_dir();
+    let Some(exe_dir) = exe_dir().filter(|_| local_dir().is_some_and(|local| local == dir)) else { return };
+    // An uninstaller that takes its own copy's line out has the file to itself
+    // for that moment.
+    let noted = note_use(&dir, &exe_dir).or_else(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        note_use(&dir, &exe_dir)
+    });
+    if let Err(e) = noted {
+        crate::log::warn("app", &format!("could not note in {} that {} keeps its data there: {e}", dir.display(), exe_dir.display()));
+    }
+}
+
+#[cfg(windows)]
+fn note_use(dir: &Path, exe_dir: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const LINE: u16 = b'\n' as u16;
+    let file = dir.join(USED_BY);
+    // What a note that does not read said is not known: an empty line stands
+    // for it, and with that the note names no one alone.
+    let mut noted = match crate::secret::read_private(&file, 64 * 1024) {
+        Ok(None) => Vec::new(),
+        Ok(Some(bytes)) if bytes.len() % 2 == 0 && bytes.ends_with(&LINE.to_le_bytes()) => {
+            bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()
+        }
+        Ok(Some(_)) | Err(_) => vec![LINE],
+    };
+    let before = noted.clone();
+    // A copy that is gone would keep the ones that stay from ever being shown
+    // to be alone.
+    let folder = |line: &[u16]| PathBuf::from(std::ffi::OsString::from_wide(line));
+    noted =
+        noted.split_inclusive(|&c| c == LINE).filter(|line| !copy_is_gone(&folder(&line[..line.len() - 1]))).flatten().copied().collect();
+    if !noted.split(|&c| c == LINE).any(|line| !line.is_empty() && same_folder(&folder(line), exe_dir)) {
+        noted.extend(exe_dir.as_os_str().encode_wide().chain([LINE]));
+    }
+    if noted == before {
+        return Ok(());
+    }
+    crate::secret::write_private_synced(&file, &noted.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>())
+}
+
+/// Whether no Luna is in `folder` any more: on a drive that is always there, a
+/// folder that is not, or that holds no program (an uninstall may leave it).
+/// One that cannot be looked at, or on a stick that may come back, is not
+/// taken for gone.
+#[cfg(windows)]
+fn copy_is_gone(folder: &Path) -> bool {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    const DRIVE_FIXED: u32 = 3;
+    let Some(std::path::Component::Prefix(drive)) = folder.components().next() else { return false };
+    let root = windows::core::HSTRING::from(format!("{}\\", drive.as_os_str().to_string_lossy()));
+    // SAFETY: a string that outlives the call.
+    if unsafe { GetDriveTypeW(&root) } != DRIVE_FIXED {
+        return false;
+    }
+    match std::fs::read_dir(folder) {
+        Ok(entries) => entries
+            .map(|e| e.map(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))))
+            .all(|program| matches!(program, Ok(false))),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
 
 /// Whether a top-level name in the data dir is Luna's: one of `OWN_NAMES`,
 /// one of those being written through a temp file, `exe` or the uninstaller.
@@ -558,6 +634,35 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// `same_dir`, or one spelling but for the case and a separator at the end: on a
+/// volume that cannot say where a folder is (some RAM disks), only the spelling
+/// tells.
+pub fn same_folder(a: &Path, b: &Path) -> bool {
+    same_spelling(a, b) || same_dir(a, b)
+}
+
+/// By code unit but for the case, as NTFS compares names and as the installer
+/// does (windows/items.nsh `LunaSameText`).
+#[cfg(windows)]
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    let units = |p: &Path| {
+        let mut units: Vec<u16> = p.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { u16::from(b'\\') } else { c }).collect();
+        while units.len() > 3 && units.ends_with(&[u16::from(b'\\')]) {
+            units.pop();
+        }
+        units
+    };
+    // SAFETY: both slices outlive the call.
+    unsafe { CompareStringOrdinal(&units(a), &units(b), true) == CSTR_EQUAL }
+}
+
+#[cfg(not(windows))]
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
 /// What `path_key` leaves between the parts of a path.
 pub const KEY_SEP: char = if cfg!(windows) { '\\' } else { '/' };
 
@@ -756,6 +861,55 @@ mod tests {
         assert!(grant.status.success(), "{}", String::from_utf8_lossy(&grant.stderr));
         assert_eq!(provider_storage_problems(&root), [version.display().to_string()]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The note the uninstaller goes by: a copy names itself once, whatever
+    /// the case, a second is added to it, and one that does not read never
+    /// comes to name a single folder.
+    #[cfg(windows)]
+    #[test]
+    fn each_copy_notes_itself_once_in_the_shared_data_folder() {
+        let dir = data_dir().join(format!("used-by-{}", std::process::id()));
+        crate::secret::private_dir(&dir).unwrap();
+        let file = dir.join(USED_BY);
+        let said = || {
+            let units: Vec<u16> = std::fs::read(&file).unwrap().as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect();
+            String::from_utf16(&units).unwrap()
+        };
+        let (one, two) = (Path::new("Q:\\Apps\\Düna"), Path::new("Q:\\Tools\\Luna"));
+        note_use(&dir, one).unwrap();
+        note_use(&dir, Path::new("q:\\apps\\DÜNA\\")).unwrap();
+        assert_eq!(said(), "Q:\\Apps\\Düna\n");
+        note_use(&dir, two).unwrap();
+        note_use(&dir, one).unwrap();
+        assert_eq!(said(), "Q:\\Apps\\Düna\nQ:\\Tools\\Luna\n");
+        // Cut short, or empty: what it said is not known.
+        for broken in ["Q:\\Apps", ""] {
+            crate::secret::write_private(&file, &broken.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
+            note_use(&dir, two).unwrap();
+            assert_eq!(said(), "\nQ:\\Tools\\Luna\n");
+        }
+        // A copy that is gone, or left only its data, no longer counts; one
+        // that still has its program does.
+        let copy = |name: &str, file: &str| {
+            let folder = dir.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), "").unwrap();
+            folder
+        };
+        let (there, left) = (copy("there", "renamed.EXE"), copy("left", "luna.log"));
+        std::fs::remove_file(&file).unwrap();
+        for folder in [&there, &left, &dir.join("never"), one] {
+            note_use(&dir, folder).unwrap();
+        }
+        assert_eq!(said(), format!("{}\nQ:\\Apps\\Düna\n", there.display()));
+        // Two names in German, one name to Windows' language-aware compare.
+        assert!(same_folder(Path::new("Q:\\Luna\\"), Path::new("q:/LUNA")));
+        for other in ["Q:\\Strasse", "Q:\\Stra\u{df}e2"] {
+            assert!(!same_folder(Path::new("Q:\\Stra\u{df}e"), Path::new(other)), "{other}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(include_str!("../windows/hooks.nsh").contains(&format!("!define LUNA_USED_BY \"{USED_BY}\"")));
     }
 
     /// Every file the installer puts in its folder is Luna's, so that an

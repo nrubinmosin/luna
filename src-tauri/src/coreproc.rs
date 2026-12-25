@@ -1591,9 +1591,9 @@ mod tests {
         let hooks = include_str!("../windows/hooks.nsh");
         let after = &hooks[hooks.find("--stop-core'").expect("the uninstaller stops the core")..];
         let checked = after.find("${If} $0 == 0").expect("its exit code checked");
-        let refused = after.find("${Else}").expect("the running core is left alone");
-        for path in [r"$INSTDIR\core", r"$LOCALAPPDATA\${LOCALDIR}\core"] {
-            let cleanup = after.find(&format!("RMDir /r /REBOOTOK \"{path}\"")).expect("locked core copies removed at reboot");
+        let refused = after.find("A Luna core is still running").expect("the running core is left alone");
+        for removal in [r#"!insertmacro LunaRemove "un." "$INSTDIR\core""#, r#"StrCpy $R0 "core""#] {
+            let cleanup = after.find(removal).expect("the core copies go");
             assert!(checked < cleanup && cleanup < refused);
         }
     }
@@ -1614,6 +1614,12 @@ mod tests {
         let asks = &hooks[hooks.find("Function un.LunaHooksLeft").unwrap()..];
         assert!(asks.find("$UpdateMode = 1").unwrap() < asks.find("--hooks-left").unwrap());
         assert!(asks.contains("MB_OKCANCEL|MB_DEFBUTTON2"), "Enter goes the way back");
+        // Where the folder may be another Luna's, so may the hooks: no word
+        // to take them out as this one's, nor of the folder as its own.
+        let unproven = &asks[asks.find("${AndIf} $LunaLocalOurs <> 1").expect("whose the folder is")..];
+        assert!(asks.find("Call un.LunaFindData").unwrap() < asks.find("$LunaLocalOurs").unwrap());
+        let said = &unproven[..unproven.find("${Else}").unwrap()];
+        assert!(said.contains("Another Luna may use them too.") && !said.contains("If you delete $1"));
     }
 
     #[test]

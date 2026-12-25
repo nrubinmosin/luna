@@ -49,6 +49,19 @@ pub fn final_path(file: &std::fs::File) -> std::io::Result<String> {
     path_with_flags(file, FILE_NAME_NORMALIZED.0 | VOLUME_NAME_DOS.0)
 }
 
+/// Whether Windows tells where the folder `dir` is in any of the forms the
+/// setup asks for, one after another (windows/items.nsh `LunaOpenItem`): some
+/// RAM disks have no name by letter. True for one that does not open.
+#[cfg(windows)]
+pub fn tells_places(dir: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NONE, VOLUME_NAME_NT,
+    };
+    let Ok(dir) = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(dir) else { return true };
+    [VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT, VOLUME_NAME_NONE].iter().any(|form| path_with_flags(&dir, form.0).is_ok())
+}
+
 #[cfg(windows)]
 fn path_with_flags(file: &std::fs::File, flags: u32) -> std::io::Result<String> {
     use std::os::windows::io::AsRawHandle;
@@ -181,6 +194,14 @@ mod tests {
 
     fn volume(file_system: &str, flags: u32, remote: bool) -> Volume {
         Volume { file_system: file_system.into(), flags, remote }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_told_the_place_of_as_the_setup_asks_for_it() {
+        assert!(tells_places(&std::env::temp_dir()));
+        let items = include_str!("../../windows/items.nsh");
+        assert!(items.contains("StrCpy $LunaItemForm \"0124\" 1 $R2"), "the four VOLUME_NAME_ values, in this order");
     }
 
     /// NTFS, as a Windows 11 drive gives its flags.

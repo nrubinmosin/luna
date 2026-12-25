@@ -131,6 +131,7 @@ full gates run one after another there, while CI runs them in parallel.
 | `./scripts/test-build.ps1` | the test build, `test-build/rm-luna-test.exe` (below); `-Test` is the Windows tests; `-Run -Notifications` to check its notifications |
 | `./scripts/build-windows.ps1` | the release exe, `src-tauri/target/x86_64-pc-windows-msvc/release/luna.exe` (self-contained), built with `cargo xwin build`; `-Source <folder>` builds another tree and writes the same paths there (the local release builds a git export that way) |
 | `./scripts/build-windows.ps1 -Installer` | and the unsigned NSIS setup, made by makensis from `src-tauri/windows/installer.nsi`: `…/release/bundle/nsis/rm-luna_*_x64-setup.exe` ([below](#installer)) |
+| `./scripts/installer-cases.ps1 -Build` | the setup for the [installer cases](#installer-cases), into `test-build/installer-cases`; `-Run` works on a GitHub-hosted Windows runner alone |
 | `./scripts/build-linux-core.ps1 -Out <directory>` | the Linux x86-64 release core and its build fingerprint, from the pinned Debian 13 Rust image. Its output path must have no links or junctions. Release builds get a fresh anonymous target volume, removed with the build container. A separate Debian 13 runtime container loads the exe as an unprivileged user with no network or capabilities and checks its fingerprint |
 | `sh scripts/macos-app.sh <exe> <version> <out-dir>` | `Luna.app` from a macOS build of the exe, with an ad-hoc seal (`codesign -s -`, no identity) where `codesign` is there; on a Mac (`LUNA_APP_DRY_RUN=1` elsewhere, as `scripts/macos-app.test.sh` in the gate does). No workflow runs it yet |
 | `./scripts/gpui-shots.ps1` | the native window's demo scenes as PNGs in `test-build/shots/gpui/` ([below](#native-window-shots)); `-Scenes <parts of names>`, `-NoBuild`; `-Scale 100,125,175` shoots each at those window scales; `-Size 683x400` at those window sizes; `-Cpus 4` holds its containers to that many CPUs instead of half of Docker's, `-Cpus 0` to none; `-Fit` runs the fit check ([below](#fit-on-small-screens)) and shoots each scene at its sizes into `fit/` under the output folder; `-Out` names another output folder |
@@ -667,11 +668,31 @@ built with `cargo xwin build`; the setup lands at
   used by the uninstaller when the install folder is unwritable.
 
 It is never run on the development machine: an install writes the
-registry and the Start menu. The script is checked by compiling it, and by
+registry and the Start menu. The script is checked by compiling it, by running
+it on a throwaway machine ([below](#installer-cases)), and by
 reading it against Tauri's template; the setup it makes, by the updater's
 own check, which a Windows test exe runs on the file named in
 `LUNA_CHECK_SETUP`
 (`--ignored --exact desktop::updater::tests::the_setup_in_luna_check_setup_passes_for_one`).
+
+### Installer cases
+
+`./scripts/installer-cases.ps1` runs the setup and the uninstaller for real:
+beside other copies of Luna, over data an uninstall kept, and as an update of
+the released setup it pins by digest. `-Build` compiles `installer.nsi` around a
+stand-in for Luna's exe, which starts nothing and notes how it was called, with
+what no release has (`LUNA_CASES`): `/DELETEDATA`, the confirmation page's box for
+a silent uninstall; `/TOKENTYPE=2`, the uninstaller's token taken for the elevated
+half of a split one; and the variable `LUNA_CASES_PLACES`, for a drive that does
+not tell where its folders are. That setup goes by Luna's own names, so it refuses
+to run anywhere but on a GitHub runner. `-Run` uses Luna's own names and registry keys, so it
+refuses to start anywhere but on a GitHub-hosted runner, where it runs the cases
+as a standard user it makes, since Setup refuses administrator rights, then
+that refusal, and the uninstaller with such rights, as the runner's own.
+`.github/workflows/installer.yml` does both when the installer's scripts, the
+cases or the build image change, or when started by hand; `ci-wait.ps1` does not
+wait for it (`gh run list --workflow installer.yml`). A change to what the setup
+or the uninstaller touches adds its case there.
 
 ## Releases
 

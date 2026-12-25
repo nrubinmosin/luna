@@ -28,7 +28,8 @@
   to a helper waits (the updated Luna tells its sender it was not
   delivered), and Luna keeps its notices and messages waiting too. You can
   still type in a chat. If the install fails, everything can start again
-  at once. If the PC restarts first, open the same Luna again. Releases
+  at once, and a setup that stops part way starts Luna again once its
+  window is closed, or says to start it. If the PC restarts first, open the same Luna again. Releases
   offer only a Windows setup to the desktop updater. The separate Linux core
   is for Docker environments, not a Linux desktop update. Only
   a session that would not stop in time has the updated Luna ask before it
@@ -47,16 +48,22 @@
   and the previous default, `%LOCALAPPDATA%\rm-luna`. Setup picks the first
   folder reached without links or junctions that contains both install
   executables, identifies itself as Luna, and matches the recorded uninstall
-  version if that entry exists. A folder passed with `/D=` takes precedence.
+  version if that entry exists. An entry that names the folder is enough where
+  the uninstaller is lost or the versions differ. With no Luna installed,
+  Setup goes back to the folder the last one was uninstalled from if its data
+  is still there, and makes that folder private to you again. A folder passed
+  with `/D=` takes precedence.
 - If Setup finds unrelated files or leftovers from Luna 0.20 or earlier,
   **Install** stays disabled on the folder page until you choose a usable
   folder. Passive Setup (`/P`) skips that page and stops with a dialog
   explaining the refusal. Silent Setup (`/S`) exits with code 2 and
   reports the reason to the caller's console if it can attach.
 - The updater installs into the folder Luna was installed in, where it keeps its
-  data. From 0.20 its installer never puts an older Luna over a newer one
-  there: a copy of Luna run from another folder may be offered a release older
-  than the one installed, and that update stops with a message instead. A
+  data. Only the installed Luna updates itself: a copy run from another folder
+  says where the installed one is, and one with no install on Windows' record
+  asks you to run the new version's setup, both before anything is downloaded
+  or stopped. From 0.20 its installer never puts an older Luna over a newer
+  one: such an update stops with a message instead. A
   release candidate counts as older than its release, and an earlier
   candidate (rc.1) as older than a later one (rc.2). A setup that cannot
   write all of Luna's files (another program holds one), or Windows' record
@@ -98,21 +105,66 @@ volumes, including the guest accounts, sign-ins, and Luna settings.
 
 ## Uninstalling Luna on Windows
 
+The uninstaller removes the Luna it belongs to. Luna's entry in Installed apps,
+the folder the next setup goes to and a pending start after a restart stay where
+they name another copy.
+
+Uninstall as the Windows user who installed Luna. Started as administrator, the
+uninstaller refuses: it could not tell where Luna keeps its data. Where the
+account has no other rights, as with UAC turned off, it removes only the Luna in
+that account's own Installed apps.
+
+If Luna's folder was moved and a link or junction left in its place, the
+uninstaller removes nothing and says where the folder really is. Run
+`uninstall.exe` there: it takes Luna's entry and shortcuts too.
+
+Your chats, settings and logs stay in the install folder. **Delete old web view
+data** removes only what Luna up to 0.19 kept for its web view. To get back to
+the data, run the setup again: it goes to the folder the last setup went to, or
+choose the folder if Luna has been in another one since. The setup makes the
+folder and everything in it private to you again, and refuses, naming the first
+one, if a file in it cannot be. What a link or junction in it leads to keeps its
+permissions. After 0.31 or earlier was uninstalled with "Delete the
+application data" ticked, the setup does not know the folder again: install to
+an empty one and copy the data over.
+
+A Luna that cannot write its own folder keeps its data in
+`%LOCALAPPDATA%\rm-luna`, which other copies may use too. Each notes its folder
+there, in `used-by.txt`, when it starts, and an uninstall takes its own line out.
+Unless that file names the Luna being
+uninstalled and no other, or if a Luna is installed there or a link leads
+there, the uninstaller leaves the folder as it is and tells you so: a Luna core
+running from it keeps running with its sessions, and Luna's G-SYNC profile in
+NVIDIA's settings stays, as do shared hooks that run from there. That is also so after an update from 0.31 or earlier
+until the new Luna has been started once. If no other Luna uses the folder and
+you do not need the chats and settings in it, restart Windows, then delete it
+yourself. A Luna installed in that very folder, the default before 0.31, treats
+it as its own unless the file names another copy.
+
+This does not protect a copy of 0.31 or earlier that keeps its data there: it
+leaves no line in the file. Uninstalling a newer copy that does can then stop
+the older one's core, with its sessions, and remove its program files there; the
+chats and settings stay. The older copy's own uninstaller does not look whose
+the folder or the entry is either. Update such a copy, and start it once, before
+you uninstall any.
+
+The uninstaller deletes nothing through a link or junction. What it leaves in
+place, such as a file still in use, it names at the end.
+
 If accounts still have [shared hooks](library.md#shared-hooks) from Luna's
 library, or ones you kept as an account's own, the uninstaller says so before it
 closes or removes anything. The hooks stay in the accounts and go on running,
 and their scripts stay in Luna's data folder, `library-hooks`. To stop them,
 choose **Cancel**, take them out of your accounts in Library and uninstall
-again. If you delete that folder later, the hooks fail. A
-silent uninstall does not ask.
+again. If you delete that folder later, the hooks fail. Where the data folder
+may be another Luna's too, so may the hooks, and the uninstaller says that
+instead. A silent uninstall does not ask.
 
 If a helper left a windowed program running, Luna may keep a copy of its
 core executable open until that work ends. The uninstaller leaves the
 job keeper and the surviving programs running. It removes the core
-copies it can and asks Windows to delete any locked copies and their
-folders at the next reboot. Windows requires administrator rights to
-schedule that deletion. Without those rights, a locked copy can remain
-on disk after uninstalling.
+copies it can and names the ones it could not: delete them once the programs
+have ended, or after a restart.
 
 ## Switching from 0.20
 

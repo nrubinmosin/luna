@@ -325,10 +325,10 @@ Function LunaInstalledVersion
       Goto done
     ${EndIf}
   ${EndIf}
-  ReadRegStr $7 SHCTX "${UNINSTKEY}" "InstallLocation"
+  Call LunaEntryIsThisFolder
   ReadRegStr $8 SHCTX "${UNINSTKEY}" "DisplayVersion"
   ${If} $8 != ""
-  ${AndIf} $7 == "$\"$INSTDIR$\""
+  ${AndIf} $R2 = 1
     StrCpy $R0 $8
     Call LunaSemverParts
     ${VersionCompare} $R0 $6 $0

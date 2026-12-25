@@ -135,6 +135,8 @@ pub fn run() {
             return;
         }
     };
+    #[cfg(windows)]
+    paths::note_local_data_use();
     // Nothing of the window's was started when it cannot open (no usable GPU
     // device, shaders that do not compile): the log says why, the person is
     // told where to read it, and the core, if one runs, runs on with its

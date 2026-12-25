@@ -97,7 +97,6 @@ SetCompressor /SOLID lzma
 Var PassiveMode
 Var UpdateMode
 Var NoShortcutMode
-Var OldMainBinaryName
 ; The starting folder when Setup chose it. Empty when /D= supplied it.
 Var LunaAutomaticDir
 ; 1 when Setup created the new default itself.
@@ -166,7 +165,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 
 !insertmacro MUI_LANGUAGE "English"
 LangString createDesktop ${LANG_ENGLISH} "Create desktop shortcut"
-LangString deleteAppData ${LANG_ENGLISH} "Delete the application data"
+LangString deleteAppData ${LANG_ENGLISH} "Delete old web view data (chats, settings and logs stay)"
 LangString appRunning ${LANG_ENGLISH} "${PRODUCTNAME} is running. Close it first, then try again."
 LangString appRunningOkKill ${LANG_ENGLISH} "${PRODUCTNAME} is running.$\nClick OK to close it."
 LangString failedToKillApp ${LANG_ENGLISH} "Could not close ${PRODUCTNAME}. Close it yourself, then try again."
@@ -261,6 +260,99 @@ FunctionEnd
 !insertmacro LunaCheckIfRunningFunction ""
 !insertmacro LunaCheckIfRunningFunction "un."
 
+; Pushes whether the process `pid` (empty: this setup) runs elevated, by
+; its token's TokenElevation: 0 no, 1 yes, empty when that cannot be read.
+; An administrator's token with UAC off counts as elevated.
+Function LunaElevation
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  StrCpy $5 ""
+  ${If} $0 == ""
+    System::Call 'kernel32::GetCurrentProcess() p .r1'
+  ${Else}
+    ; PROCESS_QUERY_LIMITED_INFORMATION
+    System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r0) p .r1'
+  ${EndIf}
+  ${If} $1 P<> 0
+    ; TOKEN_QUERY
+    System::Call 'advapi32::OpenProcessToken(p r1, i 8, *p .r2) i .r3'
+    ${If} $3 <> 0
+      ; TokenElevation (20): a TOKEN_ELEVATION, one DWORD.
+      System::Call 'advapi32::GetTokenInformation(p r2, i 20, *i .r4, i 4, *i .r6) i .r3'
+      ${If} $3 <> 0
+        ${If} $4 = 0
+          StrCpy $5 0
+        ${Else}
+          StrCpy $5 1
+        ${EndIf}
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r2)'
+    ${EndIf}
+    ; Not this process's own pseudo-handle.
+    ${If} $0 != ""
+      System::Call 'kernel32::CloseHandle(p r1)'
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $5
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Pushes 2 where this process is the elevated half of a split administrator's
+; token (TokenElevationTypeFull): the account's ordinary programs then have
+; fewer rights, and are what Luna runs as. Also where that cannot be read. 1
+; for an elevated token where the account has no other (UAC off, the built-in
+; Administrator, SYSTEM): Setup refuses there, as Luna would start no session
+; (elevation.rs), but a Luna from before UAC was turned off must be able to go.
+; 0 for an ordinary one.
+Function un.LunaTokenRights
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  StrCpy $0 ""
+  StrCpy $3 ""
+  ; This process's pseudo-handle, TOKEN_QUERY; TokenElevationType (18).
+  System::Call 'advapi32::OpenProcessToken(p -1, i 8, *p .r1) i .r2'
+  ${If} $2 <> 0
+    System::Call 'advapi32::GetTokenInformation(p r1, i 18, *i .r0, i 4, *i .r2) i .r2'
+    ${IfThen} $2 = 0 ${|} StrCpy $0 "" ${|}
+    ; TokenElevation (20).
+    System::Call 'advapi32::GetTokenInformation(p r1, i 20, *i .r3, i 4, *i .r2) i .r2'
+    ${IfThen} $2 = 0 ${|} StrCpy $3 "" ${|}
+    System::Call 'kernel32::CloseHandle(p r1)'
+  ${EndIf}
+  !ifdef LUNA_CASES
+    ${GetOptions} $CMDLINE "/TOKENTYPE=" $1
+    ${IfNot} ${Errors}
+      StrCpy $0 $1
+    ${EndIf}
+  !endif
+  ; TokenElevationTypeLimited, TokenElevationTypeDefault.
+  ${If} $0 == 3
+    StrCpy $0 0
+  ${ElseIf} $0 == 1
+  ${AndIf} $3 != ""
+    ${IfThen} $3 = 0 ${|} StrCpy $0 0 ${|}
+  ${Else}
+    StrCpy $0 2
+  ${EndIf}
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
 ; Gives a shortcut the AUMID Windows matches toasts and the taskbar by.
 !macro SetLnkAppUserModelId SHORTCUT
   !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
@@ -287,8 +379,9 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-; Pushes 1 when the shortcut points at TARGET, 0 otherwise; uses $0-$3.
-!macro IsShortcutTarget SHORTCUT TARGET
+; Pushes 1 when the shortcut points at the exe in $INSTDIR, by whatever path
+; leads there, 0 otherwise; uses $0-$3 and $R0-$R2.
+!macro IsOurShortcut SHORTCUT
   StrCpy $3 0
   !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
   ${If} $0 P<> 0
@@ -299,8 +392,11 @@ FunctionEnd
       Pop $2
       ; 0x4, SLGP_RAWPATH: the path as stored, not resolved.
       ${IShellLink::GetPath} $0 '(.r2, 260, 0, 0x4)'
-      ${If} $2 == "${TARGET}"
-        StrCpy $3 1
+      ${GetParent} "$2" $R0
+      ${If} $2 == "$R0\${MAINBINARYNAME}.exe"
+        StrCpy $R1 $INSTDIR
+        Call un.LunaSameFolder
+        StrCpy $3 $R2
       ${EndIf}
       System::Free $2
       ${IUnknown::Release} $1 ""
@@ -431,10 +527,35 @@ Function LunaSelectInstallDir
   ${If} $R2 = 1
     Return
   ${EndIf}
+
+  ; No install of Luna's: the data an uninstall kept, where the last one was.
+  ReadRegStr $4 SHCTX "${PRODUCTKEY}" ""
+  ${If} $4 != ""
+    StrCpy $INSTDIR $4
+    Call LunaPathProblem
+    ${If} $R9 == ""
+      Call LunaHoldsKeptData
+      ${If} $R2 = 1
+        Return
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   StrCpy $INSTDIR "$LOCALAPPDATA\${DEFAULTINSTALLDIR}"
 FunctionEnd
 
 Function .onInit
+  ; The setup scripts/installer-cases.ps1 builds holds a stand-in for Luna: it
+  ; runs only on a runner of GitHub's, or for the user the cases make there.
+  !ifdef LUNA_CASES
+    ReadEnvStr $0 GITHUB_ACTIONS
+    System::Call 'advapi32::GetUserNameW(w .r1, *i ${NSIS_MAX_STRLEN})'
+    ${If} $0 != "true"
+    ${AndIf} $1 != "luna-cases"
+      MessageBox MB_ICONSTOP|MB_OK "This setup is for Luna's installer cases only: it holds no Luna. Nothing was changed." /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+  !endif
   Call SplitCmdLine
   ; NSIS copies the command line into a string of NSIS_MAX_STRLEN units, its
   ; NUL among them, and cuts the rest: one that fills it may have lost the
@@ -490,10 +611,6 @@ Function .onInit
     ${EndIf}
   ${EndIf}
   ${If} $R9 != ""
-    ; The updating Luna stopped its sessions before it ran this setup.
-    ${If} $UpdateMode = 1
-      StrCpy $R9 "$R9 Start Luna again to get your sessions back."
-    ${EndIf}
     !insertmacro LunaRefuse
   ${EndIf}
   ; A user-level manifest does not drop the token of a manually elevated
@@ -503,9 +620,6 @@ Function .onInit
   Pop $0
   ${If} $0 != "0"
     StrCpy $R9 "Run Luna Setup as your ordinary Windows user. Setup cannot install with administrator rights or an unreadable access token."
-    ${If} $UpdateMode = 1
-      StrCpy $R9 "$R9 Start Luna again to get your sessions back."
-    ${EndIf}
     !insertmacro LunaRefuse
   ${EndIf}
 FunctionEnd
@@ -618,29 +732,40 @@ Section Install
     Call LunaRefuseDowngrade
   ${EndIf}
   !insertmacro NSIS_HOOK_PREINSTALL
-  Call LunaCheckIfRunning
 
   ; A file NSIS could not write (one another program holds, its own
   ; Abort/Retry/Ignore answered Ignore) or a registry value it could not
   ; set only raises its error flag and the setup goes on: checked here, so
-  ; that a partial install stops, says why (a box, unless silent; exit
-  ; code 2) and never starts Luna again (the end of this section).
+  ; that a partial install stops and says why (a box, unless silent; exit
+  ; code 2).
+  ; A link at one of their names would have them written where it leads.
+  !insertmacro LunaRemoveLink "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro LunaRemoveLink "$INSTDIR\THIRD-PARTY-NOTICES.txt"
+  !insertmacro LunaRemoveLink "$INSTDIR\uninstall.exe"
+  ${If} $LunaLeft != ""
+    StrCpy $R9 "${PRODUCTNAME} was not installed: this could not be removed.$LunaLeft"
+    !insertmacro LunaRefuse
+  ${EndIf}
   ClearErrors
   File "/oname=${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"
   File "/oname=THIRD-PARTY-NOTICES.txt" "${NOTICES}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
-    StrCpy $R9 "${PRODUCTNAME} could not write all of its files to $INSTDIR (another program may hold one): it is not fully installed and was not started again. Close what holds its files, then run this setup again."
+    StrCpy $R9 "${PRODUCTNAME} could not write all of its files to $INSTDIR (another program may hold one): it is not fully installed. Close what holds its files, then run this setup again."
     !insertmacro LunaRefuse
   ${EndIf}
 
-  ; An exe of another name a former install left goes, if it can: one left
-  ; behind is no harm. Reading a value that is not there raises the flag
-  ; too; both are let go by the ClearErrors after.
-  ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
-  ${If} $OldMainBinaryName != ""
-  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
-    Delete "$INSTDIR\$OldMainBinaryName"
+  Call LunaLetGoInstallDir
+
+  ; The folder Luna moves from: with its data in it, a setup finds it again
+  ; (LunaIsRecorded).
+  ReadRegStr $R0 SHCTX "${PRODUCTKEY}" ""
+  ${If} $R0 != ""
+    StrCpy $R1 $INSTDIR
+    Call LunaSameFolder
+    ${If} $R2 = 0
+      WriteRegStr SHCTX "${PRODUCTKEY}\${LUNA_KEPT}" $R0 "${VERSION}"
+    ${EndIf}
   ${EndIf}
 
   ClearErrors
@@ -658,7 +783,7 @@ Section Install
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoModify" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
   ${If} ${Errors}
-    StrCpy $R9 "${PRODUCTNAME}'s files are in $INSTDIR, but Windows' record of the install (its entry in Installed apps, and where the next update goes) could not be written: it was not started again. Run this setup again."
+    StrCpy $R9 "${PRODUCTNAME}'s files are in $INSTDIR, but Windows' record of the install (its entry in Installed apps, and where the next update goes) could not be written. Run this setup again."
     !insertmacro LunaRefuse
   ${EndIf}
   ; What this installed, in KB: not the folder, which is the data folder too.
@@ -711,6 +836,74 @@ Section Install
   ${EndIf}
 SectionEnd
 
+; An update that is refused starts Luna again, which had stopped its sessions
+; for it: with what the updater gave (/R, /ARGS), once the Luna that ran it has
+; ended, and only an exe that is whole (its version resource is at its end).
+; Adds to $R9 what came of it.
+Var LunaStarted
+Var LunaStartTried
+Function LunaStartAgain
+  ${IfThen} $UpdateMode <> 1 ${|} Return ${|}
+  StrCpy $LunaStartTried 1
+  Push $0
+  Push $1
+  Push $R0
+  Push $R1
+  Push $R2
+  StrCpy $LunaStarted 0
+  ${GetOptions} $CmdHead "/R" $0
+  ${IfNot} ${Errors}
+    Call LunaHasMainBinary
+    ${If} $R2 = 1
+      Call LunaExeVersionStrings
+      ${If} $R0 != ""
+      ${AndIf} $R1 S== "${PRODUCTNAME}"
+        ; A running exe opens for no writing. Ten seconds at most.
+        ${For} $1 1 20
+          ClearErrors
+          FileOpen $0 "$INSTDIR\${MAINBINARYNAME}.exe" a
+          ${IfNot} ${Errors}
+            FileClose $0
+            ${ExitFor}
+          ${EndIf}
+          Sleep 500
+        ${Next}
+        StrCpy $RunArgs $RestartArgs
+        Call LunaRunAsUser
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ${If} $LunaStarted = 1
+    StrCpy $R9 "$R9 Luna was started again."
+  ${Else}
+    StrCpy $R9 "$R9 Start Luna again to get your sessions back."
+  ${EndIf}
+  ClearErrors
+  Pop $R2
+  Pop $R1
+  Pop $R0
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; As the window of a setup that stopped is closed (at once when silent): by
+; LunaRefuse, which has started Luna again, or by NSIS itself, as when the
+; person answers Abort to a file it could not write. A Luna this setup did not
+; get closed, or cannot say it did, is not started a second time.
+Function .onInstFailed
+  ${If} $UpdateMode <> 1
+  ${OrIf} $LunaStartTried = 1
+  ${OrIf} $LunaAppClosed <> 1
+    Return
+  ${EndIf}
+  StrCpy $R9 "The update was stopped before all of ${PRODUCTNAME} was installed: run its setup again."
+  Call LunaStartAgain
+  ${If} $LunaStarted <> 1
+    MessageBox MB_ICONSTOP|MB_OK "$R9" /SD IDOK
+  ${EndIf}
+  Call LunaTellCaller
+FunctionEnd
+
 ; The finish page's Run box.
 Function RunMainBinary
   StrCpy $RunArgs ""
@@ -734,54 +927,6 @@ FunctionEnd
 !define LUNA_VT_BSTR 8
 !define LUNA_VT_I4 3
 !define LUNA_SW_SHOWNORMAL 1
-
-; Pushes whether the process `pid` (empty: this setup) runs elevated, by
-; its token's TokenElevation: 0 no, 1 yes, empty when that cannot be read.
-; An administrator's token with UAC off counts as elevated.
-Function LunaElevation
-  Exch $0
-  Push $1
-  Push $2
-  Push $3
-  Push $4
-  Push $5
-  Push $6
-  StrCpy $5 ""
-  ${If} $0 == ""
-    System::Call 'kernel32::GetCurrentProcess() p .r1'
-  ${Else}
-    ; PROCESS_QUERY_LIMITED_INFORMATION
-    System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r0) p .r1'
-  ${EndIf}
-  ${If} $1 P<> 0
-    ; TOKEN_QUERY
-    System::Call 'advapi32::OpenProcessToken(p r1, i 8, *p .r2) i .r3'
-    ${If} $3 <> 0
-      ; TokenElevation (20): a TOKEN_ELEVATION, one DWORD.
-      System::Call 'advapi32::GetTokenInformation(p r2, i 20, *i .r4, i 4, *i .r6) i .r3'
-      ${If} $3 <> 0
-        ${If} $4 = 0
-          StrCpy $5 0
-        ${Else}
-          StrCpy $5 1
-        ${EndIf}
-      ${EndIf}
-      System::Call 'kernel32::CloseHandle(p r2)'
-    ${EndIf}
-    ; Not this process's own pseudo-handle.
-    ${If} $0 != ""
-      System::Call 'kernel32::CloseHandle(p r1)'
-    ${EndIf}
-  ${EndIf}
-  StrCpy $0 $5
-  Pop $6
-  Pop $5
-  Pop $4
-  Pop $3
-  Pop $2
-  Pop $1
-  Exch $0
-FunctionEnd
 
 ; Starts "$INSTDIR\${MAINBINARYNAME}.exe" $RunArgs as the desktop's own
 ; user, never elevated, with the environment the shell has rather than this
@@ -928,11 +1073,16 @@ Function LunaRunAsUser
       StrCpy $1 '"$INSTDIR\${MAINBINARYNAME}.exe"'
     ${EndIf}
     ${If} $0 == "0"
+      ClearErrors
       Exec $1
+      ${IfNot} ${Errors}
+        StrCpy $9 1
+      ${EndIf}
     ${Else}
       DetailPrint "$(notRestarted)"
     ${EndIf}
   ${EndIf}
+  StrCpy $LunaStarted $9
   Pop $R8
   Pop $R7
   Pop $R6
@@ -977,6 +1127,18 @@ Function CreateDesktopShortcut
 FunctionEnd
 
 Function un.onInit
+  ; The setup scripts/installer-cases.ps1 builds holds a stand-in for Luna: it
+  ; runs only on a runner of GitHub's, or for the user the cases make there.
+  !ifdef LUNA_CASES
+    ReadEnvStr $0 GITHUB_ACTIONS
+    System::Call 'advapi32::GetUserNameW(w .r1, *i ${NSIS_MAX_STRLEN})'
+    ${If} $0 != "true"
+    ${AndIf} $1 != "luna-cases"
+      MessageBox MB_ICONSTOP|MB_OK "This setup is for Luna's installer cases only: it holds no Luna. Nothing was changed." /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+  !endif
   !insertmacro SetContext
   !insertmacro MUI_UNGETLANGUAGE
   ${GetOptions} $CMDLINE "/P" $PassiveMode
@@ -987,6 +1149,35 @@ Function un.onInit
   ${IfNot} ${Errors}
     StrCpy $UpdateMode 1
   ${EndIf}
+  ; Only in the setups scripts/installer-cases.ps1 builds: the confirmation
+  ; page's box, which a silent run has no page for.
+  !ifdef LUNA_CASES
+    ${GetOptions} $CMDLINE "/DELETEDATA" $DeleteAppDataCheckboxState
+    ${IfNot} ${Errors}
+      StrCpy $DeleteAppDataCheckboxState 1
+    ${EndIf}
+  !endif
+  ; Beside an ordinary token, administrator rights make folders
+  ; look writable that are not to Luna, so where it keeps its data would be
+  ; misjudged, and the registry and the profile may be another user's.
+  Call un.LunaTokenRights
+  Pop $0
+  StrCpy $R9 ""
+  ${If} $0 = 2
+    StrCpy $R9 "Uninstall Luna as the ordinary Windows user who installed it: with administrator rights, or an unreadable access token, the uninstaller cannot tell where this Luna keeps its data. Nothing was removed."
+  ${ElseIf} $0 = 1
+    ; With rights to every user's folder: only the Luna this account installed.
+    Call un.LunaEntryIsThisFolder
+    ${If} $R2 = 0
+      StrCpy $R9 "Nothing was removed: this Windows account runs everything with administrator rights, and the Luna in $INSTDIR is not the one in its Installed apps. Uninstall it from the ordinary Windows account that installed it. If that was this account, turn User Account Control on and restart Windows first."
+    ${EndIf}
+  ${EndIf}
+  ${If} $R9 != ""
+    Call un.LunaSay
+    SetErrorLevel 2
+    Abort
+  ${EndIf}
+  Call un.LunaCheckInstallDir
 FunctionEnd
 
 Function un.SkipIfPassive
@@ -1026,22 +1217,26 @@ Section Uninstall
   !insertmacro NSIS_HOOK_PREUNINSTALL
   Call un.LunaNvidiaUndo
 
-  Delete "$INSTDIR\${MAINBINARYNAME}.exe"
-  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
-  Delete "$INSTDIR\uninstall.exe"
-  ; Only if empty: it is the data folder too.
-  RMDir "$INSTDIR"
+  !insertmacro LunaRemove "un." "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro LunaRemove "un." "$INSTDIR\THIRD-PARTY-NOTICES.txt"
+  !insertmacro LunaRemove "un." "$INSTDIR\uninstall.exe"
+
+  ; Asked now, not at the start: a setup may have run while this one waited
+  ; for a core or an answer. The folder is still there to compare names by.
+  Call un.LunaReadWhatIsOurs
 
   ; An update keeps the shortcuts, their pins and the AUMID's lists.
   ${If} $UpdateMode <> 1
-    !insertmacro DeleteAppUserModelId
-    !insertmacro IsShortcutTarget "$SMPROGRAMS\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    ${If} $LunaEntryIsOurs = 1
+      !insertmacro DeleteAppUserModelId
+    ${EndIf}
+    !insertmacro IsOurShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
     Pop $0
     ${If} $0 = 1
       !insertmacro UnpinShortcut "$SMPROGRAMS\${PRODUCTNAME}.lnk"
       Delete "$SMPROGRAMS\${PRODUCTNAME}.lnk"
     ${EndIf}
-    !insertmacro IsShortcutTarget "$DESKTOP\${PRODUCTNAME}.lnk" "$INSTDIR\${MAINBINARYNAME}.exe"
+    !insertmacro IsOurShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
     Pop $0
     ${If} $0 = 1
       !insertmacro UnpinShortcut "$DESKTOP\${PRODUCTNAME}.lnk"
@@ -1049,23 +1244,60 @@ Section Uninstall
     ${EndIf}
   ${EndIf}
 
-  DeleteRegKey HKCU "${UNINSTKEY}"
+  ; One entry, one record of the folder, one AUMID and one RunOnce value for
+  ; every copy of Luna: only what names this one goes (un.LunaReadWhatIsOurs).
+  ${If} $LunaEntryIsOurs = 1
+    DeleteRegKey HKCU "${UNINSTKEY}"
+  ${EndIf}
   ; A restart Luna asked for (power/machine.rs `run_once`) would start an
   ; exe no longer there.
   ${If} $UpdateMode <> 1
+  ${AndIf} $LunaRunOnceIsOurs = 1
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\RunOnce" "${BUNDLEID}"
   ${EndIf}
 
-  ; The box ticked, and not on an update: the install location and the
-  ; language kept, and what a WebView once kept under the identifier.
+  ; The box ticked, and not on an update: what a WebView once kept under the
+  ; identifier.
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    DeleteRegKey SHCTX "${PRODUCTKEY}"
-    RMDir /r "$APPDATA\${BUNDLEID}"
-    RMDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ${If} $LunaEntryIsOurs = 1
+      !insertmacro LunaRemove "un." "$APPDATA\${BUNDLEID}"
+      !insertmacro LunaRemove "un." "$LOCALAPPDATA\${BUNDLEID}"
+    ${ElseIf} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}"
+      StrCpy $LunaItem "$LOCALAPPDATA\${BUNDLEID}"
+      StrCpy $LunaItemError "other"
+      Call un.LunaLeaveItem
+    ${EndIf}
   ${EndIf}
 
   !insertmacro NSIS_HOOK_POSTUNINSTALL
+
+  ; While data stays in the folder, so does what a setup finds it again by
+  ; (LunaIsRecorded), the box ticked or not. With none left the record goes
+  ; where the box asks for it.
+  ${If} $UpdateMode <> 1
+    Call un.LunaDataStays
+    ${If} $R2 = 1
+      WriteRegStr SHCTX "${PRODUCTKEY}\${LUNA_KEPT}" $INSTDIR "${VERSION}"
+    ${Else}
+      DeleteRegValue SHCTX "${PRODUCTKEY}\${LUNA_KEPT}" $INSTDIR
+      DeleteRegKey /ifempty SHCTX "${PRODUCTKEY}\${LUNA_KEPT}"
+      ${If} $DeleteAppDataCheckboxState = 1
+        Call un.LunaReadWhatIsOurs
+        ${If} $LunaRecordIsOurs = 1
+          DeleteRegValue SHCTX "${PRODUCTKEY}" ""
+          DeleteRegValue SHCTX "${PRODUCTKEY}" "Installer Language"
+          DeleteRegKey /ifempty SHCTX "${PRODUCTKEY}"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  Call un.LunaRemoveEmptyDir
+
+  ${If} $LunaLeft != ""
+    StrCpy $R9 "Luna is uninstalled. Left as it is:$LunaLeft$LunaLeftMore"
+    Call un.LunaSay
+  ${EndIf}
 
   ${If} $PassiveMode = 1
   ${OrIf} $UpdateMode = 1

@@ -822,16 +822,24 @@ struct Asked {
 /// confirmed.
 pub(super) fn update_download(args: Value) -> Result<Value, String> {
     let Asked { generation } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
-    check_update_elevation()?;
+    check_may_update()?;
     download_with(&UPDATES, &updater::Config::luna(), &crate::paths::data_dir(), Some(generation))
 }
 
-/// Setup refuses elevation. Check before staging too, because the window can
-/// stop sessions and save its state after download, before `update_install`.
-fn check_update_elevation() -> Result<(), String> {
+/// Setup refuses elevation, and installs over the Luna on Windows' record,
+/// which another copy is not to update. Check before staging too, because the
+/// window can stop sessions and save its state after download, before
+/// `update_install`.
+fn check_may_update() -> Result<(), String> {
     #[cfg(windows)]
-    if crate::elevation::refusal().is_some() {
-        return Err("Restart Luna normally to update.".into());
+    {
+        if crate::elevation::refusal().is_some() {
+            return Err("Restart Luna normally to update.".into());
+        }
+        if let Some(why) = crate::desktop::registration::update_refusal() {
+            crate::log::warn("updater", &why);
+            return Err(why);
+        }
     }
     Ok(())
 }
@@ -876,7 +884,7 @@ pub(super) fn update_install(args: Value) -> Result<Value, String> {
         keep: bool,
     }
     let Args { generation, reason, anyway, core, keep } = serde_json::from_value(args).map_err(|e| format!("bad arguments: {e}"))?;
-    check_update_elevation()?;
+    check_may_update()?;
     let install = Install { generation: Some(generation), reason, anyway, core, keep };
     install_with(&UPDATES, install, super::flush_for_install, start_setup, quit_app)
 }

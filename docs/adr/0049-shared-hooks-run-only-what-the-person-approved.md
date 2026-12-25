@@ -368,8 +368,8 @@ says so.
   for one Codex start if the file changes between Luna's check and Codex's
   reading, which no helper's result names. The action then goes on. The page
   says what it can see; the session does not.
-- **Uninstalled**, Luna leaves the entries and `library-hooks`, "Delete the
-  application data" ticked or not, so the hooks go on running and nothing of
+- **Uninstalled**, Luna leaves the entries and `library-hooks`, whatever the
+  uninstaller's box says, so the hooks go on running and nothing of
   Luna's is left to change them. The uninstaller asks before it removes
   anything, for entries kept as an account's own too, since those run the same
   scripts. **Cancel** is its default.

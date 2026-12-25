@@ -20,6 +20,7 @@ compatibility. Luna keeps its service state in `paths::data_dir()`.
 | `desktop/clipboard.rs` | `read() -> Clip`, `read_attachment() -> Clip`, `write_text` |
 | `desktop/window_state.rs` | `load`, `save`, `fit` |
 | `desktop/updater.rs` | `check`, `download`, `install`, `verify` |
+| `desktop/registration.rs` | `update_refusal`: whether this copy is the installed one |
 | `desktop/gsync.rs` | `ensure`, `status`, `turn_off`, `undo_from_args`: G-SYNC off for Luna's exe in NVIDIA's driver profiles |
 | `windows/installer.nsi` | Windows setup built by makensis |
 | `scripts/macos-app.sh` | experimental `Luna.app` bundle for macOS |
@@ -617,7 +618,9 @@ file; on uninstall first the question where accounts still have the Library's
 hooks (`un.LunaHooksLeft`: `luna --hooks-left` exits with 3 for it, also where
 the index of them cannot be read or an account runs one kept as its own, and
 writes nothing; **Cancel** is the default; not on an update, and in a silent or
-passive uninstall only in the log), then the running check, which closes the window, then
+passive uninstall only in the log; where the data folder is not shown to be
+this install's alone, [below](#whose-it-is), it says that another Luna may use
+them), then the running check, which closes the window, then
 the core's stop and the `core\` copies' removal (so no window still open can
 start a core after the stop), then, once the running check knows the window
 closed, the core's stop answered that no core runs and it is no update,
@@ -640,29 +643,109 @@ registry keys and is installed fresh. In `.onInit` it refuses to install while
 0.20's uninstall record names an exe that is there (they would share the
 shortcut and the AUMID), and refuses an update, `/UPDATE`, unless its own
 uninstall key and `rm-luna.exe` in the folder are there, as when a 0.20
-Luna's updater runs it: exit code 2, a message that says to start Luna
-again where an updater stopped the sessions, nothing changed, and the old
-Luna is not started again. Uninstalling removes the `core` and `webview`
-folders under `%LOCALAPPDATA%\rm-luna` only where the install folder takes
-no file, so that that folder is this install's data folder
-(`un.LunaDataIsLocal`)):
+Luna's updater runs it: exit code 2, nothing changed, and a message that says
+to start Luna again, as the setup does not start one of 0.20's names. What an uninstall takes of what copies of Luna
+share is [below](#whose-it-is)):
 
 | | Tauri's (0.19) | Native |
 | --- | --- | --- |
 | Product, identifier, publisher, exe | `Luna`, `rm.luna`, `luna`, `luna.exe` | the same, but the exe: `rm-luna.exe` |
 | Mode | per user (`currentUser`), `RequestExecutionLevel user` | the same |
-| Folder | `%LOCALAPPDATA%\Luna`, or `HKCU\Software\luna\Luna`'s last one, or `/D=` | `/D=` first, then the default value of `HKCU\Software\rm.luna`, the uninstall entry's `InstallLocation`, or `%LOCALAPPDATA%\rm-luna`, in that order. Automatic candidates need both install executables, a path free of links and junctions, and Luna's product and company names in the exe's version resource. When the uninstall entry exists, its version must match the exe's. The fresh default is `%LOCALAPPDATA%\Luna`, and the data fallback is `%LOCALAPPDATA%\rm-luna`. |
+| Folder | `%LOCALAPPDATA%\Luna`, or `HKCU\Software\luna\Luna`'s last one, or `/D=` | `/D=` first, then the default value of `HKCU\Software\rm.luna`, the uninstall entry's `InstallLocation`, or `%LOCALAPPDATA%\rm-luna`, in that order. Automatic candidates need both install executables, a path free of links and junctions, and Luna's product and company names in the exe's version resource. When the uninstall entry exists, its version must match the exe's, unless the entry names that very folder; the uninstaller may then be missing too. With no such candidate, the data an uninstall kept ([below](#whose-it-is)). The fresh default is `%LOCALAPPDATA%\Luna`, and the data fallback is `%LOCALAPPDATA%\rm-luna`. |
 | Uninstall key | `HKCU\…\Uninstall\Luna`, its values DisplayName, DisplayIcon, DisplayVersion, Publisher, InstallLocation, UninstallString, NoModify, NoRepair, EstimatedSize, MainBinaryName | `HKCU\…\Uninstall\rm.luna`, the same values (DisplayName still Luna); EstimatedSize counts the exe, uninstaller and notices, not the folder, which is the data folder too |
 | Shortcuts | `%APPDATA%\…\Start Menu\Programs\Luna.lnk` with AUMID `rm.luna`; a desktop one on a passive or silent first install, or from the finish page | the same |
 | Command line | `/S`, `/P`, `/UPDATE`, `/R`, `/ARGS`, `/NS`, `/D=` | the same |
 | A running Luna | Restart Manager: asked, or closed at once when passive or silent | the same |
-| Uninstall | shortcuts unpinned and removed, the AUMID's jump list cleared, the Run entry removed; "Delete the application data" removes the install-location key and `%APPDATA%`/`%LOCALAPPDATA%\rm.luna` | the same, but for the Run entry: the RunOnce value `rm.luna` a restart of Luna's left (power/machine.rs `run_once`) |
+| Uninstall | shortcuts unpinned and removed, the AUMID's jump list cleared, the Run entry removed; "Delete the application data" removes the install-location key and `%APPDATA%`/`%LOCALAPPDATA%\rm.luna` | the RunOnce value `rm.luna` a restart of Luna's left (power/machine.rs `run_once`) rather than the Run entry; the box is "Delete old web view data", which says that chats, settings and logs stay, and the install-location value goes only once no data stays in the folder; administrator rights refused, as by the setup |
 | WebView2 | bootstrapped when missing | gone: no WebView |
 | A previous install | a page offering to uninstall it first (not on an update) | always installed in place, as an update is |
 | Helper DLL | `nsis_tauri_utils` (semver compare, de-elevated start, string replace), downloaded on every build | none: the restart is `LunaRunAsUser`, the desktop shell's `IShellDispatch2::ShellExecute` called through the System plug-in, so Luna runs as the shell does and in its environment, asked only when the shell's own token is not elevated (`TokenElevation` of the desktop window's process, `LunaElevation`: an explorer run elevated, as an administrator's is with UAC off, would start Luna elevated too); otherwise, or with no shell to ask, started directly only when the setup's own token is not elevated; when it is, or either token cannot be read, not started at all, and the details say so |
 | `/ARGS` | read with `${GetOptions}`, which takes the quotes off a tail that opens and ends with a quoted argument, and the other options read over the whole command line, tail included | the tail after ` /ARGS` handed to Luna as it stands, the options read from the part before it (`SplitCmdLine`); a command line that fills NSIS's 1024-unit string, and so may have been cut, restarts Luna with no arguments, as does a direct start whose command line would not fit, and the details say so |
 | The restart after an update (`/R`) | from `.onInstSuccess` | from the end of the install section. With a window (the updater's `/P`), `.onInstSuccess` runs while that window handles a message the install thread sent it, where COM refuses any call to another process (`RPC_E_CANTCALLOUT_ININPUTSYNCCALL`): the shell was never asked, and Luna started as the setup's own child, in the updating Luna's environment (seen in the 0.19 to 0.20 rehearsal). The section runs on the install thread, or the setup's only one when silent, where the call goes through |
-| A file or registry value not written | NSIS's error flag raised and not read: the setup finishes, and an update starts Luna again over a partial install | the flag cleared before Luna's files and before the install's record and read after each (`EstimatedSize`, written after, is not checked): raised, the setup stops there (`LunaRefuse`: a box unless silent, the details, exit code 2) and Luna is not started again; an update run passive (`/P`) shows the box, as its other refusals do |
+| A file or registry value not written | NSIS's error flag raised and not read: the setup finishes, and an update starts Luna again over a partial install | the flag cleared before Luna's files and before the install's record and read after each (`EstimatedSize`, written after, is not checked): raised, the setup stops there (`LunaRefuse`: a box unless silent, the details, exit code 2); an update run passive (`/P`) shows the box, as its other refusals do |
+
+<a id="whose-it-is"></a>
+**Whose it is.** Several copies of Luna can be on one PC, and they share one
+uninstall entry, one record of the install folder, one AUMID, one RunOnce value
+and, where they cannot write their own folder, one data folder. The uninstaller
+takes only what names its own folder (`un.LunaReadWhatIsOurs`, read after its
+last wait and just before the first of them goes), compared in full and long
+names, by code unit but for the case (`LunaSameFolder`, `LunaSameText`: NSIS's
+`==` goes by the language, in which two folders can have one name), and where
+those differ by where each path leads, as from a junction left where Luna's folder
+was: the entry,
+with the AUMID's jump lists and the `rm.luna` profile folders, by
+`InstallLocation`; the record by its value; the RunOnce value by its exe's
+folder. A name it cannot match stays, at worst a dead entry.
+
+The shared data folder, `%LOCALAPPDATA%\rm-luna`, counts as this install's data
+only where the install folder takes no file (`un.LunaDataIsLocal`), and is then
+its own only with proof (`un.LunaLocalDataIsOurs`; `un.LunaFindData` asks both,
+for the hooks question and again just before each step that stops or deletes
+something there): `used-by.txt` there names this folder and no other
+(`LunaWhoNoted`), neither of Luna's installed executables is there, and
+no link or junction is at the folder or on the way to it. A Luna installed in
+that very folder (the default before 0.31) owns it unless the file names another
+copy as well. The window writes its folder into that file at start, under the
+data folder's single instance (`paths::note_local_data_use`), and takes out the
+lines of copies that are gone from a fixed drive; a file that does not read is
+replaced by one that proves nothing. Without proof the exe is not even run for
+`--stop-core` or `--nvidia-undo`, since it would find the core and the record in
+that folder (`--hooks-left`, which only reads, is asked all the same), and the
+person is told what stays (`un.LunaSay`). With it, `core` and, on request,
+`webview` go. Either way this copy's line goes from the file, and the file with
+its last line (`un.LunaTakeOffNote`), unless its own core still runs there.
+`library-hooks` is never deleted.
+
+**What is done to files that are there** (`windows/items.nsh`). The uninstaller's
+deletes and the setup's permission changes work through handles: each item is
+opened itself, never what a link leads to, its handle's final path is held
+against where it is meant to be, and it is deleted or given its DACL and owner
+through that handle. The first folder stays open without delete sharing, which
+keeps it and the folders above it from being moved, and only then are links on
+the way to it looked for; it is then opened by its path once more, which must lead
+to the same place, or the first opening went through a link since gone. The place
+is asked for by the drive's letter, and where the drive has none to give by the
+volume's GUID, its device, or without the volume; all in one folder in the same
+form. Where none is to be had the setup, the uninstaller and the updater
+(`volume::tells_places`, before the download) refuse at the start. NSIS's `RMDir /r` and `icacls /T` go by path and
+through a junction inside, `icacls` with `/L` as well (seen on Windows 11 24H2;
+with `/C` it also exits 0 after a file it was refused). The uninstaller leaves a
+folder that is a link itself or lies behind one, and refuses at its start, with
+the real folder named, where that is the install folder (`un.LunaCheckInstallDir`);
+inside a folder it takes the
+link away and nothing beyond it. What stays is named at the end
+(`LunaLeaveItem`), a folder that cannot be listed too. Nothing is left for Windows
+to delete at the next start: that takes administrator rights.
+
+**Administrator rights.** The setup refuses any elevated token. The uninstaller
+refuses only the elevated half of a split one (`un.LunaTokenRights`,
+`TokenElevationTypeFull`) or one it cannot read: beside it the account's ordinary
+programs have fewer rights, so it would misjudge where Luna keeps its data. With
+UAC off, or as the built-in Administrator, there is no other token. Luna starts no
+session there (`elevation.rs`), so the setup has nothing to offer, but a Luna
+installed before must still be able to go: the one this account's uninstall entry
+names (`un.LunaEntryIsThisFolder`). Another folder's Luna is another account's for
+all it can tell, whose entry and shortcuts it could not take, and is refused.
+
+Setup finds its way back to kept data (`LunaHoldsKeptData`) by the record of the
+install folder, which stays while data does, "Delete old web view data" ticked
+or not, and, once that names another folder, by the values under
+`HKCU\Software\rm.luna\Kept`, one for each folder an uninstall left data in or
+Luna moved from (`LunaIsRecorded`). By itself it goes only to the recorded one.
+The folder has none of Luna's executables and a log, settings or helpers' file
+of Luna's in it, and `used-by.txt` there names no one else. It is taken only
+after every installed candidate, never by an update, and is made private as a
+chosen folder is. Where one item in it cannot be, the setup stops before it
+writes a file and names it; a link at `core` is taken away, since the core's exe
+runs from there.
+
+**Which copy updates itself.** An update's setup goes to the recorded install,
+whichever copy started it. So the window refuses `update_download` and
+`update_install` in a copy that is not the one the setup would go to, and where
+the setup would find none, or no uninstall entry, and refuse after the sessions
+were stopped. `desktop/registration.rs` picks the folder as the setup does: the
+same candidates in the same order, by the same files and version resource.
 
 **What NSIS itself reads of the command line.** Before any of the script
 runs, NSIS's start-up walks the whole command line, `/ARGS` tail included,
@@ -703,6 +786,19 @@ failure in the record alone leaves `uninstall.exe` in place, which still
 runs when started directly; and a file NSIS fails to extract mid-way can
 stop the setup in NSIS's own way (its Abort), before `LunaRefuse` says
 anything.
+
+**An update that is refused** starts Luna again (`LunaStartAgain`, from every
+`LunaRefuse`), since the Luna that ran it stopped its sessions and quit: the exe
+in the install folder, if its version resource still reads as Luna's (it is at the
+end of the file, so one cut short does not), with the arguments and by the way
+of a restart after an update, once nothing has the exe open or after ten
+seconds. The message says whether that worked or that the person is to start it.
+Where NSIS itself stops, as when the person answers Abort to a file it could not
+write, `.onInstFailed` does the same as the setup's window is closed, once in all
+and only where the running Luna is known to have been closed.
+What can be refused at all is refused before a running Luna is closed
+(`LunaCheckInstallDir`, then `LunaCheckIfRunning`); only the permissions
+(`LunaClaimInstallDir`) wait until it is, since it makes and deletes files.
 
 ## macOS bundle
 
