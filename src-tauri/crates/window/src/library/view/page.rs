@@ -341,6 +341,10 @@ impl LibraryPanel {
             .chain(hint.map(|hint| ui::note(p, hint).flex_none().into_any_element()))
             .chain([card.into_any_element()])
             .chain(problem)
+            .chain((!item.runs.is_empty()).then(|| {
+                let runs = incoming::skill_runs(p, &item.runs).flex_none().text_color(p.text_dim);
+                runs.debug_selector(|| "lib-runs".into()).into_any_element()
+            }))
             .chain(self.text(None, narrow, p, cx))
             .collect()
     }

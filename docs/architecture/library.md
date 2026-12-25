@@ -34,6 +34,7 @@ are private window files scoped to the target, separate from the source files.
 | `library/audience.rs` | which roles each entry reaches and how it is delivered; recognition of old chats-only copies at paths wanted by every-session entries |
 | `library/role.rs` | what a session is told of its role: its role's system texts, the layers composed, Codex's `developer_instructions`, the notes served |
 | `library/skills.rs` | the library's own files, read and checked fit to copy |
+| `library/skill_runs.rs` | what a skill's folder runs or allows without asking, and what one version adds to another |
 | `library/files.rs` | copies on disk, backups |
 | `library/folders.rs` | what waits for a named folder's sessions; `session_args` |
 | `library/folder_scope.rs` | the listed folders as a pass or a start compares them (`ScopeIndex`), bounded repository discovery and widening eligibility |
@@ -1129,6 +1130,47 @@ files move and the old one dropped after, and an accepted deletion clears all
 the settings say of the item (`forget_deleted`), also where recovery finished
 the write.
 
+What a skill runs or allows without asking is found by `skill_runs.rs` from the
+folder's files alone. `Runs::of` takes one version: each `SKILL.md` at any
+depth, `.claude-plugin` at the top and, beside it, every JSON and Markdown file,
+and `agents/openai.yaml`, with names folded as a disk may fold them. `Runs::since`
+leaves what the version before had not, compared by path and digest, so an edit
+of the text around the person's own hooks brings nothing. `tools::Change::edit`
+refuses the session added hooks, plugin files and front matter that cannot be
+read (`refused_to_session`). `Queue::show` puts hooks and plugin files in
+`refused` and the rest in `runs`, `Queue::decide` checks again before the
+write, and the batch plan holds both, with any other reason beside. An edit with
+more than `NAMED` things to name is refused as well, so nothing is cut from the
+list; changed files past `FILES` are one line with their number. A file of which
+the list says less than there is (a value past `SHOWN` or with something spelled
+out, front matter that cannot be read, servers) has no lines counted instead of
+shown in the diff (`Added::says_less_than`): one the edit left alone can be part
+of what now runs. Commands are compared one by one (`commands_since`), however many the file has. `SkillInfo::runs`
+has the list for the skill's page. Each line is a `SkillRun`: Luna's words and
+the quoted path in `says`, the skill's own words in `value`, which the window
+draws in a box of its own. A value keeps its line breaks, as they and what stands
+before them (a comment, a `\`, a space after one) decide what a shell runs. The
+window numbers its lines. Where a value has something that would not show,
+`said` spells that out and doubles each `\`.
+Review's window takes no Accept until the end of that list has been in view.
+`Inbox::judge` decides that at the end of each frame's layout, so a click always
+meets the layout it falls on. A list that fits is good for as long as it does. One
+scrolled to its end by hand is read, which is kept for the id and view of the
+edit, through its pages and a refresh. One jump past the end does not count, nor
+does a frame from before the plan of Accept all, whose line over the list moves
+what is below it. The core cannot tell what was read, so the plan of Accept all has no edit with such a list at all.
+
+Front matter is parsed as YAML (`keys`, on `granit-parser`'s events) and
+compared by value: the kind of line end does not count, nor does a comment but
+one after what `ACTS` hold, and a blank line in a block of text does. Both places where a CLI may end it are read (`fronts`).
+What is no YAML is read again with its values in quotes. `Unread` is whatever
+two readers could take differently; the list is at `node`, `mapping`, `quoted`
+and `keys`. What such a front says is named beside it where it can be parsed at
+all.
+An `Unread` front, hooks, a plugin, or a tool or command that can start a file
+sets `starts`, and then a changed file of the skill is named too. A new version
+of a CLI may bring something to add here.
+
 Both sides keep `library-conflicts` in Luna data outside the source.
 `guest.json` journals bases and pending operations. Each operation has a
 random ID and binds the source, item, base hash and submitted hash.
@@ -1169,12 +1211,13 @@ qualifies or stays with a reason. A row stays when single Accept would want
 more than a click: an exclusion on This PC (with the scan's reason), a change to
 what runs only on This PC, a second row for the same item by either name (case folded; "Two names
 differ only in case." where the names differ), a pending session request,
-a conflict (the `conflict` test of the row view), a binary file among the
-changed ones, or an unreadable submission. Unapproved environment layouts
+a conflict (the `conflict` test of the row view), something new that runs or
+is allowed without asking (`Runs::since`), a binary file among the changed
+ones, or an unreadable submission. Unapproved environment layouts
 always stay. A new name differing only in case from an item on This PC
 stays too. The plan reads each staged version once, by digest, and keeps
-what it needs of it (`Facts`: file names, digests, sizes, which are text),
-never the content. The qualifying rows are then checked together, again
+what it needs of it (`Facts`: file names, digests, sizes, which are text, what
+runs), never the content. The qualifying rows are then checked together, again
 after each hold until none is held: `in_order` puts them in an order that
 keeps the Library within the limits its scan goes by after every single
 write (those that take no room first), holds the ones with no room, and

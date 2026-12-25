@@ -749,6 +749,7 @@ impl LayoutCheck {
                                 accounts: Vec::new(),
                                 audience: Audience::EVERY,
                                 runs_on: RunsOn::Both,
+                                runs: Vec::new(),
                             };
                             skills.insert(name.into(), (info, Ok(Files::new())));
                         } else {

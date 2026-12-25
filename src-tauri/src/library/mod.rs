@@ -80,6 +80,7 @@ mod reach;
 mod role;
 mod runs_on;
 mod session_plugin;
+mod skill_runs;
 mod skills;
 mod system;
 #[cfg(test)]

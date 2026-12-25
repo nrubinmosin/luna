@@ -37,7 +37,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, Div, Entity, FocusHandle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledText, Subscription, WeakEntity,
-    Window, anchored, deferred, div, relative,
+    Window, anchored, canvas, deferred, div, relative,
 };
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::json;

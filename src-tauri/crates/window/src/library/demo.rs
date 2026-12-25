@@ -65,7 +65,7 @@ pub fn overview(guest: bool) -> Value {
         skill("deploy-staging", "Deploys a branch to staging", &["claude"], env_only),
         skill("draft-notes", "", &["all"], json!({ "problem": "It has no SKILL.md file" })),
         skill("browser-shots", "Drives a browser through Docker", &["all"], pc_only),
-        skill("release", "Cuts a release from start to finish", &["claude/work"], Value::Null),
+        skill("release", "Cuts a release from start to finish", &["claude/work"], json!({ "runs": skill_runs() })),
         skill("sql-migrations", "Writes and checks database migrations", &[], Value::Null),
         skill("weekly-report", "Turns a week of commits into a report", &["claude/home"], json!({ "audience": ["chat"] })),
     ];
@@ -178,6 +178,28 @@ pub fn hooks(guest: bool, args: &Value) -> Value {
     }
 }
 
+fn skill_runs() -> Value {
+    json!([{ "says": "Tools allowed without asking: \"SKILL.md\"", "value": "Bash(git tag *)" },
+        { "says": "A command that runs when the skill is used: \"SKILL.md\"", "value": "git status" }])
+}
+
+/// More of it than the largest of the windows shows at once.
+fn many_runs() -> Value {
+    let run = |command: &str| json!({ "says": "A command that runs when the skill is used: \"SKILL.md\"", "value": command });
+    let mut runs = vec![json!({ "says": "Tools allowed without asking: \"SKILL.md\"", "value": "Bash(git tag *) Bash(git push *)" })];
+    runs.extend((1..=9).map(|n| run(&format!("git log --oneline --max-count 20 -- crates/part-{n}"))));
+    runs.extend((1..=9).map(|n| run(&format!("cat crates/part-{n}/CHANGELOG.md"))));
+    runs.push(run("sh scripts/publish.sh --all"));
+    runs.into()
+}
+
+/// A command of several lines, one of them with a comment.
+fn lines_run() -> Value {
+    let command = "cargo test --locked\ncargo build --release  # takes a while\n\ngit tag v1.4.0 \\\n  --message \"The next release\"\ngit push --tags";
+    json!([{ "says": "A command that runs when the skill is used: \"SKILL.md\"", "value": command },
+        { "says": "A command that runs when the skill is used: \"SKILL.md\"", "value": "git status" }])
+}
+
 /// More edits than the list of them has room for.
 const MANY: [&str; 18] = [
     "instructions/container-rules.md",
@@ -201,6 +223,16 @@ const MANY: [&str; 18] = [
 ];
 
 fn edits(name: &str) -> Value {
+    if name.starts_with("library-review-runs") {
+        let runs = match name {
+            "library-review-runs-long" => many_runs(),
+            "library-review-runs-lines" => lines_run(),
+            _ => skill_runs(),
+        };
+        return json!([{ "id": "4", "target": ENV, "item": "skills/release", "view": "shown", "page": 0, "pages": 1,
+            "runs": runs, "authors": [{ "session": "notes", "why": "Tagging asked each time." }],
+            "diff": "Changed SKILL.md\n\nIn SKILL.md\n  ---\n  name: release\n  description: Cuts a release from start to finish\n+ allowed-tools: Bash(git tag *)\n  ---\n  \n  # release\n… 12 lines the same on both sides\n  \n  ## Before the tag\n  \n+ !`git status`" }]);
+    }
     if name == "library-review-refused" {
         return json!([{ "id": "3", "target": ENV, "item": "skills/browser-shots", "view": "shown", "page": 0, "pages": 1,
             "refused": "This item runs only on This PC. An environment cannot delete it.",
@@ -231,6 +263,10 @@ fn edits(name: &str) -> Value {
 /// One answer for the plan and for its acceptance: each reads the fields it
 /// knows.
 fn plan(name: &str) -> Value {
+    if name.starts_with("library-review-runs") {
+        return json!({ "token": "demo", "accept": [], "hold": [{ "id": "4", "view": "shown", "target": ENV, "item": "skills/release",
+            "paths": [["Update", "SKILL.md"]], "reason": crate::dto::SKILL_RUNS }] });
+    }
     if name == "library-review-refused" {
         return json!({ "token": "demo", "accept": [], "hold": [{ "id": "3", "view": "shown", "target": ENV, "item": "skills/browser-shots",
             "paths": [["Delete", "SKILL.md"]], "reason": "This item runs only on This PC. An environment cannot delete it." }] });
@@ -502,6 +538,9 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         up("library-review", &["library-incoming", "library-edit 0"]),
         up("library-review-list", &["library-incoming"]),
         up("library-review-refused", &["library-incoming", "library-edit 0"]),
+        up("library-review-runs", &["library-incoming", "library-edit 0"]),
+        up("library-review-runs-long", &["library-incoming", "library-edit 0"]),
+        up("library-review-runs-lines", &["library-incoming", "library-edit 0"]),
         up("library-review-confirm", &["library-incoming", "library-accept-all open"]),
         up("library-review-saved", &["library-incoming", "library-accept-all", "library-saved"]),
         up("library-review-empty", &["library-incoming"]),

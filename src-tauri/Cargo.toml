@@ -64,6 +64,10 @@ httparse = "1.10.1"
 toml = "1"
 toml_edit = "0.25"
 toml_parser = "1"
+# A skill's front matter (src/library/skill_runs.rs), event by event: it says
+# where a key stands and keeps the same key twice, which serde would not. The
+# version the tree already resolves through the window's crates, no unsafe.
+granit-parser = { version = "1.3", default-features = false, features = ["std"] }
 flate2 = "1"
 tar = "0.4"
 # A terminal emulator in memory, for showing an agent what its helper's

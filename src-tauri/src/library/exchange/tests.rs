@@ -29,6 +29,11 @@ fn read(f: &Fixture) -> String {
     fs::read_to_string(f.dirs.instructions_file("one")).unwrap()
 }
 
+/// The diff of an edit that runs nothing.
+fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool) -> Result<Review> {
+    host::diff(key, a, b, moved, &Default::default())
+}
+
 fn author() -> Proposal {
     Proposal { session: "session-1".into(), label: "Reviewer".into(), why: "Reason\nA\u{202e}B\u{0007}".into() }
 }
@@ -2608,6 +2613,212 @@ fn an_accepted_rename_keeps_the_place_by_either_accept() {
         let places = places_now().unwrap();
         assert_eq!(places.instructions, BTreeMap::from([("docker".to_owned(), RunsOn::Environments)]));
     }
+}
+
+fn skill_text(front: &str, text: &str) -> String {
+    format!("---\nname: demo\ndescription: Demo.\n{front}---\n\n{text}\n")
+}
+
+fn write_skill(f: &Fixture, front: &str, text: &str) {
+    let dir = f.dirs.skills().join("demo");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("SKILL.md"), skill_text(front, text)).unwrap();
+}
+
+const HOOKS: &str = "hooks:\n  Stop: []\n";
+
+#[test]
+fn a_session_cannot_propose_hooks_or_a_plugin_and_can_edit_beside_them() {
+    let pc = fixture("runs-propose");
+    write_skill(&pc, "", "Text.");
+    let plain = snapshot(&pc);
+    let try_on = |current: &Manifest, path: &str, text: &str| {
+        write("skills/demo", Some(&current.hashes["skills/demo"]), path, text).edit(current, author()).map(drop).map_err(|e| e.to_string())
+    };
+    for (path, text) in [
+        ("SKILL.md", skill_text(HOOKS, "Text.")),
+        ("SKILL.md", skill_text("\"Hooks\" : {}\n", "Text.")),
+        ("nested/skill.md", skill_text(HOOKS, "Text.")),
+        (".claude-plugin/plugin.json", "{}".into()),
+        (".Claude-Plugin/PLUGIN.json", "{}".into()),
+    ] {
+        let why = try_on(&plain, path, &text).unwrap_err();
+        assert!(why.contains("a session cannot propose them") && why.contains("tell the operator"), "{path}: {why}");
+    }
+    // It has to be plain enough to tell, and is told how.
+    for front in ["x: &x\n  hooks: {}\n<<: *x\n", "allowed-tools: Bash\nallowed-tools: Read\n"] {
+        let why = try_on(&plain, "SKILL.md", &skill_text(front, "Text.")).unwrap_err();
+        assert!(why.contains("cannot read the front matter of \"SKILL.md\"") && why.contains("`key: value`"), "{why}");
+    }
+    try_on(&plain, "SKILL.md", &skill_text("note: Git hooks: install && check\n", "Text.")).unwrap();
+    let new = write("skills/new", None, "SKILL.md", &skill_text(HOOKS, "Text."));
+    assert!(new.edit(&plain, author()).is_err());
+    // What only needs a look is taken for Review.
+    try_on(&plain, "SKILL.md", &skill_text("allowed-tools: Bash\n", "Text.")).unwrap();
+    // The person's own hooks stay, and the text beside them can be edited.
+    write_skill(&pc, HOOKS, "Text.");
+    let own = snapshot(&pc);
+    try_on(&own, "SKILL.md", &skill_text(HOOKS, "Better text.")).unwrap();
+    try_on(&own, "SKILL.md", &skill_text("", "Text.")).unwrap();
+    assert!(try_on(&own, "SKILL.md", &skill_text("hooks:\n  Stop: [x]\n", "Text.")).is_err());
+}
+
+#[test]
+fn a_session_in_an_environment_cannot_propose_hooks_either() {
+    let guest = fixture("runs-guest");
+    write_skill(&guest, "", "Text.");
+    let before = snapshot(&guest);
+    let base = before.hashes["skills/demo"].as_str();
+    let change = write("skills/demo", Some(base), "SKILL.md", &skill_text(HOOKS, "Text."));
+    assert!(guest::propose(&guest.dirs, change, author()).is_err());
+    assert_eq!(snapshot(&guest), before);
+}
+
+#[test]
+fn hooks_from_an_environment_can_only_be_rejected() {
+    let pc = fixture("runs-return");
+    write_skill(&pc, "", "Text.");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let current = snapshot(&pc);
+    let id = stage(&mut q, &v, guest_edit(&current, "skills/demo", None, &[("SKILL.md", &skill_text(HOOKS, "Text."))]));
+    let row = &rows(&q, &v, &pc)[0];
+    assert!(row["refused"].as_str().is_some_and(|why| why.contains("hooks in \"SKILL.md\"")), "{row}");
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert!(plan.accepted().is_empty());
+    assert!(plan.held()[0].1.contains("hooks in \"SKILL.md\""), "{:?}", plan.held());
+    let view = row["view"].as_str().unwrap();
+    assert!(q.decide(&pc.dirs, &v, &id, view, true).is_err());
+    assert_eq!(snapshot(&pc), current);
+    assert!(!q.decide(&pc.dirs, &v, &id, view, false).unwrap());
+    assert!(q.pending.is_empty());
+
+    // A copy that has the person's hooks comes back with its text changed, or
+    // under another name: nothing new runs.
+    write_skill(&pc, HOOKS, "Text.");
+    let current = snapshot(&pc);
+    for (key, from) in [("skills/demo", None), ("skills/renamed", Some("skills/demo"))] {
+        let mut q = Queue::default();
+        stage(&mut q, &v, guest_edit(&current, key, from, &[("SKILL.md", &skill_text(HOOKS, "Better text."))]));
+        let row = &rows(&q, &v, &pc)[0];
+        assert!(row["refused"].is_null() && row["runs"].is_null(), "{row}");
+        assert_eq!(batch::plan_with(&pc.dirs, &q, &v, &layout).accepted().len(), 1, "{key}");
+    }
+}
+
+#[test]
+fn what_an_edit_runs_is_named_and_waits_for_a_single_accept() {
+    let pc = fixture("runs-named");
+    write_skill(&pc, "", "Text.");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let layout = no_layout();
+    for (front, text, said) in [
+        ("allowed-tools: Bash(git *)\n", "Text.", json!({"says":"Tools allowed without asking: \"SKILL.md\"","value":"Bash(git *)"})),
+        ("", "!`git status`", json!({"says":"A command that runs when the skill is used: \"SKILL.md\"","value":"git status"})),
+        (
+            "note: 1\nnote: 2\n",
+            "Text.",
+            json!({"says":"Front matter that Luna cannot read, so it may have hooks or allow tools: \"SKILL.md\""}),
+        ),
+    ] {
+        write_skill(&pc, "", "Text.");
+        let mut q = Queue::default();
+        let id = stage(&mut q, &v, guest_edit(&snapshot(&pc), "skills/demo", None, &[("SKILL.md", &skill_text(front, text))]));
+        let row = &rows(&q, &v, &pc)[0];
+        assert!(row["refused"].is_null(), "{row}");
+        assert_eq!(row["runs"], json!([said]));
+        let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+        assert_eq!(plan.held(), [("skills/demo", "It can run commands or allow tools without asking. Review it separately.")]);
+        assert!(q.decide(&pc.dirs, &v, &id, row["view"].as_str().unwrap(), true).unwrap());
+        assert_eq!(fs::read_to_string(pc.dirs.skills().join("demo/SKILL.md")).unwrap(), skill_text(front, text));
+    }
+}
+
+/// Accept all has no way to tell what was read, so it takes no edit with a
+/// notice, however long that is and whoever names it.
+#[test]
+fn accept_all_takes_no_edit_that_runs_something() {
+    let pc = fixture("runs-together");
+    write_skill(&pc, "", "Text.");
+    pc.skill("plain", "v1");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let before = snapshot(&pc);
+    let commands: String = (0..60).map(|n| format!("!`echo {n}`\n\n")).collect();
+    let runs = stage(&mut q, &v, guest_edit(&before, "skills/demo", None, &[("SKILL.md", &skill_text("", &commands))]));
+    let plain = stage(&mut q, &v, guest_edit(&before, "skills/plain", None, &[("SKILL.md", "v2")]));
+    let layout = no_layout();
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &layout);
+    assert_eq!(plan.ids(), std::slice::from_ref(&plain));
+    for ids in [vec![runs.clone()], vec![runs.clone(), plain.clone()], vec![plain.clone(), runs.clone()]] {
+        assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &ids, &layout).unwrap_err().to_string(), batch::STALE);
+    }
+    assert_eq!(snapshot(&pc), before);
+    assert_eq!(q.accept_all_for(&pc.dirs, &v, plan.token(), &plan.ids(), &layout).unwrap().count(), 1);
+    assert_eq!(snapshot(&pc).hashes["skills/demo"], before.hashes["skills/demo"]);
+    assert!(q.pending.contains_key(&runs));
+}
+
+/// A line the edit left alone can be part of what it now runs. Where the notice
+/// does not say all of that, no line of the file is left out of the text.
+#[test]
+fn what_an_edit_runs_is_all_in_the_text_where_the_notice_cuts_it() {
+    let shown = |old: &str, new: &str, file: &str| {
+        let [old, new] = [old, new].map(|text| of(&[("SKILL.md", skill_text("", "Text.").as_bytes()), (file, text.as_bytes())]));
+        let brings = brings(Some(&old), Some(&new)).unwrap();
+        assert!(!brings.is_empty(), "{file}");
+        host::diff("skills/demo", Some(&old), Some(&new), false, &brings).unwrap().text
+    };
+    let script = |lines: usize| (0..lines).map(|i| format!("echo step {i:02} of the build\n")).collect::<String>();
+    let block = |mark: &str, lines| skill_text("", &format!("```{mark}\n{}```", script(lines)));
+    let long = shown(&block("sh", 40), &block("!", 40), "sub/SKILL.md");
+    assert!((0..40).all(|i| long.contains(&format!("  echo step {i:02} of the build\n"))), "{long}");
+    assert!(!long.contains("the same on both sides"), "{long}");
+    // Said whole in the notice: the text can leave out what did not change.
+    assert!(shown(&block("sh", 9), &block("!", 9), "sub/SKILL.md").contains("the same on both sides"));
+    // Not said as it stands: a carriage return may end the command before it.
+    let returns = |mark: &str| block(mark, 9).replace("step 00 of", "step 00 # of\r");
+    let returns = shown(&returns("sh"), &returns("!"), "sub/SKILL.md");
+    assert!(!returns.contains("the same on both sides") && returns.contains("step 08"), "{returns}");
+    // Front matter nobody can read, and servers, are named without what they say.
+    let notes: String = (0..20).map(|i| format!("k{i}: 1\n")).collect();
+    let unread = shown(&skill_text(&notes, "Text."), &skill_text(&format!("{notes}k0: 2\n"), "Text."), "sub/SKILL.md");
+    assert!(unread.contains("  k0: 1\n") && unread.contains("  k9: 1\n"), "{unread}");
+    let tools: String = (0..12).map(|i| format!("    - value: server{i:02}\n")).collect();
+    let needs = |key: &str| format!("{key}:\n  tools:\n{tools}");
+    let servers = shown(&needs("notes"), &needs("dependencies"), "agents/openai.yaml");
+    assert!((0..12).all(|i| servers.contains(&format!("server{i:02}\n"))), "{servers}");
+}
+
+/// The person decides on the one reason knowing the others.
+#[test]
+fn an_edit_that_runs_something_keeps_its_other_reason() {
+    let pc = fixture("runs-reasons");
+    write_skill(&pc, "", "Text.");
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    let edit =
+        guest_edit(&snapshot(&pc), "skills/demo", None, &[("SKILL.md", &skill_text("allowed-tools: Bash\n", "Text.")), ("a.bin", "\0")]);
+    stage(&mut q, &v, edit);
+    let plan = batch::plan_with(&pc.dirs, &q, &v, &no_layout());
+    let why = format!("{} Contains a binary file.", luna_window::dto::SKILL_RUNS);
+    assert_eq!(plan.held(), [("skills/demo", why.as_str())]);
+}
+
+/// Front matter nobody can read may allow anything, so a script that changes
+/// beside it is no plain edit.
+#[test]
+fn a_script_changed_beside_front_matter_that_cannot_be_read_waits() {
+    let pc = fixture("runs-unread");
+    write_skill(&pc, "x: 1\nx: 2\n", "Text.");
+    let text = skill_text("x: 1\nx: 2\n", "Text.");
+    fs::write(pc.dirs.skills().join("demo/run.sh"), "1").unwrap();
+    let v = Vault::open(&pc.dirs).unwrap();
+    let mut q = Queue::default();
+    stage(&mut q, &v, guest_edit(&snapshot(&pc), "skills/demo", None, &[("SKILL.md", &text), ("run.sh", "2")]));
+    assert_eq!(rows(&q, &v, &pc)[0]["runs"], json!([{"says":"A file that the skill can run without asking: \"run.sh\""}]));
+    assert_eq!(batch::plan_with(&pc.dirs, &q, &v, &no_layout()).held(), [("skills/demo", luna_window::dto::SKILL_RUNS)]);
 }
 
 #[test]

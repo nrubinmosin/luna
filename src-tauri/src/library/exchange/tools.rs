@@ -247,6 +247,9 @@ impl Change {
         let mut expected = current.items.clone();
         if let Some(bytes) = &bytes {
             bytes.checked(&key)?;
+            if let Some(why) = brings(old, Some(bytes))?.refused_to_session() {
+                return Err(why.into());
+            }
             expected.insert(key.clone(), bytes.clone());
         } else {
             expected.remove(&key);

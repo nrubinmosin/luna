@@ -19,6 +19,9 @@ pub struct SkillInfo {
     pub audience: Audience,
     /// Where it runs (runs_on.rs).
     pub runs_on: RunsOn,
+    /// What it does beyond its text (skill_runs.rs).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<luna_window::dto::SkillRun>,
 }
 
 /// A name both CLIs take for a skill, and the only kind Luna makes a folder
@@ -188,9 +191,10 @@ pub(super) fn read_skills_in(dirs: &Dirs, root: &Dir, required: bool) -> Result<
             Ok(f) => (description(&String::from_utf8_lossy(&f[SKILL_FILE])), None),
             Err(e) => (String::new(), Some(e.clone())),
         };
+        let runs = files.as_ref().map(|f| skill_runs::Runs::of(f).told()).unwrap_or_default();
         out.insert(
             name.clone(),
-            (SkillInfo { name, description, problem, accounts: Vec::new(), audience: Audience::EVERY, runs_on: RunsOn::Both }, files),
+            (SkillInfo { name, description, problem, accounts: Vec::new(), audience: Audience::EVERY, runs_on: RunsOn::Both, runs }, files),
         );
     }
     Ok(out)

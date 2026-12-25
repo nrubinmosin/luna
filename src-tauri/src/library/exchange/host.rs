@@ -72,6 +72,12 @@ impl Row {
         }
     }
 
+    /// What the edit would run or allow without asking that This PC's copy
+    /// does not already.
+    fn brings(&self, current: &Manifest, theirs: Option<&Content>) -> Result<Added> {
+        brings(current.items.get(self.op.original()), theirs)
+    }
+
     fn item_label(&self, loaded: bool) -> String {
         let mut label = match &self.op.from {
             Some(from) => format!("{} → {}", shown_name(from), shown_name(&self.op.key)),
@@ -477,6 +483,9 @@ impl Queue {
                 let key = &row.op.key;
                 let blob = vault.blob(&row.op.submitted)?;
                 row.op.validate(blob.as_ref())?;
+                if let Some(why) = row.brings(&current, blob.as_ref())?.refused() {
+                    return Err(why.into());
+                }
                 let mut expected = current.items.clone();
                 if current.excluded(key) || current.excluded(row.op.original()) {
                     return Err(CHANGED.into());
@@ -578,7 +587,13 @@ impl Queue {
             } else {
                 let theirs = vault.blob(&row.op.submitted)?;
                 row.op.validate(theirs.as_ref())?;
-                let review = diff(row.op.original(), ours, theirs.as_ref(), row.op.from.is_some())?;
+                let brings = row.brings(current, theirs.as_ref())?;
+                match brings.refused() {
+                    Some(why) if shown.get("refused").is_none() => shown["refused"] = json!(why),
+                    None if window && !brings.is_empty() => shown["runs"] = json!(brings.told()),
+                    _ => {}
+                }
+                let review = diff(row.op.original(), ours, theirs.as_ref(), row.op.from.is_some(), &brings)?;
                 review.show(&mut shown, page.map_or(0, |p| p.2), window)?;
             }
             rows.push(shown);
@@ -671,7 +686,7 @@ fn blob_bytes(content: Option<&Content>) -> Result<usize> {
     content.map_or(Ok(0), |value| Ok(serde_json::to_vec(value)?.len()))
 }
 
-pub(super) fn escaped(text: &str) -> String {
+pub(in crate::library) fn escaped(text: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for c in text.chars() {
@@ -800,13 +815,16 @@ const AROUND: usize = 3;
 /// its lines stands behind one of `MARKS`, and each of Luna's own does not: no
 /// text can pass for Luna's. Of the lines the same on both sides only the
 /// nearest to a change are shown, and the others counted where they stand, so
-/// that what is shown and the text before it give the text after.
-fn changed_lines(body: &mut String, old: &str, new: &str, steps: &mut usize) {
+/// that what is shown and the text before it give the text after. `whole` shows
+/// them all.
+fn changed_lines(body: &mut String, old: &str, new: &str, steps: &mut usize, whole: bool) {
     let (old, new): (Vec<_>, Vec<_>) = (old.split_inclusive('\n').collect(), new.split_inclusive('\n').collect());
-    let (mut at, mut after) = (0, 0);
+    // Twice of it is asked for between two changes.
+    let around = if whole { usize::MAX / 2 } else { AROUND };
+    let (mut at, mut after) = (0, if whole { around } else { 0 });
     for change in changes(&old, &new, steps) {
-        same_lines(body, &old[at..change.old.start], after, AROUND);
-        (at, after) = (change.old.end, AROUND);
+        same_lines(body, &old[at..change.old.start], after, around);
+        (at, after) = (change.old.end, around);
         show_lines(body, "- ", &old[change.old]);
         show_lines(body, "+ ", &new[change.new]);
     }
@@ -836,8 +854,9 @@ fn show_lines(body: &mut String, mark: &str, lines: &[&str]) {
 /// What an edit does: first every file it changes, adds, deletes or moves,
 /// then the text of each. A file that has none to show, or not in UTF-8,
 /// where two that differ can read the same, has its size and digest instead,
-/// or beside it.
-fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool) -> Result<Review> {
+/// or beside it. Of what the edit brings (`brings`) all is there to read: a
+/// line the edit left as it was can be part of what now runs.
+fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool, brings: &Added) -> Result<Review> {
     use std::fmt::Write as _;
     let empty = Content::default();
     let (a, b) = (a.unwrap_or(&empty), b.unwrap_or(&empty));
@@ -878,7 +897,7 @@ fn diff(key: &str, a: Option<&Content>, b: Option<&Content>, moved: bool) -> Res
         let [old_text, new_text] = texts.map(Option::flatten);
         if old != new && (old_text.is_some() || new_text.is_some()) {
             let _ = writeln!(body, "\nIn {path}");
-            changed_lines(&mut body, &old_text.unwrap_or_default(), &new_text.unwrap_or_default(), &mut steps);
+            changed_lines(&mut body, &old_text.unwrap_or_default(), &new_text.unwrap_or_default(), &mut steps, brings.says_less_than(file));
         }
     }
     review.text += &body;

@@ -81,6 +81,33 @@ If the edit is replaced while you are reading it, open the new version
 and read through its last page before deciding. New requests are marked in
 the list without moving the open edit.
 
+A skill can do more than give text. Where an edit adds or changes something
+that runs or is allowed without asking, Review names it above the diff:
+
+- tools that the skill allows without asking (`allowed-tools`);
+- a command that runs when the skill is used;
+- a subagent that the skill starts (`context: fork`);
+- tools that Codex may add to the account as an MCP server;
+- a changed file that the skill can run by one of these;
+- the top of a skill's file (its front matter) that Luna cannot read, which
+  may have any of them.
+
+What the skill itself says, such as a command, stands in a box under Luna's
+line, each line of a longer command behind its number. A long one is cut, and
+the line says how long it is. Tabs, carriage returns, invisible characters and
+the spaces at a line's end are spelled out, and the line says that too. The diff
+then has all of it, and shows that file's unchanged lines as well. Past six changed files Review gives their number.
+
+Read those lines, then accept or reject the edit as any other. Where they do
+not all fit in the window, **Accept** stays dim until you have scrolled to the
+end of them, and the line over the buttons says so. **Reject** does not wait for
+that. Hooks and the
+files of a Claude Code plugin are different: no session can add or change them,
+and Review offers only **Reject**. To have them in a skill, put them into its
+folder yourself (**More → Open its folder**) or write them in the editor. The
+same goes for an edit that brings more than 64 such things. The skill's page
+names what it has of all these.
+
 - **Accept** replaces that item on This PC, lays it out here and sends it
   to other environments. A conflict means This PC changed since the guest
   received its copy. Accepting still takes the guest version.
@@ -108,6 +135,11 @@ Review** it names the items it leaves for you to review one by one, and why:
   ([Where things run](#where-things-run)).
 - "This item now runs only on This PC." An environment edited the version you
   have here. Accept it on its own if you want the edit.
+- "This edit adds or changes hooks in …" or a plugin file. Review offers only
+  **Reject** for these.
+- "It can run commands or allow tools without asking." Review names what the
+  edit brings. Accept it on its own if you want it. Another reason, such as a
+  binary file, is said after it.
 - "Contains a binary file." Single review asks you to check each one.
 - "Several edits target this item." Two edits of one item are never
   accepted together.
@@ -214,6 +246,9 @@ With `luna_library_propose`, a session sends the version it read and only
 the files it wants to change. A new item has no base version. An edit that
 has fallen behind must be made again against the current version. A
 session can have up to eight proposals awaiting review per target.
+It cannot add or change a skill's hooks or plugin files, and is told to leave
+them to you. Front matter that Luna cannot read is refused too, with how to
+write it.
 
 On This PC, a proposal goes straight to **Library → Review**. In an
 environment, it changes that environment's working copy at once and goes

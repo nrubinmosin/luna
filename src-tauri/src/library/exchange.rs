@@ -1,5 +1,6 @@
 //! A Library item crosses the boundary as data. The guest never picks a
 //! host path, supplies a layout token for This PC or decides a return.
+use super::skill_runs::{Added, Runs};
 use super::{check_name, check_skill_name, system, Dirs, INSTRUCTIONS_DIR};
 use crate::held::{Dir, EntryKind};
 use crate::settings::{RunPlace, RunPlaces, RunsOn};
@@ -11,7 +12,7 @@ use std::io::{Read, Write};
 mod disk;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) mod guest;
-mod host;
+pub(super) mod host;
 mod recovery;
 mod tools;
 use disk::*;
@@ -233,6 +234,22 @@ impl Content {
         }
         Ok(total)
     }
+
+    /// What it does beyond its text. Only a skill's files can.
+    fn runs(&self) -> Result<Runs> {
+        if self.0.contains_key("") {
+            return Ok(Runs::default());
+        }
+        let files = self.0.iter().map(|(path, text)| Ok((path.clone(), STANDARD.decode(text)?)));
+        Ok(Runs::of(&files.collect::<Result<_>>()?))
+    }
+}
+
+/// What replacing `old` with `new` brings that runs or is allowed without
+/// asking. What the person has already, unchanged, is not in it.
+fn brings(old: Option<&Content>, new: Option<&Content>) -> Result<Added> {
+    let runs = |content: Option<&Content>| content.map_or(Ok(Runs::default()), Content::runs);
+    Ok(runs(new)?.since(&runs(old)?))
 }
 
 /// Where the item at `key` runs. By its name as a file system that folds case

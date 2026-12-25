@@ -86,6 +86,17 @@ pub fn end_seen(end: &End, handle: &ScrollHandle) -> bool {
     end.get().is_some_and(|end| seen.size.height > px(0.) && end + handle.offset().y <= seen.bottom() + px(4.))
 }
 
+/// Whether all down to the end shows at once while nothing is scrolled.
+pub fn end_fits(end: &End, handle: &ScrollHandle) -> bool {
+    let seen = handle.bounds();
+    end.get().is_some_and(|end| seen.size.height > px(0.) && end <= seen.bottom() + px(4.))
+}
+
+/// Whether the end itself is in view: one passed in a single jump is not.
+pub fn end_in_view(end: &End, handle: &ScrollHandle) -> bool {
+    end_seen(end, handle) && end.get().is_some_and(|end| end + handle.offset().y >= handle.bounds().top())
+}
+
 #[derive(IntoElement)]
 pub struct Scroll {
     id: ElementId,

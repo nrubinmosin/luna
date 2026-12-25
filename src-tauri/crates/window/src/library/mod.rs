@@ -256,6 +256,8 @@ pub struct Skill {
     pub accounts: Vec<String>,
     pub audience: Audience,
     pub runs_on: RunsOn,
+    /// What it does beyond its text.
+    pub runs: Vec<crate::dto::SkillRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]

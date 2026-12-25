@@ -246,6 +246,42 @@ For the entries of the Library's hooks
   hook on its first shell call and asked for no review. Claude Code 2.1.358 ran
   the entry that took the place of an account's own one.
 
+### What a skill's folder can run
+
+Seen with Claude Code 2.1.358 (`-p`, `stream-json`) and Codex 0.180.0 (`exec`)
+on Windows, on throwaway accounts with a stand-in for the model. Terminal
+sessions were not tried. For what Luna does about it see
+[ADR-0049](adr/0049-shared-hooks-run-only-what-the-person-approved.md#amendments).
+
+| In the skill's folder | Claude Code | Codex |
+| --- | --- | --- |
+| `.claude-plugin/plugin.json` | in an account's `skills/`, the folder loads as the plugin `<name>@skills-dir`: its `hooks/hooks.json`, `.mcp.json` and `agents/` from the start of the session, the skill unused and nothing asked, in every permission mode. Not loaded in an untrusted project's `.claude/skills`, nor in a skill of a `--plugin-dir` plugin | nothing |
+| `hooks` in the front matter | nothing while the skill is unused. A typed `/name` runs them unasked. When the model uses the skill, `default` and `acceptEdits` ask, `dontAsk` refuses and `bypassPermissions` runs them | nothing |
+| `allowed-tools` | the same, for the tools it names: after a typed `/name` a writing Bash command ran unasked | nothing |
+| `` !`command` `` in the text | runs as the skill loads: a command that only reads, unasked; one that writes, only with `allowed-tools` for it or in `bypassPermissions` | nothing |
+| `dependencies.tools` of type `mcp` in `agents/openai.yaml` | nothing | with `approval_policy = "never"` and full access, using the skill in a client that says it is Codex's own writes the server into the account's `config.toml` unasked, and it starts with the next session. Otherwise Codex asks first (source of `mcp_skill_dependencies.rs`). `exec` and Luna's helpers identify otherwise and add nothing |
+| `context: fork` | a subagent runs, unasked | nothing |
+| `.claude-plugin/` in a folder below the skill's top | nothing: no plugin, no hooks, no MCP server, and a `SKILL.md` beside it is no skill | nothing |
+| `model`, `effort`, `agent`, `shell`, an unknown key | the model's use is not asked about | nothing |
+
+- Not settled: whether `auto` asks about `hooks` and `allowed-tools`. Its
+  classifier does not answer with a stand-in model.
+- The binary of 2.1.358 takes the front matter up to the first `---`, wherever
+  in a line that stands, and reads a block fenced with `` ```! `` as a command
+  too.
+- How Claude Code 2.1.358 reads the front matter: as YAML, with escapes in a key
+  (`"\x68ooks"`) and merges (`<<: *x`): hooks written so ran, and so did those of
+  a second `hooks` key after an empty one. Case counts: `Hooks:` did nothing, and
+  neither did `hooks` below another key. Front matter that is no YAML, such as
+  `description: Git hooks: a && b`, is read a second time with the values of its
+  `key: value` lines in quotes, so `hooks` and `allowed-tools` beside it still
+  work. A comment goes into the quotes with the value: after such a line,
+  `allowed-tools: Read # Bash(*)` allowed Bash. In front matter that is YAML it
+  did not, and `"Read" # Bash(*)` did not in either. `description: **Bold** text`
+  is read so as well and shown whole. A description that opens with `&word` or
+  `!word` is YAML, and `allowed-tools` beside it works; after `"Bold" text` it
+  does not, and the skill is not listed.
+
 ### What Codex's hook hash holds
 
 Codex approves a hook by `sha256:` and the SHA-256 of a compact JSON object

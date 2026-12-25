@@ -432,6 +432,59 @@ the oldest versions Luna runs (2.1.325, 0.169.0).
 
 ## Amendments
 
+**2026-12-24, what a skill's folder can run.** Section 1 holds for a skill too:
+it can carry hooks of its own, or a plugin that has some
+([what the CLIs do with them](../cli-compatibility.md#what-a-skills-folder-can-run)).
+
+- **No session adds or changes them**, in `luna_library_propose` or from an
+  environment: `hooks` in the front matter of any `SKILL.md` in the folder, and
+  the files of a Claude Code plugin (`.claude-plugin` at the folder's top, and
+  every JSON file beside it), whatever the case or escapes they are spelled
+  with. The session is told to leave them out and tell the operator. In Review
+  such an edit can only be rejected.
+- **Front matter that cannot be read is refused to a session**, where the edit
+  adds or changes it, with a sentence saying how to write it plainly. For the
+  person, whose own front matter it may be, Review only warns.
+- **What only needs a look is named** above the diff, and **Accept all** leaves
+  it for a single **Accept**: `allowed-tools`, `context: fork`, commands that the
+  text runs as it loads, tools that Codex may add as an MCP server, a changed
+  file that any of these can run, and front matter that cannot be read. Where
+  the names do not fit in the window, **Accept** waits until their end has been
+  in view.
+- **Nothing of it is left out unsaid.** Each is named by itself, the changed
+  files past six by their number. An edit with more than 64 others is refused.
+  Luna's words, the file's path in quotes and the skill's own words stand apart,
+  and a value too long to show says how much more there is. A value of several
+  lines stays so, and what would not show in it is spelled out. Where a value is
+  cut or spelled out, the diff shows every line of that file. Of a file's commands
+  only those count that the edit brings or changes.
+- **Only what an edit adds or changes counts.** The text of a skill with hooks
+  can still be edited by a session.
+- **The person's own hand is free.** What they put into the Library folder or
+  write in the window is laid out as before, and the skill's page names it. So
+  is what a session with write access to that folder puts there: that is R3 in
+  the threat model, as for all of the Library's text.
+- **Front matter is read as YAML, and only where it can be read one way.**
+  *Options: matching text; a YAML parser's result taken as it is; a parser, and
+  a refusal of what two readers may take differently.* The third. Matching text
+  took harmless descriptions for hooks and missed an escaped key. A parser alone
+  would differ from the CLI's in some corner. So these count as "cannot be read":
+  anchors, aliases, tags and `<<`, the same key twice, a line at the margin that
+  starts no key, line breaks only some readers know, more than 64 KB or 32
+  levels. So does a comment after the value of `hooks`, `allowed-tools`,
+  `context` or `dependencies`, though what the value says is named as well. An
+  anchor or a tag before the text of any other key is passed over: a description
+  may open with `&` or `!`. Text that is no YAML, such as
+  `description: Git hooks: a && b` or `description: **Bold** text`, is read
+  with its values in quotes, as Claude Code does on its second try; a value there
+  that opens with a quote and does not end with it cannot be read. The parser,
+  `granit-parser`, was already in the tree and has no unsafe code.
+- **A changed file is named only if something can run it.** Not for
+  `allowed-tools` with commands such as `git` or `ls`, which start a file of the
+  skill only by unusual options. A Markdown file or a picture counts where a
+  command names it. So with `Bash(sh *)` a change to `steps.md` is not named,
+  though `sh` could be given it.
+
 **2026-12-24, with the core on This PC.** The operator decided that nothing Luna
 keeps may pile up without end while what is in use stays: versions are swept
 (3). The 90 days count from when a version was last *in* an account, so it is

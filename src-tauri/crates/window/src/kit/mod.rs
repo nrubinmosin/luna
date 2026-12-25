@@ -47,7 +47,7 @@ pub use paint::{
 };
 #[cfg(test)]
 pub(crate) use paint::{H_SMALL, soft_text};
-pub use scroll::{End, end_mark, end_seen, is_scroll_key, scroll, scroll_key};
+pub use scroll::{End, end_fits, end_in_view, end_mark, end_seen, is_scroll_key, scroll, scroll_key};
 pub(crate) use text::bold;
 pub use tip::{Tipped, tips_on};
 pub use window_controls::{Control, control, native_controls};

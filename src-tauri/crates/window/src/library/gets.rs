@@ -5,6 +5,7 @@
 
 use super::placement::{AccountFile, Scope, closest_files, file_from, missing_at, reach_from, setting_folder};
 use super::{AccountRef, Audience, Entry, Folder, Instructions, Overview, Place, PlaceTarget, Role, RunPlace, RunsOn, Skill, SystemText};
+use crate::dto::SkillRun;
 use crate::kit::text::visible;
 use crate::panels::Provider;
 use std::collections::BTreeSet;
@@ -76,6 +77,8 @@ pub(super) struct Item {
     pub runs_on: RunsOn,
     /// Why no session gets it.
     pub problem: Option<String>,
+    /// What a skill does beyond its text.
+    pub runs: Vec<SkillRun>,
 }
 
 impl From<&Skill> for Item {
@@ -88,6 +91,7 @@ impl From<&Skill> for Item {
             audience: s.audience,
             runs_on: s.runs_on,
             problem: s.problem.clone(),
+            runs: s.runs.clone(),
         }
     }
 }
@@ -102,6 +106,7 @@ impl From<&Instructions> for Item {
             audience: i.audience,
             runs_on: i.runs_on,
             problem: i.problem.clone(),
+            runs: Vec::new(),
         }
     }
 }

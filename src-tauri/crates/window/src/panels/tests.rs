@@ -2829,6 +2829,207 @@ fn a_long_name_in_review_wraps_set_in(cx: &mut TestAppContext) {
     assert!(rest.size.height > gpui::px(48.), "it wraps: {rest:?}");
 }
 
+/// Accept takes no click until the end of a notice that does not fit has been
+/// in view, however it is asked. One jump past it does not count.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_waits_until_a_long_notice_has_been_read_to_its_end(cx: &mut TestAppContext) {
+    let runs = |n: usize| {
+        (0..n).map(|i| json!({ "says": "A command that runs when the skill is used: \"SKILL.md\"", "value": format!("step {i}") }))
+    };
+    let edit = |id: &str, n: usize| {
+        let diff = "+ a line of the text\n".repeat(200);
+        json!({ "id": id, "target": "dev-box", "item": format!("skills/{id}"), "view": "v", "page": 0, "pages": 1,
+            "runs": runs(n).collect::<Vec<_>>(), "diff": diff })
+    };
+    let inbox = json!([edit("long", 40)]);
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::LIBRARY_INBOX, inbox);
+        host.answer(cmd::LIBRARY_REVIEW, json!([]));
+    });
+    let lib = f.library();
+    roomy(&mut f);
+    lib.update(f.cx, |v, cx| {
+        v.show_incoming(cx);
+        assert!(v.drive_edit(0, cx));
+    });
+    f.cx.run_until_parked();
+    let click = |f: &mut Fixture<'_>, id: &'static str| {
+        let at = f.cx.debug_bounds(id).unwrap().center();
+        f.cx.simulate_click(at, gpui::Modifiers::none());
+        f.cx.run_until_parked();
+    };
+    let wheel = |f: &mut Fixture<'_>, by: f32| {
+        let position = f.cx.debug_bounds("lib-edit-waits").unwrap().center() - gpui::point(gpui::px(0.), gpui::px(60.));
+        let delta = gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(by)));
+        f.cx.simulate_event(gpui::ScrollEvent { position, delta, ..Default::default() });
+        f.cx.run_until_parked();
+    };
+    let closed = |f: &mut Fixture<'_>| {
+        click(f, "lib-accept");
+        lib.update(f.cx, |v, cx| assert!(!v.drive_accept("skills/long", cx)));
+        f.cx.run_until_parked();
+        assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+        assert!(shown(f.cx, "lib-edit-waits"), "a line says what it waits for");
+    };
+    closed(&mut f);
+    wheel(&mut f, -100.);
+    closed(&mut f);
+    // One jump to the end of the text goes past the notice.
+    wheel(&mut f, -100_000.);
+    closed(&mut f);
+    let (runs, waits) = (f.cx.debug_bounds("lib-edit-runs").unwrap(), f.cx.debug_bounds("lib-edit-waits").unwrap());
+    wheel(&mut f, f32::from(waits.top() - runs.bottom()) - 60.);
+    assert!(!shown(f.cx, "lib-edit-waits"));
+    // It stays read once scrolled away.
+    let position = f.cx.debug_bounds("lib-edit-runs").unwrap().center();
+    f.cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(position.x, waits.top() - gpui::px(60.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(100_000.))),
+        ..Default::default()
+    });
+    f.cx.run_until_parked();
+    click(&mut f, "lib-accept");
+    assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":"long","view":"v","accept":true})]);
+}
+
+#[cfg(debug_assertions)]
+fn one_line_runs(id: &str, n: usize) -> Value {
+    let runs: Vec<_> =
+        (0..n).map(|i| json!({ "says": "A command that runs when the skill is used", "value": format!("step {i}") })).collect();
+    json!({ "id": id, "target": "dev-box", "item": format!("skills/{id}"), "view": "v", "page": 0, "pages": 1, "runs": runs, "diff": "+ a" })
+}
+
+/// Whether a notice fits is judged by the layout a click falls on: the line
+/// that comes with the plan takes room, and Accept closes again.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_notice_is_judged_anew_when_the_plan_takes_its_room(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| {
+        host.answer(cmd::LIBRARY_INBOX, json!([one_line_runs("a", 6), one_line_runs("b", 6)]));
+        host.answer(cmd::LIBRARY_REVIEW, json!([]));
+        host.defer(cmd::LIBRARY_BATCH);
+    });
+    let lib = f.library();
+    let resize = |f: &mut Fixture<'_>, height: f32| {
+        f.cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(height)));
+        f.cx.run_until_parked();
+    };
+    let edit = |f: &mut Fixture<'_>, i: usize| {
+        lib.update(f.cx, |v, cx| assert!(v.drive_edit(i, cx)));
+        f.cx.run_until_parked();
+    };
+    resize(&mut f, 900.);
+    lib.update(f.cx, |v, cx| v.show_incoming(cx));
+    edit(&mut f, 0);
+    // The lowest window that still shows all of it.
+    let mut height = 900.;
+    while !shown(f.cx, "lib-edit-waits") {
+        height -= 4.;
+        assert!(height > 200., "it never ran out of room");
+        resize(&mut f, height);
+    }
+    resize(&mut f, height + 4.);
+    edit(&mut f, 1);
+    edit(&mut f, 0);
+    assert!(!shown(f.cx, "lib-edit-waits"), "it fits before the plan is in");
+    let hold: Vec<_> = ["a", "b"].map(|id| json!({ "id": id, "target": "dev-box", "item": format!("skills/{id}") })).into();
+    while f.host.resolve(cmd::LIBRARY_BATCH, Ok(json!({ "token": "t", "accept": [], "hold": hold }))) {
+        f.cx.run_until_parked();
+    }
+    assert!(shown(f.cx, "lib-edit-waits"), "the plan's line took its room");
+    let at = f.cx.debug_bounds("lib-accept").unwrap().center();
+    f.cx.simulate_click(at, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert!(f.calls(cmd::LIBRARY_REVIEW).is_empty());
+}
+
+/// The Library as the panels hold it, in a window of its own: nothing else is
+/// there to have a frame drawn again.
+#[cfg(debug_assertions)]
+struct Alone(Entity<LibraryPanel>);
+
+#[cfg(debug_assertions)]
+impl gpui::Render for Alone {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{ParentElement, Styled};
+        gpui::div().size_full().flex().items_center().justify_center().p(gpui::px(16.)).child(self.0.clone())
+    }
+}
+
+/// A window made larger in one step.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn accept_opens_once_a_larger_window_shows_the_whole_notice(cx: &mut TestAppContext) {
+    let f = open_as(cx, |host| {
+        host.answer(cmd::LIBRARY_INBOX, json!([one_line_runs("a", 12)]));
+        host.answer(cmd::LIBRARY_REVIEW, json!([]));
+    });
+    let models = f.view.read_with(f.cx, |v, cx| v.panels.read(cx).models.clone());
+    let (alone, cx) =
+        f.cx.add_window_view(|window, cx| Alone(cx.new(|cx| LibraryPanel::new(models, gpui::WeakEntity::new_invalid(), window, cx))));
+    let lib = alone.read_with(cx, |v, _| v.0.clone());
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(500.)));
+    lib.update(cx, |v, cx| {
+        v.refresh_incoming(cx);
+        v.show_incoming(cx);
+    });
+    cx.run_until_parked();
+    lib.update(cx, |v, cx| assert!(v.drive_edit(0, cx)));
+    cx.run_until_parked();
+    assert!(shown(cx, "lib-edit-waits"));
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(1600.)));
+    cx.run_until_parked();
+    assert!(!shown(cx, "lib-edit-waits"));
+    let at = cx.debug_bounds("lib-accept").unwrap().center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(f.host.calls_of(cmd::LIBRARY_REVIEW), [json!({"id":"a","view":"v","accept":true})]);
+}
+
+/// A command of several lines is read as such: what follows a comment is on a
+/// line of its own, and a line that wraps is not taken for two.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn each_line_of_a_command_is_drawn_by_itself(cx: &mut TestAppContext) {
+    let value = format!("echo 4  # {}\ngit push --force\n\nls", "a long note ".repeat(40));
+    let edit = json!({ "id": "a", "target": "dev-box", "item": "skills/a", "view": "v", "page": 0, "pages": 1, "diff": "+ a",
+        "runs": [{ "says": "A command that runs when the skill is used", "value": value }] });
+    let mut f = open_as(cx, |host| host.answer(cmd::LIBRARY_INBOX, json!([edit])));
+    let lib = f.library();
+    roomy(&mut f);
+    lib.update(f.cx, |v, cx| v.show_incoming(cx));
+    f.cx.run_until_parked();
+    let lines = ["lib-run-line-1", "lib-run-line-2", "lib-run-line-3", "lib-run-line-4"].map(|id| f.cx.debug_bounds(id).expect(id));
+    assert!(lines[0].size.height > lines[1].size.height * 1.5, "the first wraps: {lines:?}");
+    assert!(lines.windows(2).all(|two| two[1].top() >= two[0].bottom() && two[1].size.height > gpui::px(10.)), "{lines:?}");
+}
+
+/// A notice that fits asks for nothing, and Reject waits for none.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_notice_that_fits_holds_nothing_and_reject_waits_for_none(cx: &mut TestAppContext) {
+    for (row, button, accept) in [(one_line_runs("short", 1), "lib-accept", true), (one_line_runs("long", 40), "lib-reject", false)] {
+        let id = row["id"].clone();
+        let mut f = open_as(cx, |host| {
+            host.answer(cmd::LIBRARY_INBOX, json!([row]));
+            host.answer(cmd::LIBRARY_REVIEW, json!([]));
+        });
+        let lib = f.library();
+        roomy(&mut f);
+        lib.update(f.cx, |v, cx| {
+            v.show_incoming(cx);
+            v.drive_edit(0, cx);
+        });
+        f.cx.run_until_parked();
+        assert_eq!(shown(f.cx, "lib-edit-waits"), !accept);
+        let at = f.cx.debug_bounds(button).unwrap().center();
+        f.cx.simulate_click(at, gpui::Modifiers::none());
+        f.cx.run_until_parked();
+        assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":id,"view":"v","accept":accept})]);
+    }
+}
+
 #[gpui::test]
 fn library_review_click_after_a_swap_never_sends_a_decision(cx: &mut TestAppContext) {
     let first = json!({"id":"first","target":"work","item":"skills/one","view":"shown","diff":"+ first"});

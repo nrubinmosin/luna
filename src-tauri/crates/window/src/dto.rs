@@ -9,6 +9,21 @@ pub use crate::environments::Environments;
 mod properties;
 pub use properties::*;
 
+/// Something a skill does beyond its text, such as a tool it allows itself
+/// (`library/skill_runs.rs` in luna_lib).
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillRun {
+    /// Luna's words, with the file's path in quotes.
+    pub says: String,
+    /// The skill's own words, such as a command. Drawn apart from Luna's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+}
+
+/// Why Accept all leaves an edit that brings one. Review shows them in its place.
+pub const SKILL_RUNS: &str = "It can run commands or allow tools without asking. Review it separately.";
+
 /// What a chat's last report leaves with its person, by the words its last line
 /// ends on (`agents/question.rs` in luna_lib). Beside the chat's state, never part of it.
 #[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, Eq)]

@@ -244,6 +244,9 @@ const OPENS: &[Opens] = &[
     popup("library-review", "lib-accept", "library"),
     popup("library-review-list", "lib-accept-all", "library"),
     popup("library-review-refused", "lib-reject", "library"),
+    popup("library-review-runs", "lib-accept", "library"),
+    popup("library-review-runs-long", "lib-edit-waits", "library"),
+    popup("library-review-runs-lines", "lib-edit-runs", "library"),
     popup("library-review-confirm", "lib-batch-accept", "library"),
     popup("library-review-saved", "lib-saved-back", "library"),
     popup("library-review-empty", "lib-view-0", "library"),
@@ -815,6 +818,61 @@ fn library_incoming_keeps_both_decisions_in_reach_without_scrolling(cx: &mut Tes
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("lib-edit-sources").is_some());
         assert!(vcx.debug_bounds("lib-edit-reasons").is_some());
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
+/// What a proposal runs is said over its text, on the first screen, with the
+/// decisions in reach: nobody has to scroll to learn of it.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn what_a_proposal_runs_is_on_the_first_screen_above_its_text(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-review-runs" && scene.theme == ThemePref::Light)
+        .expect("a proposal that runs something");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let window = size(px(at.0), px(at.1));
+        for id in ["lib-edit-runs", "lib-reject", "lib-accept"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
+            assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
+            assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
+        }
+        let [runs, text, accept] = ["lib-edit-runs", "lib-diff-text", "lib-accept"].map(|id| vcx.debug_bounds(id).unwrap());
+        assert!(runs.bottom() <= text.top() && runs.bottom() <= accept.top(), "{runs:?} {text:?} {accept:?} at {at:?}");
+        assert!(vcx.debug_bounds("lib-edit-waits").is_none(), "it fits, so nothing waits at {at:?}");
+        vcx.update(|window, _| window.remove_window());
+        vcx.run_until_parked();
+    }
+}
+
+/// Where the notice of what a proposal runs is longer than the window, a line
+/// over the buttons says what Accept waits for, until its end was in view.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_long_notice_says_that_accept_waits_for_its_end_at_every_size(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scene = demo::scenes()
+        .into_iter()
+        .find(|scene| scene.name == "library-review-runs-long" && scene.theme == ThemePref::Light)
+        .expect("a proposal with a long notice");
+    for at in SIZES {
+        let (_view, vcx) = open(cx, &scene, at);
+        let window = size(px(at.0), px(at.1));
+        for id in ["lib-edit-waits", "lib-reject", "lib-accept"] {
+            let b = vcx.debug_bounds(id).unwrap_or_else(|| panic!("{id} missing at {at:?}"));
+            assert_eq!(misfit(b, clips::of(id), window), None, "{id} at {at:?}");
+            assert!(!covered(vcx, id, b, window), "{id} covered at {at:?}");
+        }
+        let (runs, waits) = (vcx.debug_bounds("lib-edit-runs").unwrap(), vcx.debug_bounds("lib-edit-waits").unwrap());
+        assert!(runs.bottom() > waits.top(), "{runs:?} fits at {at:?}");
+        // Notch by notch, as one jump past the end is no look at it.
+        let over = point(runs.center().x, waits.top() - px(40.));
+        let read = wheel(vcx, &[over; WHEELS], point(px(0.), px(-WHEEL)), |cx| cx.debug_bounds("lib-edit-waits").is_none());
+        assert!(read, "its end was in view at {at:?}");
         vcx.update(|window, _| window.remove_window());
         vcx.run_until_parked();
     }

@@ -24,6 +24,7 @@
 //! counted, and said, never dropped.
 use super::super::super::{LayoutCheck, Patched};
 use super::*;
+use luna_window::dto::SKILL_RUNS;
 use std::rc::Rc;
 
 pub(crate) const STALE: &str = "Review changed. Refresh the list before accepting.";
@@ -107,6 +108,7 @@ struct Facts {
     json: usize,
     /// Text with nothing in it, which lays out nothing.
     blank: bool,
+    runs: Runs,
 }
 
 struct File {
@@ -138,7 +140,7 @@ impl Facts {
             files.insert(path.clone(), File { hash: system::sha256_hex(&raw), text: decode(&raw).is_some() });
         }
         let [_, raw, _, json] = size_of("", content)?;
-        Ok(Self { files, raw, json, blank })
+        Ok(Self { files, raw, json, blank, runs: content.runs()? })
     }
 
     fn size(&self, key: &str) -> Size {
@@ -455,9 +457,20 @@ impl Queue {
                 let ours = versions.ours(op.original())?;
                 match versions.staged(op) {
                     Err(_) => Some(UNREADABLE.into()),
-                    Ok(theirs) if binary(op, ours.as_deref(), theirs.as_deref()) => Some(BINARY.into()),
-                    Ok(_) if over => Some(LIMITS.into()),
                     Ok(theirs) => {
+                        let brings = match (&theirs, &ours) {
+                            (Some(theirs), Some(ours)) => theirs.runs.since(&ours.runs),
+                            (Some(theirs), None) => theirs.runs.since(&Runs::default()),
+                            (None, _) => Added::default(),
+                        };
+                        let other = if binary(op, ours.as_deref(), theirs.as_deref()) { Some(BINARY) } else { over.then_some(LIMITS) };
+                        let runs = brings.refused().or_else(|| (!brings.is_empty()).then(|| SKILL_RUNS.into()));
+                        let why: Vec<_> = runs.into_iter().chain(other.map(str::to_owned)).collect();
+                        if !why.is_empty() {
+                            let why = why.join(" ");
+                            held.insert(id, why);
+                            continue;
+                        }
                         let from = op.from.clone().filter(|_| ours.is_some());
                         changes.push(Change { id: id.clone(), key: op.key.clone(), from, new: op.submitted.clone(), ours, theirs });
                         None
