@@ -40,6 +40,13 @@ doubt, prepare and ask.
   release ships with Environments hidden; otherwise they are on. Say which, and
   before enabling them for the first time follow the reference above: that
   release has its own gate and changelog note.
+- Where they are on, run the environment tests on the code being released
+  (`docs/testing.md`): `./scripts/environment-tests.ps1 -Case Switch`, then
+  `Update` and `EndToEnd`, one at a time. CI has no Docker environment to try,
+  so a break in the update of an environment, which holds the person's chats
+  and projects, shows only here. They use fake CLIs in a background window, take
+  about an hour together and clean up after themselves. Say which passed; a
+  failure is a finding to bring, not a reason to retry until it passes.
 - Whatever in this release hangs on the exe's name or path is proven under the
   release flavor's real names, not the test build's: NVIDIA driver profiles
   (the driver matches programs by exe name, and ships a "Luna" profile of its
