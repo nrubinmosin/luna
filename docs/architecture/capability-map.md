@@ -36,13 +36,14 @@ its trust contract, by which a chat the window runs is the person's, and no
 agent interrupts, stops, deletes or approves for it.
 
 [ADR-0050](../adr/0050-a-chat-gives-nothing-without-a-click.md) decides which
-settings a chat reads, which it changes and which stay the person's. What it
-gives to chats and no tool does yet is a `gap:` that names it.
+settings a chat reads, which it changes and which stay the person's.
 
 ## Gaps in the window
 
-The rows below whose **In the window** cell says `gap`. There are none now. MCP
-gaps are too many to list: they are the rows with `gap` under **MCP tool**.
+The rows below whose **In the window** cell says `gap`. There are none now.
+
+No row says `gap` under **MCP tool** either: each names its tool or the reason
+there is none.
 
 ## To be removed
 
@@ -67,7 +68,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `update_called_off` | Says the update the sessions were stopped for will not install | **Call off** while the sessions stop | none: part of the window's update (threat model §3) | This PC |
 | `settings_unread` | Says whether the core has never been able to read Luna's settings, and why | the core banner's **Try again**; automatic when a core comes up (window crate `models.rs`) | none: `luna_session_spawn` and `luna_account_list` say it in their errors (`starts.rs` `settings_known`) | This PC |
 | `settings_defaults` | Starts with the defaults where the settings file could not be read and is gone | the core banner's **Start with the defaults** | none: it lifts every limit the person set (threat model B3) | This PC |
-| `orphan_sessions` | Finds sessions no chat row reaches | the orphan line above the status bar, **Show** (the look itself is automatic) | none: an orphan is a chat of the person's that lost its row (ADR-0050) | both |
+| `orphan_sessions` | Finds sessions no chat row reaches | the orphan line above the status bar, **Show** (the look itself is automatic) | none: which sessions have no row only the window knows; `luna_session_list` with scope all has them among the others (ADR-0050) | both |
 | `kill_orphan` | Stops an orphan | the orphan line's **Kill** and **Kill all** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
 | `orphan_live` | Asks whether an orphan still runs before taking it back | the orphan line's **Adopt** | none: an orphan is a chat of the person's that lost its row (user guide, sessions; threat model §3) | both |
 | `sessions_meta` | Reads titles, models and states of the chats | none: automatic poll (window crate `workspace.rs`) | `luna_session_list`, `luna_session_get` | both |
@@ -92,7 +93,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `library_overview` | Reads the library and where it stands | opening **Library** | `luna_library_list` | This PC |
 | `library_folder_overview` | Reads an environment's folder rules | automatic as **Library** opens and as an environment connects; **Try again** | none: an environment's own rules (ADR-0050) | environments |
 | `library_move_folder_rules` | Moves an environment's folder rules to a skill's new name | none: automatic after **Rename** (window crate `library/mod.rs` `move_guest_folder_rules`) | none: a step of the window's rename (ADR-0050) | environments |
-| `library_sync` | Lays the library's copies into accounts | automatic when copies are missing or behind; **Try again**, **Take them out…**, **Replace them…** | none: a pass runs at each start and change, and what is left waits for the person (ADR-0050) | This PC |
+| `library_sync` | Lays the library's copies into accounts | automatic when copies are missing or behind; **Try again**, **Take them out…**, **Replace them…** | none: each start and change makes the same pass, and what it asks first is the person's (ADR-0050) | This PC |
 | `library_set_source` | Chooses the library's folder | Library → **Library folder** → **Choose another…** or **Use Luna's default**; Settings → This PC → **Library** → **Change…**, **Use Luna's own** | none: another folder replaces every reviewed text without Review (ADR-0050) | This PC |
 | `library_choose_instructions` | Chooses which instructions file accounts get | Library → a main file's page → **Accounts** | none: they are the rules that bind the session that asks (ADR-0050) | both, from This PC |
 | `library_set_instructions` | Sets which accounts an instructions file goes into | Library → the page of a file for some sessions → **Accounts** | none: they are the rules that bind the session that asks (ADR-0050) | both, from This PC |
@@ -105,13 +106,13 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `library_read` | Reads an entry's text | opening an entry in **Library** | `luna_library_get` | This PC |
 | `library_write_checked` | Saves an entry | the editor's **Save** or **Overwrite** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
 | `library_check_system` | Says why a changed system text would not be served | none: automatic in the editor (window crate `library/`) | `luna_library_propose` (makes the same check) | This PC |
-| `library_system_compare` | Shows Luna's own version of a system text | Library → **Luna's texts** → **Show Luna's version** | gap: ADR-0050 decides how | This PC |
+| `library_system_compare` | Shows Luna's own version of a system text | Library → **Luna's texts** → **Show Luna's version** | `luna_library_get` (a changed text comes with Luna's own) | This PC |
 | `library_system_reset` | Returns a system text to Luna's | Library → **Luna's texts** → **Go back to Luna's version…** | `luna_library_propose` (`delete` on a `system/…` item; a suggestion the operator accepts) | both, from This PC |
 | `library_new_skill` | Makes a skill | Library → **New** → **Skill…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
-| `library_rename_skill` | Renames a skill | Library → **More** → **Rename…** | none: a rename would go through Review, which takes none from This PC (ADR-0050) | both, from This PC |
+| `library_rename_skill` | Renames a skill | Library → **More** → **Rename…** | none: a chat changes the Library through Review alone, where it can propose the item under the new name and the old one's deletion (ADR-0050) | both, from This PC |
 | `library_delete_skill` | Deletes a skill | Library → **More** → **Delete…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
 | `library_new_instructions` | Makes an instructions file | Library → **New** → **Instructions…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
-| `library_rename_instructions` | Renames an instructions file | Library → **More** → **Rename…** | none: a rename would go through Review, which takes none from This PC (ADR-0050) | both, from This PC |
+| `library_rename_instructions` | Renames an instructions file | Library → **More** → **Rename…** | none: a chat changes the Library through Review alone, where it can propose the item under the new name and the old one's deletion (ADR-0050) | both, from This PC |
 | `library_delete_instructions` | Deletes an instructions file | Library → **More** → **Delete…** | `luna_library_propose` (a suggestion the operator accepts) | both, from This PC |
 | `library_hooks` | Lists the Library's hooks and how each stands in each account | Library → **Hooks** | none: no session sees or changes them (ADR-0049) | This PC |
 | `library_hook_view` | Shows what a yes to a hook would be given to, and the command each CLI gets | **New** → **Shared hook…**, a shared hook's page → **Edit…**, then **Look at it…** | none: no session sees or changes them (ADR-0049) | This PC |
@@ -133,7 +134,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `set_agent_settings` | Lets chats read and change Luna's settings, or not | Settings → Helpers → **Let chats read and change Luna's settings** | none: a chat does not let itself in (ADR-0050) | This PC |
 | `agent_blocked_accounts` | Reads the accounts agents may not spawn on | **Accounts**, Settings → Helpers → **Accounts helpers may not use** and the status bar's accounts | `luna_account_list` (lists only the accounts agents may use) | both |
 | `set_agent_account` | Lets or stops agents spawning on an account | Accounts → **Helpers and leads may use it**; **Let them use the name** | `luna_setting_set`, at once for what takes away; what gives more waits for the person's click (ADR-0050); it is the operator's denylist over `luna_session_spawn` (threat model §5) | both, from This PC |
-| `codex_trusted_roots` | Reads Codex's trusted folders | Settings → **Trusted folders** | `luna_settings_get` | both |
+| `codex_trusted_roots` | Reads Codex's trusted folders | Settings → **Trusted folders** | `luna_settings_get` (asked for by name, ADR-0050) | both |
 | `edit_codex_trusted_root` | Adds or removes a trusted folder | Trusted folders → **Add a folder…**, **Remove** | none: a trusted project's settings and hooks run (ADR-0050) | both |
 | `trust_codex_hooks` | Reads whether trusted folders' hooks are trusted | Settings → **Trusted folders** | `luna_settings_get` | both |
 | `set_trust_codex_hooks` | Sets it | Trusted folders → **Run shared hooks and the hooks of these projects without review** | none: it lets project hooks run (ADR-0050) | both |
@@ -150,7 +151,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `edit_account_identity` | The same before an account's files are edited | none: automatic with **Edit…**, **Copy from another account** and a hook's change (window crate `accounts/`, `library/hooks.rs`) | none: a check of the window's own action (window crate `accounts/`) | both |
 | `account_selectors` | Finds agent blocks and library reaches that name an account | none: automatic while renaming (window crate `accounts/`) | none: part of renaming, see `rename_account` | both, from This PC |
 | `move_account_selectors` | Moves them to the account's new name | the question **Rename…** asks | none: part of renaming, see `rename_account` | both, from This PC |
-| `rename_account` | Renames an account | Accounts → More → **Rename…** | none: agent blocks and skills go by the name (ADR-0050) | both |
+| `rename_account` | Renames an account | Accounts → More → **Rename…** | none: it moves a sign-in, and whether blocks and Library rules go along is the person's to say (ADR-0050) | both |
 | `read_account_config` | Reads an account's settings file | Accounts → Settings → **Edit…** | none: the file can hold keys and tokens (ADR-0050) | both |
 | `account_settings_paste` | Copies settings from another account | Accounts → **Copy from another account**; the offer to copy settings around a **Sign in** in an environment | none: the file holds hooks and permission rules (ADR-0050) | both |
 | `check_account_config` | Checks a settings file's syntax | Edit settings → **Check** | none: the file holds hooks and permission rules (ADR-0050) | both |
@@ -171,7 +172,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `codex_models` | Reads Codex's models | none: automatic in New chat (window crate `dialogs/`) | `luna_account_get` | both |
 | `chat_folder_check` | Says why a folder would not do before **Start chat** | none: automatic in New chat (window crate `dialogs/new_chat.rs`) | none: the dialog's own check (`pty/folder.rs`) | both |
 | `claude_folder_trusted` | Reads whether an account trusts a folder | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
-| `claude_trusted_folders` | Lists the folders a Claude Code account trusts, and what the CLI does in each without its mark | Accounts → a Claude Code account → **Trusted folders** | gap | both |
+| `claude_trusted_folders` | Lists the folders a Claude Code account trusts, and what the CLI does in each without its mark | Accounts → a Claude Code account → **Trusted folders** | `luna_settings_get` (the folders marked as trusted, on This PC, for one account asked for by name and open to agents, ADR-0050) | both |
 | `list_accounts` | Lists the accounts | **Accounts** and every account picker (automatic) | `luna_account_list` (only accounts agents may use) | both |
 | `folder_children` | Lists an environment's folders | New chat → **Browse…** in an environment; Trusted folders → **Add folder...** for an environment | none: the folder browser's own read (window crate `dialogs/`) | environments |
 | `project_folder_create` | Makes a project folder in an environment | the folder browser's **New folder** → **Create folder** | none: it has no MCP entry (threat model B2) | environments |
@@ -182,7 +183,7 @@ The commands the window passes to a core (`corecmd.rs` `COMMANDS`).
 | `save_account_config` | Saves an account's settings file | Edit settings → **Save** or **Overwrite** | none: the file holds hooks and permission rules (ADR-0050) | both |
 | `codex_folder_trusted` | Reads whether Codex trusts a project | none: automatic in New chat (window crate `dialogs/`) | none: the dialog's own check (window crate `dialogs/`) | both |
 | `claude_trust_folder` | Marks a folder trusted for a Claude Code account | New chat → **Trust it on** the account | none: a trusted project's hooks run (ADR-0050) | both |
-| `claude_untrust_folder` | Takes back a Claude Code account's trust in a folder | Accounts → Trusted folders → **Remove** | gap | both |
+| `claude_untrust_folder` | Takes back a Claude Code account's trust in a folder | Accounts → Trusted folders → **Remove** | none: which folders are trusted is the person's own step in the window (ADR-0050) | both |
 
 ## Window-only commands
 
@@ -201,11 +202,11 @@ The commands the window's host answers itself (`native.rs` and `native/`).
 | `open_text_file_editor` | Opens the viewed file in the editor | the viewer's **Open in editor**; the core banner's **Open the file** (Luna's settings file) | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
 | `pane_repository` | Reads the repository a pane's folder is in | none: automatic in the pane header (window crate `board/`) | none: it labels the window's own pane (window crate `board/`) | This PC |
 | `open_pane_folder` | Opens a pane's folder | a pane's menu → **Open folder** | none: desktop launchers are not endpoint commands (threat model B2) | This PC |
-| `update_check` | Looks for a Luna update | Settings → Updates → **Check all** | none: the window's updater, whose next step stops the person's chats (ADR-0050) | This PC |
+| `update_check` | Looks for a Luna update | Settings → Updates → **Check all** | none: the window looks and keeps the answer, and the core is not told (ADR-0050) | This PC |
 | `update_download` | Downloads it | **Update…** → **Download and install** | none: the window's updater, whose next step stops the person's chats (ADR-0050) | This PC |
 | `update_install` | Installs it and restarts | **Download and install**, **Retry**, **Install anyway** | none: it stops the person's chats (threat model §3) | This PC |
-| `gsync_status` | Reads whether G-SYNC is on for Luna | Settings → Window → **NVIDIA G-SYNC** (automatic) | none: the display driver's profile for the window (ADR-0050) | This PC |
-| `gsync_turn_off` | Turns G-SYNC off for Luna | NVIDIA G-SYNC → **Turn off**; the G-SYNC notice's **Turn off** | none: the display driver's profile for the window (ADR-0050) | This PC |
+| `gsync_status` | Reads whether G-SYNC is on for Luna | Settings → Window → **NVIDIA G-SYNC** (automatic) | none: how the driver shows Luna's own window, on which nothing a session does depends (ADR-0050) | This PC |
+| `gsync_turn_off` | Turns G-SYNC off for Luna | NVIDIA G-SYNC → **Turn off**; the G-SYNC notice's **Turn off** | none: it writes the display driver's profile, a setting of the PC (ADR-0050) | This PC |
 | `set_window_theme` | Sets the window's theme | the title bar's **Theme:** button | none: the window's own, kept in its process (ADR-0050) | This PC |
 | `tray_awake` | Shows keep-awake on the tray icon | none: automatic (window crate) | none: the window's own tray icon (`native.rs`) | This PC |
 | `quit_refused` | Says the window will not quit yet | none: automatic (window crate) | none: the window's own quitting (`native.rs`) | This PC |
@@ -266,7 +267,7 @@ whatever it held (`environments/seed.rs` `Shared`).
 | `settingsParents.claude` | The Claude Code account whose `settings.json` the others copy | Accounts → **Shared settings, Claude Code** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `settingsParents.codex` | The Codex account whose `config.toml` the others copy | Accounts → **Shared settings, Codex** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `settingsSyncOnStart` | Copy them at every start | Accounts → Shared settings → **Copy at every start** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
-| `codexTrustedRoots` | Folders whose projects Codex starts trusted | Settings → **Trusted folders** → Codex on This PC or an environment → **Add a folder…**, **Remove** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
+| `codexTrustedRoots` | Folders whose projects Codex starts trusted | Settings → **Trusted folders** → Codex on This PC or an environment → **Add a folder…**, **Remove** | `luna_settings_get` (reads it when asked by name; changing it is the person's, ADR-0050) | both, each its own |
 | `trustCodexHooks` | Trust those projects' hooks and the Library's at each start | Trusted folders → **Run shared hooks and the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
 | `copyOnSelect` | Whether a selection is copied as it is made | Settings → New chats → **Copy text as you select it** | `luna_settings_get`, `luna_setting_set` (ADR-0050) | both, from This PC |
 | `waitingTexts.on` | Whether a report's last line can show its chat waiting | Settings → New chats → **Show chats that ask you something** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, from This PC |
@@ -275,8 +276,8 @@ whatever it held (`environments/seed.rs` `Shared`).
 | `library.instructions` | Which accounts each instructions file goes into | Library → an instructions file's page → **Accounts** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, from This PC |
 | `library.noInstructions` | Accounts that get no instructions | Library → an instructions file's page → **Accounts**, a box cleared | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, from This PC |
 | `library.skills` | Which accounts each skill goes into | Library → a skill's page → **Accounts** | `luna_settings_get`, `luna_setting_set` (giving more waits for the person's click, ADR-0050) | both, from This PC |
-| `library.folders[].path` | A folder with rules of its own | Library → **Library folder** → **Project folders…** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
-| `library.folders[].skills` | Who gets a skill in that folder | Library → a skill's page → **Folders** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, each its own |
+| `library.folders[].path` | A folder with rules of its own | Library → **Library folder** → **Project folders…** | `luna_settings_get` (reads it when asked by name; changing it is the person's, ADR-0050) | both, each its own |
+| `library.folders[].skills` | Who gets a skill in that folder | Library → a skill's page → **Folders** | `luna_settings_get` (reads it when asked by name; changing it is the person's, ADR-0050) | both, each its own |
 | `library.folders[].slug` | The name the folder's skills wait under | none: Luna gives it and keeps it (`settings.rs` `LibraryFolder`) | none: Luna's own name, not a choice (`settings.rs` `LibraryFolder`) | both, each its own |
 | `library.audience.instructions` | Whose sessions an instructions file is for | Library → an item's page → **Sessions** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) | both, from This PC |
 | `library.audience.skills` | Whose sessions a skill is for | Library → an item's page → **Sessions** | `luna_settings_get`, `luna_setting_set` (giving more waits for the person's click, ADR-0050) | both, from This PC |
@@ -291,7 +292,7 @@ a start.
 
 | What | CLI | Where it is | In the window | MCP tool |
 | --- | --- | --- | --- | --- |
-| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust it on** the account; Accounts → **Trusted folders** | none: a trusted project's hooks run (ADR-0050) |
+| Trusted folders | Claude Code | each account's `.claude.json`, marked before a start | **New chat** → **Trust it on** the account; Accounts → **Trusted folders** | `luna_settings_get` (reads the marks of one account open to agents; changing them is the person's, as a trusted project's hooks run, ADR-0050) |
 | Trusted folders | Codex | `codexTrustedRoots` and the chat's own grant, passed at each start; the account's `config.toml` is read, never written ([accounts](accounts.md#trust)) | Settings → **Trusted folders**; New chat → **Trust it for this chat** | `luna_settings_get` (reads the list; changing it is the person's, ADR-0050) |
 | Project hook trust | Claude Code | the CLI's own: it loads a trusted project's hooks ([compatibility notes](../cli-compatibility.md), 2.1.346) | none: there is no setting apart from the folder's trust | none: there is nothing to set apart from the folder's trust |
 | Project hook trust | Codex | `trustCodexHooks`, passed at each start | Trusted folders → **Run shared hooks and the hooks of these projects without review** | `luna_settings_get` (reads it; changing it is the person's, ADR-0050) |

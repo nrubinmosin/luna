@@ -156,6 +156,13 @@ pub fn claude_trusted_folders(account_path: AccountPath) -> Result<Vec<ClaudeTru
     trusted_folders(&String::from(account_path))
 }
 
+/// Those names alone, for a chat that asks (mcp/settings.rs): nothing on them
+/// is looked at. And whether Claude Code may trust more than they say.
+pub(crate) fn trusted_names(account_path: AccountPath) -> Result<(Vec<String>, bool), String> {
+    let account_path = String::from(account_path);
+    Ok((marked(&account_path)?, beyond_marks(&account_path)))
+}
+
 fn trusted_folders(account_path: &str) -> Result<Vec<ClaudeTrustedFolder>, String> {
     let names = marked(account_path)?;
     let (asked, marks) = (names.clone(), Marks::new(names.iter().cloned()));

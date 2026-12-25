@@ -46,7 +46,20 @@ direction of the change decide which of these it is, never who calls.
 **`luna_settings_get`** `{names?: [string]}` answers with rows of `name`,
 `value` and `change`: `now`, `asks`, `now or asks` (by direction), `window`, or
 the tool that changes it. Without `names` it gives every row but the skills',
-of which it gives the count. A name that ends in `/` is a prefix.
+of which it gives the count, and those that list folders of the person's
+projects, whose names it gives (`askByName`). A name that ends in `/` is a
+prefix. An answer is held to 30,000 bytes, below what either CLI takes of a
+tool's result; what does not fit is a count (`more`).
+
+**Lists of the person's project folders are asked for by their whole name**, and
+the row says what they are: those set as trusted for Codex in Luna, those a
+Claude Code account's config marks as trusted, and those with rules of their own
+in the Library. Claude Code keeps a list for each account: one account in a
+request, and no prefix gives them all. An account closed to agents is neither
+named nor read, as `luna_account_get` refuses it. Codex has the one list of This
+PC for all its accounts. The marks are what the config says, not what Claude
+Code will do: it still asks in some marked folders. *A chat asked how many
+helpers it may start has no use for the paths of every project.*
 
 **`luna_setting_set`** `{changes: [{name, was, value}]}` makes 1 to 20 changes,
 all or none. `was` is the value as read. It answers `{changes: [{name, was,
@@ -64,9 +77,11 @@ is one request of the person's, so it is one call and one click.*
 | `skills/<name>/roles` | list of `chat`, `lead`, `helper` | the same |
 | `waitingTexts` | on, and the texts | window |
 | `instructions/<name>`, `noInstructions` | accounts and roles | window |
-| `folders` | This PC's folders with rules of their own | window |
+| `folders` | This PC's folders with rules of their own; by its whole name only | window |
 | `settingsParents`, `settingsSyncOnStart` | as set | window |
-| `codexTrustedRoots`, `trustCodexHooks` | as set | window |
+| `trustCodexHooks` | as set | window |
+| `codexTrustedRoots` | the folders; by its whole name only | window |
+| `claudeTrustedFolders/<account>` | the folders the account's `.claude.json` marks as trusted; by its whole name only, one account in a request, none that is closed to agents | window |
 | `accountsRoot`, `librarySource` | the folder | window |
 | `runsOn` | what runs in one place only | window (ADR-0047) |
 | `power` | keep-awake and the armed action | `luna_power_set` |
@@ -262,7 +277,8 @@ three classes, `was`, exclusions, what a no means and what to tell the person.
 | `check_account_config`, `format_account_config`, `save_account_config`, `write_account_config_checked`, `account_settings_paste` | none: the file holds hooks and permission rules; a yes would have to cover a text of up to 4 MiB |
 | `set_settings_parent`, `set_settings_sync_on_start`, `sync_settings_now` | none: they carry one account's hooks and permission rules to every other |
 | `account_hooks`, `change_account_hook` | none: ADR-0049, extended to an account's own hooks; a hook's command can hold a secret |
-| `claude_trust_folder` | none: a trusted project's hooks run |
+| `claude_trusted_folders` | `luna_settings_get` `claudeTrustedFolders/<account>`: the folders marked as trusted, not what Claude Code would do in each without its mark, which takes a look at every one |
+| `claude_trust_folder`, `claude_untrust_folder` | none: a trusted project's hooks run, and which folders are trusted is the person's own step in the window |
 
 **State and upkeep (#260)**
 
@@ -270,17 +286,19 @@ three classes, `was`, exclusions, what a no means and what to tell the person.
 | --- | --- |
 | `power_state`, `cli_status`, `cli_versions`, `app_version` | `luna_settings_get` |
 | `library_check_system` | nothing new: `luna_library_propose` makes this check already (`exchange.rs` `Content::checked`) |
-| `library_system_compare` | `luna_library_get` adds Luna's own text to a changed system text; no new tool |
+| `library_system_compare` | `luna_library_get` adds Luna's own text to a system text that says something else; no new tool |
 | `cli_update_now` | none: Luna looks every six hours by itself, and a failed download is retried from the window |
 | `cli_roll_back` | none: it changes what every session runs, may bring back a fixed flaw, and holds the version off afterwards |
-| `library_sync` | none: a pass runs at each start and change; what is left waits for the person |
-| `orphan_sessions` | none: it takes the window's list of its chats, and an orphan is the person's |
-| `update_check`, `update_download` | none: the window's updater, whose next step stops the person's chats |
-| `gsync_status`, `gsync_turn_off` | none: the display driver's profile for the window |
+| `library_sync` | none: each start and change makes the same pass, failed copies included, so **Try again** only does it sooner; what it asks first (**Take them out…**, **Replace them…**) is the person's |
+| `orphan_sessions` | none: which sessions have no row only the window knows, and the command takes its list. `luna_session_list` with `scope: "all"` has such a session among the others, unmarked |
+| `update_check` | none: the window looks and keeps the answer in its own process, and the core, which answers the tools, is not told. Nothing speaks against a chat knowing it |
+| `update_download` | none: the window's updater, whose next step stops the person's chats |
+| `gsync_status` | none: it is about how the driver shows Luna's own window, and nothing a session does depends on it |
+| `gsync_turn_off` | none: it writes the display driver's profile, a setting of the PC |
 | `create_account` | none: it is of no use before a sign-in, which only the person can do, on the same page |
-| `rename_account` | none: agent blocks and skills go by the name, so a new name could step out of a block |
+| `rename_account` | none: it moves the folder with the sign-in, is refused while a session runs on the account, and the window asks whether the blocks and Library rules that name the account go along, which is the person's to say |
 | `delete_account_checked` | none: it destroys a sign-in for good (out of scope in #252) |
-| `library_rename_skill`, `library_rename_instructions` | none for now: a rename is a change to the Library and would go through Review, which takes none from This PC yet |
+| `library_rename_skill`, `library_rename_instructions` | none: the command renames at once and takes along who gets the item, while a chat changes the Library only through Review. There it can propose the item under the new name and the old one's deletion |
 
 `waiting_texts` and `set_waiting_texts` came after the issues: read, and window
 only, since a chat that turns them off hides that chats wait for the person.
@@ -313,7 +331,7 @@ The first two are decided: not by a tool.
   file per scope and place) that the question would have to explain.
 - **Folder rules for skills.** Inheritance between folders and accounts makes
   "only takes away" hard to judge and hard to show.
-- **Renames, and Review for them on This PC.** Rare, and one click in Library.
+- **Renames as one step of Review on This PC.** Rare, and one click in Library.
 - **A tool for upkeep.** Each action either runs by itself or needs the person.
 
 ## Consequences
@@ -328,9 +346,10 @@ The first two are decided: not by a tool.
   value before.
 - **It is Luna's rule, not the system's** (R3): an unconfined session can still
   write the file.
-- Any chat with Luna's tools can read the names of blocked accounts and the
-  paths of trusted folders, which `luna_account_list` leaves out. A session
-  that can read this user's files could read them already.
+- Any chat with Luna's tools can read the names of blocked accounts, which
+  `luna_account_list` leaves out, and, asked for by name, the paths of the
+  person's project folders, but of no blocked account. A session that can read
+  this user's files could read them all already.
 - **An older Luna drops `agentSettings`** at its next save, so after going back
   up the tools are on again. What gives more still asks.
 - A new setting needs a row in `capability-map.md` and a class here. Without a

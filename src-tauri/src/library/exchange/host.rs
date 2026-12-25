@@ -688,6 +688,19 @@ pub(super) fn escaped(text: &str) -> String {
     out
 }
 
+/// A name or a path for a session: as it is while every character of it
+/// shows, as nearly all are, so that it still opens the file; else `escaped`.
+/// One that spells an escape itself is escaped too, or it would read as
+/// another name's.
+pub(crate) fn legible(text: &str) -> String {
+    let safe = escaped(text);
+    if safe == text.replace('\\', "\\\\") && !text.contains("\\u{") {
+        text.into()
+    } else {
+        safe
+    }
+}
+
 #[derive(Default)]
 struct Review {
     text: String,

@@ -278,6 +278,10 @@ has a `.config.json` or Luna's environment `CLAUDE_CODE_SANDBOXED`
 (`beyond_marks`), and what 3 seconds did not suffice for (`in_time`; a look that hangs goes on in its own thread, at most 16
 of them).
 
+A chat on This PC that asks for one account by name gets the marked names alone
+(`trusted_names`, `mcp/settings.rs`), with nothing on them looked at, and none
+of an account that is closed to agents.
+
 `claude_untrust_folder` takes the mark off one of those names, matched word for
 word, under the locks of every other write there (`claude/config.rs` `edit`),
 leaves the rest of the entry, and answers whether there was a mark.

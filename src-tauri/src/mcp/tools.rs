@@ -260,14 +260,14 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         },
         {
             "name": "luna_library_list",
-            "description": "The operator's Library: skills, instructions and system texts, with roles and versions.",
+            "description": "The Library: skills, instructions, system texts, with roles and versions.",
             "inputSchema": s(json!({}), &[]),
             "annotations": reads,
             "_meta": rare
         },
         {
             "name": "luna_library_get",
-            "description": "One Library item: its files and one file's text. path: another file of it.",
+            "description": "A Library item: its files, one's text (path: another's), luna: Luna's own if it differs.",
             "inputSchema": s(json!({"key":string,"path":string}), &["key"]),
             "annotations": reads,
             "_meta": rare
@@ -301,7 +301,7 @@ pub(super) fn for_target(persons: bool, guest: bool) -> Value {
         }));
         all.push(json!({
             "name":SETTINGS_GET,
-            "description":"Luna's settings on This PC: rows of name, value and change (now, now or asks: luna_setting_set; window: only the user, in Luna). Skills' accounts and roles, CLI versions and power too. names: only these, or a prefix.",
+            "description":"Luna's settings on This PC: rows of name, value and change (now, now or asks: luna_setting_set; window: only the user, in Luna). Skills' accounts and roles, CLI versions and power too. names: only these, or a prefix/. askByName: lists of project folders, by whole name only.",
             "inputSchema":s(json!({"names":strings}),&[]),"annotations":reads,"_meta":rare
         }));
         let value = json!({"anyOf":[{"type":"boolean"},{"type":"integer"},{"type":"string"},strings]});

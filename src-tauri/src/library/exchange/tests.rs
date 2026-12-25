@@ -1095,7 +1095,12 @@ fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
     assert!(pages.contains("old") && pages.contains("new"));
     for c in ['\u{ad}', '\u{200b}', '\u{2060}', '\u{feff}', '\u{e0001}', '\u{e007f}', '\u{fe00}', '\u{e01ef}', '\u{202e}', '\r'] {
         assert!(!escaped(&c.to_string()).contains(c));
+        assert!(!legible(&format!("C:\\a{c}b")).contains(c));
     }
+    for plain in ["C:\\Work\\new", "/srv/\u{e9}t\u{e9}", "a 'b' \"c\""] {
+        assert_eq!(legible(plain), plain);
+    }
+    assert_ne!(legible("/a\\u{202e}b"), legible("/a\u{202e}b"), "a name that spells an escape is not one that holds the character");
 }
 
 #[test]

@@ -193,7 +193,8 @@ A chat with **Luna tools** or a lead can list its target's Library with
 `luna_library_list`, including roles, the current versions and any pending
 edits. Excluded items show a reason. `luna_library_get` gives the file names
 and sizes and reads one file at a time. It starts with `SKILL.md`, the named
-instructions file, or the system override's `TEXT.md`. The output gives
+instructions file, or the system override's `TEXT.md`, which comes with Luna's
+own text of the same name to compare. The output gives
 only the name and size for binary files or files larger than 60,000 bytes.
 An excluded item has no version. System texts bundled in Luna have no
 Library file until you add an override.

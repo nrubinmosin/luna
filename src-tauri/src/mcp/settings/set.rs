@@ -312,7 +312,7 @@ fn place(name: &str) -> Option<&'static str> {
         "waitingTexts" => "Settings → New chats",
         "codexTrustedRoots" | "trustCodexHooks" => "Settings → Trusted folders",
         "luna" | "cli" => "Settings → Updates",
-        "accounts" => "Accounts",
+        "accounts" | "claudeTrustedFolders" => "Accounts",
         "accountsRoot" | "settingsParents" | "settingsSyncOnStart" => "Accounts",
         "skills" | "instructions" | "noInstructions" | "folders" | "runsOn" | "librarySource" => "Library",
         "power" => "Power",
@@ -424,9 +424,10 @@ fn read(asked: &[Asked]) -> Result<(Vec<Change>, Around), String> {
     if look.iter().any(|name| name.starts_with("skills/")) {
         look.push("accounts/".into());
     }
-    // What the names need alone: the rest of the rows is not looked up.
+    // What the names need alone: the rest of the rows is not looked up, and
+    // none of these is a list of folders, for which closed accounts matter.
     look.retain(|name| name.starts_with("skills/") || name.starts_with("accounts/"));
-    let around = if look.is_empty() { Around::empty() } else { Around::now(&look)? };
+    let around = if look.is_empty() { Around::empty() } else { Around::now(&look, &[])? };
     let (mut changes, mut wrong) = (Vec::new(), Vec::new());
     for (i, one) in asked.iter().enumerate() {
         if asked[..i].iter().any(|other| other.name == one.name) {

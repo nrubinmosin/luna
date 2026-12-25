@@ -6,11 +6,14 @@
 //! does not compile until somebody has said whether a chat may read it.
 
 use crate::accounts::AccountInfo;
+use crate::boundary::AccountPath;
+use crate::library::exchange::legible;
 use crate::power::PowerState;
 use crate::provider::Provider;
 use crate::settings::{Audiences, CopyOnSelect, LibraryFolder, LibrarySettings, RunPlaces, Settings, SettingsParents};
 use luna_window::dto::WaitingTexts;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 mod set;
 pub(super) use set::set;
@@ -47,10 +50,73 @@ fn allowed() -> Result<Settings, String> {
     }
 }
 
+/// The folders a Claude Code account's config marks as trusted: this and the
+/// account's name.
+const CLAUDE_FOLDERS: &str = "claudeTrustedFolders/";
+
+/// The most folders one answer names, and the most characters of one: a CLI's
+/// config is a file any program of the person's writes.
+const FOLDERS: usize = 200;
+const FOLDER_CHARS: usize = 1000;
+
+/// The most bytes of one answer, what does not fit told as a count. Codex
+/// keeps 10,000 tokens of a tool's result, at four bytes each, and cuts the
+/// rest out of its middle; Claude Code takes 25,000 (docs/cli-compatibility.md).
+/// Below the smaller, as Codex counts the quotes of the text escaped.
+const ANSWER: usize = 30_000;
+
 struct Row {
     name: String,
     value: Value,
     change: &'static str,
+    folders: Option<Folders>,
+}
+
+/// A list of folders of the person's projects. Its row is given only to a chat
+/// that asks for it by its whole name.
+struct Folders {
+    /// What they are, for that chat.
+    lists: &'static str,
+    /// What an answer may show of them, and how many there are.
+    shown: Vec<Value>,
+    all: usize,
+}
+
+impl Row {
+    fn folders<T>(name: String, lists: &'static str, all: &[T], path: impl Fn(&T) -> &str, shown: impl Fn(&T) -> Value) -> Row {
+        let fit = all.iter().filter(|folder| path(folder).chars().count() <= FOLDER_CHARS).take(FOLDERS);
+        let folders = Folders { lists, shown: fit.map(shown).collect(), all: all.len() };
+        Row { name, value: Value::Null, change: WINDOW, folders: Some(folders) }
+    }
+
+    /// The row as it is answered, its folders held to `room` bytes.
+    fn told(self, room: usize) -> Value {
+        let mut told = json!({ "name": self.name, "value": self.value, "change": self.change });
+        if let Some(Folders { lists, shown, all }) = self.folders {
+            told["lists"] = lists.into();
+            told["value"] = json!({ "folders": [], "more": all });
+            let mut room = room.saturating_sub(size(&told));
+            let shown = fitting(shown, &mut room);
+            let more = all - shown.len();
+            told["value"] = if more == 0 { json!(shown) } else { json!({ "folders": shown, "more": more }) };
+        }
+        told
+    }
+}
+
+/// The bytes a value takes in an answer, with what stands between two.
+fn size(value: &Value) -> usize {
+    value.to_string().len() + 1
+}
+
+/// Those of `values` there is room for. One too long is passed over, never cut.
+fn fitting(values: impl IntoIterator<Item = Value>, room: &mut usize) -> Vec<Value> {
+    let fits = |value: &Value| {
+        let left = room.checked_sub(size(value));
+        *room = left.unwrap_or(*room);
+        left.is_some()
+    };
+    values.into_iter().filter(fits).collect()
 }
 
 /// An item the Library holds: a skill or an instructions file, with the roles
@@ -69,6 +135,9 @@ struct Around {
     items: Vec<Item>,
     power: PowerState,
     clis: Vec<(Provider, Value)>,
+    /// The one account whose trusted folders were asked for, with their names
+    /// and whether Claude Code may go by something else than those marks.
+    trusted: Option<(String, Vec<String>, bool)>,
     /// What could not be looked up, and why, where all rows were asked for.
     missing: Map<String, Value>,
 }
@@ -81,15 +150,34 @@ impl Around {
             items: Vec::new(),
             power: crate::power::power_state(),
             clis: Vec::new(),
+            trusted: None,
             missing: Map::new(),
         }
     }
 
-    fn now(names: &[String]) -> Result<Around, String> {
-        Around::from(names, crate::accounts::list_accounts, || {
+    /// `closed`: the accounts the person closed to agents.
+    fn now(names: &[String], closed: &[String]) -> Result<Around, String> {
+        let trusted = one_claude_account(names)?;
+        let mut around = Around::from(names, crate::accounts::list_accounts, || {
             let list = crate::library::exchange::list().map_err(|e| crate::library::unread_file().unwrap_or(e))?;
             Ok(items_in(&list))
-        })
+        })?;
+        if let Some(name) = trusted {
+            // The name finds one of Luna's accounts; nothing is opened by it.
+            // A closed one is refused as `luna_account_get` refuses it, in the
+            // words for one there is not, before anything of it is read.
+            let account = around.accounts.iter().find(|a| a.provider == Provider::Claude && a.name == name && !is_closed(a, closed));
+            let account = account.ok_or_else(|| {
+                let name = name.chars().take(80).collect::<String>();
+                format!("no Claude Code account {name:?} agents may use; luna_account_list lists them")
+            })?;
+            let read = AccountPath::try_from(account.path.clone()).and_then(crate::claude::trust::trusted_names);
+            // Not why: the error names the file and can quote the person's disk.
+            let (folders, beyond) = read
+                .map_err(|_| format!("the .claude.json of claude/{} cannot be read now, so what it trusts is not known", account.name))?;
+            around.trusted = Some((account.name.clone(), folders, beyond));
+        }
+        Ok(around)
     }
 
     fn from(
@@ -105,7 +193,7 @@ impl Around {
         if asked("cli/") {
             around.clis = Provider::ALL.into_iter().map(|p| (p, cli(p))).collect();
         }
-        if asked("accounts/") {
+        if asked("accounts/") || asked(CLAUDE_FOLDERS) {
             match accounts() {
                 Ok(accounts) => around.accounts = accounts,
                 Err(e) if names.is_empty() => drop(around.missing.insert("accounts/".into(), e.into())),
@@ -123,6 +211,23 @@ impl Around {
             }
         }
         Ok(around)
+    }
+}
+
+fn is_closed(account: &AccountInfo, closed: &[String]) -> bool {
+    closed.contains(&format!("{}/{}", account.provider.as_str(), account.name))
+}
+
+/// The Claude Code account whose trusted folders `names` asks for. One in a
+/// request: a chat that needs one project's account does not get the folders
+/// of them all with it.
+fn one_claude_account(names: &[String]) -> Result<Option<&str>, String> {
+    let group = CLAUDE_FOLDERS.trim_end_matches('/');
+    let mut asked = names.iter().filter_map(|name| name.strip_prefix(group)).filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    let Some(first) = asked.next() else { return Ok(None) };
+    match first.strip_prefix('/') {
+        Some(account) if !account.is_empty() && !account.ends_with('/') && asked.all(|other| other == first) => Ok(Some(account)),
+        _ => Err(format!("{group} is given for one account in a request, by its whole name: {CLAUDE_FOLDERS}<account>")),
     }
 }
 
@@ -185,9 +290,7 @@ fn rows(settings: Settings, around: Around) -> Vec<Row> {
     let WaitingTexts { on: waiting, texts } = waiting_texts;
     let RunPlaces { instructions: instructions_on, skills: skills_on } = runs_on;
     let helpers = crate::agents::spawn::helper_settings_of(&settings);
-    let folders: Vec<Value> =
-        folders.iter().map(|LibraryFolder { path, skills, slug: _ }| json!({ "path": path, "skills": skills })).collect();
-    let row = |change: &'static str| move |name: &str, value: Value| Row { name: name.into(), value, change };
+    let row = |change: &'static str| move |name: &str, value: Value| Row { name: name.into(), value, change, folders: None };
     let (window, now, asks) = (row(WINDOW), row(NOW), row(ASKS));
     let mut rows = vec![
         now("keepAwake", json!(keep_awake)),
@@ -199,11 +302,26 @@ fn rows(settings: Settings, around: Around) -> Vec<Row> {
         window("accountsRoot", json!(around.accounts_root)),
         window("settingsParents", json!({ "claude": claude, "codex": codex })),
         window("settingsSyncOnStart", json!(settings_sync_on_start)),
-        window("codexTrustedRoots", json!(codex_trusted_roots)),
+        Row::folders(
+            "codexTrustedRoots".into(),
+            "folders of the user's projects set as trusted for Codex in Luna, with all in them, for every account",
+            codex_trusted_roots,
+            |folder| folder,
+            |folder| json!(legible(folder)),
+        ),
         window("trustCodexHooks", json!(trust_codex_hooks)),
         window("librarySource", json!(source)),
         window("noInstructions", json!(no_instructions)),
-        window("folders", json!(folders)),
+        Row::folders(
+            "folders".into(),
+            "folders of the user's projects with rules of their own for the Library's skills",
+            folders,
+            |folder| &folder.path,
+            |LibraryFolder { path, skills, slug: _ }| {
+                let skills: BTreeMap<String, &Vec<String>> = skills.iter().map(|(name, reach)| (legible(name), reach)).collect();
+                json!({ "path": legible(path), "skills": skills })
+            },
+        ),
         window("runsOn", json!({ "instructions": instructions_on, "skills": skills_on })),
         Row {
             name: "power".into(),
@@ -214,15 +332,29 @@ fn rows(settings: Settings, around: Around) -> Vec<Row> {
                 "quietSec": quiet_window_s,
             }),
             change: "luna_power_set",
+            folders: None,
         },
         window("luna", json!({ "version": env!("CARGO_PKG_VERSION") })),
     ];
     rows.extend(around.clis.into_iter().map(|(p, value)| window(&format!("cli/{}", p.as_str()), value)));
     rows.extend(around.accounts.iter().map(|a| {
         let account = format!("{}/{}", a.provider.as_str(), a.name);
-        asks(&format!("accounts/{account}"), json!(!agent_blocked_accounts.contains(&account)))
+        asks(&format!("accounts/{account}"), json!(!is_closed(a, agent_blocked_accounts)))
     }));
-    let reach = |of: &std::collections::BTreeMap<String, Vec<String>>, name: &str| json!(of.get(name).cloned().unwrap_or_default());
+    let claude = around.accounts.iter().filter(|a| a.provider == Provider::Claude && !is_closed(a, agent_blocked_accounts));
+    rows.extend(claude.map(|a| {
+        let (folders, beyond) = match &around.trusted {
+            Some((name, folders, beyond)) if *name == a.name => (folders.as_slice(), *beyond),
+            _ => Default::default(),
+        };
+        let lists = if beyond {
+            "folders of the user's projects marked as trusted in this account's .claude.json, by which Claude Code may not go here"
+        } else {
+            "folders of the user's projects marked as trusted in this account's .claude.json. Claude Code still asks in some"
+        };
+        Row::folders(format!("{CLAUDE_FOLDERS}{}", a.name), lists, folders, |folder| folder, |folder| json!(legible(folder)))
+    }));
+    let reach = |of: &BTreeMap<String, Vec<String>>, name: &str| json!(of.get(name).cloned().unwrap_or_default());
     for Item { skill, name, roles } in around.items {
         if skill {
             rows.push(asks(&format!("skills/{name}/accounts"), reach(skills, &name)));
@@ -247,13 +379,27 @@ const GROUPS: [&str; 4] = ["accounts/", "cli/", "instructions/", "skills/"];
 
 /// The rows `names` asks for, each a name or a prefix that ends in `/`; with
 /// none, all but the skills', which are two a skill, and how many skills there
-/// are. A name that finds nothing is an error, not a row less.
-fn picked(rows: Vec<Row>, names: &[String]) -> Result<Value, String> {
-    let is = |row: &Row, name: &str| row.name == name || name.ends_with('/') && row.name.starts_with(name);
-    let shown = |row: Row| json!({ "name": row.name, "value": row.value, "change": row.change });
+/// are, and those that list the person's folders, whose names it says. A name
+/// that finds nothing is an error, not a row less. Held to `room` bytes, with
+/// how many rows that leaves out.
+fn picked(rows: Vec<Row>, names: &[String], room: usize) -> Result<Value, String> {
+    let is = |row: &Row, name: &str| row.name == name || row.folders.is_none() && name.ends_with('/') && row.name.starts_with(name);
+    let answered = |mut answer: Value, left: usize| {
+        if left > 0 {
+            answer["more"] = left.into();
+        }
+        answer
+    };
+    // For what stands around the rows.
+    let mut room = room.saturating_sub(100);
     if names.is_empty() {
         let (skills, rest): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(|row| is(row, "skills/"));
-        return Ok(json!({ "settings": rest.into_iter().map(shown).collect::<Vec<_>>(), "skills": skills.len() / 2 }));
+        let (folders, rest): (Vec<Row>, Vec<Row>) = rest.into_iter().partition(|row| row.folders.is_some());
+        let all = rest.len() + folders.len();
+        let rows = fitting(rest.into_iter().map(|row| row.told(0)), &mut room);
+        let by_name = fitting(folders.into_iter().map(|row| row.name.into()), &mut room);
+        let left = all - rows.len() - by_name.len();
+        return Ok(answered(json!({ "settings": rows, "skills": skills.len() / 2, "askByName": by_name }), left));
     }
     let unknown: Vec<&str> =
         names.iter().map(String::as_str).filter(|name| !GROUPS.contains(name) && !rows.iter().any(|row| is(row, name))).collect();
@@ -262,23 +408,41 @@ fn picked(rows: Vec<Row>, names: &[String]) -> Result<Value, String> {
         let unknown: Vec<String> = unknown.iter().take(5).map(|name| format!("{:?}", cut(name))).collect();
         return Err(format!("no setting {}; without names you get them all, and skills/ gives the skills'", unknown.join(", ")));
     }
-    let rows: Vec<Value> = rows.into_iter().filter(|row| names.iter().any(|name| is(row, name))).map(shown).collect();
-    Ok(json!({ "settings": rows }))
+    let asked = rows.into_iter().filter(|row| names.iter().any(|name| is(row, name)));
+    let (folders, rest): (Vec<Row>, Vec<Row>) = asked.partition(|row| row.folders.is_some());
+    let all = rest.len();
+    // The lists come last and share what the other rows leave, a part of it
+    // kept for each: there are three at most.
+    let kept = folders.len() * ANSWER / 10;
+    let mut others = room.saturating_sub(kept);
+    let mut rows = fitting(rest.into_iter().map(|row| row.told(0)), &mut others);
+    let left = all - rows.len();
+    room = others + kept;
+    let lists = folders.len();
+    for (i, row) in folders.into_iter().enumerate() {
+        let row = row.told(room / (lists - i));
+        room = room.saturating_sub(size(&row));
+        rows.push(row);
+    }
+    Ok(answered(json!({ "settings": rows }), left))
 }
 
 pub(super) fn get(names: &[String]) -> Result<Value, String> {
     let settings = allowed()?;
-    answer(settings, Around::now(names)?, names)
+    let around = Around::now(names, &settings.agent_blocked_accounts)?;
+    answer(settings, around, names)
 }
 
 fn answer(settings: Settings, mut around: Around, names: &[String]) -> Result<Value, String> {
     let missing = std::mem::take(&mut around.missing);
-    let mut answer = picked(rows(settings, around), names)?;
-    if missing.contains_key("skills/") {
+    let without_skills = missing.contains_key("skills/");
+    let missing = Value::from(missing);
+    let mut answer = picked(rows(settings, around), names, ANSWER.saturating_sub(size(&missing)))?;
+    if without_skills {
         answer["skills"] = Value::Null;
     }
-    if !missing.is_empty() {
-        answer["missing"] = missing.into();
+    if missing != json!({}) {
+        answer["missing"] = missing;
     }
     Ok(answer)
 }
@@ -296,10 +460,11 @@ mod tests {
         let account = |provider, name: &str| AccountInfo { provider, name: name.into(), path: format!("/accounts/{name}") };
         Around {
             accounts_root: "/accounts".into(),
-            accounts: vec![account(Provider::Claude, "work"), account(Provider::Codex, "spare")],
+            accounts: vec![account(Provider::Claude, "work"), account(Provider::Claude, "home"), account(Provider::Codex, "spare")],
             items,
             power: crate::power::power_state(),
             clis: vec![(Provider::Claude, json!({ "version": "9.9.9", "update": "idle" }))],
+            trusted: None,
             missing: Map::new(),
         }
     }
@@ -308,7 +473,7 @@ mod tests {
         let item = |skill, name: &str| Item { skill, name: name.into(), roles: json!(["chat", "lead"]) };
         let items = vec![item(true, "review"), item(true, "unused"), item(false, "team.md")];
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-        picked(rows(serde_json::from_str(settings).unwrap(), around(items)), &names)
+        picked(rows(serde_json::from_str(settings).unwrap(), around(items)), &names, ANSWER)
     }
 
     fn value(answer: &Value, name: &str) -> Value {
@@ -317,8 +482,9 @@ mod tests {
     }
 
     const SET: &str = r#"{ "keepAwake": false, "maxHelpers": 900, "copyOnSelect": "account",
-        "agentBlockedAccounts": ["claude/work"], "codexTrustedRoots": ["/work"],
-        "library": { "skills": { "review": ["claude", "!claude/work"], "gone": ["all"] }, "instructions": { "team.md": ["all"] } } }"#;
+        "agentBlockedAccounts": ["claude/work"], "codexTrustedRoots": ["/p/codex", "/p/a\u202eb\u200bc\u0085d"],
+        "library": { "skills": { "review": ["claude", "!claude/work"], "gone": ["all"] }, "instructions": { "team.md": ["all"] },
+            "folders": [{ "path": "/p/rules", "skills": { "review": ["none"] }, "slug": "rules" }] } }"#;
 
     #[test]
     fn the_rows_say_what_is_in_force_and_leave_the_skills_to_be_asked_for() {
@@ -327,7 +493,6 @@ mod tests {
         assert_eq!(value(&all, "maxHelpers"), 64, "held to its range, as a spawn holds it");
         assert_eq!(value(&all, "copyOnSelect"), "asSet");
         assert_eq!(value(&all, "agentSettings"), true, "on where the file names none");
-        assert_eq!(value(&all, "codexTrustedRoots"), json!(["/work"]));
         assert_eq!((value(&all, "accounts/claude/work"), value(&all, "accounts/codex/spare")), (json!(false), json!(true)));
         assert_eq!(value(&all, "instructions/team.md"), json!({ "accounts": ["all"], "roles": ["chat", "lead"] }));
         assert_eq!(value(&all, "cli/claude")["version"], "9.9.9");
@@ -361,8 +526,190 @@ mod tests {
         assert!(e.contains(r#""maxhelpers", "skills/none/", "skill""#), "{e}");
         assert!(shown(SET, &[&"x".repeat(9000)]).unwrap_err().len() < 300, "a long name is cut");
         // A group there is nothing of is an empty answer.
-        let none = picked(rows(Settings::default(), around(Vec::new())), &["skills/".into()]).unwrap();
+        let none = picked(rows(Settings::default(), around(Vec::new())), &["skills/".into()], ANSWER).unwrap();
         assert_eq!(none, json!({ "settings": [] }));
+    }
+
+    /// The person's folders are in no full answer and under no prefix, of
+    /// either CLI; the full answer says how to ask.
+    #[test]
+    fn folders_are_given_only_by_their_whole_name() {
+        let all = shown(SET, &[]).unwrap();
+        // Not the account that is closed to agents.
+        assert_eq!(all["askByName"], json!(["codexTrustedRoots", "folders", "claudeTrustedFolders/home"]), "{all}");
+        assert!(!all.to_string().contains("/p/"), "{all}");
+        let lists = shown(SET, &["codexTrustedRoots", "folders"]).unwrap();
+        // What shows as nothing, or turns the text around, is spelled out.
+        assert_eq!(value(&lists, "codexTrustedRoots"), json!(["/p/codex", "/p/a\\u{202e}b\\u{200b}c\\u{85}d"]));
+        assert_eq!(value(&lists, "folders"), json!([{ "path": "/p/rules", "skills": { "review": ["none"] } }]));
+        for row in lists["settings"].as_array().unwrap() {
+            assert!(row["change"] == WINDOW && row["lists"].as_str().unwrap().contains("the user's projects"), "{row}");
+        }
+        for prefix in ["claudeTrustedFolders/", "codexTrustedRoots/", "folders/"] {
+            assert!(shown(SET, &[prefix]).is_err(), "{prefix}");
+        }
+        let one = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            one_claude_account(&names).map(|name| name.map(str::to_owned))
+        };
+        assert_eq!(one(&["maxHelpers", "claudeTrustedFoldersOf"]), Ok(None));
+        assert_eq!(one(&["claudeTrustedFolders/work", "claudeTrustedFolders/work"]), Ok(Some("work".into())));
+        for many in [
+            &["claudeTrustedFolders"][..],
+            &["claudeTrustedFolders/"],
+            &["claudeTrustedFolders/work/"],
+            &["claudeTrustedFolders/work", "claudeTrustedFolders/home"],
+            &["claudeTrustedFolders/work", "claudeTrustedFolders/"],
+        ] {
+            assert!(one(many).unwrap_err().contains("one account in a request"), "{many:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_folders_is_held_to_a_size_and_says_what_it_leaves_out() {
+        let told = |folders: &[String], room: usize| {
+            Row::folders("any".into(), "folders", folders, |folder| folder, |folder| json!(folder)).told(room)["value"].clone()
+        };
+        let long = "x".repeat(FOLDER_CHARS + 1);
+        // The long one first: it is left out for its length, not for its place.
+        let few = [long.clone(), "/p/a".into(), "x".repeat(FOLDER_CHARS)];
+        assert_eq!(told(&few, ANSWER), json!({ "folders": few[1..], "more": 1 }));
+        let many: Vec<String> = [long].into_iter().chain((0..FOLDERS + 5).map(|n| format!("/p/{n}"))).collect();
+        let value = told(&many, ANSWER);
+        assert_eq!((value["folders"].as_array().unwrap().len(), &value["more"]), (FOLDERS, &json!(6)));
+        assert_eq!(value["folders"][0], "/p/0");
+        assert_eq!(told(&few[1..2], 0), json!({ "folders": [], "more": 1 }), "no room is not no folders");
+    }
+
+    /// Whatever the person has set, an answer is one the CLIs take whole.
+    #[test]
+    fn a_whole_answer_is_held_to_what_a_cli_takes() {
+        let paths = |of: &str| (0..150).map(|n| format!("/{of}/{n}/{}", "x".repeat(800))).collect::<Vec<_>>();
+        let rules: Vec<Value> = paths("rules").into_iter().map(|path| json!({ "path": path, "skills": {}, "slug": "x" })).collect();
+        let set = json!({ "codexTrustedRoots": paths("codex"), "library": { "folders": rules } }).to_string();
+        let settings = || serde_json::from_str::<Settings>(&set).unwrap();
+        let skills = || (0..400).map(|n| Item { skill: true, name: format!("skill-{n}"), roles: json!(["chat"]) }).collect();
+        let fits = |answer: &Value| assert!(answer.to_string().len() <= ANSWER, "{}", answer.to_string().len());
+
+        let mut trusting = around(Vec::new());
+        trusting.trusted = Some(("home".into(), paths("claude"), false));
+        let names = ["codexTrustedRoots", "folders", "claudeTrustedFolders/home"];
+        let lists = picked(rows(settings(), trusting), &names.map(String::from), ANSWER).unwrap();
+        fits(&lists);
+        for name in names {
+            let value = value(&lists, name);
+            let given = value["folders"].as_array().unwrap().len();
+            assert!(given >= 8 && value["more"] == 150 - given, "each gets its share: {name} {given}");
+        }
+
+        let some = picked(rows(settings(), around(skills())), &["skills/".into(), "folders".into()], ANSWER).unwrap();
+        fits(&some);
+        let given = some["settings"].as_array().unwrap().len();
+        assert!(given > 200 && some["more"] == 801 - given, "{given} {}", some["more"]);
+        assert!(!value(&some, "folders")["folders"].as_array().unwrap().is_empty(), "the skills do not take all of it");
+
+        let mut many = around(Vec::new());
+        many.accounts.extend((0..2000).map(|n| AccountInfo { provider: Provider::Claude, name: format!("a{n}"), path: String::new() }));
+        many.missing.insert("skills/".into(), "x".repeat(500).into());
+        let all = answer(settings(), many, &[]).unwrap();
+        fits(&all);
+        assert!(all["more"].as_u64().unwrap() > 1000 && value(&all, "keepAwake").is_boolean(), "{}", all["more"]);
+        assert!(shown(SET, &[]).unwrap().get("more").is_none(), "nothing is left out of an ordinary one");
+    }
+
+    /// From the account's own file, one account's alone, and never a word of
+    /// the file's that is no trusted folder. What changes trust is no tool's.
+    #[test]
+    fn a_chat_reads_the_folders_one_claude_account_trusts() {
+        let own = OwnSettings::new("mcp-trusted", None);
+        let accounts = own.dir.join("accounts");
+        let account = |name: &str, config: Option<&str>| {
+            let dir = accounts.join("anthropic").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(config) = config {
+                std::fs::write(dir.join(".claude.json"), config).unwrap();
+            }
+        };
+        let config = |folder: &str| {
+            json!({ "oauthAccount": { "emailAddress": "someone@example.com" }, "projects": {
+                folder: { "hasTrustDialogAccepted": true, "history": ["a prompt"] },
+                "/not/trusted": { "hasTrustDialogAccepted": false },
+            } })
+            .to_string()
+        };
+        account("work", Some(&config("/p/work")));
+        account("home", Some(&config("/p/home")));
+        account("new", None);
+        // A config of an older Claude Code, which goes before the marks.
+        account("old", Some(&config("/p/old")));
+        std::fs::write(accounts.join("anthropic/old/.config.json"), "{}").unwrap();
+        account("cut", Some(r#"{"projects":{"/p/secret":"#));
+        account("hidden", Some(&config("/p/a\u{202e}b\u{200b}c\u{85}d")));
+        // Closed to agents: one that would give folders, one that does not read.
+        account("closed", Some(&config("/p/closed")));
+        account("closed-cut", Some("{"));
+        let blocked = ["claude/closed", "claude/closed-cut", "codex/home"];
+        let write = |on: bool| {
+            own.write(&json!({ "accountsRoot": accounts, "agentSettings": on, "agentBlockedAccounts": blocked }).to_string());
+        };
+        write(true);
+        let caller = "settings-trusted";
+        let token = agents::register(caller, Provider::Codex, "", "", None, true, json!({})).unwrap();
+        let _presenting = agents::presenting(caller, &token);
+        let call = |tool: &str, arguments: Value| {
+            let out = dispatch::call(caller, &json!({ "name": tool, "arguments": arguments }), &Call::new());
+            (out["isError"] == true, out["content"][0]["text"].as_str().unwrap().to_owned())
+        };
+        let get = |names: &[&str]| call("luna_settings_get", json!({ "names": names }));
+
+        let (failed, text) = get(&["claudeTrustedFolders/work"]);
+        assert!(!failed && text.contains("/p/work") && text.contains("folders of the user's projects"), "{text}");
+        for other in ["/p/home", "/not/trusted", "someone@example.com", "a prompt"] {
+            assert!(!text.contains(other), "{other}: {text}");
+        }
+        assert!(!text.contains("may not go here"), "{text}");
+        let (failed, text) = get(&["claudeTrustedFolders/old"]);
+        assert!(!failed && text.contains("/p/old") && text.contains("may not go here"), "{text}");
+        let (failed, text) = get(&["claudeTrustedFolders/hidden"]);
+        assert!(!failed && text.contains(r"/p/a\\u{202e}b\\u{200b}c\\u{85}d"), "{text}");
+        // As an account there is not, and before its config is read.
+        let none = get(&["claudeTrustedFolders/none"]);
+        assert!(none.0 && none.1.contains("no Claude Code account \"none\" agents may use; luna_account_list lists them"), "{none:?}");
+        for closed in ["closed", "closed-cut"] {
+            let (failed, text) = get(&[&format!("claudeTrustedFolders/{closed}")]);
+            assert_eq!((failed, text), (true, none.1.replace("none", closed)));
+        }
+        let (failed, text) = get(&[]);
+        assert!(!failed && text.contains("claudeTrustedFolders/home") && !text.contains("claudeTrustedFolders/closed"), "{text}");
+        let (failed, text) = get(&["claudeTrustedFolders/new"]);
+        assert!(!failed && text.contains(r#""value":[]"#), "no config yet: {text}");
+        let (failed, text) = get(&["claudeTrustedFolders/cut"]);
+        assert!(failed && text.contains("claude/cut cannot be read now") && !text.contains("secret"), "never no folders: {text}");
+        assert!(!text.contains(&*own.dir.to_string_lossy()), "{text}");
+
+        for refused in [
+            &["claudeTrustedFolders/"][..],
+            &["claudeTrustedFolders/work", "claudeTrustedFolders/home"],
+            &["claudeTrustedFolders/../anthropic/work"],
+            &["claudeTrustedFolders/codex/work"],
+        ] {
+            let (failed, text) = get(refused);
+            assert!(failed && !text.contains("/p/"), "{refused:?}: {text}");
+        }
+        for all in [&[][..], &["accounts/"]] {
+            let (failed, text) = get(all);
+            assert!(!failed && !text.contains("/p/"), "{all:?}: {text}");
+        }
+
+        let change = json!([{ "name": "claudeTrustedFolders/work", "was": ["/p/work"], "value": [] }]);
+        let (failed, text) = call("luna_setting_set", json!({ "changes": change }));
+        assert!(failed && text.contains("only by the user, in Accounts"), "{text}");
+        let left = std::fs::read_to_string(accounts.join("anthropic/work/.claude.json")).unwrap();
+        assert_eq!(left, config("/p/work"));
+        write(false);
+        let (failed, text) = get(&["claudeTrustedFolders/work"]);
+        assert!(failed && text.contains("the user has turned this off") && !text.contains("/p/"), "{text}");
+        agents::forget(caller);
     }
 
     /// A Library that cannot be listed costs its own rows alone, and is not

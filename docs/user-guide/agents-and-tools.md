@@ -29,6 +29,13 @@ settings in one go, all or none. It can
 - allow more or fewer helpers in a chat, choose whether helpers and leads may
   use an account, and choose the accounts and kinds of session that get a skill.
 
+Three lists hold paths of your projects: the folders you set as trusted for
+Codex, those a Claude Code account's config marks as trusted, and those with
+rules of their own in the Library. A chat gets one only by asking for it by
+name, for Claude Code one account at a time and none that helpers and leads may
+not use. A long list comes in part, with how many were left out. It can change
+none of the three.
+
 What takes away happens at once. **What gives anybody more asks you first**,
 whatever mode the chat runs in: more helpers, an account opened, a skill for one
 more account. Luna opens **Change Luna's settings?** with every change of the

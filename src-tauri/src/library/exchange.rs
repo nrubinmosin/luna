@@ -18,7 +18,8 @@ use disk::*;
 #[cfg(target_os = "linux")]
 pub(crate) use guest::{export, respond, seed};
 pub(crate) use host::{
-    accept_all, batch_files, batch_plan, incoming, outbound, page, pending, received, removal, request, review, target_removed, Cursor,
+    accept_all, batch_files, batch_plan, incoming, legible, outbound, page, pending, received, removal, request, review, target_removed,
+    Cursor,
 };
 use recovery::*;
 pub(crate) use tools::{get, list, propose};

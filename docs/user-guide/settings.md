@@ -122,8 +122,10 @@ If the file is damaged or goes while Luna runs, Luna keeps to what it read last.
   that is changed.
 - **Let chats read and change Luna's settings** is for your chats on This PC that
   have Luna tools. On, as it starts, such a chat can look up how Luna is set:
-  these pages, your accounts, trusted folders and who gets which skill, but no
-  sign-in and no account's own settings file. It can change a few of them, and
+  these pages, your accounts, who gets which skill and, if it asks for them by
+  name, the folders set as trusted for Codex or on a Claude Code account and
+  those with Library rules of their own, but no sign-in and no account's own
+  settings file. It can change a few of them, and
   what would let a session do or get more than before asks you first
   ([agents and tools](agents-and-tools.md)).
 
