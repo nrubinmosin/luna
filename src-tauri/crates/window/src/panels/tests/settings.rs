@@ -42,6 +42,17 @@ fn with_environment(cx: &mut TestAppContext) -> (Fixture<'_>, Arc<FakeHost>, Str
     (f, guest, id)
 }
 
+/// The environment's core says something.
+fn guest_tells(f: &mut Fixture<'_>, guest: &FakeHost, event: &str, payload: Value) {
+    f.mailbox.local(crate::Host::binding(guest).target, event, payload);
+    f.cx.run_until_parked();
+}
+
+/// What the core of a place was asked to change: `(updates, ways back)`.
+fn done(host: &FakeHost) -> (Vec<Value>, Vec<Value>) {
+    (host.calls_of(cmd::CLI_UPDATE_NOW), host.calls_of(cmd::CLI_ROLL_BACK))
+}
+
 #[gpui::test]
 fn every_switch_and_choice_of_settings_sends_its_own_command(cx: &mut TestAppContext) {
     let mut f = open_as(cx, |host| {
@@ -151,10 +162,86 @@ fn every_button_of_updates_asks_for_its_own_cli_and_place(cx: &mut TestAppContex
     assert_eq!(guest.calls_of(cmd::CLI_ROLL_BACK), [json!({ "provider": "claude", "from": "2.1.330" })]);
     assert!(f.calls(cmd::CLI_ROLL_BACK).is_empty());
 
+    hit(&mut f, "settings-cli-rollback-claude");
+    let (_, body) = asked(&mut f, &s).unwrap();
+    assert!(body.starts_with("On This PC. "), "{body}");
+    hit(&mut f, "settings-ask-yes");
+    assert_eq!(f.calls(cmd::CLI_ROLL_BACK), [json!({ "provider": "claude", "from": "2.1.330" })]);
+    assert_eq!(guest.calls_of(cmd::CLI_ROLL_BACK).len(), 1);
+
     hit(&mut f, "settings-update-install");
     assert!(f.open().is_none(), "the bar's confirmation is not under the panel");
     let this_pc = f.cx.update(|_, cx| crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap());
     assert_eq!(this_pc.status.read_with(f.cx, |v, _| v.popover()), Some(Popover::Update));
+}
+
+/// A CLI without a copy that works: its button is Try again, and fetches it
+/// for the place it is listed under.
+#[gpui::test]
+fn try_again_fetches_a_missing_cli_where_it_is_missing(cx: &mut TestAppContext) {
+    let codex = || vec![json!({ "provider": "codex" })];
+    let (mut f, guest, id) = with_environment(cx);
+    demo::troubled_clis(&guest);
+    let s = on(&mut f, Page::Updates);
+    let say = s.read_with(f.cx, |v, cx| v.updates_say(cx));
+    assert!(say.contains("**Codex** has no working copy on dev-box yet."), "{say}");
+    assert!(!say.contains("on This PC"), "{say}");
+    hit(&mut f, &format!("settings-cli-check-codex-{id}"));
+    assert_eq!((done(&guest).0, done(&f.host).0), (codex(), vec![]));
+}
+
+#[gpui::test]
+fn try_again_on_this_pc_leaves_an_environment_alone(cx: &mut TestAppContext) {
+    let (mut f, guest, _) = with_environment(cx);
+    demo::troubled_clis(&f.host);
+    let s = on(&mut f, Page::Updates);
+    let say = s.read_with(f.cx, |v, cx| v.updates_say(cx));
+    assert!(say.contains("**Codex** has no working copy on This PC yet.") && !say.contains("dev-box"), "{say}");
+    hit(&mut f, "settings-cli-check-codex");
+    assert_eq!((done(&f.host).0, done(&guest).0), (vec![json!({ "provider": "codex" })], vec![]));
+}
+
+/// What an environment's core says of its CLIs is that environment's alone,
+/// and what this PC's says is this PC's.
+#[gpui::test]
+fn a_pass_is_followed_where_it_runs(cx: &mut TestAppContext) {
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    let phases = |f: &mut Fixture<'_>| {
+        let of = |clis: &[crate::settings::CliState; 2]| clis[1].status.as_ref().unwrap().phase.clone();
+        s.read_with(f.cx, |v, _| (of(&v.clis), of(&v.guest_clis[&id].clis)))
+    };
+    let status =
+        |phase: &str| json!({ "provider": "codex", "phase": phase, "version": "0.170.0", "latest": "0.171.0", "got": 5, "total": 10 });
+    let versions = |host: &FakeHost| host.calls_of(cmd::CLI_VERSIONS).len();
+    let (here, there) = (versions(&f.host), versions(&guest));
+    guest_tells(&mut f, &guest, super::super::event::CLI_STATUS, status("downloading"));
+    assert_eq!(phases(&mut f), ("idle".into(), "downloading".into()));
+    guest_tells(&mut f, &guest, super::super::event::CLI_STATUS, status("idle"));
+    assert_eq!((versions(&f.host), versions(&guest)), (here, there + 1));
+    tell(&mut f, super::super::event::CLI_STATUS, status("downloading"));
+    assert_eq!(phases(&mut f), ("downloading".into(), "idle".into()));
+}
+
+/// An environment that stops while the page is open: its versions and buttons
+/// go, and a question about it does nothing, there or on This PC.
+#[gpui::test]
+fn an_environment_that_stops_takes_its_buttons_with_it(cx: &mut TestAppContext) {
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    let (check, back) = (format!("settings-cli-check-claude-{id}"), format!("settings-cli-rollback-claude-{id}"));
+    let (check, back): (&'static str, &'static str) = (Box::leak(check.into()), Box::leak(back.into()));
+    assert!(drawn(&mut f, check) && drawn(&mut f, back));
+    hit(&mut f, back);
+    assert!(asked(&mut f, &s).is_some());
+    guest_tells(&mut f, &guest, crate::event::CORE_STATE, json!({ "state": "stopped", "revision": 2 }));
+    assert!(!drawn(&mut f, check) && !drawn(&mut f, back));
+    assert!(drawn(&mut f, Box::leak(format!("settings-cli-claude-{id}-start").into())), "Start is there instead");
+    if asked(&mut f, &s).is_some() {
+        hit(&mut f, "settings-ask-yes");
+    }
+    assert_eq!((done(&guest), done(&f.host)), ((vec![], vec![]), (vec![], vec![])));
+    assert!(drawn(&mut f, "settings-cli-check-claude"), "This PC's stay");
 }
 
 #[gpui::test]
@@ -204,6 +291,18 @@ fn try_again_reads_again_what_an_environment_did_not_answer(cx: &mut TestAppCont
     hit(&mut f, "settings-read-again");
     assert!(!drawn(&mut f, "settings-unread"));
     assert!(status(&mut f).is_some());
+}
+
+#[gpui::test]
+fn try_again_for_this_pc_does_not_ask_an_environment(cx: &mut TestAppContext) {
+    let (mut f, guest, _) = with_environment(cx);
+    f.host.fail(cmd::CLI_STATUS, Some("no answer in time"));
+    on(&mut f, Page::Updates);
+    let (here, there) = (f.calls(cmd::CLI_STATUS).len(), guest.calls_of(cmd::CLI_STATUS).len());
+    f.host.fail(cmd::CLI_STATUS, None);
+    hit(&mut f, "settings-read-again");
+    assert!(!drawn(&mut f, "settings-unread"));
+    assert_eq!((f.calls(cmd::CLI_STATUS).len(), guest.calls_of(cmd::CLI_STATUS).len()), (here + 2, there));
 }
 
 /// The window's own preferences are on two pages, and each says why they are

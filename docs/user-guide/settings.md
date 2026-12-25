@@ -162,7 +162,8 @@ a newer one is out.
 versions, and then says what it did or why it did nothing, in the core's words.
 If the current version is no longer the one you saw (a check installed another),
 it says so and the versions on the page are read again; look and press it again.
-Running sessions keep their version ([updates](updates.md#the-clis)).
+Running sessions keep their version ([updates](updates.md#the-clis)). For an
+environment, see [its CLIs](updates.md#the-clis-of-a-docker-environment).
 
 **Restart…** says how many chats and helpers are working before it stops them.
 It restarts only what it asked about: if that was replaced meanwhile, or an

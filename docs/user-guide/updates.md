@@ -267,6 +267,31 @@ nothing depends on a global install.
   either binary. Codex sign-in runs `codex login` on **This PC** and
   `codex login --device-auth` inside a Docker environment.
 
+### The CLIs of a Docker environment
+
+Each [environment](environments.md) has copies of `claude` and `codex` of its
+own, apart from those of This PC and of every other environment. All of the
+above holds for them too: an environment checks for new versions as it starts
+and every six hours while it runs, and keeps the version before.
+
+- **To see them**, open **Menu → Settings → Updates**. Under **Claude Code** and
+  under **Codex** there is a line for This PC and one for each environment, with
+  the version it runs, those it keeps and those it skips.
+- **Check** on an environment's line looks for a new version there and installs
+  it there. If it has no working copy yet, the button says **Try again**. **Check
+  all** covers This PC and every environment that is up.
+- **Back to** on an environment's line goes back there alone, once you confirm.
+  It is there only while that environment keeps a version from before: a new
+  environment has just the newest, until its first update.
+- **Chats and helpers running there** go on with the version they started with,
+  through a check and through **Back to**. The next ones to start in that
+  environment take the version it has then. Nothing changes for chats on This
+  PC or in another environment.
+- **A stopped environment**, or one Luna has no contact with, shows the reason
+  instead of its versions, with **Start** or **Open**. If it stops while the page is
+  open, its line changes to that within seconds. What you went back from there
+  stays skipped after a restart.
+
 ## Where to see versions
 
 Open **Menu → Settings → Updates** for Luna's version and last check, the

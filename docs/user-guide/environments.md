@@ -45,7 +45,8 @@ volume and its projects in a separate volume. While it runs, its page shows:
 - **Accounts**, with those that are not signed in. **Open Accounts** leads to
   them.
 - **Claude Code and Codex**, the versions it has. They are updated apart from
-  those on This PC, in [Settings](settings.md#the-pages) under **Updates**.
+  those on This PC, in Settings under **Updates**
+  ([how](updates.md#the-clis-of-a-docker-environment)).
 - **Folders Codex trusts**, which you change in Settings under **Trusted
   folders**.
 - **Settings and Library from This PC**: whether the shared settings and the
