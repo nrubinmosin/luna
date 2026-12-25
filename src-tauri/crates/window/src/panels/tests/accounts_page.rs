@@ -130,6 +130,7 @@ fn shared_settings_ask_for_what_is_chosen(cx: &mut TestAppContext) {
     press(&mut f, "accounts-sync-on-start");
     assert_eq!(f.calls(cmd::SET_SETTINGS_SYNC_ON_START), [json!({ "on": true })]);
     press(&mut f, "accounts-sync");
+    press(&mut f, "accounts-copy-ask-yes");
     assert_eq!(f.calls(cmd::SYNC_SETTINGS_NOW), [json!({ "provider": "claude" })]);
     let place = f.accounts();
     assert_eq!(place.read_with(f.cx, |v, _| v.sync_note.get(&Provider::Claude).cloned()).as_deref(), Some("Copied to 1 account."));
@@ -141,6 +142,78 @@ fn shared_settings_ask_for_what_is_chosen(cx: &mut TestAppContext) {
     assert_eq!(shown(&mut f).as_deref(), Some("claude/home"));
     press(&mut f, "accounts-open-parent");
     assert_eq!(shown(&mut f).as_deref(), Some("claude/work"));
+}
+
+/// Copy now keeps nothing of what it replaces: it says who loses what to
+/// whom, copies only on a yes, and only between the accounts it named.
+#[gpui::test]
+fn copy_now_asks_first_and_names_the_accounts(cx: &mut TestAppContext) {
+    let account = |cli: &str, name: &str| json!({ "provider": cli, "name": name, "path": format!("D:\\accounts\\{cli}\\{name}") });
+    for (cli, provider, own) in [
+        ("claude", Provider::Claude, [" own hooks and permission rules go too.", "Sign-ins and hooks from the Library stay."]),
+        (
+            "codex",
+            Provider::Codex,
+            [
+                " own hooks in config.toml go too.",
+                "Sign-ins, trusted projects, hook approvals, hooks in hooks.json and hooks from the Library stay.",
+            ],
+        ),
+    ] {
+        for others in [&["home"][..], &["home", "lab"][..]] {
+            let mut list = vec![account(cli, "work")];
+            list.extend(others.iter().map(|name| account(cli, name)));
+            let first = json!(list);
+            let mut f = open_as(cx, move |host| {
+                host.answer(cmd::LIST_ACCOUNTS, first);
+                let mut sync = json!({ "claude": null, "codex": null, "onStart": false });
+                sync[cli] = json!("work");
+                host.answer(cmd::SETTINGS_SYNC_STATE, sync);
+            });
+            let place = f.accounts();
+            wide(&mut f);
+            let asked = |f: &mut Fixture<'_>| place.read_with(f.cx, |v, _| v.copy_text());
+            let copied = |f: &Fixture<'_>| f.calls(cmd::SYNC_SETTINGS_NOW).len();
+            place.update(f.cx, |v, cx| v.ask_sync(provider, cx));
+            f.cx.run_until_parked();
+            let text = asked(&mut f).expect("it asks");
+            let (who, verbs) = match others.len() {
+                1 => (format!("{cli}/home"), ["loses", "gets"]),
+                _ => (format!("{cli}/home and {cli}/lab"), ["lose", "get"]),
+            };
+            assert!(text.starts_with(&format!("{who} {} the settings ", verbs[0])), "{text}");
+            assert!(text.contains(&format!("also those {cli}/work does not have, and {} the settings of {cli}/work.", verbs[1])), "{text}");
+            assert!(own.iter().all(|own| text.contains(own)) && text.ends_with("It cannot be undone."), "{text}");
+            for no in ["accounts-copy-ask-no", "escape"] {
+                place.update(f.cx, |v, cx| v.ask_sync(provider, cx));
+                f.cx.run_until_parked();
+                if no == "escape" {
+                    f.cx.simulate_keystrokes(no);
+                    f.cx.run_until_parked();
+                } else {
+                    press(&mut f, no);
+                }
+                assert_eq!((asked(&mut f), copied(&f)), (None, 0), "{no}");
+            }
+            place.update(f.cx, |v, cx| v.ask_sync(provider, cx));
+            f.cx.run_until_parked();
+            press(&mut f, "accounts-copy-ask-yes");
+            assert_eq!((asked(&mut f), f.calls(cmd::SYNC_SETTINGS_NOW)), (None, vec![json!({ "provider": cli })]));
+
+            // One more account than it named, by the time of the yes.
+            place.update(f.cx, |v, cx| {
+                v.ask_sync(provider, cx);
+                let mut more = v.accounts.clone().unwrap();
+                more.push(serde_json::from_value(account(cli, "new")).unwrap());
+                v.accounts = Some(more);
+                v.answer_yes(cx);
+            });
+            f.cx.run_until_parked();
+            assert_eq!((asked(&mut f), copied(&f)), (None, 1));
+            let note = place.read_with(f.cx, |v, _| v.sync_note.get(&provider).cloned());
+            assert_eq!(note.as_deref(), Some("The accounts changed while Luna asked, so nothing was copied."));
+        }
+    }
 }
 
 /// Rename and Delete are in More, which goes as one is picked.

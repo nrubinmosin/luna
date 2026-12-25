@@ -330,15 +330,26 @@ impl SharedHooks {
             let named = |of: &dyn Fn(&OnAway, &Told) -> bool| {
                 on.iter().filter(|(on, _, told)| of(on, told)).map(|(on, ..)| on.account.clone()).collect::<Vec<_>>()
             };
+            // Only the environment's newest word says that the one before runs.
+            let old = |on: &OnAway| {
+                matches!(on.there, There::Told { .. } | There::Unsent { .. }) && on.there.code().is_some_and(|code| code.now() == Now::Runs)
+            };
             let runs = named(&|on, told| on.ticked && told.runs);
-            let not = named(&|on, told| on.ticked && !told.runs);
+            let before = named(&|on, told| on.ticked && !told.runs && old(on));
+            let not = named(&|on, told| on.ticked && !told.runs && !old(on));
             let had = |on: &OnAway| on.there.code().is_some_and(|code| code.now() != Now::Nothing);
-            let left = named(&|on, _| !on.ticked && had(on));
+            let still = named(&|on, _| !on.ticked && old(on));
+            let left = named(&|on, _| !on.ticked && !old(on) && had(on));
             let may = named(&|on, _| !on.ticked && !had(on));
             let mut lead = Some(visible(&environment.name));
-            for (on, what) in
-                [(runs, " it runs on "), (not, " it is ticked for "), (left, " it is still in "), (may, " it may still be in ")]
-            {
+            for (on, what) in [
+                (runs, " it runs on "),
+                (before, " the version before still runs on "),
+                (still, " it still runs on "),
+                (not, " it is ticked for "),
+                (left, " it is still in "),
+                (may, " it may still be in "),
+            ] {
                 if on.is_empty() {
                     continue;
                 }

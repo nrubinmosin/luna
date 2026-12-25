@@ -137,6 +137,12 @@ impl Store {
         self.list.as_ref().map_or(&[], |list| &list.environments)
     }
 
+    /// Whether the list is read: until then an environment is not known to
+    /// be gone.
+    pub(crate) fn is_read(&self) -> bool {
+        self.list.is_some()
+    }
+
     pub(crate) fn row(&self, id: &str) -> Option<&Environment> {
         self.rows().iter().find(|row| row.id == id)
     }

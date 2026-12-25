@@ -847,11 +847,16 @@ What the two CLIs get:
   separate confirmation for removing all copies of a kind still applies.
   A ledger without an identity accepts the root on its first layout.
 - When a kind has tracked copies in scope and no readable entry is
-  planned for layout, layout pauses until the user chooses **Confirm removal**.
+  planned for layout, layout pauses until the user chooses **Take them out…**.
   Planned copies at new destinations count, including after a rename.
   An entry that failed to read or a skill with no SKILL.md does not count. The
-  confirmation names the observed source path, its directory identity
-  and the set of old destinations. Each confirmed pass still checks the
+  confirmation's token is over the observed source path, its directory identity,
+  the set of old destinations and the message shown. The message is all the
+  window has: its first line stands alone, for the page, the log and a
+  tool's answer, and a line follows for each skill and for the instructions,
+  with the accounts whose copies would go (`overview.rs` `copies_said`, up to
+  20 skills and 6 accounts by name). A copy whose own file in the library does
+  not read stays, and is not named. Each confirmed pass still checks the
   source and the ledger again. An ordinary pass can remove entries
   already moved one by one while other entries remain.
 - On first run, a missing default root with no ledger skips layout without
@@ -984,7 +989,7 @@ unlooked at; one in a folder no longer listed has none and stays). The pass's wr
 | --- | --- |
 | A file held open mid-save | that unit is `failed` for the pass; copies stay |
 | Library root missing or unreadable, or a required inventory cannot be listed | the whole layout pauses, all copies stay, and Library shows the source path and problem |
-| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read and no copy kept at its own save stands for it | layout pauses. Library reports the problem or offers **Confirm removal** when all copies of a kind would go |
+| Library root changes identity while reading, every copy of a kind would be removed, or the ledger cannot be read and no copy kept at its own save stands for it | layout pauses. Library reports the problem or offers **Take them out…** when all copies of a kind would go |
 | A copy of Luna's edited in place (by hand or a model) | backed up, then the library's written over it at the next acting pass, logged; the edit is in `library-backups/` for 30 days |
 | Account instructions edited in place, then no longer wanted there | kept as the person's, ownership note dropped, logged once |
 | A skill copy edited in place, then no longer wanted there | backed up, then taken out, logged |
@@ -1136,7 +1141,12 @@ enforces each session's pending limit too. When full, the host defers new
 submissions and keeps existing decisions.
 The host binds a view token to the row, requester, source, old and
 new names, current hashes and exclusions. The window pages the file
-inventory and both versions of every changed text. Accept requires the
+inventory and, of every changed text, each change by itself (`changed_lines`
+over the window crate's `line_diff.rs`, which the page of a shared hook's
+script uses too). A comparison past its bound of steps shows what is left as
+one change, so more and never less, and what is shown makes the new text of the
+old one. A line of a file stands behind a mark, one of Luna's does not; a page
+that begins within a line says which it is. Accept requires the
 last page and per-file binary confirmation. Unopened rows omit proposal
 reasons. Refresh keeps the order of surviving rows and clears the
 selection when the selected operation or view changes.

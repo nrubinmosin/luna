@@ -162,7 +162,7 @@ impl Paste {
                             v.review = None;
                             let mut note = String::from("Settings copied.");
                             if will_overwrite_on_sync {
-                                note.push_str(" Parent sync can replace these settings.");
+                                note.push_str(" This account copies its settings from another, and a copy replaces these.");
                             }
                             if durability_error.is_some() {
                                 note.push_str(" Luna could not confirm the save reached the drive.");
@@ -364,14 +364,14 @@ impl Paste {
                     .flex()
                     .items_center()
                     .gap(u(8.))
-                    .child(ui::button(
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::BOLD).child(ui::check(
                         &format!("paste-key-{i}"),
                         p,
-                        if row.checked { "☑" } else { "☐" },
+                        policy::key_label(&row.key),
+                        row.checked,
                         row.available && !self.saving,
                         check,
-                    ))
-                    .child(div().min_w_0().flex_1().truncate().font_weight(FontWeight::BOLD).child(policy::key_label(&row.key)))
+                    )))
                     .child(ui::note(p, row.status)),
             );
             if let Some(reason) = row.reason {

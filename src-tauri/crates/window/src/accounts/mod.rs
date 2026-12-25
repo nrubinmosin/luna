@@ -30,6 +30,9 @@ use crate::theme::Palette;
 use gpui::{Div, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div};
 use serde::Deserialize;
 
+/// Over a settings file that the next copy of the shared settings replaces.
+pub(crate) const COPIED: &str = "This account copies its settings from another, and a copy replaces this file. Change it in that account.";
+
 /// An account (`AccountInfo`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Account {

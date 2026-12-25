@@ -19,8 +19,10 @@ use serde_json::json;
 
 pub(super) const SAVING: &str = "Saving...";
 
-/// The events in words; one not here is named as the CLI names it.
-const WHEN: [(&str, &str); 14] = [
+/// The events of both CLIs in words, as their hooks references tell of them
+/// (docs/cli-compatibility.md, "An account's own hooks"). One not here is
+/// newer than this Luna, and named as the CLI names it.
+const WHEN: [(&str, &str); 37] = [
     ("PreToolUse", "before a tool runs"),
     ("PostToolUse", "after a tool runs"),
     ("PostToolUseFailure", "after a tool fails"),
@@ -35,6 +37,29 @@ const WHEN: [(&str, &str); 14] = [
     ("Notification", "when the CLI notifies you"),
     ("PreCompact", "before the context is compacted"),
     ("PostCompact", "after the context is compacted"),
+    ("PreModelRequest", "before each request to the model"),
+    ("PostModelRequest", "after each request to the model"),
+    ("Setup", "when Claude Code is started only to set up or maintain a project"),
+    ("UserPromptExpansion", "when a command you typed becomes its full text"),
+    ("PreSkillShellCommand", "before a skill runs a shell command of its own"),
+    ("PermissionDenied", "when auto mode refuses a tool"),
+    ("PostToolBatch", "after a group of tools has run"),
+    ("MessageDisplay", "while an answer is shown"),
+    ("TaskCreated", "when a task is made"),
+    ("TaskCompleted", "when a task is marked done"),
+    ("StopFailure", "when an API error ends a turn"),
+    ("TeammateIdle", "when a teammate has nothing left to do"),
+    ("InstructionsLoaded", "when an instructions file is read"),
+    ("ConfigChange", "when a settings file changes"),
+    ("CwdChanged", "when the working folder changes"),
+    ("DirectoryAdded", "when a folder is added to the session"),
+    ("FileChanged", "when a watched file changes"),
+    ("WorktreeCreate", "when a worktree is to be made"),
+    ("WorktreeRemove", "when a worktree is to be removed"),
+    ("PreModelSwitch", "before the model is changed"),
+    ("PostModelSwitch", "after the model has changed"),
+    ("Elicitation", "when an MCP server asks you something"),
+    ("ElicitationResult", "when you have answered an MCP server"),
 ];
 
 pub(crate) fn event_when(event: &str) -> String {
@@ -84,10 +109,21 @@ pub(super) struct Source {
     pub owner: Owner,
     /// The account folder's identity as first read, which a change is bound to.
     id: Option<String>,
+    /// That folder's path, in the account's own place.
+    folder: Option<String>,
     pub files: Vec<FileHooks>,
     pub read: bool,
     pub reading: bool,
     pub error: Option<String>,
+    /// The file that did not open for the person, and why.
+    open_failed: Option<(HookFile, String)>,
+}
+
+/// What keeps an account's hooks from being known, and the file to look at.
+pub(super) struct Trouble {
+    pub tone: Tone,
+    pub text: String,
+    pub file: Option<HookFile>,
 }
 
 impl Source {
@@ -114,28 +150,37 @@ impl Source {
     }
 
     /// Why not all of its hooks are known.
-    pub fn troubles(&self) -> Vec<(Tone, String)> {
-        let mut out: Vec<_> = self.error.iter().map(|e| (Tone::Trouble, visible(e))).collect();
+    pub fn troubles(&self) -> Vec<Trouble> {
+        let mut out: Vec<_> = self.error.iter().map(|e| Trouble { tone: Tone::Trouble, text: visible(e), file: None }).collect();
         for f in &self.files {
             let name = f.file.name();
+            let failed = self.open_failed.as_ref().filter(|(of, _)| *of == f.file);
+            let failed = failed.map(|(_, why)| format!(" The file did not open: {}", visible(why))).unwrap_or_default();
             if let Some(e) = &f.error {
                 let mut said = if e.contains(name) { visible(e) } else { format!("{name}: {}", visible(e)) };
                 if f.stops_cli {
                     said.push_str(&format!(" {} does not start until then.", self.owner.account.provider.label()));
                 }
-                out.push((Tone::Trouble, said));
-            }
-            if f.cut {
-                out.push((Tone::Attention, format!("{name} has more hooks than Luna lists. Open the file to see the rest.")));
+                said.push_str(&failed);
+                out.push(Trouble { tone: Tone::Trouble, text: said, file: Some(f.file) });
+            } else if f.cut {
+                let text = format!("{name} has more hooks than Luna lists. Open the file to see the rest.{failed}");
+                out.push(Trouble { tone: Tone::Attention, text, file: Some(f.file) });
             }
         }
         out
     }
 
+    /// Whether the person's editor can open the account's files: it opens
+    /// those of this PC alone.
+    pub fn opens(&self) -> bool {
+        self.owner.env.is_none() && self.folder.is_some()
+    }
+
     /// What to put right in its files, for the list of it. Hooks a file turns
     /// off itself are meant so; those of a file beside it may be a surprise.
     pub fn to_fix(&self) -> Vec<String> {
-        let mut out: Vec<_> = self.troubles().into_iter().map(|(_, text)| text).collect();
+        let mut out: Vec<_> = self.troubles().into_iter().map(|t| t.text).collect();
         for f in self.files.iter().filter(|f| !f.hooks.is_empty()) {
             if self.off() && !f.off {
                 let by = self.files.iter().find(|x| x.off).map_or("", |x| x.file.name());
@@ -474,6 +519,13 @@ impl Form {
     fn changed(&self, cx: &App) -> bool {
         self.was.as_ref().is_none_or(|was| self.draft(cx) != draft_of(was))
     }
+
+    /// Whether closing it loses something: a new one has only what is in its
+    /// fields.
+    pub fn typed(&self, cx: &App) -> bool {
+        let draft = self.draft(cx);
+        self.changed(cx) && (self.was.is_some() || [draft.matcher, draft.command, draft.timeout].iter().any(|text| !text.trim().is_empty()))
+    }
 }
 
 fn draft_of(hook: &Hook) -> Draft {
@@ -585,7 +637,9 @@ impl Hooks {
             .into_iter()
             .map(|owner| match was.iter().position(|w| w.owner == owner) {
                 Some(i) => Source { owner, ..was.remove(i) },
-                None => Source { owner, id: None, files: Vec::new(), read: false, reading: false, error: None },
+                None => {
+                    Source { owner, id: None, folder: None, files: Vec::new(), read: false, reading: false, error: None, open_failed: None }
+                }
             })
             .collect();
         self.follow_accounts();
@@ -631,6 +685,27 @@ impl Hooks {
         }
     }
 
+    /// Opens an account's file in the editor the file viewer uses.
+    pub fn open_file(&mut self, owner: &Owner, file: HookFile, cx: &mut Context<Self>) {
+        let Some(s) = self.sources.iter_mut().find(|s| s.owner == *owner && s.opens()) else { return };
+        let Some(folder) = &s.folder else { return };
+        s.open_failed = None;
+        let path = std::path::Path::new(folder).join(file.name());
+        let answer = s.owner.scope.call(crate::host::cmd::OPEN_TEXT_FILE_EDITOR, json!({ "path": path.to_string_lossy() }));
+        let owner = owner.clone();
+        cx.spawn(async move |this, cx| {
+            let Err(why) = answer.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if let Some(s) = v.sources.iter_mut().find(|s| s.owner == owner) {
+                    s.open_failed = Some((file, why));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Reads an account's hooks again. `moved` is what to say of a change
     /// that found the file no longer as it was.
     fn load(&mut self, owner: &Owner, moved: Option<&'static str>, cx: &mut Context<Self>) {
@@ -646,7 +721,7 @@ impl Hooks {
                     return Err("The account folder has changed. Open Library again.".into());
                 }
                 let args = json!({ "provider": account.provider, "name": account.name, "accountId": identity.id });
-                Ok::<_, String>((identity.id, ask::<Vec<FileHooks>>(host, cmd::ACCOUNT_HOOKS, args).await?))
+                Ok::<_, String>((identity, ask::<Vec<FileHooks>>(host, cmd::ACCOUNT_HOOKS, args).await?))
             }
             .await;
             let _ = this.update(cx, |v, cx| {
@@ -657,8 +732,9 @@ impl Hooks {
                         s.files.clear();
                         s.error = Some("The session core has changed. Open Library again.".into());
                     }
-                    Ok((id, files)) => {
-                        s.id = Some(id);
+                    Ok((identity, files)) => {
+                        (s.id, s.folder) = (Some(identity.id), Some(identity.path));
+                        s.open_failed = None;
                         s.files = files;
                         s.read = true;
                         s.error = None;
@@ -901,6 +977,13 @@ impl Hooks {
         self.form.is_some()
     }
 
+    /// Closes the form, the person having let go of what is in it.
+    pub fn drop_form(&mut self, cx: &mut Context<Self>) {
+        self.form = None;
+        self.error = None;
+        cx.notify();
+    }
+
     pub fn can_save(&self, cx: &App) -> bool {
         self.ready()
             && self.form_held().is_none()
@@ -1110,6 +1193,21 @@ pub(super) fn effect_lines(effects: &Effects) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every event either CLI has is said in words: none is left to its name.
+    #[test]
+    fn every_event_of_both_clis_is_said_in_words() {
+        use crate::account_hooks::{CLAUDE_EVENTS, CODEX_EVENTS};
+        let mut said = std::collections::BTreeMap::new();
+        for event in CLAUDE_EVENTS.iter().chain(&CODEX_EVENTS) {
+            let when = event_when(event);
+            assert!(!when.contains(event) && !when.starts_with("on "), "{event}: {when}");
+            assert!(["before ", "after ", "when ", "while "].iter().any(|word| when.starts_with(word)), "{event}: {when}");
+            assert!(said.insert(when.clone(), event).is_none_or(|other| other == event), "{event}: {when} is another's too");
+        }
+        assert!(WHEN.iter().all(|(event, _)| CLAUDE_EVENTS.contains(event) || CODEX_EVENTS.contains(event)));
+        assert_eq!(event_when("Newer"), "on Newer");
+    }
 
     #[test]
     fn a_hook_is_named_by_its_script_its_host_or_its_first_word() {

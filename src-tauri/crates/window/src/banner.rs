@@ -9,7 +9,8 @@
 //!
 //! The same place says that a core which is there starts nothing, because it
 //! cannot read Luna's settings: why, with the file to open and a second look.
-//! With that file gone since, it offers to start with the defaults instead.
+//! With that file gone since, it offers to start with the defaults instead,
+//! and asks first: that lifts every limit the person set.
 
 use crate::dto::{CoreState, LinkState, SettingsUnread};
 use crate::host::cmd;
@@ -92,7 +93,7 @@ pub fn said_unread(unread: &SettingsUnread, tried: bool) -> String {
         let still = if tried { "still " } else { "" };
         return format!(
             "Luna's settings could not be read, and the file is {still}gone, so no chat or helper starts: {}. Put it back, or start \
-             with the defaults: no account closed to agents, and nothing else you had set.",
+             with the defaults: every account open to agents, and nothing else you had set.",
             unread.path
         );
     }
@@ -108,13 +109,24 @@ pub fn said_unread(unread: &SettingsUnread, tried: bool) -> String {
 /// itself.
 pub fn settings_said(core: &CoreLink) -> Option<String> {
     let unread = core.settings_unread().filter(|_| core.link().state == LinkState::Up)?;
-    Some(said_unread(unread, core.settings_tried()))
+    let mut text = said_unread(unread, core.settings_tried());
+    if let Some(why) = core.settings_open_failed() {
+        text.push_str(&format!(" The file did not open: {why}"));
+    }
+    Some(text)
+}
+
+/// Whether what `settings_said` tells of is a file that can be opened: it is
+/// there, and on this PC, whose editor opens no file of an environment.
+pub(crate) fn settings_opens(models: &Models, cx: &App) -> bool {
+    let core = models.core.read(cx);
+    models.host.binding().target == crate::identity::Target::ThisPc
+        && core.link().state == LinkState::Up
+        && core.settings_unread().is_some_and(|unread| !unread.gone)
 }
 
 pub struct Banner {
     models: Models,
-    /// The settings file did not open: why, with the unread file it was for.
-    open_failed: Option<(SettingsUnread, String)>,
     /// An update holds the core (`Vitals::core_held`): no Restart.
     held: bool,
     pub(crate) renders: usize,
@@ -134,42 +146,33 @@ impl Banner {
             }
         })
         .detach();
-        Banner { models, open_failed: None, held: false, renders: 0 }
+        Banner { models, held: false, renders: 0 }
     }
 }
 
 impl Banner {
     /// What the banner says now, its color and buttons aside. For the driver.
     pub(crate) fn unread_text(&self, cx: &App) -> Option<String> {
-        let core = self.models.core.read(cx);
-        let mut text = settings_said(core)?;
-        if let Some((_, why)) = self.open_failed.as_ref().filter(|(of, _)| core.settings_unread() == Some(of)) {
-            text.push_str(&format!(" The file did not open: {why}"));
-        }
-        Some(text)
+        settings_said(self.models.core.read(cx))
     }
 
-    /// Opens the settings file in the editor the file viewer uses.
     pub(crate) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(unread) = self.models.core.read(cx).settings_unread().cloned() else { return };
-        self.open_failed = None;
-        cx.notify();
-        let answer = self.models.host.call(cmd::OPEN_TEXT_FILE_EDITOR, json!({ "path": unread.path }));
-        cx.spawn(async move |banner, cx| {
-            if let Err(why) = answer.await {
-                let _ = banner.update(cx, |b, cx| {
-                    b.open_failed = Some((unread, why));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.models.open_unread_settings(cx);
     }
 
     pub(crate) fn retry_settings(&mut self, cx: &mut Context<Self>) {
-        self.open_failed = None;
-        cx.notify();
+        self.models.forget_open_failed(cx);
         self.models.ask_settings_unread(true, cx);
+    }
+
+    /// Start with the defaults...: asks, and does it on a yes.
+    fn ask_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let banner = cx.weak_entity();
+        let start = move |cx: &mut App| {
+            let _ = banner.update(cx, |b, cx| b.start_with_defaults(cx));
+        };
+        // Once this update is over: the dialog reads the window's models.
+        window.defer(cx, move |window, cx| crate::dialogs::defaults::ask(start, window, cx));
     }
 
     pub(crate) fn start_with_defaults(&mut self, cx: &mut Context<Self>) {
@@ -232,15 +235,13 @@ impl Render for Banner {
                 .child(face(&p, "Restart the core"))
         });
         let gone = core.settings_unread().is_some_and(|u| u.gone);
-        // Under the text and not where Open the file stood: the file may go as
-        // the person reaches for that one, and this lifts every limit they set.
         let defaults = (unread.is_some() && gone).then(|| {
             div()
                 .id("settings-defaults")
                 .selector(|| "settings-defaults".into())
                 .flex_none()
-                .on_click(cx.listener(|b, _, _, cx| b.start_with_defaults(cx)))
-                .child(face(&p, "Start with the defaults"))
+                .on_click(cx.listener(|b, _, window, cx| b.ask_defaults(window, cx)))
+                .child(face(&p, "Start with the defaults…"))
         });
         let open = (unread.is_some() && !gone).then(|| {
             div()
@@ -274,13 +275,11 @@ impl Render for Banner {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .items_start()
-                    .gap(u(4.))
-                    .child(div().w_full().font_weight(FontWeight::BOLD).child(SharedString::from(text)))
-                    .children(defaults),
+                    .child(div().w_full().font_weight(FontWeight::BOLD).child(SharedString::from(text))),
             )
             .children(restart)
             .children(open)
+            .children(defaults)
             .children(retry)
     }
 }

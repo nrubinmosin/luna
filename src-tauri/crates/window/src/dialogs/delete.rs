@@ -258,7 +258,7 @@ impl Render for DeleteChat {
             .gap(u(6.))
             .p(u(8.))
             .child(ui::button("delete-cancel", &p, "Cancel", true, close.clone()))
-            .child(ui::primary("delete-yes", &p, "Delete", true, confirm));
+            .child(ui::Button::new("delete-yes", "Delete").danger().on_click_rc(confirm).render(&p));
         let scroll = ui::scroll("delete-scroll", &p, div().flex_1().min_h_0().child(body));
         ui::frame(
             &p,

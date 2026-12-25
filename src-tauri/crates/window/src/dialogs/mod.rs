@@ -16,6 +16,7 @@ pub(crate) mod approval;
 pub(crate) mod choice;
 mod crash;
 pub(crate) mod create;
+pub(crate) mod defaults;
 mod delete;
 #[cfg(any(test, feature = "shots"))]
 pub mod demo;
@@ -138,6 +139,7 @@ pub(crate) enum Dialog {
     NewEnvironment(Entity<environment::New>),
     Held(Entity<held::View>),
     HelperApproval(Entity<approval::View>),
+    Defaults(Entity<defaults::View>),
 }
 
 impl Dialog {
@@ -151,6 +153,7 @@ impl Dialog {
             Dialog::NewEnvironment(v) => v.clone().into(),
             Dialog::Held(v) => v.clone().into(),
             Dialog::HelperApproval(v) => v.clone().into(),
+            Dialog::Defaults(v) => v.clone().into(),
         }
     }
 
@@ -164,6 +167,7 @@ impl Dialog {
             Dialog::NewEnvironment(_) => "environment-new",
             Dialog::Held(_) => "docker-held",
             Dialog::HelperApproval(_) => "helper-approval",
+            Dialog::Defaults(_) => "defaults-ask",
         }
     }
 
@@ -547,7 +551,8 @@ impl DialogLayer {
                 | Dialog::Held(_)
                 | Dialog::HelperApproval(_)
                 | Dialog::Environment(_)
-                | Dialog::NewEnvironment(_),
+                | Dialog::NewEnvironment(_)
+                | Dialog::Defaults(_),
             ) => true,
             None => false,
         };
@@ -657,6 +662,15 @@ pub fn openers_of(owner: &'static str, cx: &mut App) {
 }
 
 /// Whether an opener is noted as `name` at all, there or not, for the tests.
+/// What the question before the defaults says, while it is up.
+#[cfg(test)]
+pub(crate) fn defaults_say(cx: &App) -> Option<&'static [&'static str]> {
+    match &cx.try_global::<Layer>()?.0.upgrade()?.read(cx).open {
+        Some(Dialog::Defaults(v)) => Some(v.read(cx).says(cx)),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn opener_noted(name: &str) -> bool {
     OPENERS.with(|o| o.borrow().contains_key(name))
@@ -798,7 +812,7 @@ pub(crate) fn describe(cx: &App) -> String {
 
 /// The driver's lines for the dialogs (drive.rs, and the shots' scenes):
 /// `dialog new-chat [folder]|quick|delete <n>|helpers [<n>|<chat>|all
-/// [<opener>]]|crash|none` (the nth chat of the list, as `row` counts; the
+/// [<opener>]]|crash|defaults|none` (the nth chat of the list, as `row` counts; the
 /// popover hung from the control noted as `opener`), `newchat target <name>|start|folder <path>|account
 /// <n>|worktree|tools|trust|model <label>|effort <level>|menu <setting>|create`,
 /// `deletechat helpers|stop|yes`, `helpers tab
@@ -848,6 +862,7 @@ pub(crate) fn drive(verb: &str, rest: &str, window: &mut Window, cx: &mut App) -
                         cx,
                     )
                 }),
+                "defaults" => defaults::ask(|_| {}, window, cx),
                 "docker-held" => layer.update(cx, |l, cx| {
                     l.held.push_back(held::example(crate::host::Attachment::capture(&l.models.host)));
                     l.next_question(window, cx);

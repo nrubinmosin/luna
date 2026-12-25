@@ -278,6 +278,7 @@ fn library_removes_a_listed_folder_from_the_keyboard(cx: &mut TestAppContext) {
     press(&mut f, "lib-folder-add-pc");
     f.cx.simulate_keystrokes("tab tab"); // E:\Projects, then the folder in it.
     press_enter(&mut f);
+    press(&mut f, "lib-ask-yes");
     assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER), vec![json!({ "path": "E:\\Projects\\luna", "listed": false })]);
 }
 
@@ -901,7 +902,7 @@ fn a_sync_says_what_it_wrote_took_out_left_and_could_not_do(cx: &mut TestAppCont
     assert_eq!((r.written, r.removed, r.foreign), (1, 2, 1));
     assert!(!r.clean(), "a copy not laid out is no success");
     assert!(r.said().contains("Not done: C:\\a\\skills\\review: not written over, its backup would not write."), "{}", r.said());
-    assert!(r.said().contains("C:\\b\\skills\\review: changed there while Sync was at it"), "{}", r.said());
+    assert!(r.said().contains("C:\\b\\skills\\review: changed there while Luna wrote the copies"), "{}", r.said());
     assert!(r.said().contains("Not done: C:\\f\\skills\\old: a link on the way."), "{}", r.said());
 }
 
@@ -2809,6 +2810,23 @@ fn library_review_decides_only_the_shown_edit_after_a_window_action(cx: &mut Tes
     });
     f.cx.run_until_parked();
     assert_eq!(f.calls(cmd::LIBRARY_REVIEW), vec![json!({"id":"a","view":"the-shown-version","accept":true})]);
+}
+
+/// A file's name that wraps stays set in, so what it goes on with does not
+/// begin where a line of Luna's does.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn a_long_name_in_review_wraps_set_in(cx: &mut TestAppContext) {
+    let name = format!("notes/{}Deleted other.md", "a long name ".repeat(40));
+    let edit =
+        json!({ "id": "1", "target": "dev-box", "item": "skills/a", "view": "v", "page": 0, "pages": 1, "diff": format!("Added {name}") });
+    let mut f = open_as(cx, |host| host.answer(cmd::LIBRARY_INBOX, json!([edit])));
+    let lib = f.library();
+    lib.update(f.cx, |v, cx| v.show_incoming(cx));
+    f.cx.run_until_parked();
+    let [line, rest] = ["lib-diff-luna", "lib-diff-luna-rest"].map(|at| f.cx.debug_bounds(at).unwrap());
+    assert!(rest.left() > line.left() + gpui::px(24.) && rest.right() <= line.right(), "{line:?} {rest:?}");
+    assert!(rest.size.height > gpui::px(48.), "it wraps: {rest:?}");
 }
 
 #[gpui::test]

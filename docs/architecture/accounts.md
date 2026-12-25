@@ -435,8 +435,13 @@ A parent account per CLI; its settings file is copied onto the others (now,
 or once at each core start). Claude Code's `settings.json` goes as it is written.
 Codex's `config.toml` keeps the receiving account's own `projects` (its
 trusted folders) and `hooks.state` (the hooks it trusted), and the merged
-file is parsed before it is written. Logins stay each account's own. A blank Codex parent is valid. A sync waits for processes only,
-not retained helpers.
+file is parsed before it is written. Its other hooks in that file give way to
+the parent's; `hooks.json` is not touched. The Library's hooks stay out of the
+copy and in the receiving account (`hook_files::without` and `with_kept`), in
+an environment as on This PC. Logins stay each account's own. What the
+question says of this is the window's `account_copy.rs`, which the copy's tests
+hold to what a copy does. A blank Codex parent is valid. A sync waits for
+processes only, not retained helpers.
 
 ## Account settings editor (`account_settings/editor.rs`)
 

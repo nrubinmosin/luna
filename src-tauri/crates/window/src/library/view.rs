@@ -152,10 +152,19 @@ enum Ask {
     Reset(String),
     Audience(Entry, Audience, String),
     AudienceRefused(String),
+    /// A project folder off the list, at its environment and path: as it is
+    /// shown, and the skills it has a choice for.
+    Folder {
+        at: (Option<String>, String),
+        shown: String,
+        skills: Vec<String>,
+    },
     /// What the next pass takes out or replaces, by its token.
     Layout(super::RemovalConfirmation),
     /// Unsaved text in the editor, before what replaces or closes it.
     Discard(Next),
+    /// What was typed in the form of a hook, before what closes it.
+    DropHook(Next),
 }
 
 /// What replaces or closes the editor: each goes through the discard
@@ -171,8 +180,8 @@ pub enum Next {
     /// An account's hooks, as Accounts asks for them.
     /// `true`, with the form of a new one.
     HooksOf(crate::identity::Target, AccountRef, bool),
-    /// Accounts in the window's place.
-    Accounts,
+    /// Accounts in the window's place, on this one's page.
+    Accounts(crate::identity::Target, AccountRef),
     Rename(Entry, String),
     /// Delete…, Go back to Luna's version…: their own question after.
     Delete(Entry),
@@ -552,6 +561,12 @@ impl LibraryPanel {
     /// editor has text not saved.
     pub(crate) fn guard(&mut self, next: Next, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        // The form of a hook is over the panel, and goes with it.
+        if matches!(next, Next::Accounts(..)) && self.hooks.read(cx).form.as_ref().is_some_and(|form| form.typed(cx)) {
+            self.ask = Some(Ask::DropHook(next));
+            cx.notify();
+            return;
+        }
         if self.dirty(cx) {
             self.ask = Some(Ask::Discard(next));
             cx.notify();
@@ -577,7 +592,9 @@ impl LibraryPanel {
                 self.find_hooks(window, cx);
             }
             Next::Close => self.close(cx),
-            Next::Accounts => window.defer(cx, |window, cx| crate::panels::open(crate::panels::Panel::Accounts, window, cx)),
+            Next::Accounts(target, account) => {
+                window.defer(cx, move |window, cx| crate::panels::open_account(target, &account, window, cx));
+            }
             Next::Rename(entry, to) => self.rename(entry, to, window, cx),
             Next::Delete(entry) => self.ask = Some(Ask::Delete(entry)),
             Next::Reset(name) => self.ask = Some(Ask::Reset(name)),
@@ -796,7 +813,12 @@ impl LibraryPanel {
                 self.library.update(cx, |l, cx| l.set_audience(&entry, next, cx)).detach();
             }
             Ask::AudienceRefused(_) => {}
+            Ask::Folder { at, .. } => self.remove_folder(&at, cx),
             Ask::Layout(pending) => self.library.update(cx, |l, cx| l.confirm_layout(&pending.token, cx)),
+            Ask::DropHook(next) => {
+                self.hooks.update(cx, |h, cx| h.drop_form(cx));
+                self.guard(next, window, cx);
+            }
             Ask::Discard(next) => {
                 if let Some(e) = self.editor.take() {
                     e.update(cx, |e, _| e.forget_draft());
@@ -1474,7 +1496,11 @@ impl LibraryPanel {
     fn unreadable(&self, why: &str, p: &Palette, cx: &Context<Self>) -> Div {
         let said = self.scope_host.session_paths().display_message(why).into_owned();
         let again = self.act(cx, |v, _, cx| v.library.update(cx, |l, cx| l.load(cx)));
-        let text = ui::scroll("lib-unreadable-scroll", p, div().child(incoming::wrap(&said)));
+        let open = crate::banner::settings_opens(&self.models, cx).then(|| {
+            let open = self.act(cx, |v, _, cx| v.models.open_unread_settings(cx));
+            self.button("lib-settings-open", p, "Open the file", true, open)
+        });
+        let text = ui::scroll("lib-unreadable-scroll", p, div().child(incoming::wrap(&format!("{said}{}", self.not_opened(cx)))));
         div()
             .flex()
             .flex_col()
@@ -1482,7 +1508,18 @@ impl LibraryPanel {
             .items_start()
             .gap(u(8.))
             .child(ui::marked(p, Tone::Trouble, div().flex_1().min_w_0().child(text)).w_full().selector(|| "lib-unreadable".into()))
-            .child(self.button("lib-read-again", p, "Try again", !self.library.read(cx).busy(), again).flex_none())
+            .child(div().flex().flex_none().gap(u(6.)).children(open).child(self.button(
+                "lib-read-again",
+                p,
+                "Try again",
+                !self.library.read(cx).busy(),
+                again,
+            )))
+    }
+
+    /// Why Luna's settings file did not open, after what tells of the file.
+    pub(crate) fn not_opened(&self, cx: &App) -> String {
+        self.models.core.read(cx).settings_open_failed().map_or(String::new(), |why| format!(" The file did not open: {why}"))
     }
 
     /// What holds for the whole library, over whichever view is up.
@@ -1496,7 +1533,9 @@ impl LibraryPanel {
             let said = self.scope_host.session_paths().display_message(problem);
             // The way out is in the words, so they wrap, and scroll past
             // what a small window can spare, five lines of them.
-            let text = div().child(incoming::wrap(&said)).debug_selector(|| "lib-source-problem-text".into());
+            let not_opened = if o.settings_unread { self.not_opened(cx) } else { String::new() };
+            let text = incoming::wrap(&format!("{said}{not_opened}"));
+            let text = div().child(text).debug_selector(|| "lib-source-problem-text".into());
             let text = div().flex_1().min_w_0().child(ui::scroll("lib-source-problem-scroll", p, div().max_h(u(95.)).child(text)));
             let text = ui::marked(p, Tone::Trouble, text).flex_1().min_w(u(240.)).debug_selector(|| "lib-source-problem".into());
             // A pass finishes a write that was cut short, or looks again.
@@ -1505,6 +1544,10 @@ impl LibraryPanel {
                 line()
                     .items_start()
                     .child(text)
+                    .when(o.settings_unread && crate::banner::settings_opens(&self.models, cx), |d| {
+                        let open = self.act(cx, |v, _, cx| v.models.open_unread_settings(cx));
+                        d.child(self.button("lib-settings-open", p, "Open the file", true, open))
+                    })
                     .child(self.button("lib-try-again", p, "Try again", !busy, again))
                     .when(!o.unfinished_write && !o.settings_unread && native, |d| {
                         d.child(self.button("lib-source-change", p, "Choose another…", !busy, self.act(cx, Self::pick_source))).when(
@@ -1520,7 +1563,7 @@ impl LibraryPanel {
         }
         if let Some(pending) = o.removal_confirmation.clone().filter(|_| native) {
             let label = if pending.replacement { "Replace them…" } else { "Take them out…" };
-            let text = div().flex_1().min_w_0().child(incoming::wrap(&pending.message)).debug_selector(|| "lib-paused-message".into());
+            let text = div().flex_1().min_w_0().child(incoming::wrap(pending.first_line())).debug_selector(|| "lib-paused-message".into());
             out.push(
                 line()
                     .child(ui::marked(p, Tone::Attention, text).flex_1().min_w(u(240.)))
@@ -1664,10 +1707,12 @@ impl LibraryPanel {
                     col = col.child(ui::marked(p, Tone::Trouble, text).flex_none().px(u(12.)).py(u(3.)));
                 }
                 for source in &self.hooks.read(cx).sources {
-                    for (tone, text) in source.troubles() {
-                        let text = format!("{}: {text}", source.owner.named());
+                    for (i, trouble) in source.troubles().into_iter().enumerate() {
+                        let text = format!("{}: {}", source.owner.named(), trouble.text);
+                        let way = self.file_way(&format!("lib-unlisted-{}-{i}", source.owner.named()), source, &trouble, p, cx);
+                        let way = way.map(|way| div().flex().pt(u(3.)).child(way));
                         col = col.child(
-                            ui::marked(p, tone, div().flex_1().min_w_0().child(incoming::wrap(&text)))
+                            ui::marked(p, trouble.tone, div().flex_1().min_w_0().child(incoming::wrap(&text)).children(way))
                                 .flex_none()
                                 .px(u(12.))
                                 .py(u(3.))
@@ -1887,27 +1932,27 @@ impl LibraryPanel {
                 "Go back",
             ),
             Ask::Layout(pending) if pending.replacement => {
-                ("Replace what the accounts have?".into(), vec![pending.message.clone()], "Replace")
+                ("Replace what the accounts have?".into(), Self::layout_question(pending), "Replace")
             }
-            Ask::Layout(pending) => (
-                "Take the copies out?".into(),
-                vec![pending.message.clone(), "Copies changed in an account go to the backups first.".into()],
-                "Take them out",
-            ),
+            Ask::Layout(pending) => ("Take the copies out?".into(), Self::layout_question(pending), "Take them out"),
             Ask::Discard(_) => {
                 let name = self.editor.as_ref().map(|e| visible(e.read(cx).entry.name())).unwrap_or_default();
                 ("Save your text?".into(), vec![format!("{name} has changes you did not save.")], "Throw away")
+            }
+            Ask::DropHook(_) => {
+                ("Throw away what you typed?".into(), vec!["The form of the hook closes, and nothing of it is saved.".into()], "Throw away")
             }
             Ask::Audience(_, _, summary) => {
                 ("Change who gets these instructions?".into(), summary.lines().map(Into::into).collect(), "Change")
             }
             Ask::AudienceRefused(why) => ("These sessions cannot be chosen".into(), why.lines().map(Into::into).collect(), "Close"),
+            Ask::Folder { shown, skills, .. } => ("Remove this folder?".into(), Self::folder_question(shown, skills), "Remove"),
         };
         let no = self.act(cx, |v, window, cx| {
             v.stay(window, cx);
         });
         let on_yes = self.act(cx, |v, window, cx| v.yes(window, cx));
-        let danger = matches!(ask, Ask::Delete(_)) || matches!(ask, Ask::Layout(p) if !p.replacement);
+        let danger = matches!(ask, Ask::Delete(_) | Ask::Folder { .. }) || matches!(ask, Ask::Layout(p) if !p.replacement);
         let answer = match ask {
             Ask::Discard(_) => self.button("lib-ask-yes", p, yes, true, on_yes),
             _ if danger => ui::Button::new("lib-ask-yes", yes).danger().on_click_rc(on_yes).render(p).focusable().tab_stop(true),
@@ -1928,6 +1973,26 @@ impl LibraryPanel {
 
 /// The driver's lines and Accounts' and the shots' ways in.
 impl LibraryPanel {
+    /// What the question before a folder goes says, while it is up.
+    #[cfg(test)]
+    pub(crate) fn asked_of_folder(&self) -> Option<Vec<String>> {
+        match &self.ask {
+            Some(Ask::Folder { shown, skills, .. }) => Some(Self::folder_question(shown, skills)),
+            _ => None,
+        }
+    }
+
+    /// What the core says of the copies, a line at a time, and what becomes
+    /// of those changed since Luna made them (library/pass.rs of the core).
+    fn layout_question(pending: &super::RemovalConfirmation) -> Vec<String> {
+        let changed = if pending.replacement {
+            "A copy changed in an account goes to Luna's backups first. Changed instructions the folder has nothing for stay as they are."
+        } else {
+            "A skill copy changed in an account goes to Luna's backups first. Instructions changed there stay as they are."
+        };
+        pending.message.lines().map(str::to_owned).chain([changed.to_owned()]).collect()
+    }
+
     pub(crate) fn show_layout_problems(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         self.sheet = Some(Sheet::Problems);
@@ -1963,6 +2028,17 @@ impl LibraryPanel {
     pub(crate) fn drive_group(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if key == "folders" {
             self.sheet = Some(Sheet::Folders);
+            cx.notify();
+            return true;
+        }
+        // The question before the first folder with choices goes.
+        if key == "folder-remove" {
+            let overview = self.library.read(cx).overview.as_ref();
+            let folder = overview.and_then(|o| o.folders.iter().find(|f| !f.skills.is_empty()));
+            let Some((path, skills)) = folder.map(|f| (f.path.clone(), f.skills.keys().cloned().collect())) else { return false };
+            let shown = self.scope_host.session_paths().full_display(&path).into_owned();
+            self.sheet = Some(Sheet::Folders);
+            self.ask = Some(Ask::Folder { at: (None, path), shown, skills });
             cx.notify();
             return true;
         }

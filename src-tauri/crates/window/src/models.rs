@@ -37,6 +37,8 @@ pub struct CoreLink {
     unread_heard: u64,
     /// Try again was pressed, and they still do not read.
     unread_tried: bool,
+    /// The settings file did not open: why, with the unread file it was for.
+    open_failed: Option<(SettingsUnread, String)>,
     pub(crate) environment_work: std::collections::HashMap<String, crate::environments::EnvironmentWork>,
     pub(crate) coordinator_work: Option<Vec<crate::environments::CoordinatorWork>>,
     pub(crate) environment_outcomes: crate::environments::EnvironmentOutcomes,
@@ -69,6 +71,11 @@ impl CoreLink {
 
     pub fn settings_tried(&self) -> bool {
         self.unread_tried
+    }
+
+    /// Why Open the file did nothing, while the file it was for is still unread.
+    pub fn settings_open_failed(&self) -> Option<&str> {
+        self.open_failed.as_ref().filter(|(of, _)| self.unread.as_ref() == Some(of)).map(|(_, why)| why.as_str())
     }
 
     fn take_settings(&mut self, unread: Option<SettingsUnread>, tried: bool, cx: &mut Context<Self>) {
@@ -265,6 +272,7 @@ impl Models {
             unread: None,
             unread_heard: 0,
             unread_tried: false,
+            open_failed: None,
             environment_work: Default::default(),
             coordinator_work: None,
             environment_outcomes: Default::default(),
@@ -348,6 +356,32 @@ impl Models {
             }
         })
         .detach();
+    }
+
+    /// Opens Luna's settings file, which does not read, in the editor the file
+    /// viewer uses. Whatever says that it does not read says why it did not open.
+    pub(crate) fn open_unread_settings(&self, cx: &mut App) {
+        let Some(unread) = self.core.read(cx).unread.clone().filter(|unread| !unread.gone) else { return };
+        self.forget_open_failed(cx);
+        let answer = self.host.call(cmd::OPEN_TEXT_FILE_EDITOR, json!({ "path": unread.path }));
+        let core = self.core.clone();
+        cx.spawn(async move |cx| {
+            if let Err(why) = answer.await {
+                core.update(cx, |c, cx| {
+                    c.open_failed = Some((unread, why));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn forget_open_failed(&self, cx: &mut App) {
+        self.core.update(cx, |c, cx| {
+            if c.open_failed.take().is_some() {
+                cx.notify();
+            }
+        });
     }
 
     /// The theme button: the next theme, kept by the host for the next start.

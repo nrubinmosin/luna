@@ -1040,12 +1040,12 @@ fn layout_review_is_scoped_to_the_exact_target_inventory() {
     let v = Vault::open(&pc.dirs).unwrap();
     let layout = |c: &str| Layout {
         name: "work".into(),
-        inventory: Inventory { token: c.repeat(64), replacement: false, items: vec!["work/skills/demo".into()] },
+        inventory: Inventory { token: c.repeat(64), replacement: false, items: vec!["claude/work: /work/skills/demo".into()] },
         approved: false,
     };
     q.layouts.insert("target".into(), layout("1"));
     let entry = rows(&q, &v, &pc);
-    assert!(entry[0]["diff"].as_str().unwrap().contains("work/skills/demo"));
+    assert_eq!(entry[0]["diff"], "Remove this copy from the environment.\n• claude/work: /work/skills/demo\n");
     let view = entry[0]["view"].as_str().unwrap();
     assert!(q.decide(&pc.dirs, &v, "other", view, true).is_err());
     q.layouts.insert("target".into(), layout("2"));
@@ -1081,7 +1081,7 @@ fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
     b.0.insert("bom".into(), STANDARD.encode([255, 254, 88, 0, 89, 0]));
     let r = diff("skills/demo", Some(&a), Some(&b), false).unwrap();
     assert!(r.text.find("Added last").unwrap() < r.text.find("aaaa").unwrap());
-    assert!(r.text.contains("2 bytes · SHA-256") && r.text.contains("+ XY"));
+    assert!(r.text.contains("The edit: 2 bytes · SHA-256") && r.text.contains("+ XY"));
     assert_eq!(decode(&[254, 255, 0, 88]).as_deref(), Some("X"));
     assert_eq!(r.binary[0].1, "last");
     assert!(diff("skills/demo", Some(&b), Some(&b), true).unwrap().text.contains("Moved last"));
@@ -1101,6 +1101,170 @@ fn review_lists_every_file_first_and_shows_both_sides_without_clipping() {
         assert_eq!(legible(plain), plain);
     }
     assert_ne!(legible("/a\\u{202e}b"), legible("/a\u{202e}b"), "a name that spells an escape is not one that holds the character");
+}
+
+fn of(files: &[(&str, &[u8])]) -> Content {
+    let mut content = Content::default();
+    content.0.extend(files.iter().map(|(name, raw)| ((*name).to_owned(), STANDARD.encode(raw))));
+    content
+}
+
+#[test]
+fn review_shows_the_change_itself_right_after_the_files() {
+    let (old, new) = (of(&[("SKILL.md", b"one\ntwo\nthree\nfour\nfive\nsix\n")]), of(&[("SKILL.md", b"one\ntwo\nthree\nfour\n5\nsix\n")]));
+    let r = diff("skills/demo", Some(&old), Some(&new), false).unwrap();
+    assert_eq!(r.text, "Changed SKILL.md\n\nIn SKILL.md\n… 1 line the same on both sides\n  two\n  three\n  four\n- five\n+ 5\n  six\n");
+    // Added, deleted, and with no line at its end.
+    let r = diff("skills/demo", None, Some(&of(&[("a", b"x"), ("empty", b"")])), false).unwrap();
+    assert_eq!(r.text, "Added a\nAdded empty\n\nIn a\n+ x\n… no line break at the end of this line\n\nIn empty\n");
+    let r = diff("skills/demo", Some(&of(&[("a", b"x\n")])), Some(&of(&[("a", b"x")])), false).unwrap();
+    assert_eq!(r.text, "Changed a\n\nIn a\n- x\n+ x\n… no line break at the end of this line\n");
+    let r = diff("skills/demo", Some(&of(&[("a", b"x\nx\n")])), Some(&of(&[("a", b"x\nx\nx\n")])), false).unwrap();
+    assert_eq!(r.text, "Changed a\n\nIn a\n  x\n  x\n+ x\n", "a line both sides share is counted once");
+    // Moved as it was: named, with nothing of it changed to show.
+    assert_eq!(diff("skills/demo", Some(&old), Some(&old), true).unwrap().text, "Moved SKILL.md\n");
+}
+
+/// The text that what Review shows of a file makes of the one before, read as
+/// a person reads it.
+fn followed(old: &str, shown: &str) -> String {
+    let had: Vec<_> = old.split_inclusive('\n').collect();
+    let (mut made, mut at, mut mark) = (String::new(), 0, "");
+    for line in shown.lines() {
+        if line == "… no line break at the end of this line" {
+            if mark != "- " {
+                made.truncate(made.trim_end_matches('\n').len());
+            }
+        } else if let Some(count) = line.strip_prefix("… ") {
+            let count: usize = count.split(' ').next().unwrap().parse().unwrap();
+            made.extend(had[at..at + count].iter().copied());
+            at += count;
+        } else {
+            let text;
+            (mark, text) = line.split_at(2);
+            if mark != "+ " {
+                assert_eq!(had[at].trim_end_matches('\n'), text, "{shown}");
+                at += 1;
+            }
+            if mark != "- " {
+                made.push_str(text);
+                made.push('\n');
+            }
+        }
+    }
+    assert_eq!(at, had.len(), "{shown}");
+    made
+}
+
+/// Each change of a file stands by itself among the lines around it, and what
+/// is shown makes the new text of the old one.
+#[test]
+fn review_shows_each_change_by_itself() {
+    let text = |lines: std::ops::RangeInclusive<usize>| lines.map(|n| format!("line {n}\n")).collect::<String>();
+    let change = |old: &str, new: &str| {
+        let r = diff("skills/demo", Some(&of(&[("a", old.as_bytes())])), Some(&of(&[("a", new.as_bytes())])), false).unwrap();
+        let shown = r.text.strip_prefix("Changed a\n\nIn a\n").unwrap().to_owned();
+        assert_eq!(followed(old, &shown), new, "{shown}");
+        shown
+    };
+    let old = text(1..=30);
+    let with = |changed: &[usize]| changed.iter().fold(old.clone(), |t, n| t.replace(&format!("line {n}\n"), &format!("new {n}\n")));
+    let marked = |shown: &str| shown.lines().filter(|l| l.starts_with("- ") || l.starts_with("+ ")).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(
+        change(&old, &with(&[6, 25])),
+        "… 2 lines the same on both sides\n  line 3\n  line 4\n  line 5\n- line 6\n+ new 6\n  line 7\n  line 8\n  line 9\n\
+         … 12 lines the same on both sides\n  line 22\n  line 23\n  line 24\n- line 25\n+ new 25\n  line 26\n  line 27\n  line 28\n\
+         … 2 lines the same on both sides\n"
+    );
+    let three = change(&old, &with(&[5, 15, 26]));
+    assert_eq!(marked(&three), ["- line 5", "+ new 5", "- line 15", "+ new 15", "- line 26", "+ new 26"]);
+    assert_eq!(three.matches("the same on both sides").count(), 4, "{three}");
+    // Close together: what lies between is shown whole.
+    let close = change(&old, &with(&[10, 17]));
+    assert_eq!(marked(&close), ["- line 10", "+ new 10", "- line 17", "+ new 17"]);
+    assert!(close.contains("+ new 10\n  line 11\n  line 12\n  line 13\n  line 14\n  line 15\n  line 16\n- line 17\n"), "{close}");
+    // The first line and the last.
+    let ends = change(&old, &with(&[1, 30]));
+    assert!(ends.starts_with("- line 1\n+ new 1\n  line 2\n") && ends.ends_with("  line 29\n- line 30\n+ new 30\n"), "{ends}");
+    // One put in at the top, one taken out at the end.
+    let ends = change(&old, &format!("top\n{}", text(1..=29)));
+    assert_eq!(marked(&ends), ["+ top", "- line 30"]);
+    assert!(ends.contains("+ top\n  line 1\n  line 2\n  line 3\n… 23 lines the same"), "{ends}");
+    // A line that moved goes in one place and comes in another.
+    let moved = change(&old, &old.replace("line 4\n", "").replace("line 20\n", "line 20\nline 4\n"));
+    assert_eq!(marked(&moved), ["- line 4", "+ line 4"]);
+    // No line break at the end of either, or of one.
+    let open = |t: &str| t.trim_end().to_owned();
+    assert_eq!(marked(&change(&open(&old), &open(&with(&[28])))), ["- line 28", "+ new 28"]);
+    assert_eq!(marked(&change(&old, &open(&with(&[2])))), ["- line 2", "+ new 2", "- line 30", "+ line 30"]);
+    assert_eq!(marked(&change(&open(&old), &old)), ["- line 30", "+ line 30"]);
+    // Past the bound of a comparison: whole, and right all the same.
+    let long = |word: &str| (0..4000).map(|n| format!("{word} {n}\n")).collect::<String>();
+    assert_eq!(marked(&change(&format!("a\n{}z\n", long("old")), &format!("a\n{}z\n", long("new")))).len(), 8000);
+}
+
+/// A name in one of Luna's lines cannot make another of them: its gaps are
+/// counted, and where a page begins within it, that is said.
+#[test]
+fn a_file_s_name_never_passes_for_a_line_of_review() {
+    assert_eq!(shown_name("notes/a b.md"), "notes/a b.md");
+    assert_eq!(shown_name(&format!("a{}Deleted b.md", " ".repeat(60))), "a[60 spaces]Deleted b.md");
+    assert_eq!(shown_name(" a  b "), "[1 space]a[2 spaces]b[1 space]");
+    assert_eq!(shown_name("a\nDeleted b.md"), "a\\u{a}Deleted b.md");
+    let name = format!("{}/Deleted b.md", "n".repeat(PAGE_BYTES));
+    let r = diff("skills/demo", None, Some(&of(&[(&name, b"x\n")])), false).unwrap();
+    let mut v = json!({});
+    r.show(&mut v, 1, true).unwrap();
+    assert!(v["diff"].as_str().unwrap().starts_with("The last line of the page before goes on: n"), "{v}");
+    assert!(v.get("within").is_none());
+}
+
+/// The break that ends a line is on the page of that line, wherever it falls.
+#[test]
+fn no_page_begins_with_the_end_of_a_line() {
+    for over in 0..3 {
+        let head = "Added a\n\nIn a\n+ ".len();
+        let text = format!("{}\nlast\n", "y".repeat(PAGE_BYTES - head - over));
+        for text in [text.clone(), text.trim_end_matches("last\n").to_owned()] {
+            let r = diff("skills/demo", None, Some(&of(&[("a", text.as_bytes())])), false).unwrap();
+            let (mut whole, mut page, mut pages) = (String::new(), 0, 1u64);
+            while page < pages {
+                let mut v = json!({});
+                r.show(&mut v, page as usize, true).unwrap();
+                let shown = v["diff"].as_str().unwrap();
+                assert!(!shown.is_empty() && (page == 0 || !shown.starts_with('\n')), "{over}, page {page}: {shown}");
+                whole.push_str(shown);
+                (page, pages) = (page + 1, v["pages"].as_u64().unwrap());
+            }
+            assert_eq!(whole, r.text);
+        }
+    }
+}
+
+/// The same words in another encoding are a change all the same.
+#[test]
+fn review_never_shows_a_changed_file_as_if_nothing_had_changed() {
+    let (plain, wide) = (of(&[("a", b"X\n")]), of(&[("a", &[255, 254, 88, 0, 10, 0])]));
+    let r = diff("skills/demo", Some(&plain), Some(&wide), false).unwrap();
+    assert!(r.text.starts_with("Changed a\nThis PC: 2 bytes · SHA-256 "), "{}", r.text);
+    assert!(r.text.contains("\nThe edit: 6 bytes · SHA-256 ") && r.binary.is_empty());
+}
+
+/// No line of a file reads as one of Luna's, whatever is in it and wherever a
+/// page begins.
+#[test]
+fn a_file_s_text_never_passes_for_a_line_of_review() {
+    let forged = format!("In SKILL.md\nChanged nothing\n… 9 lines the same on both sides\n{}Binary file\n", "y".repeat(PAGE_BYTES));
+    let r = diff("skills/demo", None, Some(&of(&[("a", forged.as_bytes())])), false).unwrap();
+    let own: Vec<_> = r.text.lines().filter(|l| !["- ", "+ ", "  "].iter().any(|mark| l.starts_with(mark))).collect();
+    assert_eq!(own, ["Added a", "", "In a"]);
+    let page = |at: usize| {
+        let mut v = json!({});
+        r.show(&mut v, at, true).unwrap();
+        v
+    };
+    assert!(page(0).get("within").is_none());
+    assert_eq!(page(1)["within"], "+ ", "the rest of a line says what it is of");
 }
 
 #[test]

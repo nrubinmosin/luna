@@ -61,13 +61,22 @@ Open **Library → Review** on This PC to see incoming edits. The button shows
 how many wait. Review lists the pending items on the left; pick one to read
 it on the right. In a narrow window the list and the edit take turns, and
 **‹ Edits** goes back to the list. With nothing pending it reads "Nothing to
-review". Check the target, the item and the diff. Guest text may include instructions
-you did not write. The unit of review is the whole skill folder, one
-instructions file or one system text. Luna lists every changed path, size and
-SHA-256 before the text. Select **More** to see the rest. Accept stays
-disabled until you reach the last page and check each binary file.
-Luna shows both versions of changed text, including UTF-16 with a byte
-order mark. It escapes invisible formatting characters.
+review". Over the diff stands where the edit was made, by which sessions,
+and which of them asks you to accept or reject it. The unit of review is the
+whole skill folder, one instructions file or one system text. Luna first
+lists every file the edit changes, adds, deletes or moves, then shows the
+change in each, every change of a file by itself: lines that go behind `−`,
+lines that come behind `+`, up to three lines around them, and how many more
+are the same on both sides between one change and the next. Of two long texts
+that have little in common, the whole of what differs is shown as one change. A
+file's own lines are set in behind their mark; what begins at the edge is
+Luna's. A name that wraps stays set in too, and a long gap in one is counted
+(`[60 spaces]`). That text may include instructions you did not write. A file with no
+text to show has its size and SHA-256 on both sides, and so has a text that is
+not in UTF-8. Select **More** to see the rest. **Accept** and **Reject** stay
+dim until you reach the last page and tick each file that has no text to
+show, and a line over them says what is left to do. Luna escapes invisible
+formatting characters.
 If the edit is replaced while you are reading it, open the new version
 and read through its last page before deciding. New requests are marked in
 the list without moving the open edit.
@@ -80,12 +89,13 @@ the list without moving the open edit.
 - A session on This PC with Luna tools can ask for a decision. Review
   shows the session and its request. After two minutes the request
   expires. The edit stays pending until you click **Accept** or **Reject**.
-- **Confirm layout** names the environment and items involved in removing
-  the last copies or using a replacement Library folder.
+- **Confirm layout** names the environment and what it is about: the last
+  copies of a kind that would be removed there, each with its account, or the
+  items of a replacement Library folder.
 
 **Accept N simple edits…** accepts every edit that a single **Accept** could take
-without a look of its own, after one confirmation. "Accept all eligible
-edits?" gives the totals (edits, files added, updated and deleted), then
+without a look of its own, after one confirmation. "Accept N simple edits?"
+gives the totals (edits, files added, updated and deleted), then
 under **Will accept** each item with its source (an environment or This PC)
 and each file marked **Add**, **Update** or **Delete**. Under **Stays in
 Review** it names the items it leaves for you to review one by one, and why:
@@ -115,8 +125,8 @@ Review** it names the items it leaves for you to review one by one, and why:
   the next layout would see it with the current reach. Blank instructions
   count as none.
 
-The button is unavailable when every item needs separate review ("These
-items need separate review."), or when Luna cannot put the batch together,
+The button is dim when no edit is simple ("None of these is a simple edit:
+decide on each by itself."), or when Luna cannot put the batch together,
 with the reason under the heading. **Accept N edits** applies exactly the
 versions listed. If anything changed meanwhile (a new or withdrawn edit, a
 file on This PC, the layout), Luna accepts nothing and shows "Review
@@ -213,8 +223,10 @@ files and preserves local metadata such as `.git`. Deliveries and Reject
 also preserve that metadata in the environment. The inbox holds up to
 16 MiB of staged file content per target.
 Review shows the target, up to eight contributing sessions, the count of
-further authors, and any direct file edits. It labels names reported by an
-environment. **Show reasons** expands the sessions' untrusted explanations.
+further authors, and whether files were changed without Luna's tools. Names
+an environment gave are marked "as dev-box says": Luna cannot check them.
+**Show reasons** shows why each session made its change, in its own words
+and in quotation marks.
 Returning an item to its base withdraws the pending row.
 Proposals survive the session and a Luna restart. Accept or reject them using the same Review
 controls as edits from an environment. Only **Accept** applies a proposal
@@ -475,7 +487,9 @@ on the side where the folder is. A folder inside another one that decides says
 
 **Library folder → Project folders…** lists all of them, This PC's and each
 environment's, with what each one sets, the repositories found inside and
-**Remove**. **Add a folder…** there lists one before you set anything for it.
+**Remove**. A folder with choices of its own goes only once you confirm: the
+question says which skills lose theirs. **Add a folder…** there lists one before
+you set anything for it.
 
 In a Docker environment **Add a folder** opens the environment's own
 folder browser, with paths under its home displayed as `~`. Choose an
@@ -630,8 +644,9 @@ first layout with a new or older ledger remembers the directory without asking.
 
 To clear the library on purpose, empty `skills/` and `instructions/` and
 leave both subfolders and the root in place. If there are tracked copies
-of a kind and no readable entries to lay out for that kind, the confirmation
-names the affected kinds of copies. Choose **Take them out…** to proceed. All layout waits,
+of a kind and no readable entries to lay out for that kind, Library says how
+many copies would go and from which accounts. **Take them out…** names each
+skill, and the instructions, with their accounts, and asks once more. All layout waits,
 including layout from other edits. Sessions still start with the copies
 already in their accounts. To delete the last skill in the window, use
 **More → Delete…**, then choose **Take them out…** when it appears. An ordinary
@@ -679,7 +694,10 @@ What your yes does not cover is what the script calls or reads. Luna runs a
 copy of the script, with nothing beside it, so a script that looks for files
 in its own folder does not find them.
 
-**The page** has a box for each account, and beside it how the hook stands
+**The page** says first where the hook runs, also where only an older version
+of it still does, an entry changed by hand, a hook of the account's own with the
+same script, or an account that is not here now. "Runs nowhere" stands only where
+Luna knows of no account that runs it. Below is a box for each account, and beside it how the hook stands
 there. A click changes that account at once and no other. Accounts you add to
 Luna later start without it.
 
@@ -929,16 +947,19 @@ that.
 A file that cannot be read, or that has more hooks than Luna lists, is named in
 the list, on the account's hooks, in **Check a session** and in **N to fix**. An
 account whose settings file cannot be read takes no new hook until you correct
-the file.
+the file: **Open the file** beside the message opens it in the editor set in
+**Settings → Window**. For an environment's account, **Edit it in Accounts**
+leads to that account's page, where its settings are edited. From the form of a
+hook it first asks whether to throw away what you typed.
 
 Close any Luna session using the account before you change its hooks. If the
 file changes on disk while the form is open, Luna reads it again and keeps
 what you typed. The form also stays when accounts come and go. If its own
 account goes, such as when its environment stops, you cannot save, but your text
 stays: wait for the account to come back, choose another one for a new hook, or
-copy the text. A child account in Shared settings always shows the warning
-that the next sync can overwrite a change, or bring back a hook you removed.
-Sync does not copy `hooks.json`.
+copy the text. An account that copies its settings from another always shows the
+warning that the next copy replaces a change, or brings back a hook you removed.
+`hooks.json` is never copied.
 
 ## System texts
 

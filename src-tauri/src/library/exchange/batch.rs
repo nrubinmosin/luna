@@ -320,8 +320,8 @@ fn paths(
     let empty = BTreeMap::new();
     let (a, b) = (ours.map_or(&empty, |f| &f.files), theirs.map_or(&empty, |f| &f.files));
     if op.from.is_some() && ours.is_some() {
-        a.keys().for_each(|file| list.push(2, KINDS[2], || escaped(&in_library(op.original(), file))));
-        b.keys().for_each(|file| list.push(0, KINDS[0], || escaped(&in_library(&op.key, file))));
+        a.keys().for_each(|file| list.push(2, KINDS[2], || shown_name(&in_library(op.original(), file))));
+        b.keys().for_each(|file| list.push(0, KINDS[0], || shown_name(&in_library(&op.key, file))));
         return (list.paths, list.more);
     }
     for file in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
@@ -331,7 +331,7 @@ fn paths(
             (Some(x), Some(y)) if x.hash != y.hash => 1,
             _ => continue,
         };
-        list.push(kind, KINDS[kind], || escaped(if file.is_empty() { &op.key } else { file }));
+        list.push(kind, KINDS[kind], || shown_name(if file.is_empty() { &op.key } else { file }));
     }
     (list.paths, list.more)
 }

@@ -31,7 +31,8 @@ with it:
   that is blank).
 - **Try again** reads it again. Luna also looks by itself every second.
 
-**New chat** says the same in place of its page until the file reads. Settings
+**New chat** says the same in place of its page until the file reads, and so do
+Accounts and the Library, each with **Open the file**. Settings
 says it on every page that has settings from that file: it shows no values
 there and takes no changes. What the window keeps itself (size, sound, editor,
 how a new chat starts) can still be changed.
@@ -42,8 +43,8 @@ lost meanwhile, such as an answer a chat is owed.
 
 If you move the damaged file away or delete it, Luna still starts nothing: the
 line says the file is gone. Put a repaired one back, or choose **Start with the
-defaults**. Then Luna goes on as on its first start: no account is closed to
-agents, and what you set here is gone. This holds after a restart of Luna or the
+defaults…**. Luna asks first. On a yes it goes on as on its first start: every
+account is open to agents, and what you set here is gone. This holds after a restart of Luna or the
 PC too: Luna remembers that it could not read the file.
 
 What it cannot know of is a file it never saw damaged. If that one is missing as

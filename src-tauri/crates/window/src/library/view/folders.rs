@@ -391,10 +391,13 @@ impl LibraryPanel {
                     vec![label.into()],
                 )
             });
-        let remove = self.act(cx, move |v, _, cx| {
-            v.rule = v.rule.take().filter(|r| *r != at);
-            if let Some(place) = v.place(at.0.as_deref(), cx) {
-                place.library.update(cx, |l, cx| l.set_folder(&at.1, false, cx).detach());
+        let skills: Vec<_> = f.skills.keys().cloned().collect();
+        let shown = paths.full_display(&f.path).into_owned();
+        let remove = self.act(cx, move |v, _, cx| match skills.is_empty() {
+            true => v.remove_folder(&at, cx),
+            false => {
+                v.ask = Some(Ask::Folder { at: at.clone(), shown: shown.clone(), skills: skills.clone() });
+                cx.notify();
             }
         });
         let path = self.short_text_tipped(
@@ -419,7 +422,30 @@ impl LibraryPanel {
                     .child(ui::note(p, said.join(" ")))
                     .children(wide.map(|link| div().flex().child(link))),
             )
-            .child(self.button(&format!("lib-folder-remove-{n}"), p, "Remove", !busy, remove))
+            .child(self.button(&format!("lib-folder-remove-{n}"), p, if f.skills.is_empty() { "Remove" } else { "Remove…" }, !busy, remove))
+    }
+
+    /// A folder off the list, with the choices it has.
+    pub(super) fn remove_folder(&mut self, at: &(Option<String>, String), cx: &mut Context<Self>) {
+        self.rule = self.rule.take().filter(|r| r != at);
+        if let Some(place) = self.place(at.0.as_deref(), cx) {
+            place.library.update(cx, |l, cx| l.set_folder(&at.1, false, cx).detach());
+        }
+    }
+
+    /// The question before a folder goes that has choices of its own.
+    pub(super) fn folder_question(shown: &str, skills: &[String]) -> Vec<String> {
+        let names = super::super::gets::list(&skills.iter().map(|n| visible(n)).collect::<Vec<_>>());
+        let lose = match skills.len() {
+            1 => "1 skill loses the choice you made for it here:".to_owned(),
+            n => format!("{n} skills lose the choices you made for them here:"),
+        };
+        vec![
+            shown.to_owned(),
+            format!("{lose} {names}."),
+            "Sessions there then get what the folder around it gives them, or what they get everywhere else.".into(),
+            "The folder and its files stay. Luna does not keep the choices.".into(),
+        ]
     }
 
     /// A folder's choices made those of the whole folder it lies in.

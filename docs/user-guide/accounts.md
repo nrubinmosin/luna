@@ -274,10 +274,9 @@ This works even if the draft's account was moved or deleted. If the file
 cannot be read, **Copy draft** recovers the draft text and saving requires
 a readable disk revision. Renaming or deleting that account or changing
 the accounts folder clears the draft.
-A child account shows a warning that the next
-settings sync can overwrite its edits, also while it is still the same as its
-parent. Codex sync leaves an invalid child
-config in place. Claude Code sync can replace an invalid child config.
+An account that copies its settings from another shows a warning that the next
+copy replaces its edits, also while the two are still the same. A copy leaves an
+invalid Codex config in place. It can replace an invalid Claude Code one.
 Close any Luna session using the account before saving. For a linked
 settings file, edit the file where the link points. The built-in editor
 requires a local accounts volume on Windows and macOS. On Linux it
@@ -298,21 +297,26 @@ it.
 
 Where a place has two or more accounts of a CLI, the list has **Shared settings**
 for that CLI. Choose the account the others copy, or **No account: each keeps its
-own**. **Copy now** copies its settings to them. **Copy at every start** does so
-as any session starts, one choice for Claude Code and Codex. A copy replaces all
-of an account's settings, also those only it has. Once the account they copy is
+own**. **Copy now…** copies its settings to them, once you confirm: the question
+names the accounts that lose theirs. A copy replaces all of an account's
+settings, also those only it has, and Luna keeps no copy of them. **Copy at every
+start** does so each time Luna's core starts, without asking again, one choice for
+Claude Code and Codex; turning it on copies nothing yet. Once the account they copy is
 deleted, the others keep what they have and nothing more is copied until you
-choose another. Sign-ins, Codex trusted
-projects and each Codex account's hooks stay its own. An invalid Codex config is
-left in place.
+choose another.
+
+An account's own hooks go with its other settings: those in Claude Code's
+`settings.json`, with its permission rules, and those in Codex's `config.toml`.
+Each account keeps its sign-in and the hooks it has from the Library, and a Codex
+account also its trusted projects, the hooks it approved in Codex and its
+`hooks.json`. An invalid Codex config is left in place.
 
 Accounts copy only within their place. Each environment and This PC have their
 own choices.
 
-Docker settings sync needs a guest volume on ext4, XFS, Btrfs, overlayfs,
+In a Docker environment, copying needs a volume on ext4, XFS, Btrfs, overlayfs,
 or tmpfs that reports file birth times. On an unsupported filesystem,
-including network filesystems, FUSE, 9p, and virtiofs, guest sync never
-writes settings.
+including network filesystems, FUSE, 9p, and virtiofs, no settings are copied.
 
 ## Copy settings from another account
 

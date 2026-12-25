@@ -2423,6 +2423,9 @@ fn a_question_shows_beside_what_the_chat_does(cx: &mut TestAppContext) {
     w.host.answer(cmd::SESSIONS_META, asking("idle", 0, false, "1"));
     w.tick();
     assert_eq!(shown(&mut w), (Status::Waiting, 1, 0));
+    w.host.answer(cmd::SESSIONS_META, asking("idle", 3, false, "1b"));
+    w.tick();
+    assert_eq!(shown(&mut w), (Status::Waiting, 1, 3), "a chat that waits has its questions in the count too");
     w.host.answer(cmd::SESSIONS_META, asking("busy", 2, true, "2"));
     w.tick();
     assert_eq!(shown(&mut w), (Status::Working, 0, 2));

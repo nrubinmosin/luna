@@ -184,6 +184,11 @@ gave for `hooks/list` on a signed-out account. No hook was run.
 - Claude Code 2.1.354 has 35 events. Those not listed above are `Setup`,
   `MessageDisplay`, `Interrupt` and `DirectoryAdded`.
   Codex 0.179.0 has the same 14 as 0.177.4.
+- Luna says each event in words of its own (`WHEN` in
+  `crates/window/src/library/hooks.rs`) beside its name. They follow the hooks
+  references of both CLIs as read on 2026-12-25. `Setup` runs only with
+  `--init-only`, or with `--init` or `--maintenance` under `-p`. No hook was
+  run to see when it fires.
 - Codex keys its approval in `hooks.state` as
   `<file>:<event label>:<group>:<handler>`, so taking a hook out moves the
   later ones of that event to keys whose hash does not match. `enabled = false`

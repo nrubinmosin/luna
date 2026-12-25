@@ -174,6 +174,7 @@ const OPENS: &[Opens] = &[
     popup("library-rule-environment", "lib-rule-done", "library"),
     popup("library-folder-browser", "guest-folder-current", "lib-guest-folder"),
     popup("library-folders", "lib-folders-done", "lib-folder-list"),
+    popup("library-folder-remove", "lib-ask-yes", "lib-ask"),
     popup("library-group", "lib-new", "library"),
     popup("library-new-menu", "lib-new-skill", "lib-new-list"),
     popup("library-more-menu", "lib-delete", "lib-more-list"),
@@ -189,6 +190,7 @@ const OPENS: &[Opens] = &[
     popup("library-hook-form", "lib-hook-save", "lib-hook-form"),
     popup("library-hook-events", "lib-hook-events-0", "lib-hook-events-list"),
     popup("library-hook-conflict", "lib-hook-save", "lib-hook-form"),
+    popup("library-hook-drop", "lib-ask-yes", "lib-ask"),
     popup("library-hook-none", "lib-hooks-of-new", "library"),
     popup("library-hook-broken", "lib-hook-reload", "library"),
     popup("library-hook-remove", "lib-hook-yes", "lib-hook-question"),
@@ -300,6 +302,7 @@ const OPENS: &[Opens] = &[
     popup("accounts-first", "accounts-first-codex", "accounts"),
     popup("accounts-unlisted", "accounts-over-root", "accounts"),
     popup("accounts-shared", "accounts-sync", "accounts"),
+    popup("accounts-copy-ask", "accounts-copy-ask-yes", "accounts-copy-ask"),
     popup("accounts-shared-gone", "accounts-parent-claude", "accounts"),
     popup("accounts-signed-out", "accounts-signin", "accounts"),
     popup("accounts-late", "accounts-late-0-ok", "accounts"),
@@ -394,6 +397,7 @@ const OPENS: &[Opens] = &[
     popup("dialog-helpers-badge-bottom", "helper-stop-h-top", "helpers"),
     popup("dialog-helpers-status", "helper-h-review", "helpers"),
     popup("dialog-crash", "crash-reason", "crash"),
+    popup("dialog-settings-defaults", "defaults-yes", "defaults-ask"),
 ];
 
 /// The scenes that act and open nothing: a quick chat makes its chat at once,
@@ -1263,7 +1267,7 @@ fn behind_panel_popup(frame: Option<&str>, selector: &str) -> bool {
                 || (selector.starts_with("newchat") && !selector.starts_with(over))
                 || (frame == "newchat-model-list" && selector == "newchat-model-note")
         }
-        Some(frame @ ("accounts-ask" | "accounts-add-sheet" | "accounts-rename-sheet" | "accounts-root-ask")) => {
+        Some(frame @ ("accounts-ask" | "accounts-copy-ask" | "accounts-add-sheet" | "accounts-rename-sheet" | "accounts-root-ask")) => {
             let own = format!("{}-", frame.strip_suffix("-sheet").unwrap_or(frame));
             selector.starts_with("accounts") && !selector.starts_with(&own)
         }

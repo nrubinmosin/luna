@@ -2,18 +2,18 @@
 //! changed by itself. The form and the questions are over the panel.
 
 use super::super::hooks::{
-    Asked, Copy, Entry as Hook, Form, SAVING, Saved, Source, Standing, asked_text, brief, by_hand, effect_lines, event_when,
+    Asked, Copy, Entry as Hook, Form, Owner, SAVING, Saved, Source, Standing, Trouble, asked_text, brief, by_hand, effect_lines, event_when,
 };
 use super::page::set;
 use super::*;
 use crate::account_hooks::HookFile;
+use crate::accounts::COPIED;
 use crate::identity::Target;
 use crate::kit::text::unsafe_text;
 use crate::kit::{DropItem, Dropdown};
 use crate::panels::Provider;
 
 const SHARE: &str = "Keep the hook and its script in the Library once, and tick the accounts that get it.";
-const SYNCED: &str = "Sync can replace this file with the parent account's settings.";
 
 pub(super) fn provider(p: &Palette, provider: Provider) -> Div {
     let gel = match provider {
@@ -36,12 +36,38 @@ pub(super) fn hooks_of_said(source: &Source, hooks: usize) -> Say {
     }
 }
 
-/// What is wrong with an account's file, where its hooks are.
-fn trouble(p: &Palette, tone: Tone, text: &str) -> AnyElement {
-    ui::alert(p, tone, incoming::wrap(text)).flex_none().debug_selector(|| "lib-hooks-trouble".into()).into_any_element()
-}
-
 impl LibraryPanel {
+    /// What is wrong with an account's files, where its hooks are, each with
+    /// the way to the file.
+    fn troubles(&self, id: &str, source: &Source, p: &Palette, cx: &Context<Self>) -> Vec<AnyElement> {
+        let line = |(i, trouble): (usize, Trouble)| {
+            let words = div().flex_1().min_w(u(200.)).child(incoming::wrap(&trouble.text));
+            let way = self.file_way(&format!("{id}-{i}"), source, &trouble, p, cx);
+            let line = div().flex().flex_wrap().items_center().gap(u(8.)).child(words).children(way);
+            ui::alert_content(p, trouble.tone, line).flex_none().debug_selector(|| "lib-hooks-trouble".into()).into_any_element()
+        };
+        source.troubles().into_iter().enumerate().map(line).collect()
+    }
+
+    /// The way to the file a trouble is about: the person's editor, or for a
+    /// settings file of an environment Accounts, whose **Edit…** has it.
+    pub(super) fn file_way(&self, id: &str, source: &Source, trouble: &Trouble, p: &Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let file = trouble.file?;
+        if source.opens() {
+            let owner = source.owner.clone();
+            let open = self.act(cx, move |v, _, cx| v.hooks.update(cx, |h, cx| h.open_file(&owner, file, cx)));
+            return Some(self.button(id, p, "Open the file", true, open));
+        }
+        let next = Self::in_accounts(&source.owner);
+        let accounts = self.act(cx, move |v, window, cx| v.guard(next.clone(), window, cx));
+        (file != HookFile::Hooks).then(|| self.button(id, p, "Edit it in Accounts", true, accounts))
+    }
+
+    /// An account's own page in Accounts.
+    fn in_accounts(owner: &Owner) -> Next {
+        Next::Accounts(owner.scope.target().clone(), owner.account.clone())
+    }
+
     /// The hooks of one account, as its button in Accounts asks: its own page,
     /// or the first hook it has once they are read; `add`, the form of a new
     /// one.
@@ -187,7 +213,7 @@ impl LibraryPanel {
             .children(why.map(|why| ui::note(p, why).min_w_0()));
         std::iter::once(self.head(&name, "Hooks", Some(self.reload_hooks(p, cx)), narrow, p, cx))
             .chain([self.said("lib-sentence", &hooks_of_said(source, count), narrow, p).into_any_element()])
-            .chain(source.troubles().into_iter().map(|(tone, text)| trouble(p, tone, &text)))
+            .chain(self.troubles("lib-hooks-open", source, p, cx))
             .chain(self.hook_said(p, cx))
             .chain((count > 0).then(|| card.into_any_element()))
             .chain([new.into_any_element()])
@@ -305,7 +331,7 @@ impl LibraryPanel {
             notes.push(format!("Also in it: {}.", more.join(" · ")));
         }
         if file.is_some_and(|f| f.will_overwrite_on_sync) {
-            notes.push(SYNCED.into());
+            notes.push(COPIED.into());
         }
         let command = copy.hook.kind == "command";
         let elsewhere = match (copy.hook.editable, copy.hook.removable) {
@@ -314,6 +340,7 @@ impl LibraryPanel {
             (false, true) => Some("Luna edits only command hooks here."),
             (false, false) => Some("It is not in a form Luna knows."),
         };
+        let accounts = Self::in_accounts(&copy.owner);
         let elsewhere = elsewhere.map(|why| {
             let row = div().flex().flex_wrap().gap_x(u(8.)).child(ui::note(p, format!("{why} {}", by_hand(copy.file))).min_w_0());
             row.when(copy.file != HookFile::Hooks, |d| {
@@ -322,7 +349,7 @@ impl LibraryPanel {
                     p,
                     "Open Accounts",
                     true,
-                    self.act(cx, |v, w, cx| v.guard(Next::Accounts, w, cx)),
+                    self.act(cx, move |v, w, cx| v.guard(accounts.clone(), w, cx)),
                 ))
             })
         });
@@ -370,7 +397,7 @@ impl LibraryPanel {
                     }),
             )
             .children(notes.into_iter().map(|n| ui::note(p, n)))
-            .children(source.troubles().into_iter().map(|(tone, text)| trouble(p, tone, &text)))
+            .children(self.troubles(&format!("lib-hook-open-{i}"), source, p, cx))
             .children(review)
             .children(elsewhere)
     }
@@ -488,7 +515,7 @@ impl LibraryPanel {
         let kept = form.was.as_ref().map(|w| w.fields.iter().map(|f| visible(f)).collect::<Vec<_>>().join(" · ")).filter(|f| !f.is_empty());
         let source = hooks.source(&form.owner);
         let warned = source.is_some_and(|s| s.files.iter().any(|f| f.file == form.file && f.will_overwrite_on_sync));
-        let troubles = source.map(|s| s.troubles()).unwrap_or_default();
+        let troubles = source.map(|s| self.troubles("lib-hook-form-open", s, p, cx)).unwrap_or_default();
         let held = hooks.form_held();
         let codex = form.owner.account.provider == Provider::Codex;
         let note = |text: String| ui::note(p, text).flex_none();
@@ -513,8 +540,8 @@ impl LibraryPanel {
             .children(
                 held.map(|held| ui::alert(p, Tone::Trouble, incoming::wrap(&held)).flex_none().debug_selector(|| "lib-hook-held".into())),
             )
-            .children(troubles.into_iter().map(|(tone, text)| trouble(p, tone, &text)))
-            .when(warned, |d| d.child(ui::alert(p, Tone::Attention, SYNCED).flex_none()))
+            .children(troubles)
+            .when(warned, |d| d.child(ui::alert(p, Tone::Attention, COPIED).flex_none()))
             .children(accounts)
             .child(row("When".into(), self.hook_list("lib-hook-events", face, able, events, p, cx)))
             .child(row("Only for".into(), field("lib-hook-matcher", &form.matcher)))
@@ -627,6 +654,11 @@ impl LibraryPanel {
             "yes" => self.hooks.update(cx, |h, cx| h.agree(cx)),
             "back" => {
                 self.hook_back(window, cx);
+            }
+            // As **Edit it in Accounts** in the form does.
+            "accounts" => {
+                let Some(next) = self.hooks.read(cx).form.as_ref().map(|form| Self::in_accounts(&form.owner)) else { return false };
+                self.guard(next, window, cx);
             }
             _ => return false,
         }

@@ -2476,22 +2476,26 @@ impl Workspace {
     }
 
     /// The chats shown waiting. One that goes on with a question is counted as
-    /// what it does, its questions apart (`questions`).
+    /// what it does.
     pub(crate) fn waiting_count(&self, cx: &App) -> usize {
-        self.waiting(cx).iter().filter(|(place, _)| self.question_beside(place, cx).is_none()).count()
+        self.waiting(cx).iter().filter(|(place, _)| self.question_of(place, cx).is_none_or(|(_, waits)| waits)).count()
     }
 
-    /// How many questions chats still at work or with work beside them have for
-    /// the person, across all connected targets.
+    /// How many questions the chats have for the person, across all connected
+    /// targets: as many as the list shows beside them, whether they wait for
+    /// the answer or go on meanwhile.
     pub(crate) fn questions(&self, cx: &App) -> usize {
-        self.waiting(cx).iter().filter_map(|(place, _)| self.question_beside(place, cx)).sum()
+        self.waiting(cx).iter().filter_map(|(place, _)| self.question_of(place, cx)).map(|(n, _)| n).sum()
     }
 
-    fn question_beside(&self, place: &crate::state::Place, cx: &App) -> Option<usize> {
+    /// The questions of a chat's report, and whether it is shown waiting. One
+    /// that says no number and waits has none beside its status.
+    fn question_of(&self, place: &crate::state::Place, cx: &App) -> Option<(usize, bool)> {
         let of = |ws: &Workspace| {
             let chat = ws.state.find(place.id())?;
             let question = ws.live.get(&chat.id)?.question.as_ref()?;
-            (ws.shown_status(chat, cx) != Status::Waiting).then_some(question.count.max(1) as usize)
+            let waits = ws.shown_status(chat, cx) == Status::Waiting;
+            Some(((question.count as usize).max(usize::from(!waits)), waits))
         };
         if place.target() == self.host.binding().target {
             of(self)

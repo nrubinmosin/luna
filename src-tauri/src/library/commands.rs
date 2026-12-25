@@ -100,7 +100,7 @@ fn laid_out(when: &str) -> Option<Overview> {
             }
             if let Some(pending) = &o.removal_confirmation {
                 if failure_is_news(&o.root, &pending.message) {
-                    crate::log::warn("library", &format!("laying the library out {when}: {}", pending.message));
+                    crate::log::warn("library", &format!("laying the library out {when}: {}", pending.first_line()));
                 }
                 return None;
             }
@@ -262,7 +262,7 @@ pub(crate) fn change_reaches<T>(
             let failed = o.places.iter().filter(|p| p.status == Status::Failed && p.skill.as_deref().is_some_and(|s| skills.contains(&s)));
             o.source_problem
                 .or_else(|| failed.into_iter().find_map(|p| p.problem.clone()))
-                .or_else(|| o.removal_confirmation.map(|p| format!("It waits for the user, in Library: {}", p.message)))
+                .or_else(|| o.removal_confirmation.map(|p| format!("It waits for the user, in Library: {}", p.first_line())))
                 .or_else(|| o.not_removed.into_iter().next())
         }
     };
@@ -404,7 +404,7 @@ pub(super) fn widen_layout_error(o: &Overview, parent: &str) -> Option<String> {
     o.source_problem
         .clone()
         .or_else(|| missing().find(|p| p.status == Status::Failed).and_then(|p| p.problem.clone()))
-        .or_else(|| o.removal_confirmation.as_ref().map(|p| p.message.clone()))
+        .or_else(|| o.removal_confirmation.as_ref().map(|p| p.first_line().to_owned()))
         .or_else(|| {
             let place = missing().next()?;
             Some(place.problem.clone().unwrap_or_else(|| format!("{} could not be laid out ({:?})", place.dest, place.status)))

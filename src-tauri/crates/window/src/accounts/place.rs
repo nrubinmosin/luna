@@ -10,12 +10,14 @@ use super::editor::ConfigEditor;
 use super::login::{Closed, LoginWindow};
 use super::view::Sel;
 use super::{Account, AccountsRoot, Identity, Limits, SyncReport, SyncState};
+use crate::account_copy;
 use crate::account_hooks::FileHooks;
 use crate::desktop::{Pick, PickKind};
 use crate::dto::{ClaudeTrustedFolder, ClaudeWithout, LinkState};
 use crate::host::{Answer, Attachment};
 use crate::identity::Target;
 use crate::kit::{self as ui, Button, Confirm, OnClick, Tone};
+use crate::library::cap;
 use crate::models::{Models, NewEpoch};
 use crate::panels::{Provider, ask, cmd};
 use crate::scale::u;
@@ -43,6 +45,45 @@ struct Rename {
     field: Entity<InputState>,
     identity: Option<Identity>,
     scope: Attachment,
+}
+
+/// Copy now, asked about: the account copied, and those that lose their own.
+#[derive(Clone)]
+struct Copying {
+    cli: Provider,
+    from: Account,
+    onto: Vec<Account>,
+    scope: Attachment,
+}
+
+impl Copying {
+    /// Whether `other` is the same copy, between the same folders.
+    fn same(&self, other: &Copying) -> bool {
+        self.cli == other.cli && self.scope.same(&other.scope) && self.between(&other.from, &other.onto)
+    }
+
+    fn between(&self, from: &Account, onto: &[Account]) -> bool {
+        let same = |a: &Account, b: &Account| a.name == b.name && a.path == b.path;
+        same(&self.from, from) && self.onto.len() == onto.len() && self.onto.iter().zip(onto).all(|(a, b)| same(a, b))
+    }
+
+    fn text(&self) -> String {
+        let names: Vec<_> = self.onto.iter().map(Account::full).collect();
+        let (lose, their, they_have) = match names.len() {
+            1 => ("loses", "Its", "it has"),
+            _ => ("lose", "Their", "they have"),
+        };
+        let goes = account_copy::listed(account_copy::goes(self.cli), self.cli);
+        let stays = cap(&account_copy::listed(account_copy::stays(self.cli), self.cli));
+        format!(
+            "{} {lose} the settings {they_have} now, also those {} does not have, and {} the settings of {}.\n\n{their} own {goes} go too. {stays} \
+             stay.\n\nLuna keeps no copy of what is replaced. It cannot be undone.",
+            crate::library::list(&names),
+            self.from.full(),
+            if names.len() == 1 { "gets" } else { "get" },
+            self.from.full(),
+        )
+    }
 }
 
 /// An account's limits, as far as they came.
@@ -143,6 +184,8 @@ pub struct Place {
     /// The account whose deletion waits on a yes, with the folder the
     /// question names (`account_identity`), to which the yes is bound.
     deleting: Option<(Account, Identity, Attachment)>,
+    /// The copy of the shared settings that waits on a yes.
+    copying: Option<Copying>,
     /// The sign-in window over the panel, and its end told.
     login: Option<(Entity<LoginWindow>, Subscription)>,
     editor: Option<Entity<ConfigEditor>>,
@@ -233,6 +276,7 @@ impl Place {
             changing_root: false,
             mutating_account: false,
             deleting: None,
+            copying: None,
             login: None,
             editor: None,
             paste: None,
@@ -353,6 +397,7 @@ impl Place {
         self.paste_offer = None;
         self.renaming = None;
         self.deleting = None;
+        self.copying = None;
         self.choice = None;
         self.accounts = None;
         self.root_request += 1;
@@ -618,6 +663,7 @@ impl Place {
             || self.editor.is_some()
             || self.choice.is_some()
             || self.deleting.is_some()
+            || self.copying.is_some()
             || self.renaming.is_some()
     }
 
@@ -637,7 +683,7 @@ impl Place {
             login.update(cx, |l, cx| l.close(cx));
             return false;
         }
-        !(self.deleting.take().is_some() || self.choice.take().is_some() || self.renaming.take().is_some())
+        !(self.deleting.take().is_some() || self.copying.take().is_some() || self.choice.take().is_some() || self.renaming.take().is_some())
     }
 
     /// Answers `then` once `command` is done; a failure is said on the page
@@ -906,6 +952,25 @@ impl Place {
         cx.notify();
     }
 
+    /// Opens a file of an account's folder in the editor the file viewer uses.
+    pub(super) fn open_file(&mut self, a: &Account, file: &str, cx: &mut Context<Self>) {
+        let path = std::path::Path::new(&a.path).join(file);
+        let of = self.page.clone();
+        let scope = Attachment::capture(&self.models.host);
+        let answer = scope.call(crate::host::cmd::OPEN_TEXT_FILE_EDITOR, json!({ "path": path.to_string_lossy() }));
+        let file = file.to_owned();
+        cx.spawn(async move |this, cx| {
+            let Err(why) = answer.await else { return };
+            let _ = this.update(cx, |v, cx| {
+                if v.still_displayed_on(&scope) {
+                    v.tell(of, Err(format!("{file} did not open: {why}")), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn set_parent(&mut self, p: Provider, parent: Option<String>, cx: &mut Context<Self>) {
         self.run(cmd::SET_SETTINGS_PARENT, json!({ "provider": p, "parent": parent }), cx, |v, value, _| {
             v.sync_request += 1;
@@ -918,6 +983,47 @@ impl Place {
             v.sync_request += 1;
             v.sync = serde_json::from_value(value).ok();
         });
+    }
+
+    /// What a copy for `cli` would do now: from which account, onto which. None
+    /// while no account is copied, or the accounts are not read.
+    fn to_copy(&self, cli: Provider) -> Option<(Account, Vec<Account>)> {
+        let (from, _) = self.source(cli).filter(|(_, gone)| !gone)?;
+        let (from, onto): (Vec<_>, Vec<_>) =
+            self.accounts.as_ref()?.iter().filter(|a| a.provider == cli).cloned().partition(|a| a.name == from);
+        Some((from.into_iter().next()?, onto))
+    }
+
+    /// Copy now...: it asks first, for the settings it replaces are kept nowhere.
+    pub fn ask_sync(&mut self, cli: Provider, cx: &mut Context<Self>) {
+        if self.syncing.is_some() || !self.free() {
+            return;
+        }
+        let Some((from, onto)) = self.to_copy(cli) else { return };
+        let Some(scope) = self.edit_scope(cx) else { return };
+        match onto.is_empty() {
+            true => self.sync_now(cli, cx),
+            false => self.copying = Some(Copying { cli, from, onto, scope }),
+        }
+        cx.notify();
+    }
+
+    /// The yes: only to the copy that was asked about.
+    fn copy_asked(&mut self, asked: &Copying, cx: &mut Context<Self>) {
+        if !self.copying.as_ref().is_some_and(|up| up.same(asked)) {
+            return;
+        }
+        self.copying = None;
+        cx.notify();
+        if !self.still_displayed_on(&asked.scope) {
+            return;
+        }
+        match self.to_copy(asked.cli) {
+            Some((from, onto)) if asked.between(&from, &onto) => self.sync_now(asked.cli, cx),
+            _ => {
+                self.sync_note.insert(asked.cli, "The accounts changed while Luna asked, so nothing was copied.".into());
+            }
+        }
     }
 
     /// Copies the parent's settings onto the others of its CLI now.
@@ -1213,6 +1319,7 @@ impl Place {
         self.root_request += 1;
         self.renaming = None;
         self.deleting = None;
+        self.copying = None;
         self.editor = None;
         self.changing_root = true;
         let scope = scope.clone();
@@ -1257,6 +1364,7 @@ impl Place {
         over.extend(self.choice.as_ref().map(|question| self.selector_question(question, p).into_any_element()));
         let deleting = self.deleting.clone();
         over.extend(deleting.map(|(a, id, scope)| self.question(a, id, scope, cx).render(p, "accounts-ask").into_any_element()));
+        over.extend(self.copying.clone().map(|asked| self.copy_question(asked).render(p, "accounts-copy-ask").into_any_element()));
         over.extend(self.login.as_ref().map(|(login, _)| login.clone().into_any_element()));
         over.extend(self.editor.clone().map(IntoElement::into_any_element));
         over.extend(self.paste.clone().map(IntoElement::into_any_element));
@@ -1304,6 +1412,20 @@ impl Place {
             })),
             on_no: self.act(|v, _, cx| {
                 v.deleting = None;
+                cx.notify();
+            }),
+        }
+    }
+
+    fn copy_question(&self, asked: Copying) -> Confirm {
+        Confirm {
+            title: format!("Copy the settings of {}?", asked.from.full()).into(),
+            body: asked.text().into(),
+            yes: "Copy".into(),
+            danger: true,
+            on_yes: Some(self.act_on_display(move |v, _, cx| v.copy_asked(&asked, cx))),
+            on_no: self.act(|v, _, cx| {
+                v.copying = None;
                 cx.notify();
             }),
         }
@@ -1462,6 +1584,12 @@ impl Place {
         self.deleting.as_ref().map(|(a, id, _)| self.question_text(a, id, cx))
     }
 
+    /// What the question before Copy now says, while it is up.
+    #[cfg(test)]
+    pub fn copy_text(&self) -> Option<String> {
+        self.copying.as_ref().map(Copying::text)
+    }
+
     /// The sign-in window's session and its phase, for the driver's `panels`.
     #[cfg(luna_test)]
     pub fn login_state(&self, cx: &App) -> Option<String> {
@@ -1479,6 +1607,8 @@ impl Place {
     pub fn answer_yes(&mut self, cx: &mut Context<Self>) {
         if let Some((a, id, scope)) = self.deleting.take() {
             self.delete_on(&scope, &a, &id, cx);
+        } else if let Some(asked) = self.copying.clone() {
+            self.copy_asked(&asked, cx);
         }
     }
 }

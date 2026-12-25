@@ -451,28 +451,34 @@ mod clicks {
         assert!(f.cx.debug_bounds("settings-retry").is_none());
     }
 
-    /// The file moved away since: nothing to open, and the defaults only on a
-    /// click. Refused as the file is back, the banner says what it is now.
+    /// The file moved away since: nothing to open, and the defaults only once
+    /// the person was asked. Refused as the file is back, the banner says what
+    /// it is now, and a question still up has nothing left to say yes to.
     #[gpui::test]
     fn a_gone_settings_file_offers_the_defaults(cx: &mut TestAppContext) {
         let mut f = open(cx, ThemePref::Light, state(LinkState::Up));
         assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
         f.cx.run_until_parked();
-        let stood = ["settings-open", "settings-retry"].map(|b| f.cx.debug_bounds(b).unwrap());
         assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
         f.cx.run_until_parked();
         assert!(unread(&mut f).unwrap().contains("the file is gone"));
-        let defaults = f.cx.debug_bounds("settings-defaults").unwrap();
-        for button in stood {
-            // No click meant for one of them lands on it, wherever the banner's lines end.
-            assert!(defaults.right() < button.left(), "{defaults:?} {button:?}");
+        let [defaults, retry] = ["settings-defaults", "settings-retry"].map(|b| f.cx.debug_bounds(b).unwrap());
+        assert!(defaults.right() < retry.left() && defaults.top() == retry.top(), "{defaults:?} {retry:?}");
+        assert!(f.cx.debug_bounds("settings-open").is_none());
+        for no in ["defaults-no", "defaults-ask-close"] {
+            click(&mut f, "settings-defaults");
+            assert!(f.cx.debug_bounds("defaults-yes").is_some());
+            f.cx.simulate_keystrokes("enter");
+            assert!(f.cx.debug_bounds("defaults-yes").is_some(), "Enter does not answer it");
+            click(&mut f, no);
+            assert!(f.cx.debug_bounds("defaults-yes").is_none());
         }
-        assert!(f.cx.debug_bounds("settings-open").is_none() && f.cx.debug_bounds("settings-retry").is_some());
         assert_eq!(f.host.calls_of(cmd::SETTINGS_DEFAULTS).len(), 0);
 
         f.host.fail(cmd::SETTINGS_DEFAULTS, Some("it is there again"));
         f.host.answer(cmd::SETTINGS_UNREAD, demo::settings_unread());
         click(&mut f, "settings-defaults");
+        click(&mut f, "defaults-yes");
         assert!(unread(&mut f).unwrap().contains("EOF"));
         assert!(f.cx.debug_bounds("settings-defaults").is_none());
 
@@ -482,6 +488,21 @@ mod clicks {
         f.host.answer(cmd::SETTINGS_DEFAULTS, json!(null));
         f.host.answer(cmd::SETTINGS_UNREAD, json!(null));
         click(&mut f, "settings-defaults");
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_unread()));
+        f.cx.run_until_parked();
+        assert!(f.cx.debug_bounds("defaults-yes").is_none(), "the file is there again");
+        let says = |f: &mut Fixture<'_>| f.cx.update(|_, cx| crate::dialogs::defaults_say(cx)).unwrap().join(" ");
+        let text = says(&mut f);
+        assert!(text.contains("still cannot read it") && !text.contains("goes by it"), "{text}");
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, json!(null)));
+        f.cx.run_until_parked();
+        let text = says(&mut f);
+        assert!(text.contains("so Luna goes by it") && !text.contains("cannot"), "{text}");
+        click(&mut f, "defaults-no");
+        assert!(f.mailbox.event(event::SETTINGS_UNREAD, demo::settings_gone()));
+        f.cx.run_until_parked();
+        click(&mut f, "settings-defaults");
+        click(&mut f, "defaults-yes");
         assert_eq!(f.host.calls_of(cmd::SETTINGS_DEFAULTS).len(), 2);
         assert_eq!(unread(&mut f), None);
     }

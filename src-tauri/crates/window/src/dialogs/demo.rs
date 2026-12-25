@@ -307,6 +307,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("dialog-helpers-badge-bottom", vec!["dialog helpers c-old pane-4-helpers/c-old"]),
         ("dialog-helpers-status", vec!["dialog helpers all status-background"]),
         ("dialog-crash", vec!["dialog crash"]),
+        ("dialog-settings-defaults", vec!["dialog defaults"]),
         ("dialog-docker-held", vec!["dialog docker-held"]),
         ("dialog-docker-network-join", vec!["dialog docker-network-join"]),
         ("dialog-helper-approval", vec!["dialog helper-approval"]),

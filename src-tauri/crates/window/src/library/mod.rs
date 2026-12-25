@@ -26,6 +26,7 @@ mod view;
 pub use editor::EditorDoc;
 #[cfg(test)]
 pub use editor::StatusKind;
+pub(crate) use gets::{cap, list};
 pub(crate) use hooks::event_when;
 #[cfg(any(test, luna_test, feature = "shots"))]
 pub use view::Next;
@@ -141,9 +142,18 @@ pub struct Overview {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct RemovalConfirmation {
     pub token: String,
+    /// What waits, in its first line, then a line for each skill and for the
+    /// instructions with the accounts whose copies it is about. An older core
+    /// has the first line alone.
     pub message: String,
     #[serde(default)]
     pub replacement: bool,
+}
+
+impl RemovalConfirmation {
+    pub(crate) fn first_line(&self) -> &str {
+        self.message.lines().next().unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -620,7 +630,7 @@ pub enum SyncState {
     Failed(String),
 }
 
-/// What a Sync's pass did and left, from the overview it answered.
+/// What a pass did and left, from the overview it answered.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SyncReport {
     /// Copies the library's was written into: put there, or over Luna's
@@ -640,7 +650,7 @@ impl SyncReport {
             o.places("failed").map(|p| format!("{}: {}", p.dest, p.problem.as_deref().unwrap_or("no reason given"))).collect();
         // Not written: the copy changed there while the pass was at it.
         for p in o.places("behind").chain(o.places("missing")) {
-            failed.push(format!("{}: changed there while Sync was at it; left for the next", p.dest));
+            failed.push(format!("{}: changed there while Luna wrote the copies; left for the next time", p.dest));
         }
         failed.extend(o.not_removed.iter().cloned());
         SyncReport { written: o.written.len(), removed: o.removed.len(), foreign: o.places("taken").count(), failed }
@@ -655,9 +665,9 @@ impl SyncReport {
     pub fn said(&self) -> String {
         let count = |n: usize, one: &str, many: &str| if n == 1 { one.to_owned() } else { format!("{n} {many}") };
         let mut out = if self.clean() {
-            "Synced: every copy Luna manages holds what the library says.".to_owned()
+            "Done: every copy Luna manages holds what the library says.".to_owned()
         } else {
-            "Synced, but not everything Luna manages holds what the library says.".to_owned()
+            "Not everything Luna manages holds what the library says.".to_owned()
         };
         let mut done = Vec::new();
         if self.written > 0 {
@@ -1063,17 +1073,17 @@ mod tests {
     #[test]
     fn a_sync_says_what_it_wrote_took_out_left_and_could_not_do() {
         let clean = SyncReport::default();
-        assert_eq!(clean.said(), "Synced: every copy Luna manages holds what the library says.");
+        assert_eq!(clean.said(), "Done: every copy Luna manages holds what the library says.");
         let r = SyncReport { written: 2, removed: 1, foreign: 1, ..SyncReport::default() };
         assert_eq!(
             r.said(),
-            "Synced: every copy Luna manages holds what the library says. 2 copies written, a copy no longer wanted taken out (a changed one backed up first). A file Luna did not write is left alone."
+            "Done: every copy Luna manages holds what the library says. 2 copies written, a copy no longer wanted taken out (a changed one backed up first). A file Luna did not write is left alone."
         );
         let r = SyncReport { removed: 3, ..SyncReport::default() };
         assert!(r.said().contains(" 3 copies no longer wanted taken out (a changed"), "{}", r.said());
         let r = SyncReport { failed: vec!["/a/skills/x: its backup would not write".into()], ..SyncReport::default() };
         assert!(!r.clean());
-        assert!(r.said().starts_with("Synced, but not everything"), "{}", r.said());
+        assert!(r.said().starts_with("Not everything"), "{}", r.said());
         assert!(r.said().contains("Not done: /a/skills/x: its backup would not write."));
     }
 }

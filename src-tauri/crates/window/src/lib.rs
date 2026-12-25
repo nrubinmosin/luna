@@ -8,6 +8,7 @@
 //! updated by one task that drains the inbox; views observe them, and frames
 //! are drawn on demand, so an idle window draws nothing.
 
+pub mod account_copy;
 pub mod account_hooks;
 mod accounts;
 mod banner;
@@ -33,6 +34,7 @@ mod import;
 mod keys;
 mod kit;
 mod library;
+pub mod line_diff;
 mod models;
 mod motion;
 mod offscreen;

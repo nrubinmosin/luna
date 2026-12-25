@@ -749,7 +749,7 @@ impl Delivery {
     fn summary(&self) -> String {
         let mut line = match self.state {
             DeliveryState::Applied => "Settings applied".to_owned(),
-            DeliveryState::UnsupportedLayout => return "Settings and Library sync require a current environment".to_owned(),
+            DeliveryState::UnsupportedLayout => return "Settings and the Library reach only an up-to-date environment".to_owned(),
             DeliveryState::Pending => "Settings pending".to_owned(),
             DeliveryState::Failed(error) => format!("Settings failed. {}", error.message()),
         };

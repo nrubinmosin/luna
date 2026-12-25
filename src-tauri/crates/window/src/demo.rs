@@ -497,6 +497,7 @@ impl Scene {
             }
             "settings-updates" => crate::panels::demo::troubled_clis(&host),
             "settings-unread-page" => host.answer(cmd::SETTINGS_UNREAD, settings_unread()),
+            "dialog-settings-defaults" => host.answer(cmd::SETTINGS_UNREAD, settings_gone()),
             "settings-unread-once" => {
                 for c in [crate::panels::cmd::HELPER_SETTINGS, crate::panels::cmd::AGENT_BLOCKED_ACCOUNTS] {
                     host.fail(c, Some("The core did not answer in time."));
@@ -785,6 +786,7 @@ const ACCOUNT_CARDS: &[&str] = &[
     "accounts-more",
     "accounts-folder",
     "accounts-shared",
+    "accounts-copy-ask",
     "accounts-parent",
 ];
 

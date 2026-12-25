@@ -91,7 +91,72 @@ fn the_folders_cannot_be_changed_while_the_settings_do_not_read(cx: &mut TestApp
         press(&mut f, "lib-folder-add-pc");
         assert_eq!(f.host.desktop.picks.lock().unwrap().len(), if unread { 0 } else { 2 });
         wrote(&mut f, "lib-folder-widen-1", cmd::LIBRARY_WIDEN_FOLDER, 1);
-        wrote(&mut f, "lib-folder-remove-0", cmd::LIBRARY_SET_FOLDER, 1);
+        press(&mut f, "lib-folder-remove-0");
+        assert_eq!(shown(f.cx, "lib-ask-yes"), !unread, "it asks, where it can do it");
+        if !unread {
+            press(&mut f, "lib-ask-yes");
+        }
+        assert_eq!(f.calls(cmd::LIBRARY_SET_FOLDER).len(), usize::from(!unread));
+    }
+}
+
+/// Remove takes a folder's choices with it, so it asks where there are any,
+/// and says of how many skills; a folder with none goes at once.
+#[gpui::test]
+fn removing_a_folder_asks_when_it_has_choices(cx: &mut TestAppContext) {
+    let mut o = demo::folder_scope_overview();
+    o["folders"].as_array_mut().unwrap().push(json!({ "path": "E:\\Projects\\Plain", "found": true, "skills": {} }));
+    let mut f = open_as(cx, move |host| {
+        host.answer(cmd::LIBRARY_OVERVIEW, o.clone());
+        host.answer(cmd::LIBRARY_SET_FOLDER, o);
+    });
+    roomy(&mut f);
+    let lib = f.library();
+    lib.update_in(f.cx, |v, window, cx| assert!(v.drive_group("folders", window, cx)));
+    f.cx.run_until_parked();
+    let asked = |f: &mut Fixture<'_>| lib.read_with(f.cx, |v, _| v.asked_of_folder());
+    let removed = |f: &Fixture<'_>| f.calls(cmd::LIBRARY_SET_FOLDER);
+    let mut said = Vec::new();
+    for at in ["lib-folder-remove-0", "lib-folder-remove-1", "lib-folder-remove-2"] {
+        press(&mut f, at);
+        let Some(lines) = asked(&mut f) else { continue };
+        said.push((lines[0].clone(), lines[1].clone()));
+        press(&mut f, "lib-ask-no");
+        assert!(asked(&mut f).is_none());
+    }
+    said.sort();
+    assert_eq!(
+        said,
+        [
+            (demo::PROJECT_GROUP.to_owned(), "1 skill loses the choice you made for it here: review.".to_owned()),
+            (demo::PROJECT_REPO.to_owned(), "2 skills lose the choices you made for them here: release and review.".to_owned()),
+        ]
+    );
+    assert_eq!(removed(&f), [json!({ "path": "E:\\Projects\\Plain", "listed": false })], "Cancel keeps the others");
+}
+
+/// Whatever tells the person to correct Luna's settings file opens it, and
+/// says so where it does not open.
+#[gpui::test]
+fn the_settings_file_that_does_not_read_opens_from_the_library(cx: &mut TestAppContext) {
+    // Read once before it broke, and never read.
+    for before in [true, false] {
+        let mut o = demo::overview();
+        o["sourceProblem"] = json!(UNREAD);
+        o["settingsUnread"] = json!(true);
+        let mut f = open_as(cx, move |host| match before {
+            true => host.answer(cmd::LIBRARY_OVERVIEW, o),
+            false => host.fail(cmd::LIBRARY_OVERVIEW, Some(UNREAD)),
+        });
+        roomy(&mut f);
+        assert!(f.mailbox.event(crate::event::SETTINGS_UNREAD, crate::demo::settings_unread()));
+        f.cx.run_until_parked();
+        let lib = f.library();
+        assert_eq!(shown(f.cx, "lib-unreadable"), !before);
+        f.host.fail(crate::cmd::OPEN_TEXT_FILE_EDITOR, Some("no editor"));
+        press(&mut f, "lib-settings-open");
+        assert_eq!(f.calls(crate::cmd::OPEN_TEXT_FILE_EDITOR), [json!({ "path": crate::demo::settings_unread()["path"] })]);
+        assert_eq!(lib.read_with(f.cx, |v, cx| v.not_opened(cx)), " The file did not open: no editor");
     }
 }
 

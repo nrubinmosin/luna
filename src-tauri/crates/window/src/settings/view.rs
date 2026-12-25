@@ -914,12 +914,33 @@ impl SettingsPanel {
     /// its link says why.
     fn no_way_back(&self, back: &RollBack, cx: &App) -> Option<String> {
         let id = back.place.as_ref()?;
-        let up = self.environments.read(cx).row(id).is_some_and(|row| self.guest(row, cx).is_ok());
-        let there = up && self.guest_clis.get(id).is_some_and(|guest| guest.scope.same(&back.scope)) && back.scope.ensure_current().is_ok();
-        let RollBack { on, .. } = back;
-        (!there).then(|| {
+        let on = &back.on;
+        let environments = self.environments.read(cx);
+        let Some(row) = environments.row(id) else {
+            let why = if environments.is_read() {
+                format!("{on} is not there any more.")
+            } else {
+                "Luna is reading the list of environments again.".to_owned()
+            };
+            return Some(format!("{why} Nothing was changed."));
+        };
+        if let Some(doing) = environments.pending(&row.id, cx) {
+            return Some(format!("Another action on {on} is not finished: {} Nothing was changed.", doing.label()));
+        }
+        let mismatch = EnvironmentId::try_from(row.id.clone())
+            .ok()
+            .and_then(|id| crate::target_models(&Target::Docker(id), cx))
+            .is_some_and(|guest| guest.core.read(cx).link().state == LinkState::Mismatch);
+        if mismatch {
+            return Some(format!("{on} needs an update before Luna can connect to it. Nothing was changed."));
+        }
+        if self.guest(row, cx).map_or(true, |guest| guest.host.binding().revision.is_none()) {
+            return Some(format!("{on} has stopped or lost its connection. Nothing was changed."));
+        }
+        let same = self.guest_clis.get(id).is_some_and(|guest| guest.scope.same(&back.scope)) && back.scope.ensure_current().is_ok();
+        (!same).then(|| {
             format!(
-                "{on}, or Luna's connection to it, is no longer as it was when you were asked, so nothing is changed there. Look at it again."
+                "Luna has connected to {on} anew since it asked you this. Nothing was changed. Close this and choose Go back once more."
             )
         })
     }
@@ -1257,7 +1278,14 @@ impl SettingsPanel {
         if self.page.of_core()
             && let Some((tone, text)) = self.core_said(cx)
         {
-            all.push(ui::alert(d.p, tone, text).selector(|| "settings-core".into()));
+            let core = self.models.core.read(cx);
+            let opens = banner::said(core.link(), core.was_up()).is_none() && banner::settings_opens(&self.models, cx);
+            let open = self.act(cx, |v, _, cx| v.models.open_unread_settings(cx));
+            let open = ui::Button::new("settings-core-open", "Open the file").small().on_click_rc(open).render(d.p);
+            let words = div().flex_1().min_w(u(200.)).child(text);
+            let line = div().flex().flex_wrap().items_center().gap(u(8.)).child(words);
+            let line = line.children(opens.then(|| self.stop(open, true)));
+            all.push(ui::alert_content(d.p, tone, line).selector(|| "settings-core".into()));
         }
         let mut why: Vec<&str> = self.unread_here().map(|failed| failed.why.trim_end_matches('.')).collect();
         why.dedup();

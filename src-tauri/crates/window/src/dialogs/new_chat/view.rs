@@ -90,7 +90,10 @@ impl Render for NewChat {
         } else {
             body = body.children(self.places(&p, tips, cx));
             body = if let Some(said) = unread {
-                body.child(self.alert(&p, Tone::Trouble, "newchat-settings-unread", said.clone(), vec![]))
+                let opens = crate::banner::settings_opens(&self.models, cx);
+                let open =
+                    opens.then(|| self.way(&p, cx, "newchat-settings-open", "Open the file", |v, _, cx| v.models.open_unread_settings(cx)));
+                body.child(self.alert(&p, Tone::Trouble, "newchat-settings-unread", said.clone(), open.into_iter().collect()))
             } else if none_yet {
                 body.child(self.no_accounts(&p, cx))
             } else {

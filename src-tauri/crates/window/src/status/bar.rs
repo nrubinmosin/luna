@@ -190,7 +190,7 @@ impl Render for StatusBar {
             })
             .tip(tips, &p, vec!["Waiting across all connected targets".into()])
             .child(count(counts.waiting, Status::Waiting, wait_label.clone()));
-        // What chats that go on ask meanwhile: they count as working.
+        // As many as the list shows, of chats that wait and of those that go on.
         let asked = self.models.workspace.read(cx).questions(cx);
         let question_label = (asked > 0).then(|| crate::workspace::question_label(asked, narrow));
         let questions = question_label.as_ref().map(|label| {
@@ -200,7 +200,7 @@ impl Render for StatusBar {
                 .selector(|| "status-questions".into())
                 .flex_none()
                 .on_click(move |_, _, cx| ws.update(cx, |w, cx| w.next_waiting(cx)))
-                .tip(tips, &p, vec!["Asked by chats that go on meanwhile".into()])
+                .tip(tips, &p, vec!["Questions chats have for you, whether they wait for the answer or go on meanwhile".into()])
                 .child(kit::capsule_raised(&p, Some(p.attention), label.clone()))
         });
         let idle = idle_label.as_ref().map(|label| count(counts.idle, Status::Resting, label.clone()).selector(|| "status-idle".into()));

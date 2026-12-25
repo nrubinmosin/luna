@@ -789,6 +789,17 @@ pub(crate) fn open_for(panel: Panel, models: Models, window: &mut Window, cx: &m
     }
 }
 
+/// Accounts, on the page of one account. What was up has asked already.
+pub(crate) fn open_account(target: crate::identity::Target, account: &crate::library::AccountRef, window: &mut Window, cx: &mut App) {
+    let Some(layer) = cx.try_global::<Layer>().and_then(|l| l.0.upgrade()) else { return };
+    layer.update(cx, |l, cx| {
+        l.open(Panel::Accounts, window, cx);
+        if let Some(Open::Accounts(v)) = &l.open {
+            v.update(cx, |v, cx| v.show_account(target, account, cx));
+        }
+    });
+}
+
 /// Accounts, with the form of a new account for the place `models` is.
 pub(crate) fn add_account(models: Models, window: &mut Window, cx: &mut App) {
     let target = models.host.binding().target;

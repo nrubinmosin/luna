@@ -12,6 +12,7 @@ use super::{Account, root_question};
 use crate::environments::{WayIn, start_environment, way_in};
 use crate::identity::Target;
 use crate::kit::{self as ui, Button, Confirm, DropItem, Dropdown, Line, MenuItem, OnClick, Segment, Segmented, Tipped, Tone};
+use crate::library::AccountRef;
 use crate::models::Models;
 use crate::panels::{PanelLayer, Provider};
 use crate::scale::u;
@@ -117,6 +118,9 @@ pub struct AccountsPanel {
     pub(super) menu: Option<Menu>,
     adding: Option<Adding>,
     late: Vec<Late>,
+    /// The account another screen brought the person for, until it is seen
+    /// here.
+    wanted: Option<Sel>,
     /// How many limits have started over since they were read.
     over: usize,
     /// The question before another accounts folder; `true`, Luna's own.
@@ -178,6 +182,7 @@ impl AccountsPanel {
             menu: None,
             adding: None,
             late: Vec::new(),
+            wanted: None,
             over: 0,
             asking_root: None,
             focus: cx.focus_handle(),
@@ -356,9 +361,17 @@ impl AccountsPanel {
         }
         if let Some(sel) = &self.chosen {
             match self.stands(sel, cx) {
-                Stands::Here => return self.read_details(false, cx),
+                Stands::Here => {
+                    self.wanted = None;
+                    return self.read_details(false, cx);
+                }
                 Stands::Unread => return,
                 Stands::Gone => {}
+            }
+            if self.wanted.take() == self.chosen {
+                let name = self.chosen.as_ref().map(|sel| self.named(sel, cx)).unwrap_or_default();
+                let why = "it was renamed or deleted, or its environment is not connected";
+                self.say_late(None, Tone::Attention, format!("{name} is not here now: {why}. Choose the account to edit."));
             }
             self.choose(None, cx);
             self.menu = None;
@@ -419,6 +432,16 @@ impl AccountsPanel {
         self.open(false, cx);
         self.settle(cx);
         cx.notify();
+    }
+
+    /// One account's page, from another screen. Where its place is not
+    /// connected or no longer has it, that is said: the page that is up then is
+    /// another account's.
+    pub(crate) fn show_account(&mut self, target: Target, account: &AccountRef, cx: &mut Context<Self>) {
+        let sel = Sel::Account(target, account.provider, account.name.clone());
+        self.wanted = Some(sel.clone());
+        self.show(sel, cx);
+        self.settle(cx);
     }
 
     fn moved(&mut self, place: &Entity<Place>, moved: &Moved, cx: &mut Context<Self>) {
@@ -769,7 +792,12 @@ impl AccountsPanel {
             Some(why) => {
                 let way = self.way_in("accounts-place", &name, place, d, cx);
                 let why = if self.chosen.is_some() && self.places.len() > 1 { format!("{name}: {why}") } else { why };
-                let row = div().flex().flex_none().flex_wrap().items_center().gap(u(8.)).child(ui::note(d.p, why)).children(way);
+                let open = crate::banner::settings_opens(&place.models, cx).then(|| {
+                    let open = place.act(|place, _, cx| place.models.open_unread_settings(cx));
+                    d.button(Button::new("accounts-settings-open", "Open the file").small(), true, open)
+                });
+                let row = div().flex().flex_none().flex_wrap().items_center().gap(u(8.)).child(ui::note(d.p, why)).children(open);
+                let row = row.children(way);
                 out.push(row.selector(|| "accounts-away".into()).into_any_element());
             }
             None if self.chosen.is_some() => out.push(ui::note(d.p, "Reading it…").into_any_element()),
@@ -1039,7 +1067,7 @@ impl AccountsPanel {
     /// account do: `account|signin|rename|delete|edit-account|hooks <n>`,
     /// `paste-settings <n>|...` (place/paste.rs); `account-shared
     /// claude|codex`, `account-closed <cli>/<name>`, `adding [<cli> [name]]`,
-    /// `add-account <cli> <name>`, `accounts-menu more|folder|parent|where`,
+    /// `add-account <cli> <name>`, `accounts-copy claude|codex`, `accounts-menu more|folder|parent|where`,
     /// `accounts-root own|other`, `untrust <n>`, the `n`th folder on the page
     /// up, `rename-to <name>`, `yes`, and `config
     /// <verb> …` (editor.rs).
@@ -1088,6 +1116,10 @@ impl AccountsPanel {
             "account-closed" => {
                 let Some((cli, name)) = first.split_once('/').and_then(|(key, name)| Some((cli(key)?, name))) else { return false };
                 self.show(Sel::Closed(cli, name.to_owned()), cx);
+            }
+            "accounts-copy" => {
+                let Some(cli) = cli(first) else { return false };
+                place.update(cx, |place, cx| place.ask_sync(cli, cx));
             }
             "adding" | "add-account" => {
                 self.ask_add(cli(first), None, window, cx);
@@ -1154,6 +1186,12 @@ impl AccountsPanel {
     #[cfg(test)]
     pub(crate) fn lates_said(&self) -> Vec<&str> {
         self.late.iter().map(|late| late.text.as_str()).collect()
+    }
+
+    /// The page up, by its account's name and place.
+    #[cfg(test)]
+    pub(crate) fn page_named(&self, cx: &App) -> Option<String> {
+        self.chosen.as_ref().map(|sel| self.named(sel, cx))
     }
 
     /// What the form of a new account says went wrong.

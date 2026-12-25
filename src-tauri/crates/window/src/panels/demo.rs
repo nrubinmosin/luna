@@ -484,6 +484,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         ("accounts-first", vec!["panel accounts"]),
         ("accounts-unlisted", vec!["panel accounts"]),
         ("accounts-shared", vec!["panel accounts", "account-shared claude"]),
+        ("accounts-copy-ask", vec!["panel accounts", "account-shared claude", "accounts-copy claude"]),
         ("accounts-shared-gone", vec!["panel accounts", "account-shared claude"]),
         ("accounts-signed-out", vec!["panel accounts", "account 1"]),
         ("accounts-late", vec!["panel accounts", "accounts-root own", "yes"]),

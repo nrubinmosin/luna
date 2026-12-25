@@ -226,8 +226,7 @@ case-insensitive Windows file system. It holds `luna.log`.
 7. Start Luna from the Start menu. Its log (`luna.log`) shows
    `starting luna 0.21`; where an NVIDIA driver is present and Luna made
    its profile, also `G-SYNC turned off for Luna in its own NVIDIA profile`.
-8. Once the library has run its first pass (at the start, or **Sync** in the
-   library), look in `plugins\cache\luna` in each Codex account folder.
+8. Once the library has run its first pass (at the start), look in `plugins\cache\luna` in each Codex account folder.
    0.21 lays the library's folder skills out under `plugins\cache\rm-luna`
    and takes the skill copies it had put under `luna` out; what it leaves
    there, the manifests under `.codex-plugin` and the empty folders, is no

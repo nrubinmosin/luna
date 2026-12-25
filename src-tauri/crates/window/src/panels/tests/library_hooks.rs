@@ -377,6 +377,67 @@ fn a_broken_or_cut_file_is_told_everywhere(cx: &mut TestAppContext) {
     f.select(&lib, Sel::HooksOf(Target::ThisPc, AccountRef { provider: Provider::Claude, name: "work".into() }));
     assert_eq!(said(&mut f), "Luna cannot tell which hooks claude/work has.");
     assert!(f.cx.debug_bounds("lib-hooks-trouble").is_some());
+    // What tells to correct a file opens that file, and says why it did not.
+    f.host.fail(crate::cmd::OPEN_TEXT_FILE_EDITOR, Some("no editor"));
+    press(&mut f, "lib-hooks-open-0");
+    let opened = f.calls(crate::cmd::OPEN_TEXT_FILE_EDITOR);
+    let path = std::path::Path::new("C:\\Users\\me\\luna-accounts\\anthropic\\work").join("settings.json");
+    assert_eq!(opened, [json!({ "path": path.to_string_lossy() })]);
+    lib.update(f.cx, |v, cx| assert!(v.drive_check("claude/work", cx)));
+    f.cx.run_until_parked();
+    let note = lib.read_with(f.cx, |v, cx| v.checked_hook_note(cx)).unwrap();
+    assert!(note.contains("no editor"), "{note}");
+    press(&mut f, "lib-check-open-0");
+    assert_eq!(f.calls(crate::cmd::OPEN_TEXT_FILE_EDITOR).len(), 2);
+}
+
+/// **Edit it in Accounts** leads to the page of that very account, asks before
+/// it drops a form, and where the account is gone says so.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn edit_it_in_accounts_leads_to_that_account(cx: &mut TestAppContext) {
+    const BROKEN: &str = "settings.json does not parse (line 3, column 1). Correct the file itself first.";
+    let mut f = open(cx);
+    let (_, guest) = add(&mut f, "dev-box", 'b', "up");
+    guest.answer(cmd::LIBRARY_FOLDER_OVERVIEW, demo::guest_folder_scope_overview());
+    answer(&guest, |_| None);
+    roomy(&mut f);
+    let lib = f.library();
+    hooks_act(&mut f, "add", "");
+    let offered = lib.read_with(f.cx, |v, cx| v.hook_form_accounts(cx)).0;
+    let name = offered.iter().rfind(|n| n.starts_with("claude") && n.ends_with(" in dev-box")).expect("an account there").clone();
+    hooks_act(&mut f, "account", &name);
+    hooks_act(&mut f, "command", "there.sh");
+    answer(&guest, |_| Some(json!([file("settings.json", vec![], json!({ "error": BROKEN }))])));
+    guest.reconnect(2);
+    let up = json!({ "state": "up", "core": crate::demo::core(), "revision": 2 });
+    f.mailbox.local(crate::Host::binding(&*guest).target, crate::event::CORE_STATE, up);
+    f.cx.run_until_parked();
+
+    press(&mut f, "lib-hook-form-open-0");
+    assert_eq!(f.open().map(|open| open.panel()), Some(Panel::Library), "it asks first");
+    press(&mut f, "lib-ask-no");
+    assert_eq!(lib.read_with(f.cx, |v, cx| v.hook_form_text(cx)).unwrap().0, "there.sh");
+    let account = name.strip_suffix(" in dev-box").unwrap();
+    let listed = |name: &str| json!({ "provider": "claude", "name": name, "path": format!("/home/agent/accounts/{name}") });
+    guest.answer(cmd::LIST_ACCOUNTS, json!([listed("first"), listed(account.strip_prefix("claude/").unwrap())]));
+    press(&mut f, "lib-hook-form-open-0");
+    press(&mut f, "lib-ask-yes");
+    let panel = |f: &mut Fixture<'_>| match f.open() {
+        Some(Open::Accounts(v)) => v,
+        _ => panic!("Accounts is up"),
+    };
+    let there = panel(&mut f);
+    let page = there.read_with(f.cx, |v, cx| v.page_named(cx));
+    assert_eq!(page, Some(format!("{account} on dev-box")));
+    assert!(there.read_with(f.cx, |v, _| v.lates_said().is_empty()));
+
+    let gone = AccountRef { provider: Provider::Claude, name: "gone".into() };
+    let target = crate::Host::binding(&*guest).target;
+    f.cx.update(|window, cx| crate::panels::open_account(target, &gone, window, cx));
+    f.cx.run_until_parked();
+    let said = there.read_with(f.cx, |v, _| v.lates_said().join(" "));
+    assert!(said.starts_with("claude/gone on dev-box is not here now: ") && said.ends_with("Choose the account to edit."), "{said}");
 }
 
 /// With a config.toml that does not parse Codex exits, so the hooks beside it

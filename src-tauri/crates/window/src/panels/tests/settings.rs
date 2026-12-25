@@ -2,6 +2,7 @@
 //! what a page says when something could not be read or done.
 
 use super::*;
+use crate::environments::{Doing, EnvironmentWork};
 use crate::status::{Popover, cmd as status_cmd, event as status_event};
 
 fn hit(f: &mut Fixture<'_>, id: &str) {
@@ -304,21 +305,25 @@ fn a_pass_is_followed_where_it_runs(cx: &mut TestAppContext) {
     assert_eq!(phases(&mut f), ("downloading".into(), "idle".into()));
 }
 
-/// What a question about `dev-box` says once its ground is gone.
-const GONE: &str =
-    "dev-box, or Luna's connection to it, is no longer as it was when you were asked, so nothing is changed there. Look at it again.";
+/// What a question about `dev-box` says once its ground is gone: by what
+/// became of it.
+const STOPPED: &str = "dev-box has stopped or lost its connection. Nothing was changed.";
+const ANEW: &str =
+    "Luna has connected to dev-box anew since it asked you this. Nothing was changed. Close this and choose Go back once more.";
+const REMOVED: &str = "dev-box is not there any more. Nothing was changed.";
+const UNREAD: &str = "Luna is reading the list of environments again. Nothing was changed.";
 
 /// The question up about a CLI of `dev-box`, once `dev-box` is gone from
 /// under it: it says so, and there is only a way out. Nothing is asked of a
 /// core.
-fn gone_from_under(f: &mut Fixture<'_>, s: &Entity<SettingsPanel>, guest: &FakeHost, cli: &str) {
+fn gone_from_under(f: &mut Fixture<'_>, s: &Entity<SettingsPanel>, guest: &FakeHost, cli: &str, why: &str) {
     let (title, body) = asked(f, s).expect("the question stays, and says why");
     assert!(title.starts_with(&format!("Go back to {cli} ")), "{title}");
-    assert_eq!(body, GONE);
+    assert_eq!(body, why);
     // A click that was on its way as it went.
     s.update_in(f.cx, |v, window, cx| v.answer_yes(window, cx));
     f.cx.run_until_parked();
-    assert_eq!(asked(f, s).map(|(_, body)| body).as_deref(), Some(GONE));
+    assert_eq!(asked(f, s).map(|(_, body)| body).as_deref(), Some(why));
     assert!(!drawn(f, "settings-ask-yes"));
     hit(f, "settings-ask-no");
     assert_eq!(asked(f, s), None);
@@ -339,8 +344,35 @@ fn an_environment_that_stops_takes_its_buttons_with_it(cx: &mut TestAppContext) 
     guest_tells(&mut f, &guest, crate::event::CORE_STATE, json!({ "state": "stopped", "revision": 2 }));
     assert!(!drawn(&mut f, check) && !drawn(&mut f, back));
     assert!(drawn(&mut f, Box::leak(format!("settings-cli-claude-{id}-start").into())), "Start is there instead");
-    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    gone_from_under(&mut f, &s, &guest, "Claude Code", STOPPED);
     assert!(drawn(&mut f, "settings-cli-check-claude"), "This PC's stay");
+}
+
+/// What keeps an environment from answering is said as it is: something done
+/// with it now, or an update it needs, is neither stopped nor lost.
+#[gpui::test]
+fn a_way_back_says_what_an_environment_is_busy_with_or_needs(cx: &mut TestAppContext) {
+    let (mut f, guest, id) = with_environment(cx);
+    let s = on(&mut f, Page::Updates);
+    hit(&mut f, &format!("settings-cli-rollback-claude-{id}"));
+    let core = f.cx.update(|_, cx| crate::target_models(&crate::identity::Target::ThisPc, cx).unwrap().core);
+    let work = |f: &mut Fixture<'_>, doing: Option<Doing>| {
+        core.update(f.cx, |core, cx| {
+            match doing {
+                Some(doing) => core.environment_work.insert(id.clone(), EnvironmentWork::Pending(doing)),
+                None => core.environment_work.remove(&id),
+            };
+            cx.notify();
+        });
+        f.cx.run_until_parked();
+    };
+    work(&mut f, Some(Doing::Stopping));
+    assert_eq!(asked(&mut f, &s).unwrap().1, "Another action on dev-box is not finished: Stopping… Nothing was changed.");
+    assert!(!drawn(&mut f, "settings-ask-yes"));
+    work(&mut f, None);
+    assert!(asked(&mut f, &s).unwrap().1.starts_with("On dev-box. "), "over with, it can be answered again");
+    guest_tells(&mut f, &guest, crate::event::CORE_STATE, json!({ "state": "mismatch", "core": crate::demo::core(), "revision": 2 }));
+    gone_from_under(&mut f, &s, &guest, "Claude Code", "dev-box needs an update before Luna can connect to it. Nothing was changed.");
 }
 
 /// Lost, and there again before the answer: what the person was asked about
@@ -353,10 +385,10 @@ fn a_way_back_asked_about_before_contact_was_lost_is_asked_about_again(cx: &mut 
     hit(&mut f, &back);
     let state = |state: &str, revision: u64| json!({ "state": state, "core": crate::demo::core(), "revision": revision });
     guest_tells(&mut f, &guest, crate::event::CORE_STATE, state("down", 2));
-    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    assert_eq!(asked(&mut f, &s).unwrap().1, STOPPED);
     guest.reconnect(3);
     guest_tells(&mut f, &guest, crate::event::CORE_STATE, state("up", 3));
-    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    gone_from_under(&mut f, &s, &guest, "Claude Code", ANEW);
     hit(&mut f, &back);
     hit(&mut f, "settings-ask-yes");
     assert_eq!((done(&guest).1.len(), done(&f.host).1.len()), (1, 0));
@@ -379,18 +411,18 @@ fn a_way_back_clicked_before_the_window_hears_of_the_lost_link_says_so(cx: &mut 
     asks(&mut f);
     guest.disconnect();
     hit(&mut f, "settings-ask-yes");
-    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    assert_eq!(asked(&mut f, &s).unwrap().1, STOPPED);
     tells(&mut f, "down", 2);
-    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    gone_from_under(&mut f, &s, &guest, "Claude Code", STOPPED);
     guest.reconnect(3);
     tells(&mut f, "up", 3);
 
     asks(&mut f);
     guest.reconnect(4);
     hit(&mut f, "settings-ask-yes");
-    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    assert_eq!(asked(&mut f, &s).unwrap().1, ANEW);
     tells(&mut f, "up", 4);
-    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    gone_from_under(&mut f, &s, &guest, "Claude Code", ANEW);
 }
 
 /// The list read again takes no ground away: once `dev-box` is in it as it
@@ -405,7 +437,7 @@ fn a_way_back_outlives_a_reading_of_the_list_but_not_its_environment(cx: &mut Te
     hit(&mut f, &back);
     f.host.defer(cmd::ENVIRONMENT_LIST);
     f.connect(2);
-    assert_eq!(asked(&mut f, &s).unwrap().1, GONE);
+    assert_eq!(asked(&mut f, &s).unwrap().1, UNREAD);
     assert!(f.host.resolve(cmd::ENVIRONMENT_LIST, Ok(list)));
     f.cx.run_until_parked();
     assert!(asked(&mut f, &s).unwrap().1.starts_with("On dev-box. "));
@@ -417,7 +449,7 @@ fn a_way_back_outlives_a_reading_of_the_list_but_not_its_environment(cx: &mut Te
     hit(&mut f, &format!("settings-cli-rollback-claude-{id}"));
     f.host.answer(cmd::ENVIRONMENT_LIST, json!({ "revision": 2, "available": true, "canCreate": true, "environments": [] }));
     f.connect(2);
-    gone_from_under(&mut f, &s, &guest, "Claude Code");
+    gone_from_under(&mut f, &s, &guest, "Claude Code", REMOVED);
 }
 
 /// This PC's own question is not an environment's: it stays as it is.
@@ -576,4 +608,29 @@ fn a_core_replaced_since_the_question_is_not_restarted(cx: &mut TestAppContext) 
     hit(&mut f, "settings-core-restart");
     hit(&mut f, "settings-ask-yes");
     assert_eq!(restarts(&f), [json!({ "revision": 2 })]);
+}
+
+/// Luna's settings file that does not read opens from Settings and from
+/// Accounts, which say so where it does not; there is none to open once it is
+/// gone.
+#[gpui::test]
+fn the_unread_settings_file_opens_where_it_is_told_of(cx: &mut TestAppContext) {
+    let mut f = open_as(cx, |host| host.fail(cmd::LIST_ACCOUNTS, Some("Luna cannot read its settings")));
+    let opened = |f: &Fixture<'_>| f.calls(crate::cmd::OPEN_TEXT_FILE_EDITOR);
+    assert!(f.mailbox.event(crate::event::SETTINGS_UNREAD, crate::demo::settings_unread()));
+    let path = json!({ "path": crate::demo::settings_unread()["path"] });
+    let s = on(&mut f, Page::Helpers);
+    hit(&mut f, "settings-core-open");
+    assert_eq!(opened(&f), std::slice::from_ref(&path));
+    f.accounts();
+    f.host.fail(crate::cmd::OPEN_TEXT_FILE_EDITOR, Some("no editor"));
+    hit(&mut f, "accounts-settings-open");
+    assert_eq!(opened(&f), [path.clone(), path]);
+    let core = s.read_with(f.cx, |v, _| v.models.core.clone());
+    assert_eq!(core.read_with(f.cx, |c, _| c.settings_open_failed().map(str::to_owned)).as_deref(), Some("no editor"));
+    assert!(f.mailbox.event(crate::event::SETTINGS_UNREAD, crate::demo::settings_gone()));
+    f.cx.run_until_parked();
+    assert!(!drawn(&mut f, "accounts-settings-open"));
+    on(&mut f, Page::Helpers);
+    assert!(!drawn(&mut f, "settings-core-open"));
 }

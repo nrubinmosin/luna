@@ -178,11 +178,43 @@ pub fn hooks(guest: bool, args: &Value) -> Value {
     }
 }
 
+/// More edits than the list of them has room for.
+const MANY: [&str; 18] = [
+    "instructions/container-rules.md",
+    "instructions/house-style.md",
+    "instructions/release-notes-and-changelog-fragments.md",
+    "instructions/review-checklist.md",
+    "instructions/test-data.md",
+    "skills/api-mocks",
+    "skills/browser-shots",
+    "skills/commit-message",
+    "skills/database-migrations",
+    "skills/dependency-bumps",
+    "skills/error-messages",
+    "skills/feature-flags",
+    "skills/flaky-test-triage",
+    "skills/load-testing",
+    "skills/log-reading",
+    "skills/release-checks",
+    "skills/schema-review",
+    "skills/translation-files",
+];
+
 fn edits(name: &str) -> Value {
     if name == "library-review-refused" {
         return json!([{ "id": "3", "target": ENV, "item": "skills/browser-shots", "view": "shown", "page": 0, "pages": 1,
             "refused": "This item runs only on This PC. An environment cannot delete it.",
-            "diff": "Deleted SKILL.md\n- # browser-shots" }]);
+            "diff": "Deleted SKILL.md\n\nIn SKILL.md\n- # browser-shots" }]);
+    }
+    if name == "library-review-list" {
+        return MANY
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let diff = format!("Changed {item}\n\nIn {item}\n- Keep it short.\n+ Keep it under 60 lines.");
+                json!({ "id": i.to_string(), "target": ENV, "item": item, "view": "shown", "page": 0, "pages": 1, "diff": diff })
+            })
+            .collect();
     }
     json!([
         { "id": "1", "target": ENV, "item": "skills/commit-message", "conflict": true, "request": "notes requested Accept",
@@ -190,9 +222,9 @@ fn edits(name: &str) -> Value {
           "authors": [{ "session": "notes", "why": "The check refuses a subject over 72 characters." },
                       { "session": "checks", "why": "Record the checks that ran." }],
           "moreAuthors": 2, "directEdits": true, "page": 0, "pages": 2,
-          "diff": "Changed SKILL.md\n- 17 bytes · SHA-256 8c0f1d56d37057d771a29d413b73c4585a32042cc2bc42dc756d0ec510deb5b8\n+ 41 bytes · SHA-256 c3344b2daf089a262958873bf761992e06be2c0f0b6666bda8daff4c9f17df6d\n\n  # commit-message\n\n- 2. Keep the subject short.\n+ 2. Keep the subject to 72 characters at most.\n  3. Say what you checked and what you did not." },
-        { "id": "2", "target": ENV, "item": "instructions/container-rules.md", "view": "second", "diff": "Changed\n+ - Use pnpm, not npm." },
-        { "id": "3", "target": ENV, "item": "skills/api-mocks", "view": "third", "diff": "Added SKILL.md\n+ # api-mocks\n+ \n+ Start the mock with docker compose up mock." },
+          "diff": "Changed SKILL.md\nAdded references/checks.md\n\nIn SKILL.md\n… 6 lines the same on both sides\n  # commit-message\n  \n  1. Say what is true now that was not before.\n- 2. Keep the subject short.\n+ 2. Keep the subject to 72 characters at most.\n  3. Say what you checked and what you did not." },
+        { "id": "2", "target": ENV, "item": "instructions/container-rules.md", "view": "second", "diff": "Changed instructions/container-rules.md\n\nIn instructions/container-rules.md\n  - The shell is bash. Projects are in ~/projects.\n+ - Use pnpm, not npm." },
+        { "id": "3", "target": ENV, "item": "skills/api-mocks", "view": "third", "diff": "Added SKILL.md\n\nIn SKILL.md\n+ # api-mocks\n+ \n+ Start the mock with docker compose up mock." },
     ])
 }
 
@@ -203,6 +235,10 @@ fn plan(name: &str) -> Value {
         return json!({ "token": "demo", "accept": [], "hold": [{ "id": "3", "view": "shown", "target": ENV, "item": "skills/browser-shots",
             "paths": [["Delete", "SKILL.md"]], "reason": "This item runs only on This PC. An environment cannot delete it." }] });
     }
+    if name == "library-review-list" {
+        let unit = |(i, item): (usize, &&str)| json!({ "id": i.to_string(), "view": "shown", "target": ENV, "item": item, "paths": [["Update", item]] });
+        return json!({ "token": "demo", "accept": MANY.iter().enumerate().map(unit).collect::<Value>(), "hold": [] });
+    }
     json!({
         "token": "demo",
         "accept": [
@@ -210,7 +246,8 @@ fn plan(name: &str) -> Value {
             { "id": "3", "view": "third", "target": ENV, "item": "skills/api-mocks",
               "paths": [["Add", "SKILL.md"], ["Add", "references/cards.md"], ["Add", "references/refunds.md"]], "more": [24, 0, 0] },
         ],
-        "hold": [{ "id": "1", "view": "shown", "target": ENV, "item": "skills/commit-message", "paths": [["Update", "SKILL.md"]],
+        "hold": [{ "id": "1", "view": "shown", "target": ENV, "item": "skills/commit-message",
+                   "paths": [["Update", "SKILL.md"], ["Add", "references/checks.md"]],
                    "reason": "A newer version is on This PC." }],
         "accepted": 1,
         "items": [{ "id": "2", "target": ENV, "item": "instructions/container-rules.md", "paths": [["Updated", "instructions/container-rules.md"]] }],
@@ -299,9 +336,13 @@ pub fn answer(host: &FakeHost, guest: &FakeHost, name: &'static str) {
         "library-paused" | "library-replacement" | "library-confirm" => {
             let replacement = name == "library-replacement";
             let message = if replacement {
-                "The library folder is a different folder than last time."
+                "The Library folder D:\\Library is a different folder than last time. Nothing is copied from it until you say yes. \
+                 It would then replace the 5 copies in claude/home, claude/work and codex/main, and a copy it has nothing for would go.\n\
+                 Instructions: claude/home and codex/main\nSkill commit-message: claude/home, claude/work and codex/main"
             } else {
-                "The library has no readable skills to lay out. Confirm removal of copies no longer wanted."
+                "No account would get a skill from the Library now. Luna waits for your yes before it takes out the 5 copies in \
+                 claude/home, claude/work and codex/main.\n\
+                 Skill browser-shots: claude/home and codex/main\nSkill commit-message: claude/home, claude/work and codex/main"
             };
             pc["removalConfirmation"] = json!({ "token": "demo", "message": message, "replacement": replacement });
         }
@@ -333,6 +374,7 @@ pub fn answer(host: &FakeHost, guest: &FakeHost, name: &'static str) {
             let why = "Luna's settings cannot be read, so nothing in the library can be changed or laid out. \
                        E:\\Luna\\settings.json: EOF while parsing a value at line 1 column 28";
             host.fail(cmd::LIBRARY_OVERVIEW, Some(why));
+            host.answer(crate::host::cmd::SETTINGS_UNREAD, crate::demo::settings_unread());
         }
         "library-hook-none" => {
             host.respond(cmd::ACCOUNT_HOOKS, |args| hooks(args["name"] == "lab", args));
@@ -420,6 +462,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
         up("library-rule-environment", &["select skill commit-message", "library-rule dev-box /home/agent/projects/shop"]),
         up("library-folder-browser", &["select skill commit-message", "library-rule dev-box"]),
         up("library-folders", &["library-group folders"]),
+        up("library-folder-remove", &["library-group folder-remove"]),
         up("library-group", &["library-group hooks"]),
         up("library-new-menu", &["menu lib-new"]),
         up("library-more-menu", &["select skill commit-message", "menu lib-more"]),
@@ -444,6 +487,7 @@ pub fn scenes() -> Vec<(&'static str, Vec<&'static str>)> {
                 "library-hook save",
             ],
         ),
+        up("library-hook-drop", &["library-hook add", "library-hook command notify-send done", "library-hook accounts"]),
         up("library-hook-none", &["library-hook of claude/lab"]),
         up("library-hook-broken", &["library-hook of claude/lab"]),
         up("library-hook-remove", &["library-hook find codex_done.py", "library-hook remove 0"]),

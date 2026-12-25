@@ -5,10 +5,12 @@ use super::place::{LimitsState, Place, Read};
 use super::state::{CLOSE, NEARLY_GONE, Standing, company, copied, percent, standing};
 use super::view::{AccountsPanel, Menu, Sel};
 use super::{Account, Limits, UsageWindow, badge, label};
-use crate::account_hooks::{Hook, Review, name_of};
+use crate::account_copy;
+use crate::account_hooks::{Hook, HookFile, Review, name_of};
 use crate::dto::ClaudeWithout;
 use crate::kit::text::visible;
 use crate::kit::{self as ui, Button, DropItem, Dropdown, Line, MenuItem, OnClick, Tipped, Tone};
+use crate::library::cap;
 use crate::panels::{self, Provider};
 use crate::scale::u;
 use crate::selector::Selector;
@@ -116,22 +118,22 @@ fn sentence(d: &Draw<'_>, before: &str, name: &str, after: &str) -> Div {
         .child(text)
 }
 
-/// Why the hooks listed are not all, or not run.
-fn hooks_trouble(files: &[crate::account_hooks::FileHooks]) -> Vec<String> {
+/// Why the hooks listed are not all, or not run, and the file to look at.
+fn hooks_trouble(files: &[crate::account_hooks::FileHooks]) -> Vec<(String, Option<HookFile>)> {
     let mut out = Vec::new();
     for f in files {
         let name = f.file.name();
         if let Some(why) = &f.error {
-            out.push(if why.contains(name) { visible(why) } else { format!("{name}: {}", visible(why)) });
+            out.push((if why.contains(name) { visible(why) } else { format!("{name}: {}", visible(why)) }, Some(f.file)));
         }
         if f.off {
-            out.push(format!("{name} turns every hook off."));
+            out.push((format!("{name} turns every hook off."), None));
         }
         if let Some(why) = f.not_loaded.as_ref().filter(|_| !f.hooks.is_empty()) {
-            out.push(format!("Codex loads no hook from {name}: {}.", visible(why)));
+            out.push((format!("Codex loads no hook from {name}: {}.", visible(why)), None));
         }
         if f.cut {
-            out.push(format!("{name} has more hooks than Luna lists."));
+            out.push((format!("{name} has more hooks than Luna lists."), Some(f.file)));
         }
     }
     out
@@ -469,7 +471,7 @@ impl AccountsPanel {
         };
         let trouble = match held {
             Some(Read::Got(files)) => hooks_trouble(files),
-            Some(Read::Failed(why)) => vec![format!("Luna could not read them: {why}")],
+            Some(Read::Failed(why)) => vec![(format!("Luna could not read them: {why}"), None)],
             _ => Vec::new(),
         };
         let lead = !hooks.is_empty() || !trouble.is_empty();
@@ -490,7 +492,16 @@ impl AccountsPanel {
         if hooks.len() > HOOKS_SHOWN {
             card = card.child(pad(d.hint(format!("And {} more, in Library.", hooks.len() - HOOKS_SHOWN))));
         }
-        card = card.children(trouble.iter().map(|why| pad(ui::marked(d.p, Tone::Trouble, div().child(why.clone())))));
+        // The person's editor opens no file of an environment.
+        card = card.children(trouble.iter().enumerate().map(|(i, (why, file))| {
+            let open = file.filter(|_| place.native()).map(|file| {
+                let of = a.clone();
+                let open = Self::on(place, move |v, _, cx| v.open_file(&of, file.name(), cx));
+                d.button(Button::new(format!("accounts-hooks-open-{i}"), "Open the file").small(), true, open)
+            });
+            let words = ui::marked(d.p, Tone::Trouble, div().child(why.clone())).flex_1().min_w(u(200.));
+            pad(div().flex().flex_wrap().items_center().gap(u(8.)).child(words).children(open))
+        }));
         match held {
             None | Some(Read::Reading) => card.child(pad(d.hint("Reading them…"))),
             _ if !lead => card.child(pad(d.hint("None. A hook runs a command of yours when something happens in a session."))),
@@ -626,13 +637,14 @@ impl AccountsPanel {
         out.push(
             ui::note(
                 d.p,
-                match cli {
-                    Provider::Claude => "Copied: settings.json. Sign-ins stay each account's own.",
-                    Provider::Codex => {
-                        "Copied: config.toml, to the accounts whose own can be read. Sign-ins, trusted projects and hooks stay each \
-                         account's own."
-                    }
-                },
+                format!(
+                    "Copied: {}. {} stay each account's own.",
+                    match cli {
+                        Provider::Claude => "settings.json",
+                        Provider::Codex => "config.toml, to the accounts whose own can be read",
+                    },
+                    cap(&account_copy::listed(account_copy::stays(cli), cli)),
+                ),
             )
             .flex_none()
             .into_any_element(),
@@ -643,9 +655,9 @@ impl AccountsPanel {
         let ready = place.free() && place.syncing.is_none();
         let every = Self::on(place, move |v, _, cx| v.set_sync_on_start(!on, cx));
         let every = d.stop(ui::switch("accounts-sync-on-start", d.p, on, ready, every), ready);
-        let now = Self::on(place, move |v, _, cx| v.sync_now(cli, cx));
+        let now = Self::on(place, move |v, _, cx| v.ask_sync(cli, cx));
         let copying = place.syncing == Some(cli);
-        let now = d.button(Button::new("accounts-sync", if copying { "Copying…" } else { "Copy now" }), ready, now);
+        let now = d.button(Button::new("accounts-sync", if copying { "Copying…" } else { "Copy now…" }), ready, now);
         let note = place.sync_note.get(&cli).cloned();
         let note = note.unwrap_or_else(|| "It replaces the settings the other accounts have, those only they have too.".into());
         let card_of = ui::card(d.p)

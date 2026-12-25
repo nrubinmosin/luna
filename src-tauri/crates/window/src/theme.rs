@@ -269,7 +269,8 @@ pub fn apply_to_components(p: &Palette, cx: &mut App) {
         k.accent = sel_bg;
         k.accent_foreground = sel_fg;
         k.muted = p.surface;
-        k.muted_foreground = p.text_dim;
+        // An example in an empty field, as the kit has it: no value to be read.
+        k.muted_foreground = p.muted();
         k.popover = p.surface;
         k.popover_foreground = p.text;
         k.primary = p.title_bg;
@@ -387,11 +388,26 @@ mod tests {
             for (what, text, fill) in [
                 ("muted text on a card", p.muted(), p.surface),
                 ("muted text on the ground", p.muted(), p.ground),
+                ("an example in an empty field", p.muted(), p.well),
                 ("a lit row's description", p.text_dim, p.raise),
             ] {
                 let ratio = contrast(text, fill);
                 assert!(ratio >= 4.5, "{what}, dark={}: {ratio:.2}:1", p.dark);
             }
+        }
+    }
+
+    /// An example in an empty field must not read as a value typed there.
+    #[gpui::test]
+    fn an_example_in_a_field_is_quieter_than_a_value(cx: &mut gpui::TestAppContext) {
+        for p in [Palette::dark(), Palette::light()] {
+            cx.update(|cx| {
+                gpui_component::init(cx);
+                apply_to_components(&p, cx);
+                let kit = Theme::global(cx);
+                assert_eq!(kit.muted_foreground, p.muted(), "dark={}", p.dark);
+            });
+            assert!(contrast(p.muted(), p.well) + 2. <= contrast(p.text, p.well), "dark={}", p.dark);
         }
     }
 

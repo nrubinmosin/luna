@@ -314,8 +314,9 @@ after `STATUS:`, or after a ` · ` in it. Change the texts or turn this off in
 that way, for example in your instructions file.
 
 - A chat that works on with a question open (`STATUS: WORKING · QUESTIONS: 1`)
-  stays **working**, with a yellow **1 question** beside it. The status bar
-  counts the questions of such chats in a pill of their own.
+  stays **working**, with a yellow **1 question** beside it.
+- The status bar counts the questions of all chats in a pill of their own, those
+  that wait for the answer and those that work on.
 - The notification says with how many questions, and whether the chat waits or
   goes on, where the report says either: `STATUS: SESSION COMPLETE · QUESTIONS: 1`,
   or `QUESTIONS: 1` alone, says neither. A chat that waits notifies you each

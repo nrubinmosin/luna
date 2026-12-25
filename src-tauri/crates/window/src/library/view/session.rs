@@ -265,7 +265,14 @@ impl LibraryPanel {
             .gap(u(8.))
             .pb(u(4.))
             .children(note.map(|n| ui::note(p, n).flex_none()))
-            .children(hooks.map(|(tone, n)| ui::marked(p, tone, div().flex_1().min_w_0().child(incoming::wrap(&n))).flex_none()))
+            .children(hooks.map(|(tone, n)| {
+                let words = div().flex_1().min_w(u(200.)).child(incoming::wrap(&n));
+                let source = self.source_asked(&q, cx);
+                let ways = source.into_iter().flat_map(|s| s.troubles().into_iter().enumerate().map(move |(i, t)| (i, s, t)));
+                let ways = ways.filter_map(|(i, s, t)| self.file_way(&format!("lib-check-open-{i}"), s, &t, p, cx));
+                let line = div().flex().flex_none().flex_wrap().items_center().gap(u(8.));
+                line.child(ui::marked(p, tone, words).flex_1().min_w(u(240.))).children(ways)
+            }))
             .child(div().flex().flex_none().items_start().gap(u(12.)).child(column(true)).child(column(false)));
         view.child(ui::scroll("lib-check", p, columns.flex_1().min_h_0()).tracked(&self.session_scroll))
     }
@@ -274,7 +281,7 @@ impl LibraryPanel {
     /// account.
     fn hook_note(&self, q: &Session, cx: &App) -> Option<(Tone, String)> {
         let source = self.source_asked(q, cx)?;
-        let why: Vec<_> = source.troubles().into_iter().map(|(_, text)| text).collect();
+        let why: Vec<_> = source.troubles().into_iter().map(|t| t.text).collect();
         let (name, why) = (source.owner.named(), (!why.is_empty()).then(|| why.join(" "))?);
         Some(match source.stopped_by() {
             Some(_) => (Tone::Trouble, format!("No session starts on {name}. {why}")),
